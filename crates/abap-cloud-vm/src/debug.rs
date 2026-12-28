@@ -234,13 +234,18 @@ pub(crate) fn snapshot_rap_buffer(buf: &RapTransactionalBuffer) -> Vec<RapBuffer
 
     for ename in names {
         let eb = &buf.entities[ename];
-        if eb.created.is_empty() && eb.updated.is_empty() && eb.deleted_keys.is_empty() {
+        if eb.created.is_empty()
+            && eb.updated.is_empty()
+            && eb.deleted_keys.is_empty()
+            && eb.drafts.is_empty()
+        {
             continue;
         }
         let sample_st = eb
             .created
             .first()
             .or_else(|| eb.updated.first())
+            .or_else(|| eb.drafts.first())
             .map(|b| &b.cds_row.ty);
         let columns: Vec<String> = sample_st
             .map(|st| {
@@ -252,6 +257,16 @@ pub(crate) fn snapshot_rap_buffer(buf: &RapTransactionalBuffer) -> Vec<RapBuffer
             .unwrap_or_default();
 
         let mut rows = Vec::new();
+        for d in eb.drafts.iter().take(15) {
+            rows.push((
+                "DRAFT".into(),
+                d.cds_row
+                    .fields
+                    .iter()
+                    .map(AbapValue::to_abap_string)
+                    .collect(),
+            ));
+        }
         for c in eb.created.iter().take(15) {
             rows.push((
                 "CREATE".into(),

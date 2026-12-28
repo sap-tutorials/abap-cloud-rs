@@ -204,6 +204,9 @@ pub fn parse_type_spec_tokens(
         } else if kw_at(toks, cur, "READ") && kw_at(toks, cur + 1, "CHANGES") {
             cur += 2;
             format!("{prefix}_READ_CHANGES")
+        } else if kw_at(toks, cur, "READ") && kw_at(toks, cur + 1, "LINK") {
+            cur += 2;
+            format!("{prefix}_READ_LINK")
         } else if kw_at(toks, cur, "READ") && kw_at(toks, cur + 1, "RESULT") {
             cur += 2;
             format!("{prefix}_READ_RESULT")

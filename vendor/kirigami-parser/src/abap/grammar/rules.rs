@@ -57,7 +57,7 @@ pub(crate) const RULES: &[(&str, Option<K>, &str)] = &[
     (
         "type_spec",
         Some(K::TypeSpec),
-        "ANY STRUCTURE [CONTAINING (<id> <typing>)+] \
+        "ANY STRUCTURE [CONTAINING (<id> [<len>] <typing> (LENGTH <expr> | DECIMALS <expr>)*)+] \
          | REF TO <type> \
          | <rap_type> \
          | [<table_kind>] TABLE [OF [REF TO] <type>] <table_key>* \
@@ -271,7 +271,7 @@ pub(crate) const RULES: &[(&str, Option<K>, &str)] = &[
          | AUTO FILL CID <eml_fields>* \
          | (FIELDS '(' <id>* ')' | ALL FIELDS | FROM) WITH <operand> \
          | BY <id> (FIELDS '(' <id>* ')' | ALL FIELDS) WITH <operand> \
-         | BY <id> FROM <operand> \
+         | BY <id> (FROM | WITH) <operand> \
          | <eml_fields> \
          | RESULT <target> | LINK <target> | FULL <target> | REQUEST <operand>",
     ),

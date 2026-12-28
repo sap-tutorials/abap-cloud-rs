@@ -835,15 +835,24 @@ fn infer_stmts_symbols(stmts: &[HirStmt], ws: &HirWorkspace, env: &mut MethodEnv
                     env,
                 );
                 for rd in &eml.reads {
+                    let res_lookup = if let Some(assoc) = &rd.by_assoc {
+                        let a_up = if assoc.starts_with('_') {
+                            assoc.clone()
+                        } else {
+                            format!("_{assoc}")
+                        };
+                        format!("RAP::TABLE_FOR_READ_RESULT::{}\\{a_up}", rd.entity)
+                    } else if rd.with_changes || eml.with_changes {
+                        format!("RAP::TABLE_FOR_READ_CHANGES::{}", rd.entity)
+                    } else {
+                        format!("RAP::TABLE_FOR_READ_RESULT::{}", rd.entity)
+                    };
                     if let Some(HirPlace::Ident {
                         name,
                         inline_decl: true,
                         ..
                     }) = &rd.result_target
-                        && let Some(ty) = ws
-                            .global_types
-                            .get(&format!("RAP::TABLE_FOR_READ_RESULT::{}", rd.entity))
-                            .cloned()
+                        && let Some(ty) = ws.global_types.get(&res_lookup).cloned()
                     {
                         env.symbols.insert(
                             name.clone(),
@@ -856,6 +865,38 @@ fn infer_stmts_symbols(stmts: &[HirStmt], ws: &HirWorkspace, env: &mut MethodEnv
                                 ),
                             },
                         );
+                    }
+                    if let (
+                        Some(assoc),
+                        Some(HirPlace::Ident {
+                            name,
+                            inline_decl: true,
+                            ..
+                        }),
+                    ) = (&rd.by_assoc, &rd.link_target)
+                    {
+                        let a_up = if assoc.starts_with('_') {
+                            assoc.clone()
+                        } else {
+                            format!("_{assoc}")
+                        };
+                        if let Some(ty) = ws
+                            .global_types
+                            .get(&format!("RAP::TABLE_FOR_READ_LINK::{}\\{a_up}", rd.entity))
+                            .cloned()
+                        {
+                            env.symbols.insert(
+                                name.clone(),
+                                SymbolEntry {
+                                    name: name.to_ascii_lowercase(),
+                                    category: "RAP read link",
+                                    ty,
+                                    doc: Some(
+                                        "Inferred from RAP EML `READ ENTITIES ... LINK`.".into(),
+                                    ),
+                                },
+                            );
+                        }
                     }
                 }
             }

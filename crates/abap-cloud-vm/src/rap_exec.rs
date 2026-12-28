@@ -1,13 +1,15 @@
 //! Pure-Rust RAP Transactional Buffer, Behavior Pool Dispatcher (`FOR MODIFY`,
-//! `FOR DETERMINE`, `FOR VALIDATE`), and `READ / MODIFY / COMMIT / ROLLBACK ENTITIES` runtime.
+//! `FOR DETERMINE`, `FOR VALIDATE`), Parent–Child Composition (`CREATE BY \_Assoc`,
+//! `READ BY \_Assoc ... LINK`), Managed Draft (`with draft`, `Edit`, `Prepare`,
+//! `Activate`, `Discard`, `Resume`), and `READ / MODIFY / COMMIT / ROLLBACK ENTITIES` runtime.
 
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use abap_cloud_hir::{
     AssignOp, EmlModifyOp, HirCallArg, HirEmlCommit, HirEmlModify, HirEmlRead, HirExpr, HirPlace,
-    QueryPlan, RapBdef, RapEntityBehavior, RapHandlerKind, SelectItem, SourceLoc, SqlSource,
-    SqlSourceKind,
+    QueryPlan, RapAssocDef, RapBdef, RapEntityBehavior, RapHandlerKind, SelectItem, SourceLoc,
+    SqlSource, SqlSourceKind,
 };
 use abap_cloud_value::{
     AbapType, AbapValue, ItabData, StructType, StructValue, TableKind, TableType,
@@ -15,10 +17,13 @@ use abap_cloud_value::{
 
 use crate::vm::{Vm, VmSignal};
 
+type KeyPairs = Vec<(String, AbapValue)>;
+type TouchedInstance = (KeyPairs, bool);
+
 #[derive(Debug, Clone)]
 pub struct BufferedEntityInstance {
     pub cid: String,
-    pub key_pairs: Vec<(String, AbapValue)>,
+    pub key_pairs: KeyPairs,
     /// Row structured according to the CDS View Entity's `row_type`.
     pub cds_row: StructValue,
     /// Uppercase field names modified during this RAP LUW (for `WITH CHANGES` `%control`).
@@ -29,7 +34,11 @@ pub struct BufferedEntityInstance {
 pub struct EntityTxBuffer {
     pub created: Vec<BufferedEntityInstance>,
     pub updated: Vec<BufferedEntityInstance>,
-    pub deleted_keys: Vec<Vec<(String, AbapValue)>>,
+    pub deleted_keys: Vec<KeyPairs>,
+    /// Managed RAP Draft instances (`%IS_DRAFT = '01'`).
+    pub drafts: Vec<BufferedEntityInstance>,
+    /// Draft keys explicitly discarded via `EXECUTE Discard` (reported in `FAILED`, even with `WITH CHANGES`).
+    pub discarded_draft_keys: Vec<KeyPairs>,
     pub next_seq: Option<u64>,
 }
 
@@ -47,9 +56,12 @@ impl RapTransactionalBuffer {
 
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.entities
-            .values()
-            .all(|eb| eb.created.is_empty() && eb.updated.is_empty() && eb.deleted_keys.is_empty())
+        self.entities.values().all(|eb| {
+            eb.created.is_empty()
+                && eb.updated.is_empty()
+                && eb.deleted_keys.is_empty()
+                && eb.drafts.is_empty()
+        })
     }
 }
 
@@ -110,9 +122,9 @@ impl Vm<'_> {
         reported: &mut AbapValue,
         loc: &SourceLoc,
     ) -> Result<(), VmSignal> {
-        // Track `(entity_alias, created_keys, updated_keys)` to fire `ON MODIFY` determinations!
-        let mut touched_create: HashMap<String, Vec<Vec<(String, AbapValue)>>> = HashMap::new();
-        let mut touched_update: HashMap<String, Vec<Vec<(String, AbapValue)>>> = HashMap::new();
+        // Track `(entity_alias, Vec<(keys, is_draft)>)` to fire `ON MODIFY` determinations!
+        let mut touched_create: HashMap<String, Vec<TouchedInstance>> = HashMap::new();
+        let mut touched_update: HashMap<String, Vec<TouchedInstance>> = HashMap::new();
 
         for op in &eml.operations {
             match op {
@@ -132,6 +144,7 @@ impl Vm<'_> {
 
                     for (idx, in_row) in incoming.into_iter().enumerate() {
                         self.consume_fuel(loc)?;
+                        let is_draft = bdef.with_draft && extract_is_draft(&in_row);
                         let mut cid = in_row
                             .field("%CID")
                             .map(AbapValue::to_abap_string)
@@ -168,19 +181,171 @@ impl Vm<'_> {
                             .entities
                             .entry(eb.entity_name.clone())
                             .or_default();
-                        ent_buf.created.push(BufferedEntityInstance {
+                        let inst = BufferedEntityInstance {
                             cid: cid.clone(),
                             key_pairs: key_pairs.clone(),
                             cds_row: new_cds,
                             changed_fields,
-                        });
+                        };
+                        if is_draft {
+                            ent_buf
+                                .discarded_draft_keys
+                                .retain(|dk| !keys_eq(dk, &key_pairs));
+                            ent_buf.drafts.push(inst);
+                        } else {
+                            ent_buf.created.push(inst);
+                        }
 
-                        // Record in `mapped-<alias>`
-                        append_mapped_entry(mapped, &eb, &cid, &key_pairs);
+                        append_mapped_entry(mapped, &eb, &cid, &key_pairs, is_draft);
                         touched_create
                             .entry(eb.alias.clone())
                             .or_default()
-                            .push(key_pairs);
+                            .push((key_pairs, is_draft));
+                    }
+                }
+                EmlModifyOp::CreateByAssoc {
+                    entity,
+                    assoc,
+                    auto_fill_cid,
+                    fields,
+                    rows,
+                } => {
+                    let Some(parent_eb) = bdef.find_entity(entity).cloned() else {
+                        continue;
+                    };
+                    let Some(assoc_def) = parent_eb.find_assoc(assoc).cloned() else {
+                        continue;
+                    };
+                    let Some(child_eb) = bdef.find_entity(&assoc_def.target_entity).cloned() else {
+                        continue;
+                    };
+
+                    let expected_tab = std_tab_ty(&assoc_def.create_by_assoc_row);
+                    let rows_val = self.eval_expr(rows, Some(&expected_tab), loc)?;
+                    let parent_wrappers = extract_input_rows(&rows_val);
+                    let child_cds_ty = self.resolve_cds_struct(&child_eb);
+
+                    for (p_idx, wrapper) in parent_wrappers.into_iter().enumerate() {
+                        self.consume_fuel(loc)?;
+                        let cid_ref = wrapper
+                            .field("%CID_REF")
+                            .map(AbapValue::to_abap_string)
+                            .unwrap_or_default();
+
+                        // Resolve parent keys & draft status either via `%CID_REF` (same-LUW create) or `%TKY` / direct keys!
+                        let (parent_keys, is_draft) = if !cid_ref.is_empty()
+                            && let Some((pk, pd)) =
+                                self.lookup_keys_by_cid(&parent_eb.entity_name, &cid_ref)
+                        {
+                            (pk, pd)
+                        } else {
+                            let pk = extract_keys_from_input(&wrapper, &parent_eb);
+                            let pd = bdef.with_draft && extract_is_draft(&wrapper);
+                            (pk, pd)
+                        };
+
+                        if !self.entity_instance_exists(&parent_eb, &parent_keys, is_draft, loc)? {
+                            append_failed_entry(
+                                failed,
+                                &parent_eb,
+                                &cid_ref,
+                                &parent_keys,
+                                is_draft,
+                                "NOT_FOUND",
+                            );
+                            continue;
+                        }
+
+                        let Some(target_tab) = wrapper.field("%TARGET") else {
+                            continue;
+                        };
+                        let child_inputs = extract_input_rows(target_tab);
+
+                        for (c_idx, c_in) in child_inputs.into_iter().enumerate() {
+                            self.consume_fuel(loc)?;
+                            let mut child_cid = c_in
+                                .field("%CID")
+                                .map(AbapValue::to_abap_string)
+                                .unwrap_or_default();
+                            if child_cid.is_empty() && *auto_fill_cid {
+                                child_cid = format!("__AUTO_CBA_{}_{}", p_idx + 1, c_idx + 1);
+                            }
+
+                            let mut new_child = initial_struct_value(&child_cds_ty);
+                            copy_matching_entity_fields(&mut new_child, &c_in, fields.as_deref());
+
+                            let mut changed_fields: HashSet<String> = match fields {
+                                Some(explicit) => {
+                                    explicit.iter().map(|s| s.to_ascii_uppercase()).collect()
+                                }
+                                None => {
+                                    child_eb.all_fields.iter().map(|(n, _)| n.clone()).collect()
+                                }
+                            };
+
+                            // Copy parent foreign-key values (`TravelId -> TravelId`) onto child!
+                            for (p_col, c_col) in &assoc_def.join_keys {
+                                if let Some((_, pval)) =
+                                    parent_keys.iter().find(|(k, _)| k == p_col)
+                                    && let Some(slot) = new_child.get_mut(c_col)
+                                    && let Ok(coerced) = pval.convert_to(&slot.abap_type())
+                                {
+                                    *slot = coerced;
+                                    changed_fields.insert(c_col.clone());
+                                }
+                            }
+
+                            // Auto-number child key fields (`BookingId`) if declared `numbering : managed` or initial key!
+                            for ckey in &child_eb.key_fields {
+                                let is_parent_fk =
+                                    assoc_def.join_keys.iter().any(|(_, ck)| ck == ckey);
+                                if !is_parent_fk
+                                    && (child_eb.managed_numbering_fields.contains(ckey)
+                                        || new_child.get(ckey).is_none_or(AbapValue::is_initial))
+                                    && new_child.get(ckey).is_none_or(AbapValue::is_initial)
+                                {
+                                    let next_val =
+                                        self.allocate_managed_key(&child_eb, ckey, loc)?;
+                                    if let Some(slot) = new_child.get_mut(ckey) {
+                                        *slot = next_val;
+                                    }
+                                    changed_fields.insert(ckey.clone());
+                                }
+                            }
+
+                            let child_keys = extract_keys_from_struct(&new_child, &child_eb);
+                            let child_buf = self
+                                .rap_buffer
+                                .entities
+                                .entry(child_eb.entity_name.clone())
+                                .or_default();
+                            let inst = BufferedEntityInstance {
+                                cid: child_cid.clone(),
+                                key_pairs: child_keys.clone(),
+                                cds_row: new_child,
+                                changed_fields,
+                            };
+                            if is_draft {
+                                child_buf
+                                    .discarded_draft_keys
+                                    .retain(|dk| !keys_eq(dk, &child_keys));
+                                child_buf.drafts.push(inst);
+                            } else {
+                                child_buf.created.push(inst);
+                            }
+
+                            append_mapped_entry(
+                                mapped,
+                                &child_eb,
+                                &child_cid,
+                                &child_keys,
+                                is_draft,
+                            );
+                            touched_create
+                                .entry(child_eb.alias.clone())
+                                .or_default()
+                                .push((child_keys, is_draft));
+                        }
                     }
                 }
                 EmlModifyOp::Update {
@@ -197,18 +362,9 @@ impl Vm<'_> {
 
                     for in_row in incoming {
                         self.consume_fuel(loc)?;
+                        let is_draft = bdef.with_draft && extract_is_draft(&in_row);
                         let key_pairs = extract_keys_from_input(&in_row, &eb);
-                        let current_tx_rows = self.read_transactional_entity_rows(&eb, loc)?;
 
-                        let Some(mut target_cds) = current_tx_rows
-                            .into_iter()
-                            .find(|r| row_matches_keys(r, &key_pairs))
-                        else {
-                            append_failed_entry(failed, &eb, "", &key_pairs, "NOT_FOUND");
-                            continue;
-                        };
-
-                        // Only overwrite fields in `FIELDS (...)` (and never overwrite key fields!)
                         let non_key_filter: Vec<String> = match fields {
                             Some(explicit) => explicit.clone(),
                             None => eb
@@ -218,6 +374,43 @@ impl Vm<'_> {
                                 .filter(|n| !eb.key_fields.contains(n))
                                 .collect(),
                         };
+
+                        if is_draft {
+                            let ent_buf = self
+                                .rap_buffer
+                                .entities
+                                .entry(eb.entity_name.clone())
+                                .or_default();
+                            if let Some(d_slot) = ent_buf
+                                .drafts
+                                .iter_mut()
+                                .find(|d| keys_eq(&d.key_pairs, &key_pairs))
+                            {
+                                copy_matching_entity_fields(
+                                    &mut d_slot.cds_row,
+                                    &in_row,
+                                    Some(&non_key_filter),
+                                );
+                                d_slot.changed_fields.extend(non_key_filter.iter().cloned());
+                                touched_update
+                                    .entry(eb.alias.clone())
+                                    .or_default()
+                                    .push((key_pairs, true));
+                            } else {
+                                append_failed_entry(failed, &eb, "", &key_pairs, true, "NOT_FOUND");
+                            }
+                            continue;
+                        }
+
+                        let current_tx_rows = self.read_transactional_entity_rows(&eb, loc)?;
+                        let Some(mut target_cds) = current_tx_rows
+                            .into_iter()
+                            .find(|r| row_matches_keys(r, &key_pairs))
+                        else {
+                            append_failed_entry(failed, &eb, "", &key_pairs, false, "NOT_FOUND");
+                            continue;
+                        };
+
                         copy_matching_entity_fields(
                             &mut target_cds,
                             &in_row,
@@ -229,7 +422,6 @@ impl Vm<'_> {
                             .entities
                             .entry(eb.entity_name.clone())
                             .or_default();
-                        // If created in this same LUW, update `created` in-place; else upsert `updated`!
                         if let Some(created_slot) = ent_buf
                             .created
                             .iter_mut()
@@ -260,7 +452,7 @@ impl Vm<'_> {
                         touched_update
                             .entry(eb.alias.clone())
                             .or_default()
-                            .push(key_pairs);
+                            .push((key_pairs, false));
                     }
                 }
                 EmlModifyOp::Delete { entity, keys } => {
@@ -270,24 +462,38 @@ impl Vm<'_> {
                     let expected_tab = std_tab_ty(&eb.derived.key_row);
                     let keys_val = self.eval_expr(keys, Some(&expected_tab), loc)?;
                     for krow in extract_input_rows(&keys_val) {
+                        let is_draft = bdef.with_draft && extract_is_draft(&krow);
                         let key_pairs = extract_keys_from_input(&krow, &eb);
                         let ent_buf = self
                             .rap_buffer
                             .entities
                             .entry(eb.entity_name.clone())
                             .or_default();
-                        ent_buf
-                            .created
-                            .retain(|c| !keys_eq(&c.key_pairs, &key_pairs));
-                        ent_buf
-                            .updated
-                            .retain(|u| !keys_eq(&u.key_pairs, &key_pairs));
-                        if !ent_buf
-                            .deleted_keys
-                            .iter()
-                            .any(|dk| keys_eq(dk, &key_pairs))
-                        {
-                            ent_buf.deleted_keys.push(key_pairs);
+                        if is_draft {
+                            ent_buf
+                                .drafts
+                                .retain(|d| !keys_eq(&d.key_pairs, &key_pairs));
+                            if !ent_buf
+                                .discarded_draft_keys
+                                .iter()
+                                .any(|dk| keys_eq(dk, &key_pairs))
+                            {
+                                ent_buf.discarded_draft_keys.push(key_pairs);
+                            }
+                        } else {
+                            ent_buf
+                                .created
+                                .retain(|c| !keys_eq(&c.key_pairs, &key_pairs));
+                            ent_buf
+                                .updated
+                                .retain(|u| !keys_eq(&u.key_pairs, &key_pairs));
+                            if !ent_buf
+                                .deleted_keys
+                                .iter()
+                                .any(|dk| keys_eq(dk, &key_pairs))
+                            {
+                                ent_buf.deleted_keys.push(key_pairs);
+                            }
                         }
                     }
                 }
@@ -302,18 +508,29 @@ impl Vm<'_> {
                     };
                     let expected_tab = std_tab_ty(&eb.derived.key_row);
                     let keys_val = self.eval_expr(keys, Some(&expected_tab), loc)?;
-                    let normalized_keys = normalize_keys_table(&keys_val, &eb);
 
-                    let act_result = self.invoke_rap_action_handler(
-                        bdef,
-                        &eb,
-                        action,
-                        normalized_keys,
-                        mapped,
-                        failed,
-                        reported,
-                        loc,
-                    )?;
+                    let act_up = action.to_ascii_uppercase();
+                    let act_result = if bdef.with_draft
+                        && matches!(
+                            act_up.as_str(),
+                            "EDIT" | "PREPARE" | "ACTIVATE" | "DISCARD" | "RESUME"
+                        ) {
+                        self.exec_builtin_draft_action(
+                            bdef, &eb, &act_up, &keys_val, mapped, failed, reported, loc,
+                        )?
+                    } else {
+                        let normalized_keys = normalize_keys_table(&keys_val, &eb, bdef.with_draft);
+                        self.invoke_rap_action_handler(
+                            bdef,
+                            &eb,
+                            action,
+                            normalized_keys,
+                            mapped,
+                            failed,
+                            reported,
+                            loc,
+                        )?
+                    };
                     if let Some(rt) = result_target {
                         self.write_place(rt, AssignOp::Assign, act_result, loc)?;
                     }
@@ -328,7 +545,7 @@ impl Vm<'_> {
                     if det.on_save {
                         continue;
                     }
-                    let mut det_keys = Vec::new();
+                    let mut det_keys: Vec<TouchedInstance> = Vec::new();
                     if det.on_create
                         && let Some(cks) = touched_create.get(&eb.alias)
                     {
@@ -337,14 +554,17 @@ impl Vm<'_> {
                     if det.on_update
                         && let Some(uks) = touched_update.get(&eb.alias)
                     {
-                        for k in uks {
-                            if !det_keys.iter().any(|ex| keys_eq(ex, k)) {
-                                det_keys.push(k.clone());
+                        for (k, d) in uks {
+                            if !det_keys
+                                .iter()
+                                .any(|(ex_k, ex_d)| ex_d == d && keys_eq(ex_k, k))
+                            {
+                                det_keys.push((k.clone(), *d));
                             }
                         }
                     }
                     if !det_keys.is_empty() {
-                        let ktab = build_keys_table_from_pairs(eb, &det_keys);
+                        let ktab = build_keys_table_from_instances(eb, &det_keys);
                         self.invoke_rap_det_or_val_handler(
                             &eb.alias,
                             &eb.entity_name,
@@ -389,6 +609,12 @@ impl Vm<'_> {
             let Some(eb) = bdef.find_entity(&rd.entity).cloned() else {
                 continue;
             };
+
+            if let Some(assoc_raw) = &rd.by_assoc {
+                self.exec_eml_read_by_assoc(&bdef, &eb, assoc_raw, rd, &mut failed, loc)?;
+                continue;
+            }
+
             let expected_keys_ty = std_tab_ty(&eb.derived.key_row);
             let keys_val = self.eval_expr(&rd.keys, Some(&expected_keys_ty), loc)?;
             let req_rows = extract_input_rows(&keys_val);
@@ -409,7 +635,55 @@ impl Vm<'_> {
             let mut out_itab = ItabData::new(res_tt);
 
             for k_in in req_rows {
+                let is_draft = bdef.with_draft && extract_is_draft(&k_in);
                 let key_pairs = extract_keys_from_input(&k_in, &eb);
+
+                if is_draft {
+                    let ent_buf = self.rap_buffer.entities.get(&eb.entity_name);
+                    // Per ABAP 2611 `WITH CHANGES` spec: discarded drafts return in `FAILED` (not `RESULT`)!
+                    if ent_buf.is_some_and(|b| {
+                        b.discarded_draft_keys
+                            .iter()
+                            .any(|dk| keys_eq(dk, &key_pairs))
+                    }) {
+                        append_failed_entry(&mut failed, &eb, "", &key_pairs, true, "NOT_FOUND");
+                        continue;
+                    }
+                    if let Some(d_inst) = ent_buf
+                        .and_then(|b| b.drafts.iter().find(|d| keys_eq(&d.key_pairs, &key_pairs)))
+                    {
+                        if with_changes {
+                            let chg_code =
+                                if tx_rows.iter().any(|r| row_matches_keys(r, &key_pairs)) {
+                                    "U"
+                                } else {
+                                    "C"
+                                };
+                            let chg_row = build_read_changes_struct(
+                                &eb,
+                                Some(&d_inst.cds_row),
+                                &key_pairs,
+                                true,
+                                chg_code,
+                                &d_inst.changed_fields,
+                                rd.fields.as_deref(),
+                            );
+                            out_itab.rows.push(AbapValue::Struct(Box::new(chg_row)));
+                        } else {
+                            let res_row = build_read_result_struct(
+                                &eb,
+                                &d_inst.cds_row,
+                                true,
+                                rd.fields.as_deref(),
+                            );
+                            out_itab.rows.push(AbapValue::Struct(Box::new(res_row)));
+                        }
+                    } else {
+                        append_failed_entry(&mut failed, &eb, "", &key_pairs, true, "NOT_FOUND");
+                    }
+                    continue;
+                }
+
                 if with_changes {
                     let ent_buf = self.rap_buffer.entities.get(&eb.entity_name);
                     // 1. Deleted instances in RAP transaction appear in RESULT with `%tky` and `%chg = 'D'`!
@@ -420,6 +694,7 @@ impl Vm<'_> {
                             &eb,
                             None,
                             &key_pairs,
+                            false,
                             "D",
                             &HashSet::new(),
                             rd.fields.as_deref(),
@@ -435,6 +710,7 @@ impl Vm<'_> {
                             &eb,
                             Some(&cr.cds_row),
                             &key_pairs,
+                            false,
                             "C",
                             &cr.changed_fields,
                             rd.fields.as_deref(),
@@ -450,6 +726,7 @@ impl Vm<'_> {
                             &eb,
                             Some(&up.cds_row),
                             &key_pairs,
+                            false,
                             "U",
                             &up.changed_fields,
                             rd.fields.as_deref(),
@@ -463,20 +740,21 @@ impl Vm<'_> {
                             &eb,
                             Some(found),
                             &key_pairs,
+                            false,
                             "",
                             &HashSet::new(),
                             rd.fields.as_deref(),
                         );
                         out_itab.rows.push(AbapValue::Struct(Box::new(chg_row)));
                     } else {
-                        append_failed_entry(&mut failed, &eb, "", &key_pairs, "NOT_FOUND");
+                        append_failed_entry(&mut failed, &eb, "", &key_pairs, false, "NOT_FOUND");
                     }
                 } else if let Some(found) = tx_rows.iter().find(|r| row_matches_keys(r, &key_pairs))
                 {
-                    let res_row = build_read_result_struct(&eb, found, rd.fields.as_deref());
+                    let res_row = build_read_result_struct(&eb, found, false, rd.fields.as_deref());
                     out_itab.rows.push(AbapValue::Struct(Box::new(res_row)));
                 } else {
-                    append_failed_entry(&mut failed, &eb, "", &key_pairs, "NOT_FOUND");
+                    append_failed_entry(&mut failed, &eb, "", &key_pairs, false, "NOT_FOUND");
                 }
             }
 
@@ -504,6 +782,486 @@ impl Vm<'_> {
         Ok(())
     }
 
+    fn exec_eml_read_by_assoc(
+        &mut self,
+        bdef: &RapBdef,
+        parent_eb: &RapEntityBehavior,
+        assoc_raw: &str,
+        rd: &abap_cloud_hir::EmlReadOp,
+        failed: &mut AbapValue,
+        loc: &SourceLoc,
+    ) -> Result<(), VmSignal> {
+        let Some(assoc_def) = parent_eb.find_assoc(assoc_raw).cloned() else {
+            return Ok(());
+        };
+        let Some(target_eb) = bdef.find_entity(&assoc_def.target_entity).cloned() else {
+            return Ok(());
+        };
+
+        let expected_keys_ty = std_tab_ty(&parent_eb.derived.key_row);
+        let keys_val = self.eval_expr(&rd.keys, Some(&expected_keys_ty), loc)?;
+        let req_rows = extract_input_rows(&keys_val);
+
+        let active_targets = self.read_transactional_entity_rows(&target_eb, loc)?;
+        let draft_targets: Vec<StructValue> = self
+            .rap_buffer
+            .entities
+            .get(&target_eb.entity_name)
+            .map(|b| b.drafts.iter().map(|d| d.cds_row.clone()).collect())
+            .unwrap_or_default();
+
+        let res_tt = Rc::new(TableType {
+            kind: TableKind::Standard,
+            row_type: AbapType::Struct(Rc::clone(&target_eb.derived.read_result_row)),
+            key_fields: Vec::new(),
+            unique: false,
+        });
+        let link_tt = Rc::new(TableType {
+            kind: TableKind::Standard,
+            row_type: AbapType::Struct(Rc::clone(&assoc_def.read_link_row)),
+            key_fields: Vec::new(),
+            unique: false,
+        });
+        let mut out_itab = ItabData::new(res_tt);
+        let mut link_itab = ItabData::new(link_tt);
+
+        for k_in in req_rows {
+            let is_draft = bdef.with_draft && extract_is_draft(&k_in);
+            let parent_keys = extract_keys_from_input(&k_in, parent_eb);
+
+            if !self.entity_instance_exists(parent_eb, &parent_keys, is_draft, loc)? {
+                append_failed_entry(failed, parent_eb, "", &parent_keys, is_draft, "NOT_FOUND");
+                continue;
+            }
+
+            let pool = if is_draft {
+                &draft_targets
+            } else {
+                &active_targets
+            };
+
+            for t_row in pool {
+                if assoc_row_matches(&parent_keys, t_row, &assoc_def) {
+                    let target_keys = extract_keys_from_struct(t_row, &target_eb);
+                    let res_row =
+                        build_read_result_struct(&target_eb, t_row, is_draft, rd.fields.as_deref());
+                    out_itab.rows.push(AbapValue::Struct(Box::new(res_row)));
+
+                    let mut lrow = initial_struct_value(&assoc_def.read_link_row);
+                    let mut src_k = initial_struct_value(&parent_eb.derived.key_row);
+                    populate_tky_and_keys(&mut src_k, parent_eb, &parent_keys, is_draft);
+                    let mut tgt_k = initial_struct_value(&target_eb.derived.key_row);
+                    populate_tky_and_keys(&mut tgt_k, &target_eb, &target_keys, is_draft);
+                    if let Some(s_slot) = lrow.get_mut("SOURCE") {
+                        *s_slot = AbapValue::Struct(Box::new(src_k));
+                    }
+                    if let Some(t_slot) = lrow.get_mut("TARGET") {
+                        *t_slot = AbapValue::Struct(Box::new(tgt_k));
+                    }
+                    link_itab.rows.push(AbapValue::Struct(Box::new(lrow)));
+                }
+            }
+        }
+
+        if let Some(rt) = &rd.result_target {
+            self.write_place(
+                rt,
+                AssignOp::Assign,
+                AbapValue::Table(Rc::new(out_itab)),
+                loc,
+            )?;
+        }
+        if let Some(lt) = &rd.link_target {
+            self.write_place(
+                lt,
+                AssignOp::Assign,
+                AbapValue::Table(Rc::new(link_itab)),
+                loc,
+            )?;
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn exec_builtin_draft_action(
+        &mut self,
+        bdef: &RapBdef,
+        eb: &RapEntityBehavior,
+        act_up: &str,
+        keys_val: &AbapValue,
+        mapped: &mut AbapValue,
+        failed: &mut AbapValue,
+        reported: &mut AbapValue,
+        loc: &SourceLoc,
+    ) -> Result<AbapValue, VmSignal> {
+        let res_tt = Rc::new(TableType {
+            kind: TableKind::Standard,
+            row_type: AbapType::Struct(Rc::clone(&eb.derived.action_result_row)),
+            key_fields: Vec::new(),
+            unique: false,
+        });
+        let mut out_res = ItabData::new(res_tt);
+        let req_rows = extract_input_rows(keys_val);
+
+        match act_up {
+            "EDIT" => {
+                let active_rows = self.read_transactional_entity_rows(eb, loc)?;
+                for k_in in req_rows {
+                    let cid_ref = k_in
+                        .field("%CID_REF")
+                        .map(AbapValue::to_abap_string)
+                        .unwrap_or_default();
+                    let key_pairs = extract_keys_from_input(&k_in, eb);
+                    let Some(active_cds) = active_rows
+                        .iter()
+                        .find(|r| row_matches_keys(r, &key_pairs))
+                        .cloned()
+                    else {
+                        append_failed_entry(failed, eb, &cid_ref, &key_pairs, false, "NOT_FOUND");
+                        continue;
+                    };
+
+                    // Copy root active row into draft buffer (`%IS_DRAFT = '01'`)
+                    {
+                        let ent_buf = self
+                            .rap_buffer
+                            .entities
+                            .entry(eb.entity_name.clone())
+                            .or_default();
+                        ent_buf
+                            .discarded_draft_keys
+                            .retain(|dk| !keys_eq(dk, &key_pairs));
+                        ent_buf
+                            .drafts
+                            .retain(|d| !keys_eq(&d.key_pairs, &key_pairs));
+                        ent_buf.drafts.push(BufferedEntityInstance {
+                            cid: cid_ref.clone(),
+                            key_pairs: key_pairs.clone(),
+                            cds_row: active_cds.clone(),
+                            changed_fields: HashSet::new(),
+                        });
+                    }
+                    append_mapped_entry(mapped, eb, &cid_ref, &key_pairs, true);
+                    out_res.rows.push(build_action_result_entry(
+                        eb,
+                        &cid_ref,
+                        &key_pairs,
+                        true,
+                        &active_cds,
+                    ));
+
+                    // Cascade-copy composed child active rows into child draft buffers!
+                    for assoc in &eb.associations {
+                        if !assoc.has_create {
+                            continue;
+                        }
+                        let Some(child_eb) = bdef.find_entity(&assoc.target_entity).cloned() else {
+                            continue;
+                        };
+                        let child_active = self.read_transactional_entity_rows(&child_eb, loc)?;
+                        let matching_children: Vec<StructValue> = child_active
+                            .into_iter()
+                            .filter(|cr| assoc_row_matches(&key_pairs, cr, assoc))
+                            .collect();
+                        let child_buf = self
+                            .rap_buffer
+                            .entities
+                            .entry(child_eb.entity_name.clone())
+                            .or_default();
+                        for cr in matching_children {
+                            let ckeys = extract_keys_from_struct(&cr, &child_eb);
+                            child_buf
+                                .discarded_draft_keys
+                                .retain(|dk| !keys_eq(dk, &ckeys));
+                            child_buf.drafts.retain(|d| !keys_eq(&d.key_pairs, &ckeys));
+                            child_buf.drafts.push(BufferedEntityInstance {
+                                cid: String::new(),
+                                key_pairs: ckeys.clone(),
+                                cds_row: cr,
+                                changed_fields: HashSet::new(),
+                            });
+                            append_mapped_entry(mapped, &child_eb, "", &ckeys, true);
+                        }
+                    }
+                }
+            }
+            "PREPARE" => {
+                let mut draft_instances = Vec::new();
+                for k_in in req_rows {
+                    let key_pairs = extract_keys_from_input(&k_in, eb);
+                    let exists = self
+                        .rap_buffer
+                        .entities
+                        .get(&eb.entity_name)
+                        .is_some_and(|b| {
+                            b.drafts.iter().any(|d| keys_eq(&d.key_pairs, &key_pairs))
+                        });
+                    if exists {
+                        draft_instances.push((key_pairs, true));
+                    } else {
+                        append_failed_entry(failed, eb, "", &key_pairs, true, "NOT_FOUND");
+                    }
+                }
+                if !draft_instances.is_empty() {
+                    let ktab = build_keys_table_from_instances(eb, &draft_instances);
+                    for det in &eb.determinations {
+                        if (eb.prepare_determinations.is_empty()
+                            || eb.prepare_determinations.contains(&det.name))
+                            && (det.on_save || eb.prepare_determinations.contains(&det.name))
+                        {
+                            self.invoke_rap_det_or_val_handler(
+                                &eb.alias,
+                                &eb.entity_name,
+                                &det.name,
+                                false,
+                                ktab.clone(),
+                                mapped,
+                                failed,
+                                reported,
+                                loc,
+                            )?;
+                        }
+                    }
+                    for val in &eb.validations {
+                        if eb.prepare_validations.is_empty()
+                            || eb.prepare_validations.contains(&val.name)
+                        {
+                            self.invoke_rap_det_or_val_handler(
+                                &eb.alias,
+                                &eb.entity_name,
+                                &val.name,
+                                true,
+                                ktab.clone(),
+                                mapped,
+                                failed,
+                                reported,
+                                loc,
+                            )?;
+                        }
+                    }
+                }
+            }
+            "ACTIVATE" => {
+                let active_rows = self.read_transactional_entity_rows(eb, loc)?;
+                for k_in in req_rows {
+                    let key_pairs = extract_keys_from_input(&k_in, eb);
+                    let Some(draft_inst) = self
+                        .rap_buffer
+                        .entities
+                        .get(&eb.entity_name)
+                        .and_then(|b| b.drafts.iter().find(|d| keys_eq(&d.key_pairs, &key_pairs)))
+                        .cloned()
+                    else {
+                        append_failed_entry(failed, eb, "", &key_pairs, true, "NOT_FOUND");
+                        continue;
+                    };
+
+                    // Run `ON SAVE` determinations & validations on the draft instance before promotion!
+                    let ktab = build_keys_table_from_instances(eb, &[(key_pairs.clone(), true)]);
+                    for det in &eb.determinations {
+                        if det.on_save {
+                            self.invoke_rap_det_or_val_handler(
+                                &eb.alias,
+                                &eb.entity_name,
+                                &det.name,
+                                false,
+                                ktab.clone(),
+                                mapped,
+                                failed,
+                                reported,
+                                loc,
+                            )?;
+                        }
+                    }
+                    for val in &eb.validations {
+                        self.invoke_rap_det_or_val_handler(
+                            &eb.alias,
+                            &eb.entity_name,
+                            &val.name,
+                            true,
+                            ktab.clone(),
+                            mapped,
+                            failed,
+                            reported,
+                            loc,
+                        )?;
+                    }
+
+                    if response_entity_has_key(failed, &eb.alias, &key_pairs) {
+                        // Validation rejected activation — keep draft intact!
+                        continue;
+                    }
+
+                    // Re-read draft in case an `ON SAVE` determination mutated a field on it
+                    let final_draft = self
+                        .rap_buffer
+                        .entities
+                        .get(&eb.entity_name)
+                        .and_then(|b| b.drafts.iter().find(|d| keys_eq(&d.key_pairs, &key_pairs)))
+                        .cloned()
+                        .unwrap_or(draft_inst);
+
+                    let existed_active =
+                        active_rows.iter().any(|r| row_matches_keys(r, &key_pairs));
+                    {
+                        let ent_buf = self
+                            .rap_buffer
+                            .entities
+                            .entry(eb.entity_name.clone())
+                            .or_default();
+                        ent_buf
+                            .drafts
+                            .retain(|d| !keys_eq(&d.key_pairs, &key_pairs));
+                        if existed_active {
+                            ent_buf
+                                .updated
+                                .retain(|u| !keys_eq(&u.key_pairs, &key_pairs));
+                            ent_buf.updated.push(final_draft.clone());
+                        } else {
+                            ent_buf
+                                .created
+                                .retain(|c| !keys_eq(&c.key_pairs, &key_pairs));
+                            ent_buf.created.push(final_draft.clone());
+                        }
+                    }
+                    append_mapped_entry(mapped, eb, &final_draft.cid, &key_pairs, false);
+                    out_res.rows.push(build_action_result_entry(
+                        eb,
+                        &final_draft.cid,
+                        &key_pairs,
+                        false,
+                        &final_draft.cds_row,
+                    ));
+
+                    // Promote any composed child drafts belonging to this root instance!
+                    for assoc in &eb.associations {
+                        if !assoc.has_create {
+                            continue;
+                        }
+                        let Some(child_eb) = bdef.find_entity(&assoc.target_entity).cloned() else {
+                            continue;
+                        };
+                        let child_active = self.read_transactional_entity_rows(&child_eb, loc)?;
+                        let child_drafts: Vec<BufferedEntityInstance> = self
+                            .rap_buffer
+                            .entities
+                            .get(&child_eb.entity_name)
+                            .map(|cb| {
+                                cb.drafts
+                                    .iter()
+                                    .filter(|cd| assoc_row_matches(&key_pairs, &cd.cds_row, assoc))
+                                    .cloned()
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+
+                        let child_buf = self
+                            .rap_buffer
+                            .entities
+                            .entry(child_eb.entity_name.clone())
+                            .or_default();
+                        for cd in child_drafts {
+                            child_buf
+                                .drafts
+                                .retain(|d| !keys_eq(&d.key_pairs, &cd.key_pairs));
+                            let child_existed = child_active
+                                .iter()
+                                .any(|r| row_matches_keys(r, &cd.key_pairs));
+                            if child_existed {
+                                child_buf
+                                    .updated
+                                    .retain(|u| !keys_eq(&u.key_pairs, &cd.key_pairs));
+                                child_buf.updated.push(cd.clone());
+                            } else {
+                                child_buf
+                                    .created
+                                    .retain(|c| !keys_eq(&c.key_pairs, &cd.key_pairs));
+                                child_buf.created.push(cd.clone());
+                            }
+                            append_mapped_entry(mapped, &child_eb, &cd.cid, &cd.key_pairs, false);
+                        }
+                    }
+                }
+            }
+            "DISCARD" => {
+                for k_in in req_rows {
+                    let key_pairs = extract_keys_from_input(&k_in, eb);
+                    let removed = {
+                        let ent_buf = self
+                            .rap_buffer
+                            .entities
+                            .entry(eb.entity_name.clone())
+                            .or_default();
+                        let before = ent_buf.drafts.len();
+                        ent_buf
+                            .drafts
+                            .retain(|d| !keys_eq(&d.key_pairs, &key_pairs));
+                        let did_remove = ent_buf.drafts.len() < before;
+                        if did_remove
+                            && !ent_buf
+                                .discarded_draft_keys
+                                .iter()
+                                .any(|dk| keys_eq(dk, &key_pairs))
+                        {
+                            ent_buf.discarded_draft_keys.push(key_pairs.clone());
+                        }
+                        did_remove
+                    };
+                    if !removed {
+                        append_failed_entry(failed, eb, "", &key_pairs, true, "NOT_FOUND");
+                        continue;
+                    }
+                    // Cascade-discard composed child drafts
+                    for assoc in &eb.associations {
+                        if !assoc.has_create {
+                            continue;
+                        }
+                        if let Some(child_buf) =
+                            self.rap_buffer.entities.get_mut(&assoc.target_entity)
+                        {
+                            let discarded_ckeys: Vec<KeyPairs> = child_buf
+                                .drafts
+                                .iter()
+                                .filter(|cd| assoc_row_matches(&key_pairs, &cd.cds_row, assoc))
+                                .map(|cd| cd.key_pairs.clone())
+                                .collect();
+                            child_buf
+                                .drafts
+                                .retain(|cd| !assoc_row_matches(&key_pairs, &cd.cds_row, assoc));
+                            for ck in discarded_ckeys {
+                                if !child_buf
+                                    .discarded_draft_keys
+                                    .iter()
+                                    .any(|dk| keys_eq(dk, &ck))
+                                {
+                                    child_buf.discarded_draft_keys.push(ck);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            "RESUME" => {
+                for k_in in req_rows {
+                    let key_pairs = extract_keys_from_input(&k_in, eb);
+                    let exists = self
+                        .rap_buffer
+                        .entities
+                        .get(&eb.entity_name)
+                        .is_some_and(|b| {
+                            b.drafts.iter().any(|d| keys_eq(&d.key_pairs, &key_pairs))
+                        });
+                    if !exists {
+                        append_failed_entry(failed, eb, "", &key_pairs, true, "NOT_FOUND");
+                    }
+                }
+            }
+            _ => {}
+        }
+
+        Ok(AbapValue::Table(Rc::new(out_res)))
+    }
+
     pub(crate) fn exec_eml_commit(
         &mut self,
         eml: &HirEmlCommit,
@@ -526,16 +1284,18 @@ impl Vm<'_> {
             AbapValue::initial_for(&AbapType::Struct(Rc::clone(&b.reported_response_type)))
         });
 
-        // 1. Save Sequence Phase 1: Run `ON SAVE` determinations & `ON SAVE` validations!
+        // 1. Save Sequence Phase 1: Run `ON SAVE` determinations & `ON SAVE` validations on active changes!
         for bdef in &bdefs {
             for eb in &bdef.entities {
                 let touched_keys = self.collect_buffer_touched_keys(&eb.entity_name);
                 if touched_keys.is_empty() {
                     continue;
                 }
+                let instances: Vec<TouchedInstance> =
+                    touched_keys.into_iter().map(|k| (k, false)).collect();
                 for det in &eb.determinations {
                     if det.on_save {
-                        let ktab = build_keys_table_from_pairs(eb, &touched_keys);
+                        let ktab = build_keys_table_from_instances(eb, &instances);
                         self.invoke_rap_det_or_val_handler(
                             &eb.alias,
                             &eb.entity_name,
@@ -550,7 +1310,7 @@ impl Vm<'_> {
                     }
                 }
                 for val in &eb.validations {
-                    let ktab = build_keys_table_from_pairs(eb, &touched_keys);
+                    let ktab = build_keys_table_from_instances(eb, &instances);
                     self.invoke_rap_det_or_val_handler(
                         &eb.alias,
                         &eb.entity_name,
@@ -581,14 +1341,14 @@ impl Vm<'_> {
             return Ok(());
         }
 
-        // 2. Save Sequence Phase 2: Flush buffered creates/updates/deletes into `self.db`!
+        // 2. Save Sequence Phase 2: Flush buffered active creates/updates/deletes into `self.db`
+        // while keeping unactivated `drafts` persisted in the draft buffer!
         if !eml.simulation {
             for bdef in &bdefs {
                 for eb in &bdef.entities {
                     self.flush_entity_buffer_to_db(eb);
                 }
             }
-            self.rap_buffer.clear();
         }
 
         self.sy.subrc = 0;
@@ -615,6 +1375,36 @@ impl Vm<'_> {
             .values()
             .find(|b| b.find_entity(&up).is_some())
             .cloned()
+    }
+
+    fn lookup_keys_by_cid(&self, entity_name: &str, cid_ref: &str) -> Option<(KeyPairs, bool)> {
+        let eb = self.rap_buffer.entities.get(entity_name)?;
+        if let Some(d) = eb.drafts.iter().find(|d| d.cid == cid_ref) {
+            return Some((d.key_pairs.clone(), true));
+        }
+        if let Some(c) = eb.created.iter().find(|c| c.cid == cid_ref) {
+            return Some((c.key_pairs.clone(), false));
+        }
+        None
+    }
+
+    fn entity_instance_exists(
+        &mut self,
+        eb: &RapEntityBehavior,
+        keys: &[(String, AbapValue)],
+        is_draft: bool,
+        loc: &SourceLoc,
+    ) -> Result<bool, VmSignal> {
+        if is_draft {
+            Ok(self
+                .rap_buffer
+                .entities
+                .get(&eb.entity_name)
+                .is_some_and(|b| b.drafts.iter().any(|d| keys_eq(&d.key_pairs, keys))))
+        } else {
+            let tx_rows = self.read_transactional_entity_rows(eb, loc)?;
+            Ok(tx_rows.iter().any(|r| row_matches_keys(r, keys)))
+        }
     }
 
     fn resolve_cds_struct(&self, eb: &RapEntityBehavior) -> Rc<StructType> {
@@ -663,7 +1453,7 @@ impl Vm<'_> {
         };
         let mut rows = self.eval_query_plan(&plan, &HashMap::new(), loc, 0)?.rows;
 
-        // 2. Overlay uncommitted `RapTransactionalBuffer` changes!
+        // 2. Overlay uncommitted active `RapTransactionalBuffer` changes!
         if let Some(ent_buf) = self.rap_buffer.entities.get(&eb.entity_name) {
             rows.retain(|r| {
                 !ent_buf
@@ -705,14 +1495,22 @@ impl Vm<'_> {
                 ent_buf.next_seq = Some(next);
                 next
             } else {
-                let max_existing = existing
+                let max_active = existing
                     .iter()
                     .filter_map(|r| r.get(field_name))
                     .filter_map(|v| v.to_i64().ok())
                     .max()
                     .unwrap_or(0)
                     .max(0) as u64;
-                let first = max_existing + 1;
+                let max_draft = ent_buf
+                    .drafts
+                    .iter()
+                    .filter_map(|d| d.cds_row.get(field_name))
+                    .filter_map(|v| v.to_i64().ok())
+                    .max()
+                    .unwrap_or(0)
+                    .max(0) as u64;
+                let first = max_active.max(max_draft) + 1;
                 ent_buf.next_seq = Some(first);
                 first
             }
@@ -753,7 +1551,6 @@ impl Vm<'_> {
 
         let inst_id = self.instantiate_object(&handler_cls, &[], loc)?;
 
-        // Bind temporary caller slots in current frame so `CHANGING` writebacks update `result`, `mapped`, `failed`, `reported`!
         let mut call_args = vec![HirCallArg {
             name: Some(self.first_importing_name(&handler_cls, &handler_method)),
             expr: HirExpr::Literal(keys_table),
@@ -955,7 +1752,7 @@ impl Vm<'_> {
             .map_or_else(|| "KEYS".into(), |p| p.name.clone())
     }
 
-    fn collect_buffer_touched_keys(&self, entity_name: &str) -> Vec<Vec<(String, AbapValue)>> {
+    fn collect_buffer_touched_keys(&self, entity_name: &str) -> Vec<KeyPairs> {
         let Some(ebuf) = self.rap_buffer.entities.get(entity_name) else {
             return Vec::new();
         };
@@ -972,10 +1769,17 @@ impl Vm<'_> {
     }
 
     fn flush_entity_buffer_to_db(&mut self, eb: &RapEntityBehavior) {
-        let Some(db_table_name) = &eb.persistent_table else {
+        let Some(ent_buf) = self.rap_buffer.entities.get_mut(&eb.entity_name) else {
             return;
         };
-        let Some(ent_buf) = self.rap_buffer.entities.remove(&eb.entity_name) else {
+        let deleted_keys = std::mem::take(&mut ent_buf.deleted_keys);
+        let updated = std::mem::take(&mut ent_buf.updated);
+        let created = std::mem::take(&mut ent_buf.created);
+        if ent_buf.drafts.is_empty() && ent_buf.discarded_draft_keys.is_empty() {
+            self.rap_buffer.entities.remove(&eb.entity_name);
+        }
+
+        let Some(db_table_name) = &eb.persistent_table else {
             return;
         };
         let Some(store) = self.db.get_table_mut(db_table_name) else {
@@ -988,7 +1792,6 @@ impl Vm<'_> {
         let map_cds_to_db = |cds_row: &StructValue| -> StructValue {
             let mut db_row = initial_struct_value(&db_schema);
             for (idx, dbf) in db_schema.fields.iter().enumerate() {
-                // Find mapped CDS field via `mapping for ... { CdsField = db_field; }`, else same name!
                 let cds_fname = eb
                     .field_mapping
                     .iter()
@@ -1018,13 +1821,13 @@ impl Vm<'_> {
         };
 
         // 1. Deletes
-        for del_ck in &ent_buf.deleted_keys {
+        for del_ck in &deleted_keys {
             let del_db_keys = map_keys_to_db(del_ck);
             store.rows.retain(|ex| !row_matches_keys(ex, &del_db_keys));
         }
 
         // 2. Updates
-        for upd in &ent_buf.updated {
+        for upd in &updated {
             let db_row = map_cds_to_db(&upd.cds_row);
             if let Some(slot) = store.rows.iter_mut().find(|ex| {
                 db_keys.iter().all(|k| match (ex.get(k), db_row.get(k)) {
@@ -1032,7 +1835,6 @@ impl Vm<'_> {
                     _ => false,
                 })
             }) {
-                // Only update columns that exist in `eb.field_mapping` or `eb.all_fields` so unprojected DB cols stay intact!
                 for (cds_col, _) in &eb.all_fields {
                     let db_col = eb
                         .field_mapping
@@ -1050,7 +1852,7 @@ impl Vm<'_> {
         }
 
         // 3. Creates
-        for cr in &ent_buf.created {
+        for cr in &created {
             let db_row = map_cds_to_db(&cr.cds_row);
             store.rows.push(db_row);
         }
@@ -1105,7 +1907,20 @@ fn copy_matching_entity_fields(
     }
 }
 
-fn extract_keys_from_struct(row: &StructValue, eb: &RapEntityBehavior) -> Vec<(String, AbapValue)> {
+fn extract_is_draft(in_row: &AbapValue) -> bool {
+    let direct = in_row.field("%IS_DRAFT").filter(|v| !v.is_initial());
+    let from_tky = in_row
+        .field("%TKY")
+        .and_then(|t| t.field("%IS_DRAFT"))
+        .filter(|v| !v.is_initial());
+    let Some(val) = direct.or(from_tky) else {
+        return false;
+    };
+    let s = val.to_abap_string();
+    matches!(s.trim(), "01" | "1" | "X" | "x")
+}
+
+fn extract_keys_from_struct(row: &StructValue, eb: &RapEntityBehavior) -> KeyPairs {
     eb.key_fields
         .iter()
         .map(|k| {
@@ -1115,7 +1930,7 @@ fn extract_keys_from_struct(row: &StructValue, eb: &RapEntityBehavior) -> Vec<(S
         .collect()
 }
 
-fn extract_keys_from_input(in_row: &AbapValue, eb: &RapEntityBehavior) -> Vec<(String, AbapValue)> {
+fn extract_keys_from_input(in_row: &AbapValue, eb: &RapEntityBehavior) -> KeyPairs {
     let tky_sub = in_row.field("%TKY");
     eb.key_fields
         .iter()
@@ -1146,12 +1961,37 @@ fn row_matches_keys(row: &StructValue, keys: &[(String, AbapValue)]) -> bool {
             .all(|(k, expected)| row.get(k).is_some_and(|actual| actual.abap_eq(expected)))
 }
 
+fn assoc_row_matches(
+    parent_keys: &[(String, AbapValue)],
+    target_row: &StructValue,
+    assoc_def: &RapAssocDef,
+) -> bool {
+    !assoc_def.join_keys.is_empty()
+        && assoc_def.join_keys.iter().all(|(p_col, t_col)| {
+            let Some((_, pval)) = parent_keys.iter().find(|(k, _)| k == p_col) else {
+                return false;
+            };
+            target_row.get(t_col).is_some_and(|tval| tval.abap_eq(pval))
+        })
+}
+
 fn populate_tky_and_keys(
     dst: &mut StructValue,
     eb: &RapEntityBehavior,
     keys: &[(String, AbapValue)],
+    is_draft: bool,
 ) {
     let mut tky_val = initial_struct_value(&eb.derived.tky_struct);
+    let draft_flag = AbapValue::Numc {
+        digits: if is_draft { "01" } else { "00" }.into(),
+        len: 2,
+    };
+    if let Some(tslot) = tky_val.get_mut("%IS_DRAFT") {
+        *tslot = draft_flag.clone();
+    }
+    if let Some(dslot) = dst.get_mut("%IS_DRAFT") {
+        *dslot = draft_flag;
+    }
     for (k, v) in keys {
         if let Some(tslot) = tky_val.get_mut(k)
             && let Ok(c) = v.convert_to(&tslot.abap_type())
@@ -1169,18 +2009,27 @@ fn populate_tky_and_keys(
     }
 }
 
-fn normalize_keys_table(raw_keys: &AbapValue, eb: &RapEntityBehavior) -> AbapValue {
+fn normalize_keys_table(
+    raw_keys: &AbapValue,
+    eb: &RapEntityBehavior,
+    with_draft: bool,
+) -> AbapValue {
     let rows = extract_input_rows(raw_keys);
-    let pairs: Vec<Vec<(String, AbapValue)>> = rows
+    let instances: Vec<TouchedInstance> = rows
         .iter()
-        .map(|r| extract_keys_from_input(r, eb))
+        .map(|r| {
+            (
+                extract_keys_from_input(r, eb),
+                with_draft && extract_is_draft(r),
+            )
+        })
         .collect();
-    build_keys_table_from_pairs(eb, &pairs)
+    build_keys_table_from_instances(eb, &instances)
 }
 
-fn build_keys_table_from_pairs(
+fn build_keys_table_from_instances(
     eb: &RapEntityBehavior,
-    key_list: &[Vec<(String, AbapValue)>],
+    instances: &[TouchedInstance],
 ) -> AbapValue {
     let tt = Rc::new(TableType {
         kind: TableKind::Standard,
@@ -1189,22 +2038,42 @@ fn build_keys_table_from_pairs(
         unique: false,
     });
     let mut itab = ItabData::new(tt);
-    for kpairs in key_list {
+    for (kpairs, is_draft) in instances {
         let mut krow = initial_struct_value(&eb.derived.key_row);
-        populate_tky_and_keys(&mut krow, eb, kpairs);
+        populate_tky_and_keys(&mut krow, eb, kpairs, *is_draft);
         itab.rows.push(AbapValue::Struct(Box::new(krow)));
     }
     AbapValue::Table(Rc::new(itab))
 }
 
+fn build_action_result_entry(
+    eb: &RapEntityBehavior,
+    cid_ref: &str,
+    keys: &[(String, AbapValue)],
+    is_draft: bool,
+    cds_row: &StructValue,
+) -> AbapValue {
+    let mut row = initial_struct_value(&eb.derived.action_result_row);
+    if let Some(cslot) = row.get_mut("%CID_REF") {
+        *cslot = AbapValue::Str(Rc::from(cid_ref));
+    }
+    populate_tky_and_keys(&mut row, eb, keys, is_draft);
+    let param_val = build_read_result_struct(eb, cds_row, is_draft, None);
+    if let Some(pslot) = row.get_mut("%PARAM") {
+        *pslot = AbapValue::Struct(Box::new(param_val));
+    }
+    AbapValue::Struct(Box::new(row))
+}
+
 fn build_read_result_struct(
     eb: &RapEntityBehavior,
     cds_row: &StructValue,
+    is_draft: bool,
     requested_fields: Option<&[String]>,
 ) -> StructValue {
     let mut out = initial_struct_value(&eb.derived.read_result_row);
     let keys = extract_keys_from_struct(cds_row, eb);
-    populate_tky_and_keys(&mut out, eb, &keys);
+    populate_tky_and_keys(&mut out, eb, &keys, is_draft);
 
     for (fname, fty) in &eb.all_fields {
         if let Some(req) = requested_fields
@@ -1227,12 +2096,13 @@ fn build_read_changes_struct(
     eb: &RapEntityBehavior,
     cds_row: Option<&StructValue>,
     keys: &[(String, AbapValue)],
+    is_draft: bool,
     chg_code: &str,
     changed_fields: &HashSet<String>,
     requested_fields: Option<&[String]>,
 ) -> StructValue {
     let mut out = initial_struct_value(&eb.derived.read_changes_row);
-    populate_tky_and_keys(&mut out, eb, keys);
+    populate_tky_and_keys(&mut out, eb, keys, is_draft);
 
     if let Some(chg_slot) = out.get_mut("%CHG") {
         *chg_slot = AbapValue::Char {
@@ -1281,6 +2151,7 @@ fn append_mapped_entry(
     eb: &RapEntityBehavior,
     cid: &str,
     keys: &[(String, AbapValue)],
+    is_draft: bool,
 ) {
     let Some(AbapValue::Table(rc_t)) = mapped.field_mut(&eb.alias) else {
         return;
@@ -1289,7 +2160,7 @@ fn append_mapped_entry(
     if let Some(cslot) = mrow.get_mut("%CID") {
         *cslot = AbapValue::Str(Rc::from(cid));
     }
-    populate_tky_and_keys(&mut mrow, eb, keys);
+    populate_tky_and_keys(&mut mrow, eb, keys, is_draft);
     Rc::make_mut(rc_t)
         .rows
         .push(AbapValue::Struct(Box::new(mrow)));
@@ -1300,6 +2171,7 @@ fn append_failed_entry(
     eb: &RapEntityBehavior,
     cid: &str,
     keys: &[(String, AbapValue)],
+    is_draft: bool,
     cause: &str,
 ) {
     let Some(AbapValue::Table(rc_t)) = failed.field_mut(&eb.alias) else {
@@ -1312,10 +2184,22 @@ fn append_failed_entry(
     if let Some(fslot) = frow.get_mut("%FAIL") {
         *fslot = AbapValue::Str(Rc::from(cause));
     }
-    populate_tky_and_keys(&mut frow, eb, keys);
+    populate_tky_and_keys(&mut frow, eb, keys, is_draft);
     Rc::make_mut(rc_t)
         .rows
         .push(AbapValue::Struct(Box::new(frow)));
+}
+
+fn response_entity_has_key(resp: &AbapValue, alias: &str, keys: &[(String, AbapValue)]) -> bool {
+    let Some(AbapValue::Table(t)) = resp.field(alias) else {
+        return false;
+    };
+    t.rows.iter().any(|r| {
+        let AbapValue::Struct(s) = r else {
+            return false;
+        };
+        row_matches_keys(s, keys)
+    })
 }
 
 fn response_struct_has_entries(resp: &AbapValue) -> bool {

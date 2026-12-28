@@ -35,6 +35,19 @@ pub struct RapValidationDef {
 }
 
 #[derive(Debug, Clone)]
+pub struct RapAssocDef {
+    /// Uppercase association name with leading underscore (`_BOOKING` or `_TRAVEL`).
+    pub name: String,
+    /// Target CDS entity name (`ZI_RAP_BOOKING`), uppercase.
+    pub target_entity: String,
+    pub has_create: bool,
+    /// `(SOURCE_KEY_FIELD, TARGET_KEY_FIELD)` pairs, e.g. `[("TRAVELID", "TRAVELID")]`.
+    pub join_keys: Vec<(String, String)>,
+    pub create_by_assoc_row: Rc<StructType>,
+    pub read_link_row: Rc<StructType>,
+}
+
+#[derive(Debug, Clone)]
 pub struct RapDerivedTypes {
     pub tky_struct: Rc<StructType>,
     pub control_struct: Rc<StructType>,
@@ -56,6 +69,7 @@ pub struct RapEntityBehavior {
     /// Behavior alias (`TRAVEL`), or defaults to `entity_name` if omitted.
     pub alias: String,
     pub persistent_table: Option<String>,
+    pub draft_table: Option<String>,
     pub impl_class: Option<String>,
     pub has_create: bool,
     pub has_update: bool,
@@ -66,11 +80,29 @@ pub struct RapEntityBehavior {
     pub actions: Vec<RapActionDef>,
     pub determinations: Vec<RapDeterminationDef>,
     pub validations: Vec<RapValidationDef>,
+    pub prepare_validations: Vec<String>,
+    pub prepare_determinations: Vec<String>,
+    pub associations: Vec<RapAssocDef>,
     /// `(CDS_FIELD_UPPER, DB_COL_UPPER)` pairs from `mapping for <dbtab> { ... }`.
     pub field_mapping: Vec<(String, String)>,
     pub key_fields: Vec<String>,
     pub all_fields: Vec<(String, abap_cloud_value::AbapType)>,
     pub derived: RapDerivedTypes,
+}
+
+impl RapEntityBehavior {
+    #[must_use]
+    pub fn find_assoc(&self, raw_assoc: &str) -> Option<&RapAssocDef> {
+        let norm = raw_assoc.trim_start_matches('\\').to_ascii_uppercase();
+        let with_us = if norm.starts_with('_') {
+            norm.clone()
+        } else {
+            format!("_{norm}")
+        };
+        self.associations
+            .iter()
+            .find(|a| a.name == norm || a.name == with_us)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -107,6 +139,13 @@ pub enum EmlModifyOp {
         fields: Option<Vec<String>>,
         rows: HirExpr,
     },
+    CreateByAssoc {
+        entity: String,
+        assoc: String,
+        auto_fill_cid: bool,
+        fields: Option<Vec<String>>,
+        rows: HirExpr,
+    },
     Update {
         entity: String,
         fields: Option<Vec<String>>,
@@ -137,11 +176,13 @@ pub struct HirEmlModify {
 #[derive(Debug, Clone)]
 pub struct EmlReadOp {
     pub entity: String,
+    pub by_assoc: Option<String>,
     /// `None` means `ALL FIELDS`.
     pub fields: Option<Vec<String>>,
     pub with_changes: bool,
     pub keys: HirExpr,
     pub result_target: Option<HirPlace>,
+    pub link_target: Option<HirPlace>,
 }
 
 #[derive(Debug, Clone)]
