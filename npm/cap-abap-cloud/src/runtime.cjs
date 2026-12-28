@@ -1,0 +1,342 @@
+'use strict';
+
+const crypto = require('node:crypto');
+const fs = require('node:fs');
+const path = require('node:path');
+
+function loadWasmBindings() {
+  try {
+    return require('@sap-tutorials/abap-cloud-wasm');
+  } catch {
+    return require(path.resolve(__dirname, '../../abap-cloud-wasm/index.cjs'));
+  }
+}
+
+const wasm = loadWasmBindings();
+
+const ABAP_EXTENSIONS = new Set([
+  '.abap',
+  '.asddls',
+  '.ddls',
+  '.asbdef',
+  '.bdef',
+  '.asddlx',
+  '.asdcls',
+  '.assrvd',
+]);
+
+class AbapCompileError extends Error {
+  constructor(message, diagnostics = []) {
+    super(message);
+    this.name = 'AbapCompileError';
+    this.diagnostics = diagnostics;
+  }
+}
+
+class AbapRuntimeError extends Error {
+  constructor(runtimeError, extras = {}) {
+    super(runtimeError?.message || 'ABAP Cloud runtime error');
+    this.name = 'AbapRuntimeError';
+    this.exceptionClass = runtimeError?.exceptionClass || 'CX_ROOT';
+    this.loc = runtimeError?.loc || null;
+    this.stackTrace = runtimeError?.stackTrace || [];
+    this.fuelUsed = extras.fuelUsed ?? 0;
+    this.plainConsole = extras.plainConsole ?? '';
+    this.status = mapAbapExceptionToHttpStatus(this.exceptionClass);
+  }
+}
+
+function mapAbapExceptionToHttpStatus(exceptionClass = '') {
+  const up = String(exceptionClass).toUpperCase();
+  if (up.includes('NOT_FOUND') || up === 'CX_SY_ITAB_LINE_NOT_FOUND') return 404;
+  if (up.includes('AUTH') || up.includes('FORBIDDEN')) return 403;
+  if (up.includes('CONFLICT') || up.includes('DUPLICATE')) return 409;
+  if (up.includes('FUEL_LIMIT') || up.includes('HEAP_LIMIT')) return 503;
+  if (up.startsWith('CX_ABAP_HTTP_')) return 500;
+  return 400;
+}
+
+function currentUtcAbapTimestamp(now = new Date()) {
+  const pad = (n) => String(n).padStart(2, '0');
+  const datum =
+    String(now.getUTCFullYear()) +
+    pad(now.getUTCMonth() + 1) +
+    pad(now.getUTCDate());
+  const uzeit =
+    pad(now.getUTCHours()) +
+    pad(now.getUTCMinutes()) +
+    pad(now.getUTCSeconds());
+  return { datum, uzeit };
+}
+
+function randomUuidSeed() {
+  // 48-bit unsigned integer fits safely in IEEE-754 number & Rust u64
+  const seed = crypto.randomBytes(6).readUIntBE(0, 6);
+  return seed === 0 ? 1 : seed;
+}
+
+function parseTarget(classOrTarget, maybeMethod) {
+  if (typeof maybeMethod === 'string' && maybeMethod.length > 0) {
+    return { className: classOrTarget, methodName: maybeMethod };
+  }
+  const str = String(classOrTarget || '').trim();
+  const sep = str.includes('=>') ? '=>' : str.includes('->') ? '->' : '.';
+  const idx = str.indexOf(sep);
+  if (idx <= 0 || idx === str.length - sep.length) {
+    throw new Error(
+      `Invalid ABAP target "${str}". Expected "zcl_class=>method" or separate (className, methodName).`,
+    );
+  }
+  return {
+    className: str.slice(0, idx).trim(),
+    methodName: str.slice(idx + sep.length).trim(),
+  };
+}
+
+/**
+ * Recursively load ABAP Cloud / CDS / BDEF files from a directory.
+ * @param {string} dirPath
+ * @returns {Array<{ name: string, content: string }>}
+ */
+function loadAbapDirectory(dirPath) {
+  if (!fs.existsSync(dirPath)) {
+    return [];
+  }
+  const out = [];
+  const walk = (cur) => {
+    const entries = fs.readdirSync(cur, { withFileTypes: true });
+    entries.sort((a, b) => a.name.localeCompare(b.name));
+    for (const ent of entries) {
+      const full = path.join(cur, ent.name);
+      if (ent.isDirectory()) {
+        walk(full);
+      } else if (ent.isFile()) {
+        const ext = path.extname(ent.name).toLowerCase();
+        if (ABAP_EXTENSIONS.has(ext)) {
+          out.push({
+            name: path.relative(dirPath, full).replace(/\\/g, '/'),
+            content: fs.readFileSync(full, 'utf8'),
+          });
+        }
+      }
+    }
+  };
+  walk(dirPath);
+  return out;
+}
+
+function buildContext(userContext = {}, defaultSeedDmo = false) {
+  const { datum, uzeit } = currentUtcAbapTimestamp();
+  return {
+    uname: userContext.uname ?? 'NODE_USER',
+    mandt: userContext.mandt ?? '100',
+    datum: userContext.datum ?? datum,
+    uzeit: userContext.uzeit ?? uzeit,
+    langu: userContext.langu ?? 'E',
+    sysid: userContext.sysid ?? 'CAP',
+    systemUrl: userContext.systemUrl ?? undefined,
+    uuidSeed: userContext.uuidSeed ?? randomUuidSeed(),
+    seedDmo: userContext.seedDmo ?? defaultSeedDmo,
+  };
+}
+
+class CompiledAbapModule {
+  constructor(meta, defaults) {
+    this.programId = meta.programId;
+    this.classes = meta.classes || [];
+    this.httpHandlers = meta.httpHandlers || [];
+    this.tables = meta.tables || [];
+    this.diagnostics = meta.diagnostics || [];
+    this._defaults = defaults;
+    this._disposed = false;
+  }
+
+  _assertAlive() {
+    if (this._disposed) {
+      throw new Error(`CompiledAbapModule (programId=${this.programId}) has been disposed.`);
+    }
+  }
+
+  /**
+   * Invoke an ABAP Cloud static or instance method.
+   * Accepts either `invoke('zcl_foo=>bar', params, opts)` or `invoke('zcl_foo', 'bar', params, opts)`.
+   */
+  invoke(classOrTarget, methodOrParams, paramsOrOpts, maybeOpts) {
+    this._assertAlive();
+
+    let className;
+    let methodName;
+    let params;
+    let opts;
+
+    if (typeof methodOrParams === 'string') {
+      ({ className, methodName } = parseTarget(classOrTarget, methodOrParams));
+      params = paramsOrOpts || {};
+      opts = maybeOpts || {};
+    } else {
+      ({ className, methodName } = parseTarget(classOrTarget));
+      params = methodOrParams || {};
+      opts = paramsOrOpts || {};
+    }
+
+    const req = {
+      programId: this.programId,
+      className,
+      methodName,
+      params,
+      tables: opts.tables || {},
+      context: buildContext(opts.context, this._defaults.seedDmo),
+      keyMode: opts.keyMode || 'camelCase',
+      maxFuel: opts.maxFuel ?? this._defaults.maxFuel,
+      maxHeapObjects: opts.maxHeapObjects ?? this._defaults.maxHeapObjects,
+    };
+
+    const raw = JSON.parse(wasm.invokeScriptJson(JSON.stringify(req)));
+    if (!raw.result) {
+      throw new Error(raw.error || 'ABAP invokeScriptJson failed without result');
+    }
+
+    const res = raw.result;
+    if (!res.ok && opts.throwOnError !== false) {
+      throw new AbapRuntimeError(res.runtimeError, {
+        fuelUsed: res.fuelUsed,
+        plainConsole: res.plainConsole,
+      });
+    }
+    return res;
+  }
+
+  /**
+   * Dispatch an HTTP request to an `IF_HTTP_SERVICE_EXTENSION` ABAP Cloud class.
+   */
+  handleHttp(request, opts = {}) {
+    this._assertAlive();
+    const req = {
+      programId: this.programId,
+      className: opts.className || undefined,
+      request: {
+        method: request.method || 'GET',
+        path: request.path || '/',
+        query: request.query || {},
+        headers: request.headers || {},
+        body: request.body ?? '',
+      },
+      tables: opts.tables || {},
+      context: buildContext(opts.context, this._defaults.seedDmo),
+      keyMode: opts.keyMode || 'camelCase',
+      maxFuel: opts.maxFuel ?? this._defaults.maxFuel,
+      maxHeapObjects: opts.maxHeapObjects ?? this._defaults.maxHeapObjects,
+    };
+
+    const raw = JSON.parse(wasm.handleHttpJson(JSON.stringify(req)));
+    if (!raw.result) {
+      throw new Error(raw.error || 'ABAP handleHttpJson failed without result');
+    }
+    return raw.result;
+  }
+
+  /**
+   * Mount an ABAP `IF_HTTP_SERVICE_EXTENSION` class directly on Express / CAP `cds.app`.
+   */
+  expressMiddleware(opts = {}) {
+    return (req, res, next) => {
+      try {
+        const body =
+          typeof req.body === 'string'
+            ? req.body
+            : req.body && Object.keys(req.body).length > 0
+              ? JSON.stringify(req.body)
+              : '';
+        const query = {};
+        if (req.query) {
+          for (const [k, v] of Object.entries(req.query)) {
+            query[k] = Array.isArray(v) ? String(v[0]) : String(v ?? '');
+          }
+        }
+        const headers = {};
+        if (req.headers) {
+          for (const [k, v] of Object.entries(req.headers)) {
+            headers[k] = Array.isArray(v) ? v.join(', ') : String(v ?? '');
+          }
+        }
+        const out = this.handleHttp(
+          {
+            method: req.method,
+            path: req.path || req.url,
+            query,
+            headers,
+            body,
+          },
+          {
+            ...opts,
+            context: {
+              ...(opts.context || {}),
+              uname: req.user?.id || headers['x-user'] || undefined,
+              mandt: req.tenant || headers['x-tenant'] || undefined,
+            },
+          },
+        );
+        res.status(out.response.status);
+        for (const [hk, hv] of Object.entries(out.response.headers || {})) {
+          res.setHeader(hk, hv);
+        }
+        res.send(out.response.body);
+      } catch (err) {
+        if (typeof next === 'function') next(err);
+        else throw err;
+      }
+    };
+  }
+
+  dispose() {
+    if (!this._disposed) {
+      wasm.disposeProgramJson(JSON.stringify({ programId: this.programId }));
+      this._disposed = true;
+    }
+  }
+}
+
+/**
+ * Compile ABAP Cloud sources + optional external table schemas once into a reusable WASM module.
+ */
+function compileAbapWorkspace(options = {}) {
+  const files = [...(options.files || [])];
+  if (options.dir) {
+    files.push(...loadAbapDirectory(options.dir));
+  }
+  if (files.length === 0) {
+    throw new AbapCompileError('No ABAP Cloud source files provided.');
+  }
+
+  const extraTables = options.tables || options.extraTables || [];
+  const resp = JSON.parse(
+    wasm.compileScriptWorkspaceJson(JSON.stringify({ files, extraTables })),
+  );
+
+  if (!resp.ok || !resp.programId) {
+    const summary = (resp.diagnostics || [])
+      .map((d) => `${d.loc?.file}:${d.loc?.line}:${d.loc?.column} [${d.code}] ${d.message}`)
+      .join('\n');
+    throw new AbapCompileError(
+      resp.error || `ABAP Cloud compilation failed:\n${summary}`,
+      resp.diagnostics || [],
+    );
+  }
+
+  return new CompiledAbapModule(resp, {
+    maxFuel: options.maxFuel ?? 250_000,
+    maxHeapObjects: options.maxHeapObjects ?? 50_000,
+    seedDmo: options.seedDmo ?? false,
+  });
+}
+
+module.exports = {
+  AbapCompileError,
+  AbapRuntimeError,
+  CompiledAbapModule,
+  compileAbapWorkspace,
+  loadAbapDirectory,
+  mapAbapExceptionToHttpStatus,
+  parseTarget,
+  wasm,
+};

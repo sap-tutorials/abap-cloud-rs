@@ -5,7 +5,9 @@ pub mod compiler;
 pub mod console;
 pub mod debug;
 pub mod dmo_seed;
+pub mod http_runtime;
 pub mod rap_exec;
+pub mod script;
 pub mod sql_exec;
 pub mod stdlib;
 pub mod stdlib_classes;
@@ -20,6 +22,8 @@ pub use compiler::compile_workspace;
 pub use console::{ConsoleEntry, MAX_CONSOLE_ENTRIES, MAX_CONSOLE_TEXT_BYTES, MemoryConsole};
 pub use debug::{DebugSessionTrace, DebugStepSnapshot, DebugValueView, RapBufferEntitySnapshot};
 pub use dmo_seed::{DbTableStore, InMemoryDb};
+pub use http_runtime::{HttpInvokeResult, HttpRequestData, HttpResponseData};
+pub use script::{JsonKeyMode, RuntimeContext, ScriptInvokeResult, TableDelta};
 pub use stdlib::SyState;
 pub use vm::{
     DataPreviewResult, ExecutionResult, HARD_MAX_FUEL, HARD_MAX_HEAP_OBJECTS,
@@ -2242,5 +2246,369 @@ INSERT /dmo/travel FROM TABLE @lt_rows.
         let db_res = opt_db.unwrap();
         let err = db_res.runtime_error.expect("expected DB row limit error");
         assert_eq!(err.exception_class, "CX_ABAP_PLAYGROUND_DB_LIMIT");
+    }
+
+    #[test]
+    fn ms01_script_invoke_typed_params_context_and_uuid_entropy() {
+        let abap = r#"
+CLASS zcl_pricing_rules DEFINITION PUBLIC FINAL CREATE PUBLIC.
+  PUBLIC SECTION.
+    TYPES: BEGIN OF ty_quote,
+             order_id     TYPE string,
+             net_total    TYPE p LENGTH 8 DECIMALS 2,
+             discount_pct TYPE i,
+             priced_by    TYPE string,
+             priced_on    TYPE d,
+           END OF ty_quote.
+
+    CLASS-METHODS calculate_quote
+      IMPORTING iv_unit_price TYPE p
+                iv_quantity   TYPE i
+                out           TYPE REF TO if_oo_adt_classrun_out OPTIONAL
+      EXPORTING ev_tier       TYPE string
+      CHANGING  cv_note       TYPE string
+      RETURNING VALUE(rs_out) TYPE ty_quote.
+ENDCLASS.
+
+CLASS zcl_pricing_rules IMPLEMENTATION.
+  METHOD calculate_quote.
+    DATA(lv_disc) = COND i( WHEN iv_quantity >= 10 THEN 15
+                            WHEN iv_quantity >= 5  THEN 10
+                            ELSE 0 ).
+    DATA(lv_gross) = iv_unit_price * iv_quantity.
+    DATA(lv_net) = lv_gross - ( lv_gross * lv_disc / 100 ).
+    ev_tier = COND string( WHEN lv_disc >= 15 THEN `GOLD`
+                           WHEN lv_disc >= 10 THEN `SILVER`
+                           ELSE `STANDARD` ).
+    cv_note = |{ cv_note } [priced:{ ev_tier }]|.
+    out->write( |Quoted qty={ iv_quantity } tier={ ev_tier }| ).
+    rs_out = VALUE ty_quote(
+      order_id     = cl_system_uuid=>create_uuid_c36_static( )
+      net_total    = lv_net
+      discount_pct = lv_disc
+      priced_by    = cl_abap_context_info=>get_user_technical_name( )
+      priced_on    = cl_abap_context_info=>get_system_date( )
+    ).
+  ENDMETHOD.
+ENDCLASS.
+"#;
+        let ws = lower_workspace(&[SourceFileInput {
+            name: "zcl_pricing_rules.clas.abap".into(),
+            content: abap.into(),
+        }]);
+        assert!(!ws.has_errors(), "{:?}", ws.diagnostics);
+        let prog = compile_workspace(&ws);
+
+        let ctx1 = RuntimeContext {
+            uname: Some("ALICE".into()),
+            datum: Some("20261228".into()),
+            uuid_seed: Some(42),
+            seed_dmo: false,
+            ..RuntimeContext::default()
+        };
+        let mut params = std::collections::HashMap::new();
+        params.insert("unitPrice".into(), serde_json::json!(20.00));
+        params.insert("quantity".into(), serde_json::json!(10));
+        params.insert("note".into(), serde_json::json!("CAP-Order"));
+
+        let mut vm1 = Vm::with_context(&prog, VmConfig::default(), &ctx1);
+        let r1 = vm1.invoke_script_method(
+            "zcl_pricing_rules",
+            "calculate_quote",
+            &params,
+            JsonKeyMode::CamelCase,
+        );
+        assert!(r1.ok, "{:?}", r1.runtime_error);
+        let ret1 = r1.returning.as_ref().unwrap();
+        assert_eq!(ret1["netTotal"], serde_json::json!(170.0));
+        assert_eq!(ret1["discountPct"], serde_json::json!(15));
+        assert_eq!(ret1["pricedBy"], serde_json::json!("ALICE"));
+        assert_eq!(ret1["pricedOn"], serde_json::json!("2026-12-28"));
+        assert_eq!(r1.exporting["evTier"], serde_json::json!("GOLD"));
+        assert_eq!(
+            r1.changing["cvNote"],
+            serde_json::json!("CAP-Order [priced:GOLD]")
+        );
+        assert_eq!(r1.plain_console, "Quoted qty=10 tier=GOLD");
+
+        // Different uuid_seed produces a distinct RFC 4122 UUID
+        let ctx2 = RuntimeContext {
+            uuid_seed: Some(99999),
+            ..ctx1
+        };
+        let mut vm2 = Vm::with_context(&prog, VmConfig::default(), &ctx2);
+        let r2 = vm2.invoke_script_method(
+            "zcl_pricing_rules",
+            "calculate_quote",
+            &params,
+            JsonKeyMode::CamelCase,
+        );
+        assert!(r2.ok);
+        assert_ne!(
+            ret1["orderId"].as_str(),
+            r2.returning.as_ref().unwrap()["orderId"].as_str()
+        );
+    }
+
+    #[test]
+    fn ms02_custom_cap_tables_select_dml_and_exact_table_deltas() {
+        use abap_cloud_hir::{ExternalColumnDef, ExternalTableDef, lower_workspace_with_tables};
+
+        let books_schema = ExternalTableDef {
+            name: "BOOKS".into(),
+            external_name: Some("BookshopService.Books".into()),
+            key_fields: vec!["ID".into()],
+            columns: vec![
+                ExternalColumnDef {
+                    name: "ID".into(),
+                    external_name: Some("ID".into()),
+                    col_type: "string".into(),
+                    length: None,
+                    decimals: None,
+                    key: true,
+                },
+                ExternalColumnDef {
+                    name: "TITLE".into(),
+                    external_name: Some("title".into()),
+                    col_type: "string".into(),
+                    length: None,
+                    decimals: None,
+                    key: false,
+                },
+                ExternalColumnDef {
+                    name: "STOCK".into(),
+                    external_name: Some("stock".into()),
+                    col_type: "int4".into(),
+                    length: None,
+                    decimals: None,
+                    key: false,
+                },
+                ExternalColumnDef {
+                    name: "PRICE".into(),
+                    external_name: Some("price".into()),
+                    col_type: "packed".into(),
+                    length: Some(8),
+                    decimals: Some(2),
+                    key: false,
+                },
+            ],
+        }
+        .to_ddic_schema();
+
+        let orders_schema = ExternalTableDef {
+            name: "ORDERS".into(),
+            external_name: Some("BookshopService.Orders".into()),
+            key_fields: vec!["ID".into()],
+            columns: vec![
+                ExternalColumnDef {
+                    name: "ID".into(),
+                    external_name: Some("ID".into()),
+                    col_type: "string".into(),
+                    length: None,
+                    decimals: None,
+                    key: true,
+                },
+                ExternalColumnDef {
+                    name: "BOOK_ID".into(),
+                    external_name: Some("book_ID".into()),
+                    col_type: "string".into(),
+                    length: None,
+                    decimals: None,
+                    key: false,
+                },
+                ExternalColumnDef {
+                    name: "QUANTITY".into(),
+                    external_name: Some("quantity".into()),
+                    col_type: "int4".into(),
+                    length: None,
+                    decimals: None,
+                    key: false,
+                },
+                ExternalColumnDef {
+                    name: "TOTAL_PRICE".into(),
+                    external_name: Some("totalPrice".into()),
+                    col_type: "packed".into(),
+                    length: Some(8),
+                    decimals: Some(2),
+                    key: false,
+                },
+            ],
+        }
+        .to_ddic_schema();
+
+        let abap = r#"
+CLASS zcl_bookshop DEFINITION PUBLIC FINAL CREATE PUBLIC.
+  PUBLIC SECTION.
+    TYPES: BEGIN OF ty_receipt,
+             order_id    TYPE string,
+             total_price TYPE p LENGTH 8 DECIMALS 2,
+             stock_left  TYPE i,
+           END OF ty_receipt.
+
+    CLASS-METHODS submit_order
+      IMPORTING iv_book_id  TYPE string
+                iv_quantity TYPE i
+      RETURNING VALUE(rs_receipt) TYPE ty_receipt.
+ENDCLASS.
+
+CLASS zcl_bookshop IMPLEMENTATION.
+  METHOD submit_order.
+    SELECT SINGLE id, title, stock, price
+      FROM books
+      WHERE id = @iv_book_id
+      INTO @DATA(ls_book).
+    IF sy-subrc <> 0.
+      RAISE EXCEPTION TYPE cx_sy_itab_line_not_found.
+    ENDIF.
+
+    DATA(lv_new_stock) = ls_book-stock - iv_quantity.
+    UPDATE books SET stock = @lv_new_stock WHERE id = @iv_book_id.
+
+    DATA(lv_total) = ls_book-price * iv_quantity.
+    DATA ls_order TYPE orders.
+    ls_order-id = `ORD-100`.
+    ls_order-book_id = iv_book_id.
+    ls_order-quantity = iv_quantity.
+    ls_order-total_price = lv_total.
+    INSERT orders FROM @ls_order.
+
+    rs_receipt = VALUE ty_receipt(
+      order_id    = ls_order-id
+      total_price = lv_total
+      stock_left  = lv_new_stock
+    ).
+  ENDMETHOD.
+ENDCLASS.
+"#;
+
+        let ws = lower_workspace_with_tables(
+            &[SourceFileInput {
+                name: "zcl_bookshop.clas.abap".into(),
+                content: abap.into(),
+            }],
+            &[books_schema, orders_schema],
+        );
+        assert!(!ws.has_errors(), "{:?}", ws.diagnostics);
+
+        let prog = compile_workspace(&ws);
+        let ctx = RuntimeContext {
+            seed_dmo: false,
+            ..RuntimeContext::default()
+        };
+        let mut vm = Vm::with_context(&prog, VmConfig::default(), &ctx);
+
+        let mut snapshots = std::collections::HashMap::new();
+        snapshots.insert(
+            "BookshopService.Books".into(),
+            vec![
+                serde_json::json!({ "ID": "B1", "title": "Clean ABAP", "stock": 12, "price": 49.50 }),
+                serde_json::json!({ "ID": "B2", "title": "CAP Guide", "stock": 5, "price": 39.00 }),
+            ],
+        );
+        snapshots.insert("BookshopService.Orders".into(), vec![]);
+        vm.load_table_rows(&snapshots);
+
+        let mut params = std::collections::HashMap::new();
+        params.insert("bookId".into(), serde_json::json!("B1"));
+        params.insert("quantity".into(), serde_json::json!(3));
+
+        let res = vm.invoke_script_method(
+            "zcl_bookshop",
+            "submit_order",
+            &params,
+            JsonKeyMode::CamelCase,
+        );
+        assert!(res.ok, "{:?}", res.runtime_error);
+        let ret = res.returning.as_ref().unwrap();
+        assert_eq!(ret["orderId"], serde_json::json!("ORD-100"));
+        assert_eq!(ret["totalPrice"], serde_json::json!(148.5));
+        assert_eq!(ret["stockLeft"], serde_json::json!(9));
+
+        assert_eq!(res.table_deltas.len(), 2);
+        let books_delta = res
+            .table_deltas
+            .iter()
+            .find(|d| d.table == "BOOKS")
+            .unwrap();
+        assert_eq!(
+            books_delta.external_name.as_deref(),
+            Some("BookshopService.Books")
+        );
+        assert_eq!(books_delta.updated.len(), 1);
+        assert_eq!(books_delta.updated[0]["ID"], serde_json::json!("B1"));
+        assert_eq!(books_delta.updated[0]["stock"], serde_json::json!(9));
+
+        let orders_delta = res
+            .table_deltas
+            .iter()
+            .find(|d| d.table == "ORDERS")
+            .unwrap();
+        assert_eq!(orders_delta.inserted.len(), 1);
+        assert_eq!(orders_delta.inserted[0]["book_ID"], serde_json::json!("B1"));
+        assert_eq!(orders_delta.inserted[0]["totalPrice"], serde_json::json!(148.5));
+    }
+
+    #[test]
+    fn ms03_http_service_extension_get_post_headers_query_and_json() {
+        let abap = r#"
+CLASS zcl_http_echo DEFINITION PUBLIC FINAL CREATE PUBLIC.
+  PUBLIC SECTION.
+    INTERFACES if_http_service_extension.
+ENDCLASS.
+
+CLASS zcl_http_echo IMPLEMENTATION.
+  METHOD if_http_service_extension~handle_request.
+    DATA(lv_method) = request->get_method( ).
+    DATA(lv_path)   = request->get_uri_path( ).
+    DATA(lv_name)   = request->get_form_field( i_name = 'name' ).
+    DATA(lv_hdr)    = request->get_header_field( i_name = 'x-tenant' ).
+
+    response->set_status( i_code = 201 i_reason = 'Created' ).
+    response->set_content_type( 'application/json' ).
+    response->set_header_field( i_name = 'X-Abap-User' i_value = cl_abap_context_info=>get_user_technical_name( ) ).
+    response->set_text( |\{"method":"{ lv_method }","path":"{ lv_path }","name":"{ lv_name }","tenant":"{ lv_hdr }","body":"{ request->get_text( ) }"\}| ).
+  ENDMETHOD.
+ENDCLASS.
+"#;
+        let ws = lower_workspace(&[SourceFileInput {
+            name: "zcl_http_echo.clas.abap".into(),
+            content: abap.into(),
+        }]);
+        assert!(!ws.has_errors(), "{:?}", ws.diagnostics);
+
+        let prog = compile_workspace(&ws);
+        assert_eq!(prog.http_handler_classes(), vec!["ZCL_HTTP_ECHO"]);
+
+        let ctx = RuntimeContext {
+            uname: Some("SVC_USER".into()),
+            seed_dmo: false,
+            ..RuntimeContext::default()
+        };
+        let mut vm = Vm::with_context(&prog, VmConfig::default(), &ctx);
+
+        let req = HttpRequestData {
+            method: "POST".into(),
+            path: "/api/v1/hello".into(),
+            query: std::collections::HashMap::from([("name".into(), "CAP".into())]),
+            headers: std::collections::HashMap::from([("X-Tenant".into(), "t01".into())]),
+            body: "ping".into(),
+        };
+        let res = vm.handle_http_request(None, &req, JsonKeyMode::CamelCase);
+        assert!(res.ok, "{:?}", res.runtime_error);
+        assert_eq!(res.response.status, 201);
+        assert_eq!(
+            res.response.headers.get("Content-Type").map(String::as_str),
+            Some("application/json")
+        );
+        assert_eq!(
+            res.response.headers.get("X-Abap-User").map(String::as_str),
+            Some("SVC_USER")
+        );
+        let parsed: serde_json::Value = serde_json::from_str(&res.response.body).unwrap();
+        assert_eq!(parsed["method"], "POST");
+        assert_eq!(parsed["path"], "/api/v1/hello");
+        assert_eq!(parsed["name"], "CAP");
+        assert_eq!(parsed["tenant"], "t01");
+        assert_eq!(parsed["body"], "ping");
     }
 }

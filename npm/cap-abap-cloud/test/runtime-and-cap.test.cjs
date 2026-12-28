@@ -1,0 +1,348 @@
+'use strict';
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const path = require('node:path');
+
+const {
+  AbapCompileError,
+  AbapRuntimeError,
+  compileAbapWorkspace,
+  csnEntitiesToAbapTables,
+  wireCapService,
+} = require('../index.cjs');
+
+const BOOKSHOP_DIR = path.resolve(
+  __dirname,
+  '../../../examples/cap-abap-bookshop/srv/abap',
+);
+
+test('Node.js SDK: compile once, invoke repeatedly with real UUIDs & UTC clock', () => {
+  const mod = compileAbapWorkspace({
+    files: [
+      {
+        name: 'zcl_tax.clas.abap',
+        content: `
+CLASS zcl_tax DEFINITION PUBLIC FINAL CREATE PUBLIC.
+  PUBLIC SECTION.
+    TYPES ty_amount TYPE p LENGTH 8 DECIMALS 2.
+    TYPES: BEGIN OF ty_res,
+             id    TYPE string,
+             gross TYPE ty_amount,
+             today TYPE d,
+             user  TYPE string,
+           END OF ty_res.
+    CLASS-METHODS apply_vat
+      IMPORTING iv_net  TYPE ty_amount
+                iv_rate TYPE i
+      RETURNING VALUE(rs) TYPE ty_res.
+ENDCLASS.
+CLASS zcl_tax IMPLEMENTATION.
+  METHOD apply_vat.
+    rs = VALUE ty_res(
+      id    = cl_system_uuid=>create_uuid_c36_static( )
+      gross = iv_net + ( iv_net * iv_rate / 100 )
+      today = cl_abap_context_info=>get_system_date( )
+      user  = cl_abap_context_info=>get_user_technical_name( )
+    ).
+  ENDMETHOD.
+ENDCLASS.
+`,
+      },
+    ],
+  });
+
+  try {
+    const r1 = mod.invoke('zcl_tax=>apply_vat', { net: 100, rate: 19 }, { context: { uname: 'BOB' } });
+    const r2 = mod.invoke('zcl_tax=>apply_vat', { net: 50.5, rate: 10 }, { context: { uname: 'SUE' } });
+
+    assert.equal(r1.ok, true);
+    assert.equal(r1.returning.gross, 119);
+    assert.equal(r1.returning.user, 'BOB');
+    assert.match(r1.returning.today, /^\d{4}-\d{2}-\d{2}$/);
+    assert.equal(r2.returning.gross, 55.55);
+    assert.notEqual(r1.returning.id, r2.returning.id, 'UUIDs must differ across invocations');
+  } finally {
+    mod.dispose();
+  }
+});
+
+test('Node.js SDK: Gatekeeper rejects classic ABAP with AbapCompileError', () => {
+  assert.throws(
+    () =>
+      compileAbapWorkspace({
+        files: [{ name: 'z_bad.abap', content: "WRITE 'classic R/3'." }],
+      }),
+    (err) => {
+      assert.ok(err instanceof AbapCompileError);
+      assert.ok(err.diagnostics.some((d) => d.code === 'CLOUD_NO_WRITE'));
+      return true;
+    },
+  );
+});
+
+test('Node.js SDK: IF_HTTP_SERVICE_EXTENSION & Express middleware bridge', () => {
+  const mod = compileAbapWorkspace({
+    files: [
+      {
+        name: 'zcl_ping_http.clas.abap',
+        content: `
+CLASS zcl_ping_http DEFINITION PUBLIC FINAL CREATE PUBLIC.
+  PUBLIC SECTION.
+    INTERFACES if_http_service_extension.
+ENDCLASS.
+CLASS zcl_ping_http IMPLEMENTATION.
+  METHOD if_http_service_extension~handle_request.
+    response->set_status( i_code = 200 ).
+    response->set_content_type( 'application/json' ).
+    response->set_text( |\\{"ok":true,"path":"{ request->get_uri_path( ) }","who":"{ cl_abap_context_info=>get_user_technical_name( ) }"\\}| ).
+  ENDMETHOD.
+ENDCLASS.
+`,
+      },
+    ],
+  });
+
+  try {
+    const mw = mod.expressMiddleware();
+    let sentStatus = 0;
+    const sentHeaders = {};
+    let sentBody = '';
+    mw(
+      {
+        method: 'GET',
+        path: '/abap/ping',
+        query: {},
+        headers: { 'x-user': 'EXPRESS_DEV' },
+        body: '',
+      },
+      {
+        status(c) {
+          sentStatus = c;
+        },
+        setHeader(k, v) {
+          sentHeaders[k] = v;
+        },
+        send(b) {
+          sentBody = b;
+        },
+      },
+    );
+
+    assert.equal(sentStatus, 200);
+    assert.equal(sentHeaders['Content-Type'], 'application/json');
+    assert.deepEqual(JSON.parse(sentBody), {
+      ok: true,
+      path: '/abap/ping',
+      who: 'EXPRESS_DEV',
+    });
+  } finally {
+    mod.dispose();
+  }
+});
+
+test('CAP Plugin + CSN Bridge: BookshopService @abap.on & @abap.before.CREATE end-to-end with transactional deltas', async () => {
+  // Simulated CAP CSN service entities (matching examples/cap-abap-bookshop/srv/bookshop-service.cds)
+  const BooksEntity = {
+    kind: 'entity',
+    name: 'BookshopService.Books',
+    elements: {
+      ID: { key: true, type: 'cds.String', length: 36 },
+      title: { type: 'cds.String', length: 120 },
+      stock: { type: 'cds.Integer' },
+      price: { type: 'cds.Decimal', precision: 10, scale: 2 },
+      currency: { type: 'cds.String', length: 5 },
+      author: { type: 'cds.Association', target: 'Authors' }, // non-scalar: skipped cleanly
+    },
+  };
+
+  const OrdersEntity = {
+    kind: 'entity',
+    name: 'BookshopService.Orders',
+    '@abap.before.CREATE': 'zcl_bookshop_rules=>validate_order',
+    '@abap.tables': ['Books'],
+    elements: {
+      ID: { key: true, type: 'cds.String', length: 36 },
+      book_ID: { type: 'cds.String', length: 36 },
+      quantity: { type: 'cds.Integer' },
+      discountPct: { type: 'cds.Integer' },
+      totalPrice: { type: 'cds.Decimal', precision: 10, scale: 2 },
+      orderedBy: { type: 'cds.String', length: 40 },
+      orderedOn: { type: 'cds.Date' },
+    },
+  };
+
+  // Verify CSN -> ABAP DDIC table bridge
+  const abapTables = csnEntitiesToAbapTables({ Books: BooksEntity, Orders: OrdersEntity });
+  assert.equal(abapTables.length, 2);
+  const booksTbl = abapTables.find((t) => t.name === 'BOOKS');
+  assert.equal(booksTbl.externalName, 'BookshopService.Books');
+  assert.deepEqual(booksTbl.keyFields, ['ID']);
+  assert.ok(!booksTbl.columns.some((c) => c.name === 'AUTHOR'));
+  const priceCol = booksTbl.columns.find((c) => c.name === 'PRICE');
+  assert.equal(priceCol.type, 'packed');
+  assert.equal(priceCol.decimals, 2);
+
+  // In-memory mock CAP database & cds.ql runtime to verify exact transactional persistence
+  const dbStore = {
+    'BookshopService.Books': [
+      { ID: 'B1', title: 'Clean ABAP Cloud', stock: 12, price: 50.0, currency: 'EUR' },
+      { ID: 'B2', title: 'CAP in Action', stock: 2, price: 40.0, currency: 'EUR' },
+    ],
+    'BookshopService.Orders': [],
+  };
+
+  const cdsMock = {
+    root: path.resolve(__dirname, '../../../examples/cap-abap-bookshop'),
+    env: { abap: { dir: 'srv/abap', maxFuel: 250_000, seedDmo: false } },
+    ql: {
+      SELECT: {
+        from(entity) {
+          return { op: 'SELECT', entity: entity.name };
+        },
+      },
+      INSERT: {
+        into(entity) {
+          return {
+            entries(rows) {
+              return { op: 'INSERT', entity: entity.name, rows };
+            },
+          };
+        },
+      },
+      UPDATE(entity) {
+        return {
+          set(data) {
+            return {
+              where(filter) {
+                return { op: 'UPDATE', entity: entity.name, data, filter };
+              },
+            };
+          },
+        };
+      },
+      DELETE: {
+        from(entity) {
+          return {
+            where(filter) {
+              return { op: 'DELETE', entity: entity.name, filter };
+            },
+          };
+        },
+      },
+    },
+    tx() {
+      return {
+        async run(q) {
+          const rows = dbStore[q.entity];
+          if (q.op === 'SELECT') return rows.map((r) => ({ ...r }));
+          if (q.op === 'INSERT') {
+            for (const r of q.rows) rows.push({ ...r });
+            return q.rows.length;
+          }
+          if (q.op === 'UPDATE') {
+            let cnt = 0;
+            for (const r of rows) {
+              if (Object.entries(q.filter).every(([k, v]) => r[k] === v)) {
+                Object.assign(r, q.data);
+                cnt++;
+              }
+            }
+            return cnt;
+          }
+          if (q.op === 'DELETE') {
+            const before = rows.length;
+            dbStore[q.entity] = rows.filter(
+              (r) => !Object.entries(q.filter).every(([k, v]) => r[k] === v),
+            );
+            return before - dbStore[q.entity].length;
+          }
+          throw new Error(`Unsupported query ${q.op}`);
+        },
+      };
+    },
+  };
+
+  const registered = { before: [], on: [], after: [] };
+  const srvMock = {
+    name: 'BookshopService',
+    definition: { '@abap.dir': 'srv/abap' },
+    entities: { Books: BooksEntity, Orders: OrdersEntity },
+    operations: {
+      submitOrder: {
+        '@abap.on': 'zcl_bookshop_rules=>submit_order',
+        '@abap.tables': ['Books', 'Orders'],
+      },
+    },
+    before(event, entity, fn) {
+      registered.before.push({ event, entity, fn });
+    },
+    on(event, entityOrFn, maybeFn) {
+      const fn = typeof entityOrFn === 'function' ? entityOrFn : maybeFn;
+      const entity = typeof entityOrFn === 'function' ? null : entityOrFn;
+      registered.on.push({ event, entity, fn });
+    },
+    after(event, entity, fn) {
+      registered.after.push({ event, entity, fn });
+    },
+  };
+
+  const wired = wireCapService(cdsMock, srvMock, { dir: BOOKSHOP_DIR });
+  assert.ok(wired, 'expected BookshopService to be wired');
+  assert.equal(registered.on.length, 1);
+  assert.equal(registered.before.length, 1);
+
+  try {
+    // 1. Execute `submitOrder(bookId: 'B1', quantity: 5)` -> 10% tier discount!
+    const submitHandler = registered.on[0].fn;
+    const receipt = await submitHandler({
+      data: { bookId: 'B1', quantity: 5 },
+      user: { id: 'ALICE', locale: 'en' },
+      tenant: 't01',
+      reject(status, msg) {
+        throw Object.assign(new Error(msg), { status });
+      },
+    });
+
+    assert.equal(receipt.bookTitle, 'Clean ABAP Cloud');
+    assert.equal(receipt.discountPct, 10);
+    assert.equal(receipt.totalPrice, 225); // 5 * 50.00 * 0.90
+    assert.equal(receipt.stockLeft, 7);
+    assert.equal(receipt.orderedBy, 'ALICE');
+    assert.match(receipt.orderId, /^[0-9a-f-]{36}$/i);
+
+    // Verify CAP dbStore was updated atomically via cds.ql UPDATE + INSERT!
+    assert.equal(dbStore['BookshopService.Books'][0].stock, 7);
+    assert.equal(dbStore['BookshopService.Orders'].length, 1);
+    assert.equal(dbStore['BookshopService.Orders'][0].book_ID, 'B1');
+    assert.equal(dbStore['BookshopService.Orders'][0].totalPrice, 225);
+
+    // 2. Verify `@abap.before.CREATE` validation rejects out-of-stock orders with HTTP 400
+    const validateHandler = registered.before[0].fn;
+    let rejected = null;
+    await validateHandler({
+      data: { book_ID: 'B2', quantity: 99 },
+      user: { id: 'ALICE' },
+      reject(status, msg) {
+        rejected = { status, msg };
+      },
+    });
+    assert.ok(rejected, 'expected out-of-stock order to be rejected');
+    assert.equal(rejected.status, 400);
+    assert.match(rejected.msg, /Insufficient stock/);
+
+    // 3. Verify missing book maps `CX_SY_ITAB_LINE_NOT_FOUND` -> HTTP 404
+    let notFound = null;
+    await validateHandler({
+      data: { book_ID: 'DOES_NOT_EXIST', quantity: 1 },
+      user: { id: 'ALICE' },
+      reject(status, msg) {
+        notFound = { status, msg };
+      },
+    });
+    assert.ok(notFound);
+    assert.equal(notFound.status, 404);
+  } finally {
+    wired.module.dispose();
+  }
+});

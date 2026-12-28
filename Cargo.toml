@@ -8,6 +8,7 @@ members = [
     "crates/abap-cloud-vm",
     "crates/abap-cloud-wasm",
     "bins/abap-cloud-cli",
+    "bins/abap-cloud-serve",
 ]
 
 [workspace.package]

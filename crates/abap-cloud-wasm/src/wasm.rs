@@ -51,3 +51,23 @@ pub fn debug_workspace_json_wasm(req_json: &str) -> String {
 pub fn format_source_json_wasm(req_json: &str) -> String {
     crate::format_source_json(req_json)
 }
+
+#[wasm_bindgen(js_name = compileScriptWorkspaceJson)]
+pub fn compile_script_workspace_json_wasm(req_json: &str) -> String {
+    crate::compile_script_workspace_json(req_json)
+}
+
+#[wasm_bindgen(js_name = invokeScriptJson)]
+pub fn invoke_script_json_wasm(req_json: &str) -> String {
+    crate::invoke_script_json(req_json)
+}
+
+#[wasm_bindgen(js_name = handleHttpJson)]
+pub fn handle_http_json_wasm(req_json: &str) -> String {
+    crate::handle_http_json(req_json)
+}
+
+#[wasm_bindgen(js_name = disposeProgramJson)]
+pub fn dispose_program_json_wasm(req_json: &str) -> String {
+    crate::dispose_program_json(req_json)
+}

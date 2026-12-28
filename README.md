@@ -67,6 +67,11 @@ Every execution path (WASM, Web IDE, and internal CLI test harness) enforces **c
   - Deterministic statement-level execution trace with **zero `SharedArrayBuffer` / COOP-COEP header requirements** (safe for any `developers.sap.com` tutorial page or iframe).
   - Supports clickable CodeMirror 6 red `●` gutter breakpoints across tabs, explicit `BREAK-POINT.` statements, **`◀ Step Back` (reverse time-travel)**, `Step Into (F5)`, `Step Over (F6)`, `Step Out (F7)`, `▶ Continue (F8)`, live `sy` strip, Call Stack, **Live Uncommitted RAP Transactional Buffer view**, and expandable Variable & Internal Table inspectors.
   - `#![forbid(unsafe_code)]` across all core crates, zero C/SQLite dependencies, zero JS `eval`.
+- **Experimental Node.js / SAP CAP Scripting Plugin & HTTP Harness (`npm/cap-abap-cloud`, `bins/abap-cloud-serve`)** — see [`docs/MICROSERVICE_RUNTIME.md`](docs/MICROSERVICE_RUNTIME.md):
+  - **Compiled Program Caching (`abap-cloud-wasm`):** `compileScriptWorkspaceJson`, `invokeScriptJson`, `handleHttpJson`, and `disposeProgramJson` compile ABAP Cloud workspaces once and execute per-request `Vm` instances under all sandbox ceilings.
+  - **External DDIC Tables & Transactional CAP Snapshots/Deltas:** `lower_workspace_with_tables` + `csn-bridge.cjs` convert CAP CSN entities into ABAP DDIC tables, execute ABAP SQL (`SELECT`, `UPDATE`, `INSERT`, `DELETE`) & commercial `TYPE p` pricing inside WASM, and emit exact `TableDelta`s persisted atomically via `cds.ql`.
+  - **SAP CAP Plugin (`@sap-tutorials/cap-abap-cloud`):** Auto-wires `@abap.dir`, `@abap.on`, `@abap.before.<EVENT>`, `@abap.after.<EVENT>`, and `@abap.tables` annotations (see [`examples/cap-abap-bookshop/`](examples/cap-abap-bookshop/)).
+  - **`IF_HTTP_SERVICE_EXTENSION` & `bins/abap-cloud-serve`:** Multi-threaded pure-Rust HTTP/1.1 harness (`GET /_health`, `POST /_rpc/{class}/{method}`, and `IF_WEB_HTTP_REQUEST` / `IF_WEB_HTTP_RESPONSE` dispatch; `publish = false`).
 
 ---
 
@@ -81,6 +86,10 @@ cargo clippy --workspace --all-targets -- -D warnings
 bash scripts/build-wasm.sh
 npm --prefix playground-poc test
 npm --prefix npm/abap-cloud-wasm test
+npm --prefix npm/cap-abap-cloud test
+
+# Run the internal HTTP microservice test harness (IF_HTTP_SERVICE_EXTENSION + /_rpc)
+cargo run -p abap-cloud-serve -- <path-to-http-class.clas.abap> --bind 127.0.0.1:8080
 
 # Start the SAP Fiori Horizon Web IDE (`@sap-tutorials/abap-playground`) at http://localhost:5180
 npm --prefix web-ide run dev
@@ -90,7 +99,7 @@ npm --prefix web-ide run build
 npx --prefix web-ide vitest run src/__tests__/ide-utils.test.ts
 ```
 
-> **Note on `bins/abap-cloud-cli`:** The `abap-cloud` binary is an internal developer and CI test harness (`publish = false`) and is **not** distributed as a standalone runtime.
+> **Note on `bins/abap-cloud-cli` & `bins/abap-cloud-serve`:** Both binaries are internal developer, prototyping, and CI test harnesses (`publish = false`) subject to the [SAP Developer License Agreement (Version 3.2)](LICENSE) and are **not** distributed as production runtimes.
 
 ---
 

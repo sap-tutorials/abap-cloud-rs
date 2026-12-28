@@ -3,6 +3,7 @@
 Educational ABAP Cloud (`abap_for_cloud_development`, Language Version 5) WebAssembly sandbox for SAP Developers tutorials (`developers.sap.com`) and the Fiori Horizon Web IDE:
 - **CAP Server-Side `[CODECHECK_N]` ABAP Unit Grading** (`require('@sap-tutorials/abap-cloud-wasm')`)
 - **Browser Inline Tutorial Islands & Fiori Horizon Web IDE** (`import init, { runWorkspaceJson } from '@sap-tutorials/abap-cloud-wasm/web'`)
+- **Experimental Node.js / CAP Scripting Cache Exports** (`compileScriptWorkspaceJson`, `invokeScriptJson`, `handleHttpJson`, `disposeProgramJson` — used by [`@sap-tutorials/cap-abap-cloud`](../cap-abap-cloud/))
 
 ## Sandbox Boundaries & Licensing
 

@@ -18,7 +18,10 @@ pub mod sql_lower;
 pub mod types_lower;
 
 pub use diagnostics::{CloudDiagnostic, QuickFix, Severity, SourceLoc, Utf16Map};
-pub use dmo_schema::{DdicTableSchema, builtin_dmo_schemas, register_dmo_types};
+pub use dmo_schema::{
+    DdicTableSchema, ExternalColumnDef, ExternalTableDef, builtin_dmo_schemas, register_dmo_types,
+    register_table_schemas,
+};
 pub use expand::expand_scratchpad_to_adt_class;
 pub use format::format_source;
 pub use gatekeeper::is_allowed_playground_object_name;
@@ -28,7 +31,7 @@ pub use intel::{
 };
 pub use lower::{
     MAX_WORKSPACE_FILES, MAX_WORKSPACE_SOURCE_BYTES, SCRATCHPAD_CLASS_NAME, detect_cds_dialect,
-    lower_workspace,
+    lower_workspace, lower_workspace_with_tables,
 };
 pub use model::*;
 pub use rap_ir::*;

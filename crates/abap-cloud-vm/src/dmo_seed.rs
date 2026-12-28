@@ -25,6 +25,18 @@ impl Default for InMemoryDb {
 
 impl InMemoryDb {
     #[must_use]
+    pub fn new_empty() -> Self {
+        Self {
+            tables: HashMap::new(),
+        }
+    }
+
+    pub fn register_table(&mut self, schema: DdicTableSchema, rows: Vec<StructValue>) {
+        let name = schema.name.clone();
+        self.tables.insert(name, DbTableStore { schema, rows });
+    }
+
+    #[must_use]
     pub fn with_dmo_seed() -> Self {
         let schemas: HashMap<String, DdicTableSchema> = builtin_dmo_schemas()
             .into_iter()

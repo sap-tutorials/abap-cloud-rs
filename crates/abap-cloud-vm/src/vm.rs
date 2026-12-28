@@ -192,17 +192,18 @@ pub(crate) struct CallFrame {
 
 pub struct Vm<'p> {
     pub(crate) program: &'p CompiledProgram,
-    config: VmConfig,
-    fuel_left: u64,
-    console: MemoryConsole,
+    pub(crate) config: VmConfig,
+    pub(crate) fuel_left: u64,
+    pub(crate) console: MemoryConsole,
     pub(crate) sy: SyState,
+    pub(crate) system_url: String,
     pub(crate) db: InMemoryDb,
     pub(crate) rap_buffer: RapTransactionalBuffer,
     heap: Vec<HeapObject>,
     static_attrs: HashMap<(String, String), AbapValue>,
     initialized_classes: HashSet<String>,
     pub(crate) frames: Vec<CallFrame>,
-    console_obj_id: HeapId,
+    pub(crate) console_obj_id: HeapId,
     uuid_counter: u64,
     debug_recorder: Option<DebugRecorder>,
 }
@@ -210,28 +211,82 @@ pub struct Vm<'p> {
 impl<'p> Vm<'p> {
     #[must_use]
     pub fn new(program: &'p CompiledProgram, config: VmConfig) -> Self {
+        Self::with_context(program, config, &crate::script::RuntimeContext::default())
+    }
+
+    #[must_use]
+    pub fn with_context(
+        program: &'p CompiledProgram,
+        config: VmConfig,
+        ctx: &crate::script::RuntimeContext,
+    ) -> Self {
         let config = config.clamped();
         // Heap slot 0 = built-in `out` (`IF_OO_ADT_CLASSRUN_OUT`) singleton
         let heap = vec![HeapObject {
             class_name: "IF_OO_ADT_CLASSRUN_OUT".into(),
             attrs: HashMap::new(),
         }];
+        let mut db = if ctx.seed_dmo {
+            InMemoryDb::with_dmo_seed()
+        } else {
+            InMemoryDb::new_empty()
+        };
+        for schema in &program.extra_tables {
+            db.register_table(schema.clone(), Vec::new());
+        }
+        let mut sy = SyState::default();
+        if let Some(u) = &ctx.uname {
+            sy.uname = u.clone();
+        }
+        if let Some(m) = &ctx.mandt {
+            sy.mandt = m.clone();
+        }
+        if let Some(d) = &ctx.datum {
+            sy.datum = d.clone();
+        }
+        if let Some(t) = &ctx.uzeit {
+            sy.uzeit = t.clone();
+        }
+        if let Some(l) = &ctx.langu {
+            sy.langu = l.clone();
+        }
+        if let Some(s) = &ctx.sysid {
+            sy.sysid = s.clone();
+        }
+        let system_url = ctx
+            .system_url
+            .clone()
+            .unwrap_or_else(|| "https://developers.sap.com/abap-playground".into());
         Self {
             program,
             fuel_left: config.max_fuel,
             config,
             console: MemoryConsole::new(),
-            sy: SyState::default(),
-            db: InMemoryDb::with_dmo_seed(),
+            sy,
+            system_url,
+            db,
             rap_buffer: RapTransactionalBuffer::default(),
             heap,
             static_attrs: HashMap::new(),
             initialized_classes: HashSet::new(),
             frames: Vec::new(),
             console_obj_id: 0,
-            uuid_counter: 1,
+            uuid_counter: ctx.uuid_seed.unwrap_or(1),
             debug_recorder: None,
         }
+    }
+
+    pub(crate) fn push_host_frame(&mut self, tag: &str, locals: HashMap<String, AbapValue>, loc: SourceLoc) {
+        self.frames.push(CallFrame {
+            class_name: tag.into(),
+            method_name: tag.into(),
+            me: None,
+            locals,
+            field_symbols: HashMap::new(),
+            field_symbol_types: HashMap::new(),
+            saved_sy_index: Vec::new(),
+            current_loc: loc,
+        });
     }
 
     pub(crate) fn alloc_stdlib_object(
@@ -567,7 +622,7 @@ impl<'p> Vm<'p> {
             .collect()
     }
 
-    fn signal_to_runtime_error(&self, sig: VmSignal) -> RuntimeError {
+    pub(crate) fn signal_to_runtime_error(&self, sig: VmSignal) -> RuntimeError {
         match *sig.0 {
             VmSignalKind::AbapException {
                 class_name,
@@ -624,7 +679,7 @@ impl<'p> Vm<'p> {
         id
     }
 
-    fn ensure_class_initialized(
+    pub(crate) fn ensure_class_initialized(
         &mut self,
         class_name: &str,
         loc: &SourceLoc,
@@ -818,7 +873,7 @@ impl<'p> Vm<'p> {
         false
     }
 
-    fn resolve_method(
+    pub(crate) fn resolve_method(
         &self,
         dynamic_cls: &str,
         static_ref_type: &str,
@@ -897,6 +952,16 @@ impl<'p> Vm<'p> {
         // `CL_ABAP_TYPEDESCR`, `CL_ABAP_REGEX`, `CL_ABAP_RANDOM_INT`, `CL_ABAP_CONV_CODEPAGE`, `CL_ABAP_CONTEXT_INFO`, ...)
         if let Some(res) = self.try_invoke_stdlib_class(me_id, &dyn_up, &m_up, args, call_loc) {
             return res;
+        }
+
+        // Built-in `CX_ROOT` / `CX_STATIC_CHECK` / `CX_DYNAMIC_CHECK` / `CX_NO_CHECK` `super->constructor( )`
+        if m_up == "CONSTRUCTOR"
+            && (dyn_up == "CX_ROOT" || std_exception_superclass(&dyn_up).is_some())
+            && self
+                .resolve_method(&dyn_up, static_ref_type, &m_up)
+                .is_none()
+        {
+            return Ok(AbapValue::Int4(0));
         }
 
         // Built-in `CX_ROOT->GET_TEXT( )` (when user didn't override `get_text`)
