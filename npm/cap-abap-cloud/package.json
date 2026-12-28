@@ -1,6 +1,6 @@
 {
   "name": "@sap-tutorials/cap-abap-cloud",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Experimental ABAP Cloud Scripting Runtime & SAP CAP Plugin powered by pure-Rust WebAssembly (@sap-tutorials/abap-cloud-wasm) for non-production developer prototyping and evaluation.",
   "license": "SEE LICENSE IN LICENSE",
   "repository": {
@@ -11,6 +11,9 @@
   "homepage": "https://github.com/sap-tutorials/abap-cloud-rs",
   "main": "./index.cjs",
   "types": "./index.d.ts",
+  "dependencies": {
+    "@sap-tutorials/abap-cloud-wasm": "^0.2.0"
+  },
   "cds": {
     "abap": {
       "dir": "srv/abap",
