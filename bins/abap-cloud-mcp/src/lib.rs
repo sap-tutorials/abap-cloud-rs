@@ -4,8 +4,11 @@
 pub mod hardening;
 pub mod protocol;
 pub mod resources;
+pub mod runner;
 pub mod tools;
 pub mod workspace;
+
+pub use runner::{McpServerArgs, run_mcp_server};
 
 use std::sync::Arc;
 

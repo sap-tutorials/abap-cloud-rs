@@ -7,6 +7,7 @@ members = [
     "crates/abap-cloud-hir",
     "crates/abap-cloud-vm",
     "crates/abap-cloud-wasm",
+    "crates/abap-cloud-aff",
     "bins/abap-cloud-cli",
     "bins/abap-cloud-serve",
     "bins/abap-cloud-mcp",
@@ -40,6 +41,8 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-std
 tower = { version = "0.5", features = ["util"] }
 http-body-util = "0.1"
 uuid = { version = "1", features = ["v4"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+ureq = { version = "3", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots", "gzip"] }
 proptest = "1.6"
 wasm-bindgen = "=0.2.130"
 

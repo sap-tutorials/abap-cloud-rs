@@ -70,6 +70,10 @@ Every execution path (WASM, Web IDE, and internal CLI test harness) enforces **c
 - **ADT-Compatible ABAP Cloud Playground MCP Server (`bins/abap-cloud-mcp`)** — see [`docs/ADT_MCP_COMPATIBILITY.md`](docs/ADT_MCP_COMPATIBILITY.md):
   - Surface-compatible with SAP's official **[ABAP Development Tools for VS Code (`SAPSE.adt-vscode`)](https://marketplace.visualstudio.com/items?itemName=SAPSE.adt-vscode)** ADT MCP Server (`abap_destination_list`, `abap_repository_search_object`, `abap_object_create/check/activate/read/edit/get_document_symbols`, `abap_unit_run_tests`, `abap_atc_*`, `abap_object_run_action`, plus `abap_playground_*` tools and `abap://` resources).
   - Single static pure-Rust binary supporting **Local HTTP** (`http://localhost:2236/mcp` + Bearer token), **Local Stdio** (`--stdio`), and **Stateless Cloud** (`--stateless` for `https://developers.sap.com/mcp/abap`, `mta/abap-cloud-mcp/mta.yaml`).
+- **ABAP Cloud Playground & Clean Core Lint CLI (`bins/abap-cloud-cli`)** — see [`docs/CLI_DESIGN.md`](docs/CLI_DESIGN.md):
+  - Pure-Rust single binary (`abap-cloud`) embedding `abap-cloud-hir` + `abap-cloud-vm` natively by default, with an opt-in `--remote [URL]` Streamable HTTP MCP client (`https://developers.sap.com/mcp/abap` or local `http://localhost:2236/mcp` + `--token`) and unified `abap-cloud mcp` server subcommand.
+  - **Clean Core Linting & Formatting:** `check` (recursive AFF discovery, `--fix` with CRLF-safe Quick Fixes, `--dry-run`, `--format text|json|sarif` for GitHub Code Scanning, automatic per-file static fallback on repos > 20 files), `fmt` (`--check`, `--write`).
+  - **Execution, Testing & Introspection:** `run`, `test` (`--format text|json|junit`), `preview` (`table|json|csv` + `--param`), `debug` (`/h` trace + RAP buffer), `sql` (`hana|postgres|sqlite`), `new` (AFF scaffolding), `symbols`, `search`, `schemas`, `expand`, `disasm`.
 - **Experimental Node.js / SAP CAP Scripting Plugin & HTTP Harness (`npm/cap-abap-cloud`, `bins/abap-cloud-serve`)** — see [`docs/MICROSERVICE_RUNTIME.md`](docs/MICROSERVICE_RUNTIME.md):
   - **Compiled Program Caching & SQL Compiler (`abap-cloud-wasm`, `sql_compiler.rs`):** `compileScriptWorkspaceJson` (with static per-method `reads`/`writes` table analysis), `invokeScriptJson`, `handleHttpJson`, `compileSqlJson` (SQLite / PostgreSQL / SAP HANA dialects), and `disposeProgramJson`.
   - **External DDIC Tables & Selective CAP Pushdown:** `lower_workspace_with_tables` + `csn-bridge.cjs` convert CAP CSN entities into ABAP DDIC tables, support key-scoped `WHERE` pushdown (`Books[ID=bookId]`), automatic write-only table skip (`Orders:write`), bound actions (`$params.*`), dev hot-reload (`watchAbapWorkspace`), and transactional `TableDelta` persistence via `cds.ql`.
@@ -92,6 +96,13 @@ npm --prefix playground-poc test
 npm --prefix npm/abap-cloud-wasm test
 npm --prefix npm/cap-abap-cloud test
 
+# Run the ABAP Cloud Playground & Clean Core Lint CLI locally (or with --remote against /mcp/abap)
+cargo run -p abap-cloud-cli -- check ./src --format sarif
+cargo run -p abap-cloud-cli -- check ./src --fix
+cargo run -p abap-cloud-cli -- fmt --check ./src
+cargo run -p abap-cloud-cli -- test ./src --format junit
+cargo run -p abap-cloud-cli -- --remote preview /DMO/TRAVEL --max-rows 5
+
 # Run the internal HTTP microservice test harness (IF_HTTP_SERVICE_EXTENSION + /_rpc)
 cargo run -p abap-cloud-serve -- <path-to-http-class.clas.abap> --bind 127.0.0.1:8080
 
@@ -103,7 +114,7 @@ npm --prefix web-ide run build
 npx --prefix web-ide vitest run src/__tests__/ide-utils.test.ts
 ```
 
-> **Note on `bins/abap-cloud-cli` & `bins/abap-cloud-serve`:** Both binaries are internal developer, prototyping, and CI test harnesses (`publish = false`) subject to the [SAP Developer License Agreement (Version 3.2)](LICENSE) and are **not** distributed as production runtimes.
+> **Note on `bins/abap-cloud-cli` & `bins/abap-cloud-serve`:** Prebuilt `abap-cloud` CLI binaries are released on GitHub Releases as an educational sandbox and Clean Core lint tool (`publish = false` on crates.io), while `abap-cloud-serve` is an internal prototyping/CI harness. Both are subject to the [SAP Developer License Agreement (Version 3.2)](LICENSE) and are **not** production ABAP runtimes.
 
 ---
 

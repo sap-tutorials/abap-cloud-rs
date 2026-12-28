@@ -1,6 +1,6 @@
 [package]
 name = "abap-cloud-cli"
-description = "Command-line runner, Cloud readiness checker, unit tester, and bytecode disassembler for abap-cloud-rs"
+description = "ABAP Cloud Playground & Clean Core Lint CLI (lint, quick-fix, format, run, ABAP Unit, CDS SQL, data preview, debug trace, AFF scaffolding, MCP server & remote MCP client)"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -13,11 +13,24 @@ repository.workspace = true
 name = "abap-cloud"
 path = "src/main.rs"
 
+[features]
+default = ["remote"]
+remote = ["dep:ureq", "dep:rustls"]
+
 [dependencies]
+abap-cloud-aff = { path = "../../crates/abap-cloud-aff", version = "0.1.0" }
 abap-cloud-hir = { path = "../../crates/abap-cloud-hir", version = "0.1.0" }
+abap-cloud-mcp = { path = "../abap-cloud-mcp", version = "0.1.0" }
 abap-cloud-vm = { path = "../../crates/abap-cloud-vm", version = "0.1.0" }
 clap.workspace = true
+rustls = { workspace = true, optional = true }
+serde.workspace = true
 serde_json.workspace = true
+tokio.workspace = true
+ureq = { workspace = true, optional = true }
+
+[dev-dependencies]
+axum.workspace = true
 
 [lints]
 workspace = true

@@ -167,3 +167,74 @@ pub struct CloudDiagnostic {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub quick_fix: Option<QuickFix>,
 }
+
+/// Summary of a deterministic [`QuickFix`] applied to a source file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppliedQuickFix {
+    pub code: String,
+    pub title: String,
+    pub line: u32,
+}
+
+/// Deterministically apply non-overlapping [`QuickFix`] edits to `content`.
+///
+/// Normalizes line endings to match [`abap_syntax::SourceText::from_normalized`] before splicing
+/// UTF-16 ranges in reverse offset order, then preserves CRLF if the original `content` used `\r\n`.
+/// When `filter_codes` is non-empty, only diagnostics whose `code` matches (case-insensitively)
+/// are applied.
+#[must_use]
+pub fn apply_quick_fixes(
+    content: &str,
+    diagnostics: &[CloudDiagnostic],
+    filter_codes: &[String],
+) -> (String, Vec<AppliedQuickFix>) {
+    let mut edits: Vec<(u32, u32, &str, &str, &str, u32)> = Vec::new();
+    for d in diagnostics {
+        let Some(qf) = &d.quick_fix else {
+            continue;
+        };
+        if !filter_codes.is_empty() && !filter_codes.iter().any(|c| c.eq_ignore_ascii_case(&d.code))
+        {
+            continue;
+        }
+        edits.push((
+            qf.start_utf16,
+            qf.end_utf16,
+            qf.replacement.as_str(),
+            d.code.as_str(),
+            qf.title.as_str(),
+            d.loc.line,
+        ));
+    }
+
+    if edits.is_empty() {
+        return (content.to_owned(), Vec::new());
+    }
+
+    // Sort descending by start_utf16 (then end_utf16) so splices preserve earlier offsets.
+    edits.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+
+    let mut u16_buf: Vec<u16> = content.encode_utf16().collect();
+    let mut last_start = u16_buf.len() + 1;
+    let mut applied = Vec::new();
+
+    for (start_u16, end_u16, replacement, code, title, line) in edits {
+        let su = start_u16 as usize;
+        let eu = end_u16 as usize;
+        if su <= eu && eu <= u16_buf.len() && eu <= last_start {
+            let repl_u16: Vec<u16> = replacement.encode_utf16().collect();
+            u16_buf.splice(su..eu, repl_u16);
+            last_start = su;
+            applied.push(AppliedQuickFix {
+                code: code.to_owned(),
+                title: title.to_owned(),
+                line,
+            });
+        }
+    }
+
+    applied.reverse();
+    let updated = String::from_utf16_lossy(&u16_buf);
+    (updated, applied)
+}

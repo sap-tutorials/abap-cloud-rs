@@ -5,7 +5,7 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 
 use abap_cloud_hir::{
-    CloudDiagnostic, SourceFileInput, builtin_dmo_schemas, document_symbols,
+    CloudDiagnostic, SourceFileInput, apply_quick_fixes, builtin_dmo_schemas, document_symbols,
     expand_scratchpad_to_adt_class, format_source, lower_workspace,
 };
 use abap_cloud_vm::{
@@ -1324,44 +1324,21 @@ async fn handle_atc_quickfixes_apply(args: &Value, rt: &ToolRuntime) -> Result<V
 
     let (patched_files, applied_count) = run_sandboxed(rt, move || {
         let ws = lower_workspace(&files);
-        let mut fixes_by_file: HashMap<String, Vec<(u32, u32, String, String)>> = HashMap::new();
-        for d in &ws.diagnostics {
-            let Some(qf) = &d.quick_fix else {
-                continue;
-            };
-            if !filter_codes.is_empty() && !filter_codes.contains(&d.code.to_ascii_uppercase()) {
-                continue;
-            }
-            fixes_by_file.entry(d.loc.file.clone()).or_default().push((
-                d.loc.start_utf16,
-                d.loc.end_utf16,
-                qf.replacement.clone(),
-                d.code.clone(),
-            ));
+        let mut diags_by_file: HashMap<String, Vec<CloudDiagnostic>> = HashMap::new();
+        for d in ws.diagnostics {
+            diags_by_file.entry(d.loc.file.clone()).or_default().push(d);
         }
 
         let mut total_applied = 0usize;
         let mut out_files = Vec::new();
         for f in files {
-            if let Some(mut edits) = fixes_by_file.remove(&f.name) {
-                // Sort descending by start_utf16 so non-overlapping replacements preserve earlier offsets.
-                edits.sort_by_key(|a| std::cmp::Reverse(a.0));
-                let mut u16_buf: Vec<u16> = f.content.encode_utf16().collect();
-                let mut last_start = u16_buf.len() + 1;
-                let mut applied_codes = Vec::new();
-                for (s, e, repl, code) in edits {
-                    let su = s as usize;
-                    let eu = e as usize;
-                    if su <= eu && eu <= u16_buf.len() && eu <= last_start {
-                        let repl_u16: Vec<u16> = repl.encode_utf16().collect();
-                        u16_buf.splice(su..eu, repl_u16);
-                        last_start = su;
-                        total_applied += 1;
-                        applied_codes.push(code);
-                    }
+            if let Some(file_diags) = diags_by_file.remove(&f.name) {
+                let (updated, applied) = apply_quick_fixes(&f.content, &file_diags, &filter_codes);
+                if !applied.is_empty() {
+                    total_applied += applied.len();
+                    let applied_codes: Vec<String> = applied.into_iter().map(|a| a.code).collect();
+                    out_files.push((f.name, updated, applied_codes));
                 }
-                let updated = String::from_utf16_lossy(&u16_buf);
-                out_files.push((f.name, updated, applied_codes));
             }
         }
         Ok((out_files, total_applied))

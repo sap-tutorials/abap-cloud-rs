@@ -24,7 +24,9 @@ pub use ddlx_lower::{
     EntityUiMetadata, LargeObjectDef, UiActionAnnotation, UiFacetDef, UiFieldAnnotation,
     UiHeaderInfo, ValueHelpDef,
 };
-pub use diagnostics::{CloudDiagnostic, QuickFix, Severity, SourceLoc, Utf16Map};
+pub use diagnostics::{
+    AppliedQuickFix, CloudDiagnostic, QuickFix, Severity, SourceLoc, Utf16Map, apply_quick_fixes,
+};
 pub use dmo_schema::{
     DdicTableSchema, ExternalColumnDef, ExternalTableDef, builtin_dmo_schemas, register_dmo_types,
     register_table_schemas,
@@ -38,7 +40,7 @@ pub use intel::{
 };
 pub use lower::{
     MAX_WORKSPACE_FILES, MAX_WORKSPACE_SOURCE_BYTES, SCRATCHPAD_CLASS_NAME, detect_cds_dialect,
-    detect_cds_dialect_with_content, lower_workspace, lower_workspace_with_tables,
+    detect_cds_dialect_with_content, lint_file, lower_workspace, lower_workspace_with_tables,
 };
 pub use model::*;
 pub use rap_ir::*;
@@ -458,6 +460,59 @@ define abstract entity ZCustom_Param {
                 .diagnostics
                 .iter()
                 .any(|d| d.code == "CLOUD_SAP_NAMESPACE")
+        );
+    }
+
+    #[test]
+    fn lint_file_checks_abap_cds_and_tables_per_file() {
+        let abap_diags = lint_file("zdemo.abap", "WRITE 'Hello'.\nPERFORM old_sub.\n");
+        assert_eq!(abap_diags.len(), 2);
+        assert_eq!(abap_diags[0].code, "CLOUD_NO_WRITE");
+        assert_eq!(abap_diags[1].code, "CLOUD_NO_SUBROUTINES");
+
+        // DDLS referencing an unseen view should still lint cleanly if in Z* namespace
+        let cds_ok = lint_file(
+            "zc_travel.ddls.asddls",
+            "define view entity ZC_Travel as select from ZI_External { key travel_id }",
+        );
+        assert!(cds_ok.is_empty(), "unexpected CDS diags: {cds_ok:?}");
+
+        let cds_bad_ns = lint_file(
+            "i_bad.ddls.asddls",
+            "define view entity I_BadView as select from /dmo/travel { key travel_id }",
+        );
+        assert!(cds_bad_ns.iter().any(|d| d.code == "CLOUD_SAP_NAMESPACE"));
+
+        let tbl_bad_ns = lint_file(
+            "sflight.tabl.abap",
+            "define table sflight { key carrid : abap.char(3); }",
+        );
+        assert!(tbl_bad_ns.iter().any(|d| d.code == "CLOUD_SAP_NAMESPACE"));
+    }
+
+    #[test]
+    fn apply_quick_fixes_handles_crlf_unicode_and_code_filtering() {
+        let src = "\" Grüß Gott\r\nWRITE 'Hallo'.\r\nMOVE lv_a TO lv_b.\r\n";
+        let diags = lint_file("zfix.abap", src);
+        assert!(diags.iter().any(|d| d.code == "CLOUD_NO_WRITE"));
+        assert!(diags.iter().any(|d| d.code == "CLOUD_OBSOLETE_MOVE"));
+
+        // Filtered fix: only CLOUD_NO_WRITE
+        let (partial, applied_partial) =
+            apply_quick_fixes(src, &diags, &["CLOUD_NO_WRITE".to_owned()]);
+        assert_eq!(applied_partial.len(), 1);
+        assert_eq!(applied_partial[0].code, "CLOUD_NO_WRITE");
+        assert!(partial.contains("out->write( 'Hallo' ).\r\n"));
+        assert!(partial.contains("MOVE lv_a TO lv_b.\r\n"));
+
+        // Unfiltered fix: applies both and preserves CRLF
+        let (fixed, applied_all) = apply_quick_fixes(src, &diags, &[]);
+        assert_eq!(applied_all.len(), 2);
+        assert_eq!(applied_all[0].code, "CLOUD_NO_WRITE");
+        assert_eq!(applied_all[1].code, "CLOUD_OBSOLETE_MOVE");
+        assert_eq!(
+            fixed,
+            "\" Grüß Gott\r\nout->write( 'Hallo' ).\r\nlv_b = lv_a.\r\n"
         );
     }
 }

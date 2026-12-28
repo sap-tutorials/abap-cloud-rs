@@ -22,6 +22,8 @@ jobs:
         run: cargo fmt --all -- --check
       - name: Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Check abap-cloud-cli without remote feature
+        run: cargo check -p abap-cloud-cli --no-default-features
       - name: Clippy (abap-cloud-serve with SAP HANA, Postgres & TLS features)
         run: cargo clippy -p abap-cloud-serve --all-targets --all-features -- -D warnings
       - name: Workspace tests
