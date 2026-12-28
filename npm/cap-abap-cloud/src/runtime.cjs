@@ -137,6 +137,7 @@ function buildContext(userContext = {}, defaultSeedDmo = false) {
     systemUrl: userContext.systemUrl ?? undefined,
     uuidSeed: userContext.uuidSeed ?? randomUuidSeed(),
     seedDmo: userContext.seedDmo ?? defaultSeedDmo,
+    roles: Array.isArray(userContext.roles) ? userContext.roles.map(String) : [],
   };
 }
 
@@ -145,6 +146,7 @@ class CompiledAbapModule {
     this.programId = meta.programId;
     this.classes = meta.classes || [];
     this.httpHandlers = meta.httpHandlers || [];
+    this.services = meta.services || [];
     this.tables = meta.tables || [];
     this.diagnostics = meta.diagnostics || [];
     this._defaults = defaults;
@@ -233,6 +235,102 @@ class CompiledAbapModule {
       throw new Error(raw.error || 'ABAP handleHttpJson failed without result');
     }
     return raw.result;
+  }
+
+  /**
+   * Dispatch an OData V4 request against a compiled CDS `DEFINE SERVICE` (`SRVD`)
+   * with automatic CDS `DCL` row-level authorization and Managed RAP CRUD/Action execution.
+   */
+  handleOdata(request, opts = {}) {
+    this._assertAlive();
+    const req = {
+      programId: this.programId,
+      serviceName: opts.serviceName || undefined,
+      request: {
+        method: request.method || 'GET',
+        path: request.path || '/',
+        query: request.query || {},
+        headers: request.headers || {},
+        body: request.body ?? '',
+      },
+      tables: opts.tables || {},
+      context: buildContext(opts.context, this._defaults.seedDmo),
+      keyMode: opts.keyMode || 'camelCase',
+      maxFuel: opts.maxFuel ?? this._defaults.maxFuel,
+      maxHeapObjects: opts.maxHeapObjects ?? this._defaults.maxHeapObjects,
+    };
+
+    const raw = JSON.parse(wasm.handleOdataJson(JSON.stringify(req)));
+    if (!raw.result) {
+      throw new Error(raw.error || 'ABAP handleOdataJson failed without result');
+    }
+    return raw.result;
+  }
+
+  /**
+   * Mount a CDS `DEFINE SERVICE` (`SRVD`) OData V4 endpoint directly on Express or CAP `cds.app`.
+   */
+  odataMiddleware(opts = {}) {
+    return (req, res, next) => {
+      try {
+        const body =
+          typeof req.body === 'string'
+            ? req.body
+            : req.body && Object.keys(req.body).length > 0
+              ? JSON.stringify(req.body)
+              : '';
+        const query = {};
+        if (req.query) {
+          for (const [k, v] of Object.entries(req.query)) {
+            query[k] = Array.isArray(v) ? String(v[0]) : String(v ?? '');
+          }
+        }
+        const headers = {};
+        if (req.headers) {
+          for (const [k, v] of Object.entries(req.headers)) {
+            headers[k] = Array.isArray(v) ? v.join(', ') : String(v ?? '');
+          }
+        }
+        const roles = [...(opts.context?.roles || [])];
+        if (req.user?.roles && typeof req.user.roles === 'object') {
+          for (const [rk, rv] of Object.entries(req.user.roles)) {
+            if (rv) roles.push(rk);
+          }
+        }
+        if (headers['x-roles']) {
+          for (const part of headers['x-roles'].split(';')) {
+            const t = part.trim();
+            if (t) roles.push(t);
+          }
+        }
+        const out = this.handleOdata(
+          {
+            method: req.method,
+            path: req.path || req.url,
+            query,
+            headers,
+            body,
+          },
+          {
+            ...opts,
+            context: {
+              ...(opts.context || {}),
+              uname: req.user?.id || headers['x-user'] || opts.context?.uname,
+              mandt: req.tenant || headers['x-tenant'] || opts.context?.mandt,
+              roles,
+            },
+          },
+        );
+        res.status(out.response.status);
+        for (const [hk, hv] of Object.entries(out.response.headers || {})) {
+          res.setHeader(hk, hv);
+        }
+        res.send(out.response.body);
+      } catch (err) {
+        if (typeof next === 'function') next(err);
+        else throw err;
+      }
+    };
   }
 
   /**
@@ -389,6 +487,9 @@ function watchAbapWorkspace(options = {}) {
     get httpHandlers() {
       return current.httpHandlers;
     },
+    get services() {
+      return current.services;
+    },
     get tables() {
       return current.tables;
     },
@@ -398,6 +499,9 @@ function watchAbapWorkspace(options = {}) {
     handleHttp(...args) {
       return current.handleHttp(...args);
     },
+    handleOdata(...args) {
+      return current.handleOdata(...args);
+    },
     getMethodTableAccess(...args) {
       return current.getMethodTableAccess(...args);
     },
@@ -406,6 +510,9 @@ function watchAbapWorkspace(options = {}) {
     },
     expressMiddleware(opts) {
       return (req, res, next) => current.expressMiddleware(opts)(req, res, next);
+    },
+    odataMiddleware(opts) {
+      return (req, res, next) => current.odataMiddleware(opts)(req, res, next);
     },
     reload,
     dispose() {

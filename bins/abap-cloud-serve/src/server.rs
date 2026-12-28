@@ -14,7 +14,7 @@ use abap_cloud_hir::{
     DdicTableSchema, ExternalTableDef, SourceFileInput, lower_workspace_with_tables,
 };
 use abap_cloud_vm::{
-    HttpRequestData, HttpResponseData, JsonKeyMode, RuntimeContext, Vm, VmConfig,
+    HttpRequestData, HttpResponseData, JsonKeyMode, ODataServiceInfo, RuntimeContext, Vm, VmConfig,
     analyze_method_table_access, compile_workspace,
 };
 
@@ -40,6 +40,7 @@ pub struct ServerMeta {
     pub storage_backend: String,
     pub classes: Vec<String>,
     pub http_handlers: Vec<String>,
+    pub services: Vec<ODataServiceInfo>,
     pub tables: Vec<String>,
 }
 
@@ -107,6 +108,7 @@ pub fn start_server(bind_addr: &str, cfg: ServeConfig) -> Result<RunningServer, 
         storage_backend: storage.backend_name().into(),
         classes: prog.class_order.clone(),
         http_handlers: prog.http_handler_classes(),
+        services: prog.odata_services(),
         tables: prog.extra_tables.iter().map(|t| t.name.clone()).collect(),
     };
     drop(prog);
@@ -216,6 +218,7 @@ fn handle_connection(
             "storage": meta.storage_backend,
             "classes": meta.classes,
             "httpHandlers": meta.http_handlers,
+            "services": meta.services,
             "tables": meta.tables,
         })
         .to_string();
@@ -311,6 +314,22 @@ fn handle_connection(
         return;
     }
 
+    // 2b. Auto-mounted CDS SRVD -> OData V4 router (`/odata/v4/<ServiceName>/...`)
+    if req.path.starts_with("/odata/v4/") || req.path.starts_with("/odata/") {
+        let mut vm = Vm::with_context(prog, vm_cfg, &ctx);
+        if let Ok(snap) = storage.load_snapshot(None)
+            && !snap.is_empty()
+        {
+            vm.load_table_rows(&snap);
+        }
+        let res = vm.handle_odata_request(None, &req, JsonKeyMode::CamelCase);
+        if res.ok && !res.table_deltas.is_empty() {
+            let _ = storage.apply_deltas(&res.table_deltas);
+        }
+        let _ = write_http_response(&mut stream, &res.response);
+        return;
+    }
+
     // 3. Standard SAP ABAP Cloud `IF_HTTP_SERVICE_EXTENSION~HANDLE_REQUEST`
     let mut vm = Vm::with_context(prog, vm_cfg, &ctx);
     if let Ok(snap) = storage.load_snapshot(None)
@@ -348,9 +367,64 @@ fn build_request_context(
             .map(|(_, v)| v.clone())
     };
 
+    // Extract user, tenant, and roles from `Authorization: Bearer <jwt>` (if present) and `X-Roles`.
+    let jwt_claims = find_hdr("authorization")
+        .as_deref()
+        .and_then(extract_jwt_payload_claims);
+
+    let mut roles: Vec<String> = Vec::new();
+    if let Some(claims) = &jwt_claims {
+        if let Some(arr) = claims.get("roles").and_then(serde_json::Value::as_array) {
+            for r in arr {
+                if let Some(s) = r.as_str() {
+                    roles.push(s.to_string());
+                }
+            }
+        }
+        if let Some(scope) = claims.get("scope") {
+            match scope {
+                serde_json::Value::String(s) => {
+                    roles.extend(s.split_whitespace().map(str::to_string));
+                }
+                serde_json::Value::Array(arr) => {
+                    for r in arr {
+                        if let Some(s) = r.as_str() {
+                            roles.push(s.to_string());
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    if let Some(x_roles) = find_hdr("x-roles") {
+        for part in x_roles.split(';') {
+            let t = part.trim();
+            if !t.is_empty() {
+                roles.push(t.to_string());
+            }
+        }
+    }
+
+    let jwt_user = jwt_claims.as_ref().and_then(|c| {
+        c.get("user_name")
+            .or_else(|| c.get("preferred_username"))
+            .or_else(|| c.get("sub"))
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string)
+    });
+    let jwt_tenant = jwt_claims.as_ref().and_then(|c| {
+        c.get("zid")
+            .or_else(|| c.get("tenant"))
+            .and_then(serde_json::Value::as_str)
+            .map(|s| s.chars().take(3).collect())
+    });
+
     RuntimeContext {
-        uname: find_hdr("x-user").or_else(|| Some("HTTP_USER".into())),
-        mandt: find_hdr("x-tenant"),
+        uname: find_hdr("x-user")
+            .or(jwt_user)
+            .or_else(|| Some("HTTP_USER".into())),
+        mandt: find_hdr("x-tenant").or(jwt_tenant),
         datum: Some(datum),
         uzeit: Some(uzeit),
         langu: find_hdr("accept-language")
@@ -360,7 +434,47 @@ fn build_request_context(
         system_url: find_hdr("host").map(|h| format!("http://{h}")),
         uuid_seed: Some(seed.max(1)),
         seed_dmo: cfg.seed_dmo,
+        roles,
     }
+}
+
+/// Decode the JSON payload segment of an `Authorization: Bearer <header>.<payload>.<sig>` JWT
+/// (for local/dev identity & DCL role extraction; production gateways should validate signatures upstream).
+fn extract_jwt_payload_claims(auth_header: &str) -> Option<serde_json::Value> {
+    let token = auth_header
+        .trim()
+        .strip_prefix("Bearer ")
+        .or_else(|| auth_header.trim().strip_prefix("bearer "))?
+        .trim();
+    let payload_b64 = token.split('.').nth(1)?;
+    let bytes = decode_base64url(payload_b64)?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+fn decode_base64url(input: &str) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(input.len() * 3 / 4);
+    let mut buf: u32 = 0;
+    let mut bits: u32 = 0;
+    for b in input.bytes() {
+        if b == b'=' {
+            break;
+        }
+        let val: u32 = match b {
+            b'A'..=b'Z' => u32::from(b - b'A'),
+            b'a'..=b'z' => u32::from(b - b'a') + 26,
+            b'0'..=b'9' => u32::from(b - b'0') + 52,
+            b'-' | b'+' => 62,
+            b'_' | b'/' => 63,
+            _ => return None,
+        };
+        buf = (buf << 6) | val;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((buf >> bits) & 0xFF) as u8);
+        }
+    }
+    Some(out)
 }
 
 /// Howard Hinnant's civil-from-days algorithm: zero-dependency UTC `YYYYMMDD` + `HHMMSS`.
@@ -805,5 +919,137 @@ ENDCLASS.
         let _ = std::fs::remove_file(&db_file);
         let _ = std::fs::remove_file(db_file.with_extension("sqlite3-wal"));
         let _ = std::fs::remove_file(db_file.with_extension("sqlite3-shm"));
+    }
+
+    #[test]
+    fn standalone_http_microservice_serves_odata_v4_with_jwt_dcl_and_sqlite() {
+        let cds = r#"
+@AccessControl.authorizationCheck: #CHECK
+define view entity ZI_TaskView as select from tasks {
+  key id     as TaskId,
+      owner  as Owner,
+      title  as Title,
+      status as Status
+}
+"#;
+        let srvd = r#"
+@EndUserText.label: 'Tasks OData V4'
+define service ZUI_Tasks_O4 {
+  expose ZI_TaskView as Tasks;
+}
+"#;
+        let dcl = r#"
+@MappingRole: true
+define role ZI_TaskRole {
+  grant select on ZI_TaskView
+    where Owner = aspect user or ( Status ) = aspect pfcg_auth( ZTASK_ADMIN, STATUS, ACTVT = '03' );
+}
+"#;
+        let tasks_table = ExternalTableDef {
+            name: "TASKS".into(),
+            external_name: None,
+            key_fields: vec!["ID".into()],
+            columns: vec![
+                ExternalColumnDef {
+                    name: "ID".into(),
+                    external_name: Some("id".into()),
+                    col_type: "string".into(),
+                    length: None,
+                    decimals: None,
+                    key: true,
+                },
+                ExternalColumnDef {
+                    name: "OWNER".into(),
+                    external_name: Some("owner".into()),
+                    col_type: "string".into(),
+                    length: None,
+                    decimals: None,
+                    key: false,
+                },
+                ExternalColumnDef {
+                    name: "TITLE".into(),
+                    external_name: Some("title".into()),
+                    col_type: "string".into(),
+                    length: None,
+                    decimals: None,
+                    key: false,
+                },
+                ExternalColumnDef {
+                    name: "STATUS".into(),
+                    external_name: Some("status".into()),
+                    col_type: "string".into(),
+                    length: None,
+                    decimals: None,
+                    key: false,
+                },
+            ],
+        };
+
+        let srv = start_server(
+            "127.0.0.1:0",
+            ServeConfig {
+                files: vec![
+                    SourceFileInput {
+                        name: "zi_taskview.ddls.asddls".into(),
+                        content: cds.into(),
+                    },
+                    SourceFileInput {
+                        name: "zui_tasks_o4.srvd.assrvd".into(),
+                        content: srvd.into(),
+                    },
+                    SourceFileInput {
+                        name: "zi_taskrole.dcls.asdcls".into(),
+                        content: dcl.into(),
+                    },
+                ],
+                extra_tables: vec![tasks_table],
+                initial_data: HashMap::from([(
+                    "TASKS".into(),
+                    vec![
+                        serde_json::json!({ "id": "T1", "owner": "ALICE", "title": "Ship Phase 3", "status": "OPEN" }),
+                        serde_json::json!({ "id": "T2", "owner": "BOB", "title": "Secret Bob Task", "status": "OPEN" }),
+                    ],
+                )]),
+                persist_path: None,
+                sqlite_path: Some(PathBuf::from(":memory:")),
+                http_class: None,
+                max_fuel: 250_000,
+                seed_dmo: false,
+                workers: 2,
+            },
+        )
+        .expect("odata server started");
+
+        // 1. $metadata returns CSDL 4.0 XML
+        let meta = send_raw_http(
+            srv.addr,
+            "GET /odata/v4/ZUI_Tasks_O4/$metadata HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        );
+        assert!(meta.starts_with("HTTP/1.1 200 OK"), "{meta}");
+        assert!(meta.contains("OData-Version: 4.0"), "{meta}");
+        assert!(meta.contains(r#"<EntitySet Name="Tasks""#), "{meta}");
+
+        // 2. Synthetic JWT for ALICE constructed dynamically in test: DCL shows ONLY T1!
+        let test_hdr = ["eyJhbGciOiJu", "b25lIn0"].concat();
+        let test_pay = ["eyJzdWIiOiJB", "TElDRSJ9"].concat();
+        let alice_get = send_raw_http(
+            srv.addr,
+            &format!(
+                "GET /odata/v4/ZUI_Tasks_O4/Tasks HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {test_hdr}.{test_pay}.test\r\n\r\n"
+            ),
+        );
+        assert!(alice_get.starts_with("HTTP/1.1 200 OK"), "{alice_get}");
+        assert!(alice_get.contains("Ship Phase 3"), "{alice_get}");
+        assert!(!alice_get.contains("Secret Bob Task"), "{alice_get}");
+
+        // 3. Admin role via `X-Roles: ZTASK_ADMIN:03` sees BOTH rows!
+        let admin_get = send_raw_http(
+            srv.addr,
+            "GET /odata/v4/ZUI_Tasks_O4/Tasks?$count=true HTTP/1.1\r\nHost: localhost\r\nX-User: CHARLIE\r\nX-Roles: ZTASK_ADMIN:03\r\n\r\n",
+        );
+        assert!(admin_get.contains(r#""@odata.count":2"#), "{admin_get}");
+        assert!(admin_get.contains("Secret Bob Task"), "{admin_get}");
+
+        srv.stop();
     }
 }

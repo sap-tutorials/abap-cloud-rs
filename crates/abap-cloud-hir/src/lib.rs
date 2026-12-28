@@ -15,6 +15,7 @@ pub mod model;
 pub mod rap_ir;
 pub mod sql_ir;
 pub mod sql_lower;
+pub mod srvd_dcl_lower;
 pub mod types_lower;
 
 pub use diagnostics::{CloudDiagnostic, QuickFix, Severity, SourceLoc, Utf16Map};
@@ -36,6 +37,9 @@ pub use lower::{
 pub use model::*;
 pub use rap_ir::*;
 pub use sql_ir::*;
+pub use srvd_dcl_lower::{
+    DclCompareOp, DclRoleDef, DclRule, DclValue, ServiceDefinition, ServiceExposure,
+};
 
 #[cfg(test)]
 mod tests {
@@ -268,5 +272,58 @@ out->
         }]);
         assert!(ws_size.has_errors());
         assert_eq!(ws_size.diagnostics[0].code, "SANDBOX_LIMIT_SIZE");
+    }
+
+    #[test]
+    fn srvd_and_dcl_lowering_parses_exposures_rules_and_enforces_namespace() {
+        let srvd = r#"
+@EndUserText.label: 'Travel OData Service'
+define service ZUI_Travel_O4 {
+  expose ZI_Travel as Travel;
+  expose /DMO/CARRIER as Carrier;
+}
+"#;
+        let dcl = r#"
+@MappingRole: true
+define role ZC_Travel_Role {
+  grant select on ZI_Travel
+    where OverallStatus <> 'X' and ( AgencyId ) = aspect pfcg_auth( ZAGENCY, AGENCY, ACTVT = '03' );
+}
+"#;
+        let ws = lower_workspace(&[
+            SourceFileInput {
+                name: "zui_travel_o4.srvd.assrvd".into(),
+                content: srvd.into(),
+            },
+            SourceFileInput {
+                name: "zc_travel_role.dcls.asdcls".into(),
+                content: dcl.into(),
+            },
+        ]);
+        assert!(!ws.has_errors(), "{:?}", ws.diagnostics);
+        assert_eq!(ws.services.len(), 1);
+        assert_eq!(ws.services[0].name, "ZUI_TRAVEL_O4");
+        assert_eq!(
+            ws.services[0].label.as_deref(),
+            Some("Travel OData Service")
+        );
+        assert_eq!(ws.services[0].exposures.len(), 2);
+        assert_eq!(ws.services[0].exposures[0].alias, "Travel");
+        assert_eq!(ws.services[0].exposures[0].entity_name, "ZI_TRAVEL");
+
+        assert_eq!(ws.dcl_roles.len(), 1);
+        assert_eq!(ws.dcl_roles[0].target_entity, "ZI_TRAVEL");
+        assert!(matches!(ws.dcl_roles[0].rule, DclRule::And { .. }));
+
+        // Namespace guard blocks SAP-reserved service name
+        let bad = lower_workspace(&[SourceFileInput {
+            name: "i_bad.assrvd".into(),
+            content: "define service I_Standard_Srv { expose /DMO/TRAVEL as Travel; }".into(),
+        }]);
+        assert!(
+            bad.diagnostics
+                .iter()
+                .any(|d| d.code == "CLOUD_SAP_NAMESPACE")
+        );
     }
 }

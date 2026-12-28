@@ -22,6 +22,7 @@ use crate::model::{
     SourceFileInput, TableLookup,
 };
 use crate::sql_lower::{lower_abap_db_dml, lower_abap_select, lower_abap_with_select};
+use crate::srvd_dcl_lower::{lower_dcl_files, lower_srvd_files};
 use crate::types_lower::{
     TypeScope, kw_at, parse_type_spec_tokens, read_component_ident, read_qualified_name,
     try_parse_begin_of_struct,
@@ -56,6 +57,8 @@ fn empty_error_workspace(diag: CloudDiagnostic) -> HirWorkspace {
         classes: Vec::new(),
         cds_views: Vec::new(),
         bdefs: Vec::new(),
+        services: Vec::new(),
+        dcl_roles: Vec::new(),
         extra_tables: Vec::new(),
         global_types: HashMap::new(),
         diagnostics: vec![diag],
@@ -104,6 +107,8 @@ pub fn lower_workspace_with_tables(
     let mut units = Vec::new();
     let mut cds_sources: Vec<(String, SourceText)> = Vec::new();
     let mut bdef_sources: Vec<(String, SourceText)> = Vec::new();
+    let mut srvd_sources: Vec<(String, SourceText)> = Vec::new();
+    let mut dcl_sources: Vec<(String, SourceText)> = Vec::new();
 
     for f in files {
         let src = SourceText::from_normalized(f.content.clone());
@@ -127,6 +132,10 @@ pub fn lower_workspace_with_tables(
                 cds_sources.push((f.name.clone(), src));
             } else if dialect == abap_syntax::cds::Dialect::Bdef {
                 bdef_sources.push((f.name.clone(), src));
+            } else if dialect == abap_syntax::cds::Dialect::Srvd {
+                srvd_sources.push((f.name.clone(), src));
+            } else if dialect == abap_syntax::cds::Dialect::Dcl {
+                dcl_sources.push((f.name.clone(), src));
             }
             continue;
         }
@@ -225,6 +234,8 @@ pub fn lower_workspace_with_tables(
         &mut global_types,
         &mut diagnostics,
     );
+    let services = lower_srvd_files(&srvd_sources, &mut diagnostics);
+    let dcl_roles = lower_dcl_files(&dcl_sources, &mut diagnostics);
 
     let mut interfaces: Vec<HirInterface> = Vec::new();
     let mut class_defs: HashMap<String, HirClass> = HashMap::new();
@@ -405,6 +416,8 @@ pub fn lower_workspace_with_tables(
         classes,
         cds_views,
         bdefs,
+        services,
+        dcl_roles,
         extra_tables: extra_tables.to_vec(),
         global_types,
         diagnostics,

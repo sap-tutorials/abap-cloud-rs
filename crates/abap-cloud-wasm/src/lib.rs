@@ -18,8 +18,8 @@ use abap_cloud_hir::{
 };
 use abap_cloud_vm::{
     CompiledProgram, DataPreviewResult, DebugSessionTrace, ExecutionResult, HARD_MAX_PREVIEW_ROWS,
-    HARD_MAX_TRACE_STEPS, HttpInvokeResult, HttpRequestData, JsonKeyMode, RuntimeContext,
-    ScriptInvokeResult, SqlDialect, Vm, VmConfig, analyze_method_table_access,
+    HARD_MAX_TRACE_STEPS, HttpInvokeResult, HttpRequestData, JsonKeyMode, ODataServiceInfo,
+    RuntimeContext, ScriptInvokeResult, SqlDialect, Vm, VmConfig, analyze_method_table_access,
     compile_query_plan_with_string_params, compile_workspace, disassemble_program,
 };
 use serde::{Deserialize, Serialize};
@@ -465,6 +465,7 @@ pub struct CompileScriptResponse {
     pub diagnostics: Vec<CloudDiagnostic>,
     pub classes: Vec<CompiledClassInfo>,
     pub http_handlers: Vec<String>,
+    pub services: Vec<ODataServiceInfo>,
     pub tables: Vec<String>,
 }
 
@@ -577,6 +578,7 @@ pub fn compile_script_workspace_json(req_json: &str) -> String {
             diagnostics: ws.diagnostics,
             classes: Vec::new(),
             http_handlers: Vec::new(),
+            services: Vec::new(),
             tables: Vec::new(),
         })
         .unwrap_or_else(|e| err_json(e.to_string()));
@@ -608,6 +610,7 @@ pub fn compile_script_workspace_json(req_json: &str) -> String {
         })
         .collect();
     let http_handlers = prog.http_handler_classes();
+    let services = prog.odata_services();
     let tables = prog.extra_tables.iter().map(|t| t.name.clone()).collect();
 
     let program_id = PROGRAM_CACHE.with(|cache| {
@@ -624,6 +627,7 @@ pub fn compile_script_workspace_json(req_json: &str) -> String {
         diagnostics: ws.diagnostics,
         classes,
         http_handlers,
+        services,
         tables,
     })
     .unwrap_or_else(|e| err_json(e.to_string()))
@@ -835,6 +839,90 @@ pub fn compile_sql_json(req_json: &str) -> String {
     }
     let prog = compile_workspace(&ws);
     emit_from_prog(&prog)
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HandleODataRequest {
+    #[serde(default)]
+    pub program_id: Option<u64>,
+    #[serde(default)]
+    pub files: Vec<SourceFileInput>,
+    #[serde(default)]
+    pub extra_tables: Vec<ExternalTableDef>,
+    #[serde(default)]
+    pub service_name: Option<String>,
+    pub request: HttpRequestData,
+    #[serde(default)]
+    pub tables: HashMap<String, Vec<serde_json::Value>>,
+    #[serde(default)]
+    pub context: RuntimeContext,
+    #[serde(default)]
+    pub key_mode: JsonKeyMode,
+    #[serde(default)]
+    pub max_fuel: Option<u64>,
+    #[serde(default)]
+    pub max_heap_objects: Option<usize>,
+}
+
+/// Dispatch an OData V4 request to a cached (or inline) CDS `DEFINE SERVICE` (`SRVD`)
+/// with automatic CDS `DCL` row-level authorization and Managed RAP CRUD/Action execution.
+#[must_use]
+pub fn handle_odata_json(req_json: &str) -> String {
+    let req: HandleODataRequest = match serde_json::from_str(req_json) {
+        Ok(r) => r,
+        Err(e) => return err_json(format!("invalid handleOdata request JSON: {e}")),
+    };
+    let cfg = build_vm_config(req.max_fuel, req.max_heap_objects);
+
+    let run_with_prog = |prog: &CompiledProgram, diagnostics: Vec<CloudDiagnostic>| -> String {
+        let mut vm = Vm::with_context(prog, cfg.clone(), &req.context);
+        if !req.tables.is_empty() {
+            vm.load_table_rows(&req.tables);
+        }
+        let res = vm.handle_odata_request(req.service_name.as_deref(), &req.request, req.key_mode);
+        serde_json::to_string(&HandleHttpResponse {
+            ok: res.ok,
+            diagnostics,
+            result: Some(res),
+            error: None,
+        })
+        .unwrap_or_else(|e| err_json(e.to_string()))
+    };
+
+    if let Some(pid) = req.program_id {
+        return PROGRAM_CACHE.with(|cache| {
+            let c = cache.borrow();
+            match c.programs.get(&pid) {
+                Some(prog) => run_with_prog(prog, Vec::new()),
+                None => serde_json::to_string(&HandleHttpResponse {
+                    ok: false,
+                    diagnostics: Vec::new(),
+                    result: None,
+                    error: Some(format!("Unknown or disposed programId `{pid}`")),
+                })
+                .unwrap_or_else(|e| err_json(e.to_string())),
+            }
+        });
+    }
+
+    let ddic: Vec<_> = req
+        .extra_tables
+        .iter()
+        .map(ExternalTableDef::to_ddic_schema)
+        .collect();
+    let ws = lower_workspace_with_tables(&req.files, &ddic);
+    if ws.has_errors() {
+        return serde_json::to_string(&HandleHttpResponse {
+            ok: false,
+            diagnostics: ws.diagnostics,
+            result: None,
+            error: Some("Workspace failed ABAP Cloud compilation.".into()),
+        })
+        .unwrap_or_else(|e| err_json(e.to_string()));
+    }
+    let prog = compile_workspace(&ws);
+    run_with_prog(&prog, ws.diagnostics)
 }
 
 #[cfg(test)]

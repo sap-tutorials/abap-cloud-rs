@@ -278,7 +278,14 @@ fn lower_view_def(
 
     // 5. Select / Projection elements inside `{ ... }`
     let mut projections = Vec::new();
+    let mut field_display_names = HashMap::new();
     for elem in def.elements() {
+        if let Some(raw_alias) = elem.alias().or_else(|| elem.name()) {
+            let trimmed = raw_alias.trim().to_string();
+            if !trimmed.is_empty() {
+                field_display_names.insert(trimmed.to_ascii_uppercase(), trimmed);
+            }
+        }
         if let Some(item) = lower_cds_element(&elem, &assoc_names)? {
             projections.push(item);
         }
@@ -371,6 +378,7 @@ fn lower_view_def(
         params,
         query,
         row_type: placeholder_row,
+        field_display_names,
         loc,
     })
 }

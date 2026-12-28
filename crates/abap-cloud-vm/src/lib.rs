@@ -6,6 +6,7 @@ pub mod console;
 pub mod debug;
 pub mod dmo_seed;
 pub mod http_runtime;
+pub mod odata_runtime;
 pub mod rap_exec;
 pub mod script;
 pub mod sql_compiler;
@@ -24,6 +25,7 @@ pub use console::{ConsoleEntry, MAX_CONSOLE_ENTRIES, MAX_CONSOLE_TEXT_BYTES, Mem
 pub use debug::{DebugSessionTrace, DebugStepSnapshot, DebugValueView, RapBufferEntitySnapshot};
 pub use dmo_seed::{DbTableStore, InMemoryDb};
 pub use http_runtime::{HttpInvokeResult, HttpRequestData, HttpResponseData};
+pub use odata_runtime::{ODataServiceInfo, ServiceEntityInfo};
 pub use script::{JsonKeyMode, RuntimeContext, ScriptInvokeResult, TableDelta};
 pub use sql_compiler::{
     CompiledSql, MethodTableAccess, SqlDialect, SqlParam, analyze_method_table_access,
@@ -2763,5 +2765,310 @@ group by c.carrier_id, c.name
         );
         assert!(ddl_pg.contains("\"PRICE\" NUMERIC(15, 2)"));
         assert!(ddl_hana.contains("\"PRICE\" DECIMAL(15, 2)"));
+    }
+
+    #[test]
+    fn p3_01_srvd_odata_v4_with_dcl_authorization_and_managed_rap_crud_actions() {
+        let files = vec![
+            SourceFileInput {
+                name: "zi_o4_travel.ddls.asddls".into(),
+                content: r#"
+@AccessControl.authorizationCheck: #CHECK
+define root view entity ZI_O4_Travel
+  as select from /dmo/travel
+{
+  key travel_id      as TravelId,
+      agency_id      as AgencyId,
+      customer_id    as CustomerId,
+      begin_date     as BeginDate,
+      end_date       as EndDate,
+      total_price    as TotalPrice,
+      currency_code  as CurrencyCode,
+      description    as Description,
+      overall_status as OverallStatus
+}
+"#
+                .into(),
+            },
+            SourceFileInput {
+                name: "zi_o4_travel.bdef.asbdef".into(),
+                content: r#"
+managed implementation in class zbp_i_o4_travel unique;
+strict ( 2 );
+
+define behavior for ZI_O4_Travel alias Travel
+persistent table /dmo/travel
+lock master
+authorization master ( instance )
+{
+  create;
+  update;
+  delete;
+  field ( readonly, numbering : managed ) TravelId;
+  action acceptTravel result [1] $self;
+  determination setInitialStatus on modify { create; }
+  validation validateDates on save { create; update; field BeginDate, EndDate; }
+  mapping for /dmo/travel
+  {
+    TravelId      = travel_id;
+    AgencyId      = agency_id;
+    CustomerId    = customer_id;
+    BeginDate     = begin_date;
+    EndDate       = end_date;
+    TotalPrice    = total_price;
+    CurrencyCode  = currency_code;
+    Description   = description;
+    OverallStatus = overall_status;
+  }
+}
+"#
+                .into(),
+            },
+            SourceFileInput {
+                name: "zbp_i_o4_travel.clas.abap".into(),
+                content: r#"
+CLASS zbp_i_o4_travel DEFINITION PUBLIC ABSTRACT FINAL FOR BEHAVIOR OF zi_o4_travel.
+ENDCLASS.
+CLASS zbp_i_o4_travel IMPLEMENTATION.
+ENDCLASS.
+
+CLASS lhc_travel DEFINITION INHERITING FROM cl_abap_behavior_handler.
+  PRIVATE SECTION.
+    METHODS setInitialStatus FOR DETERMINE ON MODIFY
+      IMPORTING keys FOR Travel~setInitialStatus.
+    METHODS validateDates FOR VALIDATE ON SAVE
+      IMPORTING keys FOR Travel~validateDates.
+    METHODS acceptTravel FOR MODIFY
+      IMPORTING keys FOR ACTION Travel~acceptTravel RESULT result.
+ENDCLASS.
+
+CLASS lhc_travel IMPLEMENTATION.
+  METHOD setInitialStatus.
+    READ ENTITIES OF zi_o4_travel IN LOCAL MODE
+      ENTITY Travel FIELDS ( OverallStatus ) WITH CORRESPONDING #( keys )
+      RESULT DATA(lt_travels).
+    MODIFY ENTITIES OF zi_o4_travel IN LOCAL MODE
+      ENTITY Travel UPDATE FIELDS ( OverallStatus )
+      WITH VALUE #( FOR ls IN lt_travels ( %tky = ls-%tky OverallStatus = 'O' ) ).
+  ENDMETHOD.
+
+  METHOD validateDates.
+    READ ENTITIES OF zi_o4_travel IN LOCAL MODE
+      ENTITY Travel FIELDS ( BeginDate EndDate ) WITH CORRESPONDING #( keys )
+      RESULT DATA(lt_travels).
+    LOOP AT lt_travels INTO DATA(ls_t).
+      IF ls_t-EndDate < ls_t-BeginDate.
+        APPEND VALUE #( %tky = ls_t-%tky ) TO failed-travel.
+        APPEND VALUE #( %tky = ls_t-%tky
+                        %msg = new_message_with_text( text = `End date cannot precede begin date` ) )
+               TO reported-travel.
+      ENDIF.
+    ENDLOOP.
+  ENDMETHOD.
+
+  METHOD acceptTravel.
+    MODIFY ENTITIES OF zi_o4_travel IN LOCAL MODE
+      ENTITY Travel UPDATE FIELDS ( OverallStatus )
+      WITH VALUE #( FOR k IN keys ( %tky = k-%tky OverallStatus = 'A' ) ).
+    READ ENTITIES OF zi_o4_travel IN LOCAL MODE
+      ENTITY Travel ALL FIELDS WITH CORRESPONDING #( keys )
+      RESULT DATA(lt_updated).
+    result = VALUE #( FOR ls IN lt_updated ( %tky = ls-%tky %param = ls ) ).
+  ENDMETHOD.
+ENDCLASS.
+"#
+                .into(),
+            },
+            SourceFileInput {
+                name: "zui_o4_travel.srvd.assrvd".into(),
+                content: r#"
+@EndUserText.label: 'Travel OData V4 Service'
+define service ZUI_O4_Travel {
+  expose ZI_O4_Travel as Travel;
+}
+"#
+                .into(),
+            },
+            SourceFileInput {
+                name: "zi_o4_travel.dcls.asdcls".into(),
+                content: r#"
+@MappingRole: true
+define role ZI_O4_Travel {
+  grant select on ZI_O4_Travel
+    where OverallStatus <> 'X' and ( AgencyId ) = aspect pfcg_auth( ZAGENCY, AGENCY, ACTVT = '03' );
+}
+"#
+                .into(),
+            },
+        ];
+
+        let ws = lower_workspace(&files);
+        assert!(!ws.has_errors(), "{:?}", ws.diagnostics);
+        let prog = compile_workspace(&ws);
+
+        let svcs = prog.odata_services();
+        assert_eq!(svcs.len(), 1);
+        assert_eq!(svcs[0].base_path, "/odata/v4/ZUI_O4_Travel");
+        assert!(svcs[0].entities[0].has_bdef);
+        assert!(svcs[0].entities[0].has_dcl);
+
+        // 1. Unauthorized user (no roles) sees 0 Travel rows via DCL!
+        let mut vm_unauth =
+            Vm::with_context(&prog, VmConfig::default(), &RuntimeContext::default());
+        let unauth_res = vm_unauth.handle_odata_request(
+            None,
+            &HttpRequestData {
+                method: "GET".into(),
+                path: "/odata/v4/ZUI_O4_Travel/Travel".into(),
+                ..HttpRequestData::default()
+            },
+            JsonKeyMode::CamelCase,
+        );
+        assert_eq!(unauth_res.response.status, 200);
+        let unauth_json: serde_json::Value =
+            serde_json::from_str(&unauth_res.response.body).unwrap();
+        assert_eq!(unauth_json["value"].as_array().unwrap().len(), 0);
+
+        // 2. Authorized user for Agency 070001 with ACTVT=03
+        let auth_ctx = RuntimeContext {
+            uname: Some("AGENT_01".into()),
+            roles: vec!["ZAGENCY:AGENCY=070001,ACTVT=03".into()],
+            ..RuntimeContext::default()
+        };
+        let mut vm = Vm::with_context(&prog, VmConfig::default(), &auth_ctx);
+
+        // 2a. Service document & $metadata
+        let doc = vm.handle_odata_request(
+            None,
+            &HttpRequestData {
+                method: "GET".into(),
+                path: "/odata/v4/ZUI_O4_Travel/".into(),
+                ..HttpRequestData::default()
+            },
+            JsonKeyMode::CamelCase,
+        );
+        assert_eq!(doc.response.status, 200);
+        assert!(doc.response.body.contains("\"url\":\"Travel\""));
+
+        let meta = vm.handle_odata_request(
+            None,
+            &HttpRequestData {
+                method: "GET".into(),
+                path: "/odata/v4/ZUI_O4_Travel/$metadata".into(),
+                ..HttpRequestData::default()
+            },
+            JsonKeyMode::CamelCase,
+        );
+        assert_eq!(meta.response.status, 200);
+        assert!(meta.response.body.contains(r#"<EntitySet Name="Travel""#));
+        assert!(meta.response.body.contains(r#"IsBound="true""#));
+
+        // 2b. Collection GET with $filter + $orderby + $count=true (DCL restricts to agency 070001!)
+        let list = vm.handle_odata_request(
+            None,
+            &HttpRequestData {
+                method: "GET".into(),
+                path: "/odata/v4/ZUI_O4_Travel/Travel".into(),
+                query: std::collections::HashMap::from([
+                    ("$filter".into(), "CurrencyCode eq 'EUR'".into()),
+                    ("$orderby".into(), "TotalPrice desc".into()),
+                    ("$count".into(), "true".into()),
+                ]),
+                ..HttpRequestData::default()
+            },
+            JsonKeyMode::CamelCase,
+        );
+        assert_eq!(list.response.status, 200);
+        let list_json: serde_json::Value = serde_json::from_str(&list.response.body).unwrap();
+        let arr = list_json["value"].as_array().unwrap();
+        assert!(!arr.is_empty());
+        assert!(
+            arr.iter()
+                .all(|r| r["agencyId"] == "070001" && r["currencyCode"] == "EUR")
+        );
+        assert_eq!(list_json["@odata.count"], serde_json::json!(arr.len()));
+
+        // 2c. POST with invalid dates triggers RAP validation -> 400 Bad Request
+        let bad_post = vm.handle_odata_request(
+            None,
+            &HttpRequestData {
+                method: "POST".into(),
+                path: "/odata/v4/ZUI_O4_Travel/Travel".into(),
+                body: serde_json::json!({
+                    "agencyId": "070001",
+                    "customerId": "000001",
+                    "beginDate": "2027-06-10",
+                    "endDate": "2027-06-01",
+                    "totalPrice": 500.0,
+                    "currencyCode": "EUR",
+                    "description": "Invalid dates"
+                })
+                .to_string(),
+                ..HttpRequestData::default()
+            },
+            JsonKeyMode::CamelCase,
+        );
+        assert_eq!(bad_post.response.status, 400);
+        assert!(
+            bad_post
+                .response
+                .body
+                .contains("End date cannot precede begin date")
+        );
+
+        // 2d. Valid POST runs RAP managed numbering + determination (OverallStatus = 'O') -> 201 Created!
+        let good_post = vm.handle_odata_request(
+            None,
+            &HttpRequestData {
+                method: "POST".into(),
+                path: "/odata/v4/ZUI_O4_Travel/Travel".into(),
+                body: serde_json::json!({
+                    "agencyId": "070001",
+                    "customerId": "000001",
+                    "beginDate": "2027-06-01",
+                    "endDate": "2027-06-10",
+                    "totalPrice": 999.50,
+                    "currencyCode": "EUR",
+                    "description": "OData V4 Trip"
+                })
+                .to_string(),
+                ..HttpRequestData::default()
+            },
+            JsonKeyMode::CamelCase,
+        );
+        assert_eq!(
+            good_post.response.status, 201,
+            "{}",
+            good_post.response.body
+        );
+        let created: serde_json::Value = serde_json::from_str(&good_post.response.body).unwrap();
+        let new_id = created["travelId"].as_str().unwrap().to_string();
+        assert_eq!(created["overallStatus"], "O");
+
+        // 2e. Bound RAP Action `POST /Travel('<id>')/acceptTravel` -> OverallStatus = 'A'!
+        let act_res = vm.handle_odata_request(
+            None,
+            &HttpRequestData {
+                method: "POST".into(),
+                path: format!("/odata/v4/ZUI_O4_Travel/Travel('{new_id}')/acceptTravel"),
+                ..HttpRequestData::default()
+            },
+            JsonKeyMode::CamelCase,
+        );
+        assert_eq!(act_res.response.status, 200, "{}", act_res.response.body);
+        let accepted: serde_json::Value = serde_json::from_str(&act_res.response.body).unwrap();
+        assert_eq!(accepted["overallStatus"], "A");
+
+        // 2f. DELETE -> 204 No Content
+        let del_res = vm.handle_odata_request(
+            None,
+            &HttpRequestData {
+                method: "DELETE".into(),
+                path: format!("/odata/v4/ZUI_O4_Travel/Travel('{new_id}')"),
+                ..HttpRequestData::default()
+            },
+            JsonKeyMode::CamelCase,
+        );
+        assert_eq!(del_res.response.status, 204);
     }
 }
