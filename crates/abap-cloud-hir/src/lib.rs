@@ -21,11 +21,15 @@ pub use diagnostics::{CloudDiagnostic, QuickFix, Severity, SourceLoc, Utf16Map};
 pub use dmo_schema::{DdicTableSchema, builtin_dmo_schemas, register_dmo_types};
 pub use expand::expand_scratchpad_to_adt_class;
 pub use format::format_source;
+pub use gatekeeper::is_allowed_playground_object_name;
 pub use intel::{
     CompletionItem, CompletionResponse, HighlightKind, HighlightSpan, HoverInfo, complete_at,
     highlight_source, hover_at,
 };
-pub use lower::{SCRATCHPAD_CLASS_NAME, detect_cds_dialect, lower_workspace};
+pub use lower::{
+    MAX_WORKSPACE_FILES, MAX_WORKSPACE_SOURCE_BYTES, SCRATCHPAD_CLASS_NAME, detect_cds_dialect,
+    lower_workspace,
+};
 pub use model::*;
 pub use rap_ir::*;
 pub use sql_ir::*;
@@ -185,5 +189,81 @@ out->
         assert!(formatted.contains("    METHODS run."));
         assert!(formatted.contains("    DATA data TYPE string VALUE 'keep lower'."));
         assert!(formatted.contains("      out->write( data )."));
+    }
+
+    #[test]
+    fn gatekeeper_rejects_sap_reserved_class_interface_and_cds_namespaces() {
+        assert!(is_allowed_playground_object_name("zcl_demo"));
+        assert!(is_allowed_playground_object_name("Y_CUSTOM"));
+        assert!(is_allowed_playground_object_name("lcl_helper"));
+        assert!(is_allowed_playground_object_name("ltcl_unit"));
+        assert!(is_allowed_playground_object_name("lhc_travel"));
+        assert!(is_allowed_playground_object_name("lcx_err"));
+        assert!(is_allowed_playground_object_name("/DMO/I_Travel"));
+        assert!(!is_allowed_playground_object_name("CL_S4_STANDARD"));
+        assert!(!is_allowed_playground_object_name("IF_BAPI_SALES"));
+        assert!(!is_allowed_playground_object_name("I_SalesOrder"));
+        assert!(!is_allowed_playground_object_name("/SAP/CL_CORE"));
+
+        let cls_ws = lower_workspace(&[SourceFileInput {
+            name: "cl_s4_standard.clas.abap".into(),
+            content: "CLASS cl_s4_standard DEFINITION PUBLIC FINAL.\nENDCLASS.".into(),
+        }]);
+        assert!(
+            cls_ws
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "CLOUD_SAP_NAMESPACE"),
+            "expected CLOUD_SAP_NAMESPACE for SAP class: {:?}",
+            cls_ws.diagnostics
+        );
+
+        let intf_ws = lower_workspace(&[SourceFileInput {
+            name: "if_s4_api.intf.abap".into(),
+            content: "INTERFACE if_s4_api PUBLIC.\nENDINTERFACE.".into(),
+        }]);
+        assert!(
+            intf_ws
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "CLOUD_SAP_NAMESPACE"),
+            "expected CLOUD_SAP_NAMESPACE for SAP interface: {:?}",
+            intf_ws.diagnostics
+        );
+
+        let cds_ws = lower_workspace(&[SourceFileInput {
+            name: "i_salesorder.ddls.asddls".into(),
+            content: "define view entity I_SalesOrder as select from /dmo/travel { key travel_id }"
+                .into(),
+        }]);
+        assert!(
+            cds_ws
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "CLOUD_SAP_NAMESPACE"),
+            "expected CLOUD_SAP_NAMESPACE for SAP CDS view: {:?}",
+            cds_ws.diagnostics
+        );
+    }
+
+    #[test]
+    fn sandbox_enforces_workspace_file_count_and_source_byte_ceilings() {
+        let too_many: Vec<SourceFileInput> = (0..=MAX_WORKSPACE_FILES)
+            .map(|i| SourceFileInput {
+                name: format!("zfile_{i}.abap"),
+                content: "DATA lv_x TYPE i.".into(),
+            })
+            .collect();
+        let ws_files = lower_workspace(&too_many);
+        assert!(ws_files.has_errors());
+        assert_eq!(ws_files.diagnostics[0].code, "SANDBOX_LIMIT_FILES");
+
+        let huge_src = " ".repeat(MAX_WORKSPACE_SOURCE_BYTES + 1);
+        let ws_size = lower_workspace(&[SourceFileInput {
+            name: "z_huge.abap".into(),
+            content: huge_src,
+        }]);
+        assert!(ws_size.has_errors());
+        assert_eq!(ws_size.diagnostics[0].code, "SANDBOX_LIMIT_SIZE");
     }
 }

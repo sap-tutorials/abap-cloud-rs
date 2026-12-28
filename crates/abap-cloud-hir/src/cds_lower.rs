@@ -60,7 +60,22 @@ pub fn lower_cds_files(
             );
 
             match lower_view_def(&def, header_label.clone(), loc.clone()) {
-                Ok(v) => raw_views.push(v),
+                Ok(v) => {
+                    if !crate::gatekeeper::is_allowed_playground_object_name(&v.name) {
+                        diagnostics.push(CloudDiagnostic {
+                            code: "CLOUD_SAP_NAMESPACE".into(),
+                            severity: Severity::Error,
+                            message: format!(
+                                "Declaring CDS view entity `{}` in an SAP-reserved namespace is forbidden in the ABAP Cloud Playground. Use a customer (`Z*` / `Y*`) or `/DMO/*` view name.",
+                                v.name
+                            ),
+                            loc,
+                            quick_fix: None,
+                        });
+                    } else {
+                        raw_views.push(v);
+                    }
+                }
                 Err(msg) => diagnostics.push(CloudDiagnostic {
                     code: "CDS_LOWER_ERROR".into(),
                     severity: Severity::Error,

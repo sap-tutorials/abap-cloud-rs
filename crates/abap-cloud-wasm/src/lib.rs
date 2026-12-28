@@ -13,8 +13,8 @@ use abap_cloud_hir::{
     expand_scratchpad_to_adt_class, format_source, highlight_source, hover_at, lower_workspace,
 };
 use abap_cloud_vm::{
-    DataPreviewResult, DebugSessionTrace, ExecutionResult, Vm, VmConfig, compile_workspace,
-    disassemble_program,
+    DataPreviewResult, DebugSessionTrace, ExecutionResult, HARD_MAX_PREVIEW_ROWS,
+    HARD_MAX_TRACE_STEPS, Vm, VmConfig, compile_workspace, disassemble_program,
 };
 use serde::{Deserialize, Serialize};
 
@@ -129,6 +129,7 @@ pub fn run_workspace_json(req_json: &str) -> String {
     if let Some(h) = req.max_heap_objects {
         cfg.max_heap_objects = h;
     }
+    let cfg = cfg.clamped();
 
     let prog = compile_workspace(&ws);
     let mut vm = Vm::new(&prog, cfg);
@@ -309,7 +310,11 @@ pub fn preview_entity_json(req_json: &str) -> String {
 
     let prog = compile_workspace(&ws);
     let mut vm = Vm::new(&prog, VmConfig::default());
-    match vm.preview_entity(&target_entity, &req.params, req.max_rows) {
+    match vm.preview_entity(
+        &target_entity,
+        &req.params,
+        req.max_rows.clamp(1, HARD_MAX_PREVIEW_ROWS),
+    ) {
         Ok(prev) => serde_json::to_string(&PreviewResponse {
             ok: true,
             diagnostics: ws.diagnostics,
@@ -375,10 +380,14 @@ pub fn debug_workspace_json(req_json: &str) -> String {
     if let Some(f) = req.max_fuel {
         cfg.max_fuel = f;
     }
+    let cfg = cfg.clamped();
 
     let prog = compile_workspace(&ws);
     let mut vm = Vm::new(&prog, cfg);
-    let trace = vm.execute_with_trace(req.run_unit_tests, req.max_trace_steps);
+    let trace = vm.execute_with_trace(
+        req.run_unit_tests,
+        req.max_trace_steps.clamp(10, HARD_MAX_TRACE_STEPS),
+    );
     let ok = trace.execution.runtime_error.is_none();
 
     serde_json::to_string(&DebugResponse {
