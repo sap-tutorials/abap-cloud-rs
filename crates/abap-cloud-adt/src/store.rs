@@ -395,6 +395,19 @@ pub fn normalize_package(raw: &str) -> String {
     }
 }
 
+/// Stored ATC finding derived from an ABAP Cloud Gatekeeper v5 diagnostic.
+#[derive(Debug, Clone)]
+pub struct AtcStoredFinding {
+    pub object_type: String,
+    pub object_name: String,
+    pub package: String,
+    pub location_uri: String,
+    pub priority: u8,
+    pub code: String,
+    pub message: String,
+    pub has_quick_fix: bool,
+}
+
 /// Per-session workspace state.
 #[derive(Debug)]
 pub struct AdtSession {
@@ -403,6 +416,10 @@ pub struct AdtSession {
     pub last_touched: Instant,
     /// Map keyed by `(AdtObjectType, UPPERCASE_NAME)`.
     pub objects: BTreeMap<(String, String), AdtObject>,
+    /// Cached ATC worklists (bounded to 16 per session).
+    pub atc_worklists: HashMap<String, Vec<AtcStoredFinding>>,
+    pub pretty_printer_indentation: bool,
+    pub pretty_printer_style: String,
 }
 
 impl AdtSession {
@@ -413,6 +430,9 @@ impl AdtSession {
             csrf_token: format!("ADT_CSRF_{}", Uuid::new_v4().simple()),
             last_touched: Instant::now(),
             objects: BTreeMap::new(),
+            atc_worklists: HashMap::new(),
+            pretty_printer_indentation: true,
+            pretty_printer_style: "keywordUpper".to_owned(),
         };
 
         let mut hello = AdtObject::new(
@@ -702,6 +722,9 @@ fn load_local_workspace_session(sid: String, dir: &Path) -> AdtSession {
         csrf_token: format!("ADT_CSRF_{}", Uuid::new_v4().simple()),
         last_touched: Instant::now(),
         objects: BTreeMap::new(),
+        atc_worklists: HashMap::new(),
+        pretty_printer_indentation: true,
+        pretty_printer_style: "keywordUpper".to_owned(),
     };
 
     let Ok(entries) = fs::read_dir(dir) else {

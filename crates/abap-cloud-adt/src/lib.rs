@@ -84,6 +84,10 @@ pub fn build_adt_router(state: AdtState) -> Router {
             get(handlers::clas_get_include).put(handlers::clas_put_include),
         )
         .route(
+            "/sap/bc/adt/oo/classes/{name}/objectstructure",
+            get(handlers::clas_objectstructure_handler),
+        )
+        .route(
             "/sap/bc/adt/oo/classrun/{name}",
             post(handlers::classrun_handler),
         )
@@ -98,6 +102,10 @@ pub fn build_adt_router(state: AdtState) -> Router {
         .route(
             "/sap/bc/adt/oo/interfaces/{name}/source/main",
             get(handlers::intf_get_main).put(handlers::intf_put_main),
+        )
+        .route(
+            "/sap/bc/adt/oo/interfaces/{name}/objectstructure",
+            get(handlers::intf_objectstructure_handler),
         )
         // 5. CDS Data Definitions (DDLS)
         .route("/sap/bc/adt/ddic/ddl/sources", post(handlers::ddls_create))
@@ -183,8 +191,63 @@ pub fn build_adt_router(state: AdtState) -> Router {
             post(handlers::abapunit_handler),
         )
         .route(
+            "/sap/bc/adt/abapsource/prettyprinter",
+            post(handlers::prettyprinter_handler),
+        )
+        .route(
             "/sap/bc/adt/abapsource/prettyprinter/format",
             post(handlers::prettyprinter_handler),
+        )
+        .route(
+            "/sap/bc/adt/abapsource/prettyprinter/settings",
+            get(handlers::prettyprinter_settings_get_handler)
+                .put(handlers::prettyprinter_settings_put_handler),
+        )
+        // 12. Phase 2: Code Completion, Hover ElementInfo, ATC & Quick Fixes
+        .route(
+            "/sap/bc/adt/abapsource/codecompletion/proposal",
+            post(handlers::codecompletion_proposal_handler),
+        )
+        .route(
+            "/sap/bc/adt/abapsource/codecompletion/insertion",
+            post(handlers::codecompletion_insertion_handler),
+        )
+        .route(
+            "/sap/bc/adt/abapsource/codecompletion/elementinfo",
+            post(handlers::codecompletion_elementinfo_handler),
+        )
+        .route(
+            "/sap/bc/adt/atc/customizing",
+            get(handlers::atc_customizing_handler),
+        )
+        .route(
+            "/sap/bc/adt/atc/variants",
+            get(handlers::atc_variants_handler),
+        )
+        .route("/sap/bc/adt/atc/runs", post(handlers::atc_runs_handler))
+        .route(
+            "/sap/bc/adt/atc/runs/{id}",
+            get(handlers::atc_run_status_handler),
+        )
+        .route(
+            "/sap/bc/adt/atc/runs/{id}/result",
+            get(handlers::atc_run_result_handler),
+        )
+        .route(
+            "/sap/bc/adt/atc/worklists",
+            post(handlers::atc_worklist_create_handler),
+        )
+        .route(
+            "/sap/bc/adt/atc/worklists/{id}",
+            get(handlers::atc_worklist_get_handler),
+        )
+        .route(
+            "/sap/bc/adt/quickfixes/evaluation",
+            post(handlers::quickfixes_evaluation_handler),
+        )
+        .route(
+            "/sap/bc/adt/quickfixes/mutation",
+            post(handlers::quickfixes_mutation_handler),
         )
         .route(
             "/sap/bc/adt/datapreview/freestyle",
@@ -438,5 +501,238 @@ mod tests {
             dp_xml.contains("<dataPreview:totalRows>5</dataPreview:totalRows>"),
             "dp_xml: {dp_xml}"
         );
+    }
+
+    #[tokio::test]
+    async fn phase2_code_intel_outline_atc_and_quickfixes_work_end_to_end() {
+        let app = test_app();
+
+        // Create session
+        let sess_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/sap/bc/adt/core/http/sessions")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let cookie = sess_resp
+            .headers()
+            .get_all(header::SET_COOKIE)
+            .iter()
+            .find_map(|v| {
+                let s = v.to_str().ok()?;
+                s.starts_with("SAP_SESSIONID")
+                    .then(|| s.split(';').next().unwrap().to_owned())
+            })
+            .unwrap();
+
+        // 1. Class Outline (objectstructure)
+        let outline_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/sap/bc/adt/oo/classes/zcl_demo_hello/objectstructure")
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(outline_resp.status(), StatusCode::OK);
+        let outline_xml = read_body(outline_resp).await;
+        assert!(outline_xml.contains("GREET"), "outline xml: {outline_xml}");
+        assert!(
+            outline_xml.contains("IF_OO_ADT_CLASSRUN~MAIN"),
+            "outline xml: {outline_xml}"
+        );
+
+        // 2. Code completion after `out->`
+        let src_for_comp = "CLASS zcl_demo_hello DEFINITION PUBLIC FINAL CREATE PUBLIC.\n  PUBLIC SECTION.\n    INTERFACES if_oo_adt_classrun.\nENDCLASS.\nCLASS zcl_demo_hello IMPLEMENTATION.\n  METHOD if_oo_adt_classrun~main.\n    out->\n  ENDMETHOD.\nENDCLASS.\n";
+        let comp_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/sap/bc/adt/abapsource/codecompletion/proposal?uri=%2Fsap%2Fbc%2Fadt%2Foo%2Fclasses%2Fzcl_demo_hello%2Fsource%2Fmain%23start%3D7%2C9&signalCompleteness=true")
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::from(src_for_comp))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(comp_resp.status(), StatusCode::OK);
+        let comp_xml = read_body(comp_resp).await;
+        assert!(
+            comp_xml.to_ascii_lowercase().contains("write"),
+            "expected `write` proposal after `out->`: {comp_xml}"
+        );
+
+        // 3. Hover ElementInfo on `lt_flights`
+        let hover_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/sap/bc/adt/abapsource/codecompletion/elementinfo?uri=%2Fsap%2Fbc%2Fadt%2Foo%2Fclasses%2Fzcl_demo_hello%2Fsource%2Fmain%23start%3D27%2C16")
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(hover_resp.status(), StatusCode::OK);
+        let hover_xml = read_body(hover_resp).await;
+        assert!(
+            hover_xml.contains("abapsource:elementInfo"),
+            "expected elementInfo XML for lt_flights: {hover_xml}"
+        );
+
+        // 4. ATC Customizing + Variants + Run + Worklist + QuickFix Evaluation & Mutation
+        let cust_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/sap/bc/adt/atc/customizing")
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(cust_resp.status(), StatusCode::OK);
+        assert!(
+            read_body(cust_resp)
+                .await
+                .contains("ABAP_CLOUD_DEVELOPMENT_DEFAULT")
+        );
+
+        let var_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/sap/bc/adt/atc/variants?name=ABAP*")
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(var_resp.status(), StatusCode::OK);
+        assert!(
+            read_body(var_resp)
+                .await
+                .contains("ABAP_CLOUD_DEVELOPMENT_DEFAULT")
+        );
+
+        // Introduce classic WRITE statement into ZCL_DEMO_HELLO
+        let classic_src = "CLASS zcl_demo_hello DEFINITION PUBLIC FINAL CREATE PUBLIC.\n  PUBLIC SECTION.\n    INTERFACES if_oo_adt_classrun.\nENDCLASS.\nCLASS zcl_demo_hello IMPLEMENTATION.\n  METHOD if_oo_adt_classrun~main.\n    WRITE 'Hello Classic'.\n  ENDMETHOD.\nENDCLASS.\n";
+        let _ = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::PUT)
+                    .uri("/sap/bc/adt/oo/classes/zcl_demo_hello/source/main")
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::from(classic_src))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        let atc_run_body = r#"<atc:run xmlns:atc="http://www.sap.com/adt/atc" xmlns:adtcore="http://www.sap.com/adt/core"><adtcore:objectSets><objectSet kind="inclusive"><adtcore:objectReferences><adtcore:objectReference adtcore:uri="/sap/bc/adt/oo/classes/zcl_demo_hello"/></adtcore:objectReferences></objectSet></adtcore:objectSets></atc:run>"#;
+        let run_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/sap/bc/adt/atc/runs?clientVersion=1.2.1")
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::from(atc_run_body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(run_resp.status(), StatusCode::OK);
+        let run_xml = read_body(run_resp).await;
+        let wl_id = xml::extract_xml_tag_text(&run_xml, "atcworklist:worklistId").unwrap();
+
+        let wl_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/sap/bc/adt/atc/worklists/{wl_id}"))
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(wl_resp.status(), StatusCode::OK);
+        let wl_xml = read_body(wl_resp).await;
+        assert!(
+            wl_xml.contains("CLOUD_NO_WRITE"),
+            "expected Gatekeeper finding in ATC worklist: {wl_xml}"
+        );
+        assert!(
+            wl_xml.contains("quickfixInfo=\"1\""),
+            "expected quickfix flag in ATC finding: {wl_xml}"
+        );
+
+        // QuickFix Evaluation + Mutation turns `WRITE 'Hello Classic'.` into `out->write( 'Hello Classic' ).`!
+        let qf_req = r#"<qf:evaluationRequest xmlns:qf="http://www.sap.com/adt/quickfixes" xmlns:adtcore="http://www.sap.com/adt/core"><adtcore:objectReference adtcore:uri="/sap/bc/adt/oo/classes/zcl_demo_hello/source/main"/></qf:evaluationRequest>"#;
+        let qf_eval = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/sap/bc/adt/quickfixes/evaluation")
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::from(qf_req))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(qf_eval.status(), StatusCode::OK);
+        let qf_eval_xml = read_body(qf_eval).await;
+        assert!(
+            qf_eval_xml.contains("out-&gt;write( &apos;Hello Classic&apos; )."),
+            "expected QuickFix proposal: {qf_eval_xml}"
+        );
+
+        let qf_mut = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/sap/bc/adt/quickfixes/mutation")
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::from(qf_req))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(qf_mut.status(), StatusCode::OK);
+        let qf_mut_xml = read_body(qf_mut).await;
+        assert!(
+            qf_mut_xml.contains("out-&gt;write( &apos;Hello Classic&apos; )."),
+            "expected patched source: {qf_mut_xml}"
+        );
+
+        // Pretty Printer Settings GET/PUT
+        let pp_get = app
+            .oneshot(
+                Request::builder()
+                    .uri("/sap/bc/adt/abapsource/prettyprinter/settings")
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(pp_get.status(), StatusCode::OK);
+        assert!(read_body(pp_get).await.contains("keywordUpper"));
     }
 }

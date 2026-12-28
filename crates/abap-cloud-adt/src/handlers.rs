@@ -4,7 +4,8 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use abap_cloud_hir::{
-    CloudDiagnostic, Severity, builtin_dmo_schemas, format_source, lower_workspace,
+    CloudDiagnostic, Severity, SourceFileInput, builtin_dmo_schemas, complete_at, document_symbols,
+    format_source, hover_at, lower_workspace,
 };
 use abap_cloud_vm::{Vm, VmConfig, compile_workspace};
 use axum::body::Bytes;
@@ -16,16 +17,19 @@ use tokio::sync::Semaphore;
 use uuid::Uuid;
 
 use crate::store::{
-    AdtObject, AdtObjectType, DEFAULT_CLIENT, DEFAULT_LANGUAGE, DEFAULT_PACKAGE, DEFAULT_SYSTEM_ID,
-    DEFAULT_USER, DEFAULT_USER_FULL_NAME, IncludeKind, SessionStore, validate_object_name,
+    AdtObject, AdtObjectType, AtcStoredFinding, DEFAULT_CLIENT, DEFAULT_LANGUAGE, DEFAULT_PACKAGE,
+    DEFAULT_SYSTEM_ID, DEFAULT_USER, DEFAULT_USER_FULL_NAME, IncludeKind, SessionStore,
+    validate_object_name,
 };
 use crate::xml::{
-    abapunit_result_xml, activation_xml, checkruns_xml, compatibility_graph_xml, datapreview_xml,
-    discovery_xml, dmo_table_ddl_source, dmo_table_metadata_xml, extract_all_xml_attrs,
-    extract_xml_attr, extract_xml_tag_text, http_session_xml, inactive_objects_xml,
-    lock_result_xml, nodestructure_dmo_tables_xml, nodestructure_objects_xml,
-    nodestructure_packages_xml, object_metadata_xml, package_metadata_xml, quicksearch_xml,
-    transportchecks_xml,
+    abapunit_result_xml, activation_xml, atc_background_run_status_xml, atc_customizing_xml,
+    atc_run_xml, atc_variants_xml, atc_worklist_xml, checkruns_xml, compatibility_graph_xml,
+    completion_proposals_xml, datapreview_xml, discovery_xml, dmo_table_ddl_source,
+    dmo_table_metadata_xml, elementinfo_xml, extract_all_xml_attrs, extract_xml_attr,
+    extract_xml_tag_text, http_session_xml, inactive_objects_xml, lock_result_xml,
+    nodestructure_dmo_tables_xml, nodestructure_objects_xml, nodestructure_packages_xml,
+    object_metadata_xml, objectstructure_xml, package_metadata_xml, prettyprinter_settings_xml,
+    quickfix_evaluation_xml, quickfix_mutation_xml, quicksearch_xml, transportchecks_xml,
 };
 
 /// Shared ADT server state.
@@ -1231,7 +1235,7 @@ pub async fn abapunit_handler(
     )
 }
 
-/// `POST /sap/bc/adt/abapsource/prettyprinter/format` — `Shift+F1` ABAP/CDS formatter.
+/// `POST /sap/bc/adt/abapsource/prettyprinter` & `/prettyprinter/format` — `Shift+F1` ABAP/CDS formatter.
 pub async fn prettyprinter_handler(
     State(state): State<AdtState>,
     headers: HeaderMap,
@@ -1242,6 +1246,767 @@ pub async fn prettyprinter_handler(
     let src = String::from_utf8_lossy(&body);
     let formatted = format_source("source.clas.abap", &src);
     plain_response(StatusCode::OK, formatted, &csrf, None)
+}
+
+/// `GET /sap/bc/adt/abapsource/prettyprinter/settings`
+pub async fn prettyprinter_settings_get_handler(
+    State(state): State<AdtState>,
+    headers: HeaderMap,
+) -> Response {
+    let cookie_sid = extract_session_cookie(&headers);
+    let (csrf, xml) = state.store.with_session(cookie_sid.as_deref(), |session| {
+        (
+            session.csrf_token.clone(),
+            prettyprinter_settings_xml(
+                session.pretty_printer_indentation,
+                &session.pretty_printer_style,
+            ),
+        )
+    });
+    xml_response(
+        StatusCode::OK,
+        "application/vnd.sap.adt.prettyprintersettings+xml; charset=utf-8",
+        xml,
+        &csrf,
+        None,
+    )
+}
+
+/// `PUT /sap/bc/adt/abapsource/prettyprinter/settings`
+pub async fn prettyprinter_settings_put_handler(
+    State(state): State<AdtState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let cookie_sid = extract_session_cookie(&headers);
+    let body_str = String::from_utf8_lossy(&body);
+    let indent = extract_xml_attr(&body_str, "indentation")
+        .map(|v| v.eq_ignore_ascii_case("true"))
+        .unwrap_or(true);
+    let style = extract_xml_attr(&body_str, "style").unwrap_or_else(|| "keywordUpper".to_owned());
+
+    let csrf = state.store.with_session(cookie_sid.as_deref(), |session| {
+        session.pretty_printer_indentation = indent;
+        session.pretty_printer_style = style;
+        session.csrf_token.clone()
+    });
+    plain_response(StatusCode::OK, String::new(), &csrf, None)
+}
+
+// ---------------------------------------------------------------------------
+// 5. Phase 2: Code Intelligence (Completion, Hover ElementInfo, Object Structure)
+// ---------------------------------------------------------------------------
+
+/// `POST /sap/bc/adt/abapsource/codecompletion/proposal?uri=...#start=L,C`
+pub async fn codecompletion_proposal_handler(
+    State(state): State<AdtState>,
+    headers: HeaderMap,
+    Query(params): Query<HashMap<String, String>>,
+    body: Bytes,
+) -> Response {
+    let cookie_sid = extract_session_cookie(&headers);
+    let uri = params.get("uri").map(String::as_str).unwrap_or("");
+    let body_src = String::from_utf8_lossy(&body).into_owned();
+    let (base_uri, line, col) = parse_adt_uri_position(uri);
+
+    let (csrf, mut files, active_file) =
+        state.store.with_session(cookie_sid.as_deref(), |session| {
+            let active = resolve_active_aff_name(session, &base_uri);
+            (
+                session.csrf_token.clone(),
+                session.collect_source_files(true),
+                active,
+            )
+        });
+
+    // Replace active buffer with unsaved editor source sent in POST body when non-empty.
+    if !body_src.is_empty() {
+        override_workspace_file(&mut files, &active_file, body_src);
+    }
+    let active_content = files
+        .iter()
+        .find(|f| f.name == active_file)
+        .map(|f| f.content.as_str())
+        .unwrap_or("");
+    let utf16_offset = line_col_to_utf16_offset(active_content, line, col);
+
+    let Ok(_permit) = state.exec_semaphore.clone().acquire_owned().await else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    let comp = tokio::task::spawn_blocking(move || complete_at(&files, &active_file, utf16_offset))
+        .await
+        .unwrap_or_else(|_| abap_cloud_hir::CompletionResponse {
+            from_utf16: utf16_offset,
+            to_utf16: utf16_offset,
+            items: Vec::new(),
+        });
+
+    xml_response(
+        StatusCode::OK,
+        "application/vnd.sap.as+xml; charset=utf-8; dataname=com.sap.adt.abapsource.codecompletion.proposal",
+        completion_proposals_xml(&comp),
+        &csrf,
+        None,
+    )
+}
+
+/// `POST /sap/bc/adt/abapsource/codecompletion/insertion?uri=...&patternKey=...`
+pub async fn codecompletion_insertion_handler(
+    State(state): State<AdtState>,
+    headers: HeaderMap,
+    Query(params): Query<HashMap<String, String>>,
+    body: Bytes,
+) -> Response {
+    let cookie_sid = extract_session_cookie(&headers);
+    let uri = params.get("uri").map(String::as_str).unwrap_or("");
+    let pattern_key = params
+        .get("patternKey")
+        .map(String::as_str)
+        .unwrap_or("")
+        .to_owned();
+    let body_src = String::from_utf8_lossy(&body).into_owned();
+    let (base_uri, line, col) = parse_adt_uri_position(uri);
+
+    let (csrf, mut files, active_file) =
+        state.store.with_session(cookie_sid.as_deref(), |session| {
+            let active = resolve_active_aff_name(session, &base_uri);
+            (
+                session.csrf_token.clone(),
+                session.collect_source_files(true),
+                active,
+            )
+        });
+    if !body_src.is_empty() {
+        override_workspace_file(&mut files, &active_file, body_src);
+    }
+    let active_content = files
+        .iter()
+        .find(|f| f.name == active_file)
+        .map(|f| f.content.as_str())
+        .unwrap_or("");
+    let utf16_offset = line_col_to_utf16_offset(active_content, line, col);
+
+    let Ok(_permit) = state.exec_semaphore.clone().acquire_owned().await else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    let insertion = tokio::task::spawn_blocking(move || {
+        let comp = complete_at(&files, &active_file, utf16_offset);
+        if let Some(item) = comp
+            .items
+            .iter()
+            .find(|it| it.label.eq_ignore_ascii_case(&pattern_key))
+        {
+            if let Some(ref snip) = item.snippet {
+                return strip_snippet_tabstops(snip);
+            }
+            return item.label.clone();
+        }
+        pattern_key
+    })
+    .await
+    .unwrap_or_default();
+
+    plain_response(StatusCode::OK, insertion, &csrf, None)
+}
+
+/// `POST /sap/bc/adt/abapsource/codecompletion/elementinfo?uri=...#start=L,C`
+pub async fn codecompletion_elementinfo_handler(
+    State(state): State<AdtState>,
+    headers: HeaderMap,
+    Query(params): Query<HashMap<String, String>>,
+    body: Bytes,
+) -> Response {
+    let cookie_sid = extract_session_cookie(&headers);
+    let uri = params.get("uri").map(String::as_str).unwrap_or("");
+    let fullname = params.get("fullname").map(String::as_str).unwrap_or("");
+    let body_src = String::from_utf8_lossy(&body).into_owned();
+    let (base_uri, line, col) = parse_adt_uri_position(uri);
+
+    let (csrf, mut files, active_file) =
+        state.store.with_session(cookie_sid.as_deref(), |session| {
+            let active = resolve_active_aff_name(session, &base_uri);
+            (
+                session.csrf_token.clone(),
+                session.collect_source_files(true),
+                active,
+            )
+        });
+    if !body_src.is_empty() {
+        override_workspace_file(&mut files, &active_file, body_src);
+    }
+
+    let active_content = files
+        .iter()
+        .find(|f| f.name == active_file)
+        .map(|f| f.content.clone())
+        .unwrap_or_default();
+    let utf16_offset = line_col_to_utf16_offset(&active_content, line, col);
+    let fallback_name = if !fullname.is_empty() {
+        fullname
+            .rsplit(':')
+            .next()
+            .unwrap_or(fullname)
+            .to_ascii_uppercase()
+    } else {
+        extract_word_at_utf16(&active_content, utf16_offset)
+    };
+
+    let Ok(_permit) = state.exec_semaphore.clone().acquire_owned().await else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    let hover = tokio::task::spawn_blocking(move || hover_at(&files, &active_file, utf16_offset))
+        .await
+        .ok()
+        .flatten();
+
+    match hover {
+        Some(info) => xml_response(
+            StatusCode::OK,
+            "application/vnd.sap.adt.elementinfo+xml; charset=utf-8",
+            elementinfo_xml(&info, &fallback_name),
+            &csrf,
+            None,
+        ),
+        None => plain_response(StatusCode::OK, String::new(), &csrf, None),
+    }
+}
+
+/// `GET /sap/bc/adt/oo/classes/{name}/objectstructure`
+pub async fn clas_objectstructure_handler(
+    State(state): State<AdtState>,
+    headers: HeaderMap,
+    Path(raw_name): Path<String>,
+    Query(params): Query<HashMap<String, String>>,
+) -> Response {
+    objectstructure_typed(&state, &headers, AdtObjectType::Clas, &raw_name, &params).await
+}
+
+/// `GET /sap/bc/adt/oo/interfaces/{name}/objectstructure`
+pub async fn intf_objectstructure_handler(
+    State(state): State<AdtState>,
+    headers: HeaderMap,
+    Path(raw_name): Path<String>,
+    Query(params): Query<HashMap<String, String>>,
+) -> Response {
+    objectstructure_typed(&state, &headers, AdtObjectType::Intf, &raw_name, &params).await
+}
+
+async fn objectstructure_typed(
+    state: &AdtState,
+    headers: &HeaderMap,
+    obj_type: AdtObjectType,
+    raw_name: &str,
+    params: &HashMap<String, String>,
+) -> Response {
+    let cookie_sid = extract_session_cookie(headers);
+    let name = decode_adt_name(raw_name);
+    let prefer_inactive = params
+        .get("version")
+        .map(|s| !s.eq_ignore_ascii_case("active"))
+        .unwrap_or(true);
+
+    let found = state.store.with_session(cookie_sid.as_deref(), |session| {
+        let obj = session.get_object(obj_type, &name)?.clone();
+        Some((session.csrf_token.clone(), obj))
+    });
+
+    let Some((csrf, obj)) = found else {
+        return (StatusCode::NOT_FOUND, format!("Object `{name}` not found.")).into_response();
+    };
+    let main_src = obj.read_include(IncludeKind::Main, prefer_inactive);
+    let fname = IncludeKind::Main.aff_filename(obj_type, &obj.name);
+    let symbols = document_symbols(&fname, &main_src);
+    xml_response(
+        StatusCode::OK,
+        "application/vnd.sap.adt.objectstructure.v2+xml; charset=utf-8",
+        objectstructure_xml(&obj, &symbols),
+        &csrf,
+        Some(&obj.etag()),
+    )
+}
+
+// ---------------------------------------------------------------------------
+// 6. Phase 2: ATC Clean-Core Checks & 1-Click Quick Fixes
+// ---------------------------------------------------------------------------
+
+/// `GET /sap/bc/adt/atc/customizing`
+pub async fn atc_customizing_handler(
+    State(state): State<AdtState>,
+    headers: HeaderMap,
+) -> Response {
+    let cookie_sid = extract_session_cookie(&headers);
+    let (_, csrf) = state.store.ensure_session(None, cookie_sid.as_deref());
+    xml_response(
+        StatusCode::OK,
+        "application/vnd.sap.atc.customizing-v1+xml; charset=utf-8",
+        atc_customizing_xml(),
+        &csrf,
+        None,
+    )
+}
+
+/// `GET /sap/bc/adt/atc/variants`
+pub async fn atc_variants_handler(
+    State(state): State<AdtState>,
+    headers: HeaderMap,
+    Query(params): Query<HashMap<String, String>>,
+) -> Response {
+    let cookie_sid = extract_session_cookie(&headers);
+    let (_, csrf) = state.store.ensure_session(None, cookie_sid.as_deref());
+    let filter = params
+        .get("name")
+        .map(|s| s.trim().to_ascii_uppercase())
+        .unwrap_or_else(|| "*".to_owned());
+
+    let all_variants = [
+        (
+            "ABAP_CLOUD_DEVELOPMENT_DEFAULT",
+            "ABAP Cloud Language Version 5 Gatekeeper (Default)",
+        ),
+        (
+            "CLOUD_READINESS",
+            "SAP Clean Core / ABAP Cloud Readiness Checks",
+        ),
+    ];
+    let filtered: Vec<(&str, &str)> = all_variants
+        .into_iter()
+        .filter(|(n, _)| wildcard_match(&filter, n))
+        .collect();
+
+    xml_response(
+        StatusCode::OK,
+        "application/vnd.sap.adt.nameditems.v1+xml; charset=utf-8",
+        atc_variants_xml(&filtered),
+        &csrf,
+        None,
+    )
+}
+
+/// `POST /sap/bc/adt/atc/worklists?checkVariant=...` — allocates a worklist ID for a subsequent ATC run.
+pub async fn atc_worklist_create_handler(
+    State(state): State<AdtState>,
+    headers: HeaderMap,
+) -> Response {
+    let cookie_sid = extract_session_cookie(&headers);
+    let worklist_id = Uuid::new_v4().simple().to_string().to_ascii_uppercase();
+    let csrf = state.store.with_session(cookie_sid.as_deref(), |session| {
+        if session.atc_worklists.len() >= 16 {
+            session.atc_worklists.clear();
+        }
+        session
+            .atc_worklists
+            .insert(worklist_id.clone(), Vec::new());
+        session.csrf_token.clone()
+    });
+    plain_response(StatusCode::CREATED, worklist_id, &csrf, None)
+}
+
+/// `POST /sap/bc/adt/atc/runs` — runs ABAP Cloud Gatekeeper v5 as an ATC check run.
+pub async fn atc_runs_handler(
+    State(state): State<AdtState>,
+    headers: HeaderMap,
+    Query(params): Query<HashMap<String, String>>,
+    body: Bytes,
+) -> Response {
+    let cookie_sid = extract_session_cookie(&headers);
+    let body_str = String::from_utf8_lossy(&body).into_owned();
+    let requested_uris = extract_all_xml_attrs(&body_str, "uri");
+    let explicit_wl_id = params
+        .get("worklistId")
+        .map(|s| s.trim().to_ascii_uppercase())
+        .filter(|s| !s.is_empty());
+
+    let (csrf, files, obj_meta) = state.store.with_session(cookie_sid.as_deref(), |session| {
+        let mut meta: HashMap<String, (String, String, String, String)> = HashMap::new();
+        for obj in session.objects.values() {
+            let main_aff = IncludeKind::Main
+                .aff_filename(obj.obj_type, &obj.name)
+                .to_ascii_lowercase();
+            meta.insert(
+                main_aff,
+                (
+                    obj.obj_type.short_type().to_owned(),
+                    obj.name.clone(),
+                    obj.package.clone(),
+                    format!("{}/source/main", obj.uri()),
+                ),
+            );
+        }
+        (
+            session.csrf_token.clone(),
+            session.collect_source_files(true),
+            meta,
+        )
+    });
+
+    let Ok(_permit) = state.exec_semaphore.clone().acquire_owned().await else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    let diags = tokio::task::spawn_blocking(move || lower_workspace(&files).diagnostics)
+        .await
+        .unwrap_or_default();
+
+    let mut findings: Vec<AtcStoredFinding> = Vec::new();
+    for d in &diags {
+        let key = d.loc.file.to_ascii_lowercase();
+        let (otype, oname, pkg, src_uri) = obj_meta.get(&key).cloned().unwrap_or_else(|| {
+            (
+                "CLAS".to_owned(),
+                "ZCL_DEMO_HELLO".to_owned(),
+                DEFAULT_PACKAGE.to_owned(),
+                "/sap/bc/adt/oo/classes/zcl_demo_hello/source/main".to_owned(),
+            )
+        });
+        if !requested_uris.is_empty()
+            && !requested_uris.iter().any(|u| {
+                let u_low = u.to_ascii_lowercase();
+                src_uri.starts_with(&u_low) || u_low.contains(&oname.to_ascii_lowercase())
+            })
+        {
+            continue;
+        }
+        let priority = match d.severity {
+            Severity::Error => 1,
+            Severity::Warning => 2,
+            Severity::Info => 3,
+        };
+        findings.push(AtcStoredFinding {
+            object_type: otype,
+            object_name: oname,
+            package: pkg,
+            location_uri: format!(
+                "{src_uri}#start={},{}",
+                d.loc.line.max(1),
+                d.loc.column.saturating_sub(1)
+            ),
+            priority,
+            code: d.code.clone(),
+            message: d.message.clone(),
+            has_quick_fix: d.quick_fix.is_some(),
+        });
+    }
+
+    let worklist_id =
+        explicit_wl_id.unwrap_or_else(|| Uuid::new_v4().simple().to_string().to_ascii_uppercase());
+    let count = findings.len();
+    state.store.with_session(cookie_sid.as_deref(), |session| {
+        if session.atc_worklists.len() >= 16 {
+            session.atc_worklists.clear();
+        }
+        session.atc_worklists.insert(worklist_id.clone(), findings);
+    });
+
+    let mut resp = xml_response(
+        StatusCode::OK,
+        "application/xml; charset=utf-8",
+        atc_run_xml(&worklist_id, count),
+        &csrf,
+        None,
+    );
+    if let Ok(loc) = HeaderValue::from_str(&format!("/sap/bc/adt/atc/runs/{worklist_id}")) {
+        resp.headers_mut().insert(header::LOCATION, loc);
+    }
+    resp
+}
+
+/// `GET /sap/bc/adt/atc/runs/{id}` — async background-run poll (`IBackgroundRun`).
+pub async fn atc_run_status_handler(
+    State(state): State<AdtState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    let cookie_sid = extract_session_cookie(&headers);
+    let (_, csrf) = state.store.ensure_session(None, cookie_sid.as_deref());
+    let key = id.trim().to_ascii_uppercase();
+    xml_response(
+        StatusCode::OK,
+        "application/vnd.sap.adt.backgroundrun.v1+xml; charset=utf-8",
+        atc_background_run_status_xml(&key),
+        &csrf,
+        None,
+    )
+}
+
+/// `GET /sap/bc/adt/atc/runs/{id}/result` — async background-run result (`atcworklist:worklistRun`).
+pub async fn atc_run_result_handler(
+    State(state): State<AdtState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    let cookie_sid = extract_session_cookie(&headers);
+    let key = id.trim().to_ascii_uppercase();
+    let (csrf, count) = state.store.with_session(cookie_sid.as_deref(), |session| {
+        let c = session.atc_worklists.get(&key).map_or(0, Vec::len);
+        (session.csrf_token.clone(), c)
+    });
+    xml_response(
+        StatusCode::OK,
+        "application/xml; charset=utf-8",
+        atc_run_xml(&key, count),
+        &csrf,
+        None,
+    )
+}
+
+/// `GET /sap/bc/adt/atc/worklists/{id}`
+pub async fn atc_worklist_get_handler(
+    State(state): State<AdtState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    let cookie_sid = extract_session_cookie(&headers);
+    let key = id.trim().to_ascii_uppercase();
+    let (csrf, findings) = state.store.with_session(cookie_sid.as_deref(), |session| {
+        let list = session.atc_worklists.get(&key).cloned().unwrap_or_default();
+        (session.csrf_token.clone(), list)
+    });
+
+    xml_response(
+        StatusCode::OK,
+        "application/atc.worklist.v1+xml; charset=utf-8",
+        atc_worklist_xml(&key, &findings),
+        &csrf,
+        None,
+    )
+}
+
+/// `POST /sap/bc/adt/quickfixes/evaluation` — exposes deterministic Gatekeeper Quick Fixes.
+pub async fn quickfixes_evaluation_handler(
+    State(state): State<AdtState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let cookie_sid = extract_session_cookie(&headers);
+    let body_str = String::from_utf8_lossy(&body).into_owned();
+    let raw_uri = extract_xml_attr(&body_str, "uri")
+        .unwrap_or_else(|| "/sap/bc/adt/oo/classes/zcl_demo_hello/source/main".to_owned());
+    let (base_uri, _, _) = parse_adt_uri_position(&raw_uri);
+
+    let (csrf, files, active_file) = state.store.with_session(cookie_sid.as_deref(), |session| {
+        let active = resolve_active_aff_name(session, &base_uri);
+        (
+            session.csrf_token.clone(),
+            session.collect_source_files(true),
+            active,
+        )
+    });
+
+    let Ok(_permit) = state.exec_semaphore.clone().acquire_owned().await else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    let diags = tokio::task::spawn_blocking(move || {
+        let ws = lower_workspace(&files);
+        ws.diagnostics
+            .into_iter()
+            .filter(|d| d.loc.file.eq_ignore_ascii_case(&active_file) && d.quick_fix.is_some())
+            .collect::<Vec<_>>()
+    })
+    .await
+    .unwrap_or_default();
+
+    xml_response(
+        StatusCode::OK,
+        "application/vnd.sap.adt.quickfixes.evaluation+xml; charset=utf-8",
+        quickfix_evaluation_xml(&base_uri, &diags),
+        &csrf,
+        None,
+    )
+}
+
+/// `POST /sap/bc/adt/quickfixes/mutation` — applies deterministic Gatekeeper Quick Fixes in reverse offset order.
+pub async fn quickfixes_mutation_handler(
+    State(state): State<AdtState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let cookie_sid = extract_session_cookie(&headers);
+    let body_str = String::from_utf8_lossy(&body).into_owned();
+    let raw_uri = extract_xml_attr(&body_str, "uri")
+        .unwrap_or_else(|| "/sap/bc/adt/oo/classes/zcl_demo_hello/source/main".to_owned());
+    let (base_uri, _, _) = parse_adt_uri_position(&raw_uri);
+
+    let (csrf, files, active_file) = state.store.with_session(cookie_sid.as_deref(), |session| {
+        let active = resolve_active_aff_name(session, &base_uri);
+        (
+            session.csrf_token.clone(),
+            session.collect_source_files(true),
+            active,
+        )
+    });
+
+    let Ok(_permit) = state.exec_semaphore.clone().acquire_owned().await else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    let patched = tokio::task::spawn_blocking(move || {
+        let mut content = files
+            .iter()
+            .find(|f| f.name.eq_ignore_ascii_case(&active_file))
+            .map(|f| f.content.clone())
+            .unwrap_or_default();
+        let ws = lower_workspace(&files);
+        let mut fixes: Vec<(usize, usize, String)> = ws
+            .diagnostics
+            .into_iter()
+            .filter(|d| d.loc.file.eq_ignore_ascii_case(&active_file))
+            .filter_map(|d| {
+                let qf = d.quick_fix?;
+                Some((qf.start_byte as usize, qf.end_byte as usize, qf.replacement))
+            })
+            .collect();
+        // Apply in reverse byte-offset order so earlier spans stay valid.
+        fixes.sort_by_key(|a| std::cmp::Reverse(a.0));
+        for (start, end, repl) in fixes {
+            if start <= end
+                && end <= content.len()
+                && content.is_char_boundary(start)
+                && content.is_char_boundary(end)
+            {
+                content.replace_range(start..end, &repl);
+            }
+        }
+        content
+    })
+    .await
+    .unwrap_or_default();
+
+    // Update the session's inactive buffer with the patched source.
+    state.store.with_session(cookie_sid.as_deref(), |session| {
+        if let Some(obj) = session.find_by_uri_mut(&base_uri) {
+            obj.write_include(IncludeKind::Main, patched.clone());
+        }
+    });
+
+    xml_response(
+        StatusCode::OK,
+        "application/vnd.sap.adt.quickfixes.mutation+xml; charset=utf-8",
+        quickfix_mutation_xml(&base_uri, &patched),
+        &csrf,
+        None,
+    )
+}
+
+/// Parse `/sap/bc/adt/.../source/main#start=12,8` into `(base_uri, 1-based line, 0-based col)`.
+fn parse_adt_uri_position(uri: &str) -> (String, usize, usize) {
+    let Some((base, frag)) = uri.split_once('#') else {
+        return (uri.to_owned(), 1, 0);
+    };
+    let mut line = 1usize;
+    let mut col = 0usize;
+    for part in frag.split(';') {
+        if let Some(coords) = part.strip_prefix("start=") {
+            let mut it = coords.split(',');
+            if let Some(l) = it.next().and_then(|s| s.parse::<usize>().ok()) {
+                line = l.max(1);
+            }
+            if let Some(c) = it.next().and_then(|s| s.parse::<usize>().ok()) {
+                col = c;
+            }
+        }
+    }
+    (base.to_owned(), line, col)
+}
+
+fn line_col_to_utf16_offset(content: &str, line_1based: usize, col_0based: usize) -> u32 {
+    let mut offset_u16 = 0u32;
+    let target_line = line_1based.max(1);
+    for (idx, line_str) in content.split('\n').enumerate() {
+        let cur_line = idx + 1;
+        if cur_line == target_line {
+            let line_u16: u32 = line_str.encode_utf16().count() as u32;
+            return offset_u16 + (col_0based as u32).min(line_u16);
+        }
+        offset_u16 += line_str.encode_utf16().count() as u32 + 1; // +1 for '\n'
+    }
+    content.encode_utf16().count() as u32
+}
+
+fn resolve_active_aff_name(session: &crate::store::AdtSession, base_uri: &str) -> String {
+    if let Some(obj) = session.find_by_uri(base_uri) {
+        let low = base_uri.to_ascii_lowercase();
+        let kind = if low.ends_with("/testclasses") {
+            IncludeKind::TestClasses
+        } else if low.ends_with("/definitions") {
+            IncludeKind::LocalsDef
+        } else if low.ends_with("/implementations") {
+            IncludeKind::LocalsImp
+        } else {
+            IncludeKind::Main
+        };
+        return kind.aff_filename(obj.obj_type, &obj.name);
+    }
+    "zcl_demo_hello.clas.abap".to_owned()
+}
+
+fn override_workspace_file(files: &mut Vec<SourceFileInput>, active_file: &str, content: String) {
+    if let Some(existing) = files
+        .iter_mut()
+        .find(|f| f.name.eq_ignore_ascii_case(active_file))
+    {
+        existing.content = content;
+    } else {
+        files.push(SourceFileInput {
+            name: active_file.to_owned(),
+            content,
+        });
+    }
+}
+
+fn extract_word_at_utf16(content: &str, utf16_offset: u32) -> String {
+    let mut byte_pos = 0usize;
+    let mut u16_pos = 0u32;
+    for (idx, ch) in content.char_indices() {
+        if u16_pos >= utf16_offset {
+            byte_pos = idx;
+            break;
+        }
+        u16_pos += ch.len_utf16() as u32;
+        byte_pos = idx + ch.len_utf8();
+    }
+    let bytes = content.as_bytes();
+    let is_ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'/' || b == b'~';
+    let mut start = byte_pos.min(bytes.len());
+    while start > 0 && is_ident(bytes[start - 1]) {
+        start -= 1;
+    }
+    let mut end = byte_pos.min(bytes.len());
+    while end < bytes.len() && is_ident(bytes[end]) {
+        end += 1;
+    }
+    let word = &content[start..end];
+    if word.is_empty() {
+        "SYMBOL".to_owned()
+    } else {
+        word.to_ascii_uppercase()
+    }
+}
+
+/// Convert CodeMirror snippet `${1:data}` into clean plain ABAP text `data`.
+fn strip_snippet_tabstops(snippet: &str) -> String {
+    let mut out = String::with_capacity(snippet.len());
+    let chars: Vec<char> = snippet.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] == '$' && i + 1 < chars.len() && chars[i + 1] == '{' {
+            i += 2;
+            while i < chars.len() && chars[i] != ':' && chars[i] != '}' {
+                i += 1;
+            }
+            if i < chars.len() && chars[i] == ':' {
+                i += 1;
+                while i < chars.len() && chars[i] != '}' {
+                    out.push(chars[i]);
+                    i += 1;
+                }
+            }
+            if i < chars.len() && chars[i] == '}' {
+                i += 1;
+            }
+        } else {
+            out.push(chars[i]);
+            i += 1;
+        }
+    }
+    out
 }
 
 /// `POST /sap/bc/adt/datapreview/freestyle` — `F8` Data Preview / SQL Notebook entity preview.

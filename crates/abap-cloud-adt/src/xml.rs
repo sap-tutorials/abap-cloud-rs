@@ -2,12 +2,16 @@
 //!
 //! All XML payloads match the exact vendor schemas verified against `SAPSE.adt-vscode` (`ADT/3.62.1`).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
-use abap_cloud_hir::{CloudDiagnostic, DdicTableSchema, Severity};
+use abap_cloud_hir::{
+    CloudDiagnostic, CompletionResponse, DdicTableSchema, DocumentSymbol, HoverInfo, Severity,
+};
 use abap_cloud_vm::{DataPreviewResult, UnitMethodResult};
 
-use crate::store::{AdtObject, AdtObjectType, DEFAULT_LANGUAGE, DEFAULT_PACKAGE, DEFAULT_USER};
+use crate::store::{
+    AdtObject, AdtObjectType, AtcStoredFinding, DEFAULT_LANGUAGE, DEFAULT_PACKAGE, DEFAULT_USER,
+};
 
 /// Escape XML special characters for text nodes and double-quoted attribute values.
 #[must_use]
@@ -176,37 +180,112 @@ pub fn discovery_xml() -> String {
     </app:collection>
     <app:collection href="/sap/bc/adt/activation">
       <atom:title>Activation</atom:title>
-      <atom:category term="activation" scheme="http://www.sap.com/adt/categories/activation"/>
+      <atom:category term="activationruns" scheme="http://www.sap.com/adt/categories/activation"/>
       <app:accept>application/xml</app:accept>
-      <adtcomp:templateLinks>
-        <adtcomp:templateLink rel="http://www.sap.com/adt/relations/activation" template="/sap/bc/adt/activation{?method,preauditRequested}" type="application/xml"/>
-      </adtcomp:templateLinks>
+      <adtcomp:templateLinks/>
     </app:collection>
     <app:collection href="/sap/bc/adt/activation/inactiveobjects">
       <atom:title>Inactive Objects</atom:title>
       <atom:category term="inactiveobjects" scheme="http://www.sap.com/adt/categories/activation"/>
+      <adtcomp:templateLinks>
+        <adtcomp:templateLink rel="http://www.sap.com/adt/relations/activation/inactiveobjects" template="/sap/bc/adt/activation/inactiveobjects{?USERNAME}"/>
+        <adtcomp:templateLink rel="http://www.sap.com/adt/relations/activation/inactiveobjects/update" template="/sap/bc/adt/activation/inactiveobjects{?action}"/>
+      </adtcomp:templateLinks>
     </app:collection>
     <app:collection href="/sap/bc/adt/checkruns">
-      <atom:title>Check Runs</atom:title>
-      <atom:category term="checkruns" scheme="http://www.sap.com/adt/categories/checkruns"/>
+      <atom:title>Check</atom:title>
+      <atom:category term="checkruns" scheme="http://www.sap.com/adt/categories/check"/>
       <app:accept>application/vnd.sap.adt.checkobjects+xml</app:accept>
+      <adtcomp:templateLinks>
+        <adtcomp:templateLink rel="http://www.sap.com/adt/categories/check/relations/reporters" template="/sap/bc/adt/checkruns{?reporters}"/>
+      </adtcomp:templateLinks>
     </app:collection>
     <app:collection href="/sap/bc/adt/cts/transportchecks">
       <atom:title>Transport Checks</atom:title>
       <atom:category term="transportchecks" scheme="http://www.sap.com/adt/categories/cts"/>
     </app:collection>
     <app:collection href="/sap/bc/adt/abapunit/testruns">
-      <atom:title>ABAP Unit Test Runs</atom:title>
-      <atom:category term="testruns" scheme="http://www.sap.com/adt/categories/abapunit"/>
+      <atom:title>ABAP Unit Testruns</atom:title>
+      <atom:category term="unittestruns" scheme="http://www.sap.com/adt/categories/abapunit"/>
       <app:accept>application/vnd.sap.adt.abapunit.testruns.config.v4+xml</app:accept>
+      <app:accept>application/vnd.sap.adt.abapunit.testruns.config.v3+xml</app:accept>
+      <app:accept>application/vnd.sap.adt.abapunit.testruns.config.v2+xml</app:accept>
+      <app:accept>application/vnd.sap.adt.abapunit.testruns.config.v1+xml</app:accept>
+      <app:accept>application/xml</app:accept>
     </app:collection>
-    <app:collection href="/sap/bc/adt/abapsource/prettyprinter/format">
+    <app:collection href="/sap/bc/adt/abapsource/prettyprinter">
       <atom:title>Pretty Printer</atom:title>
       <atom:category term="prettyprinter" scheme="http://www.sap.com/adt/categories/abapsource"/>
+      <app:accept>text/plain</app:accept>
+    </app:collection>
+    <app:collection href="/sap/bc/adt/abapsource/prettyprinter/settings">
+      <atom:title>Pretty Printer Settings</atom:title>
+      <atom:category term="prettyprintersettings" scheme="http://www.sap.com/adt/categories/abapsource"/>
+      <app:accept>application/vnd.sap.adt.prettyprintersettings+xml</app:accept>
+    </app:collection>
+    <app:collection href="/sap/bc/adt/abapsource/codecompletion/proposal">
+      <atom:title>Code Completion</atom:title>
+      <atom:category term="proposal" scheme="http://www.sap.com/adt/categories/abapsource/codecompletion"/>
+      <adtcomp:templateLinks/>
+    </app:collection>
+    <app:collection href="/sap/bc/adt/abapsource/codecompletion/insertion">
+      <atom:title>Code Insertion</atom:title>
+      <atom:category term="insertion" scheme="http://www.sap.com/adt/categories/abapsource/codecompletion"/>
+      <adtcomp:templateLinks/>
+    </app:collection>
+    <app:collection href="/sap/bc/adt/abapsource/codecompletion/elementinfo">
+      <atom:title>Element Info</atom:title>
+      <app:accept>text/plain</app:accept>
+      <atom:category term="elementinfo" scheme="http://www.sap.com/adt/categories/abapsource/codecompletion"/>
+      <adtcomp:templateLinks>
+        <adtcomp:templateLink rel="http://www.sap.com/adt/relations/elementinfo" template="/sap/bc/adt/abapsource/codecompletion/elementinfo{?uri,fullname}" type="application/vnd.sap.adt.elementinfo+xml"/>
+      </adtcomp:templateLinks>
+    </app:collection>
+    <app:collection href="/sap/bc/adt/atc/customizing">
+      <atom:title>ATC customizing</atom:title>
+      <atom:category term="atccustomizing" scheme="http://www.sap.com/adt/categories/atc"/>
+    </app:collection>
+    <app:collection href="/sap/bc/adt/atc/variants">
+      <atom:title>List of Variants</atom:title>
+      <atom:category term="atcvariants" scheme="http://www.sap.com/adt/categories/atc"/>
+      <adtcomp:templateLinks>
+        <adtcomp:templateLink rel="http://www.sap.com/adt/atc/relations/variants/referenceVariant" template="/sap/bc/adt/atc/variants{?maxItemCount,data}"/>
+      </adtcomp:templateLinks>
+    </app:collection>
+    <app:collection href="/sap/bc/adt/atc/runs">
+      <atom:title>ATC runs</atom:title>
+      <app:accept>application/vnd.sap.adt.atc.runs.v1+xml</app:accept>
+      <app:accept>application/xml</app:accept>
+      <atom:category term="atcruns" scheme="http://www.sap.com/adt/categories/atc"/>
+      <adtcomp:templateLinks>
+        <adtcomp:templateLink title="ATC run in worklist mode" rel="http://www.sap.com/adt/atc/relations/worklist" template="/sap/bc/adt/atc/runs{?worklistId,clientWait}"/>
+      </adtcomp:templateLinks>
+    </app:collection>
+    <app:collection href="/sap/bc/adt/atc/worklists">
+      <atom:title>ATC worklist</atom:title>
+      <atom:category term="atcworklists" scheme="http://www.sap.com/adt/categories/atc"/>
+      <adtcomp:templateLinks>
+        <adtcomp:templateLink rel="http://www.sap.com/adt/atc/relations/new" template="/sap/bc/adt/atc/worklists{?checkVariant}"/>
+        <adtcomp:templateLink rel="http://www.sap.com/adt/atc/relations/get" template="/sap/bc/adt/atc/worklists/{worklistId}{?timestamp,usedObjectSet,includeExemptedFindings}"/>
+        <adtcomp:templateLink rel="http://www.sap.com/adt/atc/relations/objectset" template="/sap/bc/adt/atc/worklists/{worklistId}/{objectSetName}{?timestamp,includeExemptedFindings}"/>
+      </adtcomp:templateLinks>
+    </app:collection>
+    <app:collection href="/sap/bc/adt/quickfixes/evaluation">
+      <atom:title>Quickfixes</atom:title>
+      <app:accept>application/vnd.sap.adt.quickfixes.evaluation+xml;version=1.0.0</app:accept>
+      <atom:category term="evaluation" scheme="http://www.sap.com/adt/categories/quickfixes"/>
+    </app:collection>
+    <app:collection href="/sap/bc/adt/quickfixes/mutation">
+      <atom:title>Quick Fix Mutation</atom:title>
+      <atom:category term="mutation" scheme="http://www.sap.com/adt/categories/quickfixes"/>
     </app:collection>
     <app:collection href="/sap/bc/adt/datapreview/freestyle">
-      <atom:title>Data Preview Freestyle SQL</atom:title>
-      <atom:category term="freestyle" scheme="http://www.sap.com/adt/categories/datapreview"/>
+      <atom:title>Freestyle Data Preview for DDIC</atom:title>
+      <atom:category term="DatapreviewFreeStyle" scheme="http://www.sap.com/adt/categories/datapreview"/>
+      <adtcomp:templateLinks>
+        <adtcomp:templateLink rel="http://www.sap.com/adt/categories/datapreview/freestyle" template="/sap/bc/adt/datapreview/freestyle{?rowNumber}"/>
+        <adtcomp:templateLink rel="http://www.sap.com/adt/categories/datapreview/freestyle/check" template="/sap/bc/adt/datapreview/freestyle{?action,uniqueURI}"/>
+      </adtcomp:templateLinks>
     </app:collection>
   </app:workspace>
 </app:service>"#
@@ -214,9 +293,137 @@ pub fn discovery_xml() -> String {
 }
 
 /// `application/xml` for `/sap/bc/adt/compatibility/graph`.
+///
+/// Declares the compatibility feature nodes and obligatory edges for the capabilities
+/// actually served by `abap-cloud-adt` (without `compatibilityAvailable` and `xmlFormat`,
+/// `SAPSE.adt-vscode` treats Activation, Checkruns, ABAP Unit, ATC, and Code Intelligence
+/// as unsupported without even sending HTTP requests).
 #[must_use]
 pub fn compatibility_graph_xml() -> String {
-    r#"<?xml version="1.0" encoding="utf-8"?><compatibility:graph xmlns:compatibility="http://www.sap.com/adt/compatibility"><nodes/><edges/></compatibility:graph>"#.to_owned()
+    let features: &[(&str, &[&str])] = &[
+        ("COM.SAP.ADT.COMPATIBILITY", &["compatibilityAvailable"]),
+        (
+            "COM.SAP.ADT.CORE",
+            &[
+                "checkruns",
+                "checkrunsVendorContentType",
+                "xmlFormat",
+                "xmlNameSpace",
+            ],
+        ),
+        ("COM.SAP.ADT.ACTIVATION", &["activate", "check"]),
+        (
+            "COM.SAP.ADT.ABAPUNIT",
+            &["abapunit", "uriBasedAbapUnit", "xmlVersion2"],
+        ),
+        (
+            "COM.SAP.ADT.OO",
+            &[
+                "classes",
+                "classModelXmlSchemaConform",
+                "interfaces",
+                "interfacesModelXmlSchemaConform",
+                "startUriAdaptationToMainResource",
+            ],
+        ),
+        ("COM.SAP.ADT.DDIC", &["ddic"]),
+        ("COM.SAP.ADT.DDIC.DDLSOURCES", &["ddlSources"]),
+        ("COM.SAP.ADT.RIS", &["ris", "search"]),
+        (
+            "COM.SAP.ADT.PROJECTEXPLORER",
+            &[
+                "fullRepositoryTree",
+                "repositoryQueryService",
+                "typeMetaData",
+            ],
+        ),
+        ("COM.SAP.ADT.SOURCESERVICES", &["outline", "codecompletion"]),
+        ("COM.SAP.ADT.ATC", &["atc"]),
+        ("COM.SAP.ADT.SAPGUI", &["reentranceTickets"]),
+    ];
+
+    let edges: &[(&str, &str, &str, &str, bool)] = &[
+        (
+            "COM.SAP.ADT.ABAPUNIT",
+            "abapunit",
+            "COM.SAP.ADT.ABAPUNIT",
+            "uriBasedAbapUnit",
+            true,
+        ),
+        (
+            "COM.SAP.ADT.ABAPUNIT",
+            "abapunit",
+            "COM.SAP.ADT.ABAPUNIT",
+            "xmlVersion2",
+            true,
+        ),
+        (
+            "COM.SAP.ADT.ACTIVATION",
+            "activate",
+            "COM.SAP.ADT.CORE",
+            "xmlFormat",
+            true,
+        ),
+        (
+            "COM.SAP.ADT.CORE",
+            "checkruns",
+            "COM.SAP.ADT.CORE",
+            "checkrunsVendorContentType",
+            true,
+        ),
+        (
+            "COM.SAP.ADT.CORE",
+            "xmlFormat",
+            "COM.SAP.ADT.CORE",
+            "xmlNameSpace",
+            true,
+        ),
+        (
+            "COM.SAP.ADT.OO",
+            "classes",
+            "COM.SAP.ADT.OO",
+            "classModelXmlSchemaConform",
+            true,
+        ),
+        (
+            "COM.SAP.ADT.OO",
+            "classes",
+            "COM.SAP.ADT.OO",
+            "startUriAdaptationToMainResource",
+            true,
+        ),
+        (
+            "COM.SAP.ADT.OO",
+            "interfaces",
+            "COM.SAP.ADT.OO",
+            "interfacesModelXmlSchemaConform",
+            true,
+        ),
+        (
+            "COM.SAP.ADT.OO",
+            "interfaces",
+            "COM.SAP.ADT.OO",
+            "startUriAdaptationToMainResource",
+            true,
+        ),
+    ];
+
+    let mut nodes_xml = String::new();
+    for (ns, names) in features {
+        for name in *names {
+            nodes_xml.push_str(&format!(r#"<node nameSpace="{ns}" name="{name}"/>"#));
+        }
+    }
+    let mut edges_xml = String::new();
+    for (src_ns, src, dst_ns, dst, ob) in edges {
+        edges_xml.push_str(&format!(
+            r#"<edge isObligatory="{ob}"><sourceNode nameSpace="{src_ns}" name="{src}"/><targetNode nameSpace="{dst_ns}" name="{dst}"/></edge>"#
+        ));
+    }
+
+    format!(
+        r#"<?xml version="1.0" encoding="utf-8"?><compatibility:graph xmlns:compatibility="http://www.sap.com/adt/compatibility"><nodes>{nodes_xml}</nodes><edges>{edges_xml}</edges></compatibility:graph>"#
+    )
 }
 
 /// `application/vnd.sap.as+xml; charset=utf-8; dataname=com.sap.adt.RepositoryObjectTreeContent`
@@ -791,7 +998,7 @@ pub fn transportchecks_xml(package: &str) -> String {
     )
 }
 
-/// `POST /sap/bc/adt/datapreview/freestyle` response XML (`dataPreview:tableDataSet`).
+/// `POST /sap/bc/adt/datapreview/freestyle` response XML (`dataPreview:tableData`).
 #[must_use]
 pub fn datapreview_xml(preview: &DataPreviewResult) -> String {
     let mut cols_xml = String::new();
@@ -804,27 +1011,390 @@ pub fn datapreview_xml(preview: &DataPreviewResult) -> String {
                 xml_escape(val)
             ));
         }
+        let abap_code = match col_type.to_ascii_uppercase().as_str() {
+            "I" | "INT4" | "INT8" => "I",
+            "P" | "PACKED" => "P",
+            "D" | "DATE" => "D",
+            "T" | "TIME" => "T",
+            "N" | "NUMC" => "N",
+            _ => "C",
+        };
         cols_xml.push_str(&format!(
             r#"  <dataPreview:columns>
-    <dataPreview:metadata dataPreview:name="{}" dataPreview:type="{}" dataPreview:description="{}"/>
+    <dataPreview:metadata dataPreview:name="{}" dataPreview:type="{abap_code}" dataPreview:description="{}" dataPreview:keyAttribute="false" dataPreview:colType="" dataPreview:isKeyFigure="false"/>
     <dataPreview:dataSet>
 {cells}    </dataPreview:dataSet>
   </dataPreview:columns>
 "#,
             xml_escape(col_name),
-            xml_escape(col_type),
             xml_escape(col_name),
         ));
     }
     format!(
         r#"<?xml version="1.0" encoding="utf-8"?>
-<dataPreview:tableDataSet xmlns:dataPreview="http://www.sap.com/adt/dataPreview">
+<dataPreview:tableData xmlns:dataPreview="http://www.sap.com/adt/dataPreview">
   <dataPreview:totalRows>{}</dataPreview:totalRows>
   <dataPreview:isHanaAnalyticalView>false</dataPreview:isHanaAnalyticalView>
   <dataPreview:executedQueryString>{}</dataPreview:executedQueryString>
-  <dataPreview:queryExecutionTime>1.0</dataPreview:queryExecutionTime>
-{cols_xml}</dataPreview:tableDataSet>"#,
+  <dataPreview:queryExecutionTime>1</dataPreview:queryExecutionTime>
+{cols_xml}</dataPreview:tableData>"#,
         preview.row_count,
         xml_escape(&preview.entity_name),
+    )
+}
+
+/// `POST /sap/bc/adt/abapsource/codecompletion/proposal` response (`asx:abap` `SCC_COMPLETION`).
+#[must_use]
+pub fn completion_proposals_xml(comp: &CompletionResponse) -> String {
+    let prefix_len = comp.to_utf16.saturating_sub(comp.from_utf16);
+    let mut rows = String::new();
+    for item in &comp.items {
+        let (kind_code, icon_code, role_code) = match item.kind.as_str() {
+            "method" => (10, 10, 10),
+            "field" => (12, 12, 12),
+            "variable" => (4, 4, 4),
+            "constant" => (5, 5, 5),
+            "class" => (1, 1, 1),
+            "interface" => (2, 2, 2),
+            "type" => (3, 3, 3),
+            "function" => (11, 11, 11),
+            "keyword" => (0, 0, 0),
+            _ => (6, 6, 6),
+        };
+        rows.push_str(&format!(
+            r#"      <SCC_COMPLETION>
+        <KIND>{kind_code}</KIND>
+        <IDENTIFIER>{}</IDENTIFIER>
+        <ICON>{icon_code}</ICON>
+        <SUBICON>0</SUBICON>
+        <BOLD>0</BOLD>
+        <COLOR>0</COLOR>
+        <PREFIXLENGTH>{prefix_len}</PREFIXLENGTH>
+        <ROLE>{role_code}</ROLE>
+        <LOCATION>0</LOCATION>
+        <GRADE>0</GRADE>
+        <VISIBILITY>0</VISIBILITY>
+        <IS_INHERITED>0</IS_INHERITED>
+      </SCC_COMPLETION>
+"#,
+            xml_escape(&item.label),
+        ));
+    }
+    format!(
+        r#"<?xml version="1.0" encoding="utf-8"?>
+<asx:abap xmlns:asx="http://www.sap.com/abapxml" version="1.0">
+  <asx:values>
+    <DATA>
+{rows}    </DATA>
+  </asx:values>
+</asx:abap>"#
+    )
+}
+
+/// `POST /sap/bc/adt/abapsource/codecompletion/elementinfo` response (`abapsource:elementInfo`).
+#[must_use]
+pub fn elementinfo_xml(info: &HoverInfo, symbol_name: &str) -> String {
+    let adt_type = match info.category.to_ascii_lowercase().as_str() {
+        "class" => "CLAS/OC",
+        "interface" => "INTF/OI",
+        "method" => "CLAS/OM",
+        "table" | "cds view" => "TABL/DT",
+        "type" => "CLAS/OT",
+        _ => "CLAS/OA",
+    };
+    let doc_text = info.documentation.as_deref().unwrap_or(&info.signature);
+    let mut children = String::new();
+    for (fname, ftype) in &info.fields {
+        children.push_str(&format!(
+            r#"  <abapsource:elementInfo adtcore:type="CLAS/OA" adtcore:name="{}">
+    <abapsource:properties>
+      <abapsource:entry abapsource:key="abapType">{}</abapsource:entry>
+    </abapsource:properties>
+  </abapsource:elementInfo>
+"#,
+            xml_escape(fname),
+            xml_escape(ftype),
+        ));
+    }
+    format!(
+        r#"<?xml version="1.0" encoding="utf-8"?>
+<abapsource:elementInfo xmlns:abapsource="http://www.sap.com/adt/abapsource" xmlns:adtcore="http://www.sap.com/adt/core" xmlns:atom="http://www.w3.org/2005/Atom" adtcore:type="{adt_type}" adtcore:name="{}">
+  <abapsource:properties>
+    <abapsource:entry abapsource:key="abapType">{}</abapsource:entry>
+    <abapsource:entry abapsource:key="category">{}</abapsource:entry>
+  </abapsource:properties>
+  <abapsource:documentation abapsource:rel="shorttext" abapsource:type="text/plain">{}</abapsource:documentation>
+  <abapsource:documentation abapsource:rel="abapdoc" abapsource:type="text/html">&lt;p&gt;&lt;code&gt;{}&lt;/code&gt;&lt;/p&gt;&lt;p&gt;{}&lt;/p&gt;</abapsource:documentation>
+{children}</abapsource:elementInfo>"#,
+        xml_escape(symbol_name),
+        xml_escape(&info.signature),
+        xml_escape(&info.category),
+        xml_escape(&info.signature),
+        xml_escape(&info.signature),
+        xml_escape(doc_text),
+    )
+}
+
+/// `GET /sap/bc/adt/oo/classes/{name}/objectstructure` (`application/vnd.sap.adt.objectstructure.v2+xml`).
+#[must_use]
+pub fn objectstructure_xml(obj: &AdtObject, symbols: &[DocumentSymbol]) -> String {
+    let base_uri = format!("{}/", obj.uri());
+    let mut children = String::new();
+    for sym in symbols {
+        // Skip root class/interface entry itself so children represent components.
+        if (sym.kind == "class" || sym.kind == "interface")
+            && sym.name.eq_ignore_ascii_case(&obj.name)
+        {
+            continue;
+        }
+        let elem_type = match sym.kind.as_str() {
+            "method" => "CLAS/OM",
+            "attribute" => "CLAS/OA",
+            "constant" => "CLAS/OA",
+            "type" => "CLAS/OT",
+            "class" => "CLAS/OC",
+            "interface" => "INTF/OI",
+            _ => "CLAS/OA",
+        };
+        let is_const = if sym.kind == "constant" {
+            " constant=\"true\""
+        } else {
+            ""
+        };
+        let desc = sym.detail.as_deref().unwrap_or("");
+        let line = sym.line.max(1);
+        let col = sym.col.saturating_sub(1);
+        let end_col = col + sym.name.len() as u32;
+        children.push_str(&format!(
+            r#"  <abapsource:objectStructureElement adtcore:type="{elem_type}" adtcore:name="{}" visibility="public"{is_const} description="{}">
+    <atom:link href="source/main#start={line},{col};end={line},{end_col}" rel="http://www.sap.com/adt/relations/source/definitionIdentifier"/>
+    <atom:link href="source/main#start={line},{col};end={line},{end_col}" rel="http://www.sap.com/adt/relations/source/definitionBlock"/>
+  </abapsource:objectStructureElement>
+"#,
+            xml_escape(&sym.name.to_ascii_uppercase()),
+            xml_escape(desc),
+        ));
+    }
+
+    format!(
+        r#"<?xml version="1.0" encoding="utf-8"?>
+<abapsource:objectStructureElement xmlns:abapsource="http://www.sap.com/adt/abapsource" xmlns:adtcore="http://www.sap.com/adt/core" xmlns:atom="http://www.w3.org/2005/Atom" xml:base="{}" adtcore:type="{}" adtcore:name="{}">
+{children}</abapsource:objectStructureElement>"#,
+        xml_escape(&base_uri),
+        obj.obj_type.adt_type(),
+        xml_escape(&obj.name),
+    )
+}
+
+/// `GET /sap/bc/adt/abapsource/prettyprinter/settings`
+#[must_use]
+pub fn prettyprinter_settings_xml(indentation: bool, style: &str) -> String {
+    format!(
+        r#"<?xml version="1.0" encoding="utf-8"?>
+<prettyprintersettings:PrettyPrinterSettings xmlns:prettyprintersettings="http://www.sap.com/adt/prettyprintersettings" prettyprintersettings:indentation="{indentation}" prettyprintersettings:style="{}"/>"#,
+        xml_escape(style)
+    )
+}
+
+/// `GET /sap/bc/adt/atc/customizing`
+#[must_use]
+pub fn atc_customizing_xml() -> String {
+    r#"<?xml version="1.0" encoding="utf-8"?>
+<atc:customizing xmlns:atc="http://www.sap.com/adt/atc">
+  <properties>
+    <property name="ciCheckFlavour" value="true"/>
+    <property name="systemCheckVariant" value="ABAP_CLOUD_DEVELOPMENT_DEFAULT"/>
+    <property name="isCCSTunnelEnabled" value="false"/>
+    <property name="isTransportableExemptionTypeUsed" value="false"/>
+  </properties>
+  <exemption>
+    <reasons>
+      <reason id="FPOS" justificationMandatory="true" title="False Positive - finding does not apply"/>
+      <reason id="OTHR" justificationMandatory="true" title="Other Reason"/>
+    </reasons>
+  </exemption>
+</atc:customizing>"#
+        .to_owned()
+}
+
+/// `GET /sap/bc/adt/atc/variants`
+#[must_use]
+pub fn atc_variants_xml(variants: &[(&str, &str)]) -> String {
+    let mut items = String::new();
+    for (name, desc) in variants {
+        items.push_str(&format!(
+            r#"  <nameditem:namedItem>
+    <nameditem:name>{}</nameditem:name>
+    <nameditem:description>{}</nameditem:description>
+    <nameditem:data/>
+  </nameditem:namedItem>
+"#,
+            xml_escape(name),
+            xml_escape(desc),
+        ));
+    }
+    format!(
+        r#"<?xml version="1.0" encoding="utf-8"?>
+<nameditem:namedItemList xmlns:nameditem="http://www.sap.com/adt/nameditem">
+  <nameditem:totalItemCount>{}</nameditem:totalItemCount>
+{items}</nameditem:namedItemList>"#,
+        variants.len(),
+    )
+}
+
+/// `GET /sap/bc/adt/atc/runs/{id}` — `IBackgroundRun` status (`application/vnd.sap.adt.backgroundrun.v1+xml`).
+#[must_use]
+pub fn atc_background_run_status_xml(worklist_id: &str) -> String {
+    let id = xml_escape(worklist_id);
+    format!(
+        r#"<?xml version="1.0" encoding="utf-8"?>
+<runs:run runs:status="finished" xmlns:runs="http://www.sap.com/adt/backgroundruns" xmlns:atom="http://www.w3.org/2005/Atom">
+  <runs:result>
+    <atom:link href="/sap/bc/adt/atc/worklists/{id}" rel="http://www.sap.com/abap/checks/atc/relations/results/worklistid"/>
+  </runs:result>
+</runs:run>"#
+    )
+}
+
+/// `POST /sap/bc/adt/atc/runs` response (`atcworklist:worklistRun`).
+#[must_use]
+pub fn atc_run_xml(worklist_id: &str, finding_count: usize) -> String {
+    let id = xml_escape(worklist_id);
+    format!(
+        r#"<?xml version="1.0" encoding="utf-8"?>
+<atcworklist:worklistRun xmlns:atcworklist="http://www.sap.com/adt/atc/worklist">
+  <atcworklist:worklistId>{id}</atcworklist:worklistId>
+  <atcworklist:worklistTimestamp>2026-12-28T00:00:00Z</atcworklist:worklistTimestamp>
+  <atcworklist:infos>
+    <atcinfo:info xmlns:atcinfo="http://www.sap.com/adt/atc/info">
+      <atcinfo:type>FINDING_STATS</atcinfo:type>
+      <atcinfo:description>{finding_count},0,0</atcinfo:description>
+    </atcinfo:info>
+  </atcworklist:infos>
+</atcworklist:worklistRun>"#
+    )
+}
+
+/// `GET /sap/bc/adt/atc/worklists/{id}` response (`application/atc.worklist.v1+xml`).
+#[must_use]
+pub fn atc_worklist_xml(worklist_id: &str, findings: &[AtcStoredFinding]) -> String {
+    let mut grouped: BTreeMap<(&str, &str, &str), Vec<&AtcStoredFinding>> = BTreeMap::new();
+    let (mut p1, mut p2, mut p3) = (0usize, 0usize, 0usize);
+    for f in findings {
+        match f.priority {
+            1 => p1 += 1,
+            2 => p2 += 1,
+            _ => p3 += 1,
+        }
+        grouped
+            .entry((&f.object_type, &f.object_name, &f.package))
+            .or_default()
+            .push(f);
+    }
+
+    let mut objects_xml = String::new();
+    for ((otype, oname, pkg), list) in grouped {
+        let mut findings_xml = String::new();
+        for (idx, f) in list.iter().enumerate() {
+            let num = idx + 1;
+            let qf_attr = if f.has_quick_fix {
+                r#" atcfinding:quickfixInfo="1""#
+            } else {
+                ""
+            };
+            findings_xml.push_str(&format!(
+                r#"        <atcfinding:finding xmlns:atcfinding="http://www.sap.com/adt/atc/finding" atcfinding:uri="/sap/bc/adt/atc/findings/prio{}/{}/{num:03}" atcfinding:location="{}" atcfinding:processor="{DEFAULT_USER}" atcfinding:lastChangedBy="{DEFAULT_USER}" atcfinding:priority="{}" atcfinding:checkId="ABAP_CLOUD_GATEKEEPER_V5" atcfinding:checkTitle="ABAP Cloud Language Version 5 Gatekeeper" atcfinding:messageId="{}" atcfinding:messageTitle="[{}] {}" atcfinding:exemptionApproval="" atcfinding:exemptionKind="" atcfinding:checksum="PLG{num:03}"{qf_attr}/>
+"#,
+                f.priority,
+                xml_escape(oname),
+                xml_escape(&f.location_uri),
+                f.priority,
+                xml_escape(&f.code),
+                xml_escape(&f.code),
+                xml_escape(&f.message),
+            ));
+        }
+        objects_xml.push_str(&format!(
+            r#"    <atcobject:object xmlns:atcobject="http://www.sap.com/adt/atc/object" xmlns:adtcore="http://www.sap.com/adt/core" adtcore:uri="/sap/bc/adt/atc/objects/R3TR/{}/{}" adtcore:type="{}" adtcore:name="{}" adtcore:packageName="{}" atcobject:author="{DEFAULT_USER}">
+      <atcobject:findings>
+{findings_xml}      </atcobject:findings>
+    </atcobject:object>
+"#,
+            xml_escape(otype),
+            xml_escape(oname),
+            xml_escape(otype),
+            xml_escape(oname),
+            xml_escape(pkg),
+        ));
+    }
+
+    format!(
+        r#"<?xml version="1.0" encoding="utf-8"?>
+<atcworklist:worklist xmlns:atcworklist="http://www.sap.com/adt/atc/worklist" atcworklist:id="{}" atcworklist:timestamp="2026-12-28T00:00:00Z" atcworklist:usedObjectSet="99999999999999999999999999999999" atcworklist:objectSetIsComplete="true">
+  <atcworklist:objectSets>
+    <atcworklist:objectSet atcworklist:name="00000000000000000000000000000000" atcworklist:title="All Objects" atcworklist:kind="ALL"/>
+    <atcworklist:objectSet atcworklist:name="99999999999999999999999999999999" atcworklist:title="Last Check Run" atcworklist:kind="LAST_RUN"/>
+  </atcworklist:objectSets>
+  <atcworklist:objects>
+{objects_xml}  </atcworklist:objects>
+  <atcworklist:infos>
+    <atcinfo:info xmlns:atcinfo="http://www.sap.com/adt/atc/info">
+      <atcinfo:type>FINDING_STATS</atcinfo:type>
+      <atcinfo:description>{p1},{p2},{p3}</atcinfo:description>
+    </atcinfo:info>
+  </atcworklist:infos>
+</atcworklist:worklist>"#,
+        xml_escape(worklist_id),
+    )
+}
+
+/// `POST /sap/bc/adt/quickfixes/evaluation` response XML (`qf:evaluationResults`).
+#[must_use]
+pub fn quickfix_evaluation_xml(source_uri: &str, diagnostics: &[CloudDiagnostic]) -> String {
+    let mut results = String::new();
+    for (idx, d) in diagnostics.iter().enumerate() {
+        let Some(ref qf) = d.quick_fix else {
+            continue;
+        };
+        let uri_range = format!(
+            "{}#start={},{};end={},{}",
+            source_uri,
+            d.loc.line.max(1),
+            d.loc.column.saturating_sub(1),
+            d.loc.line.max(1),
+            d.loc.column.saturating_sub(1) + 1
+        );
+        results.push_str(&format!(
+            r#"  <qf:evaluationResult>
+    <qf:proposal qf:id="QF_{idx}_{}" qf:description="{}" qf:uri="{}" qf:replacement="{}"/>
+  </qf:evaluationResult>
+"#,
+            xml_escape(&d.code),
+            xml_escape(&qf.title),
+            xml_escape(&uri_range),
+            xml_escape(&qf.replacement),
+        ));
+    }
+    format!(
+        r#"<?xml version="1.0" encoding="utf-8"?>
+<qf:evaluationResults xmlns:qf="http://www.sap.com/adt/quickfixes">
+{results}</qf:evaluationResults>"#
+    )
+}
+
+/// `POST /sap/bc/adt/quickfixes/mutation` response XML (`qf:mutationResult`).
+#[must_use]
+pub fn quickfix_mutation_xml(source_uri: &str, patched_source: &str) -> String {
+    format!(
+        r#"<?xml version="1.0" encoding="utf-8"?>
+<qf:mutationResult xmlns:qf="http://www.sap.com/adt/quickfixes">
+  <qf:deltas>
+    <qf:delta qf:uri="{}">
+      <qf:content>{}</qf:content>
+    </qf:delta>
+  </qf:deltas>
+</qf:mutationResult>"#,
+        xml_escape(source_uri),
+        xml_escape(patched_source),
     )
 }
