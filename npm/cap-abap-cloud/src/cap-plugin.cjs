@@ -120,7 +120,13 @@ function resolveScopeValue(rawExpr, req, boundParams) {
   if (expr.startsWith('$params.')) {
     return boundParams[expr.slice(8)];
   }
-  // Bare identifier shorthand inside `Books[ID=bookId]`: check `req.data`, then bound `req.params`
+  // Bare identifier shorthand inside `Books[ID=bookId]`: check `req.data`, batch array `req.data`, then bound `req.params`
+  if (Array.isArray(req?.data)) {
+    const vals = req.data
+      .map((item) => (item && typeof item === 'object' ? item[expr] : undefined))
+      .filter((v) => v !== undefined);
+    return vals.length > 0 ? vals : undefined;
+  }
   if (req?.data && Object.prototype.hasOwnProperty.call(req.data, expr)) {
     return req.data[expr];
   }
@@ -139,9 +145,125 @@ function resolveWhereFilter(whereSpec, req, boundParams) {
       // If a referenced key is missing on this request, skip pushdown filter rather than filtering by undefined.
       return null;
     }
-    resolved[col] = val;
+    if (Array.isArray(val)) {
+      const unique = [...new Set(val)];
+      if (unique.length === 0) return null;
+      resolved[col] = { in: unique };
+    } else {
+      resolved[col] = val;
+    }
   }
   return Object.keys(resolved).length > 0 ? resolved : null;
+}
+
+function extractUserRoles(req) {
+  const raw = req?.user?.roles;
+  if (!raw) return [];
+  if (Array.isArray(raw)) return raw.map(String);
+  if (typeof raw === 'object') {
+    return Object.entries(raw)
+      .filter(([, enabled]) => Boolean(enabled))
+      .map(([role]) => role);
+  }
+  return [];
+}
+
+/**
+ * Create an `httpHandler` for `module.invokeAsync` that automatically routes ABAP Cloud
+ * `cl_http_destination_provider=>create_by_cloud_destination( i_name = '<DEST>' )` calls
+ * through SAP CAP's `cds.connect.to('<DEST>')` remote service / BTP Destination Service!
+ */
+function createCapHttpHandler(cds, options = {}) {
+  const remoteAllow = Array.isArray(options.remoteServices)
+    ? new Set(options.remoteServices.map((s) => String(s).toLowerCase()))
+    : null;
+  const allowOutbound = options.allowOutbound || [];
+  const fetchImpl = options.fetch || globalThis.fetch;
+
+  return async function capHttpHandler(pending) {
+    const dest = pending.destination;
+    const hasCapService =
+      dest &&
+      typeof cds?.connect?.to === 'function' &&
+      (Boolean(cds?.env?.requires?.[dest]) ||
+        (remoteAllow && remoteAllow.has(dest.toLowerCase())));
+
+    if (hasCapService) {
+      const remote = await cds.connect.to(dest);
+      // Extract relative path+query after `destination://<DEST>` or base URL
+      let relPath = pending.url;
+      const destPrefix = `destination://${dest}`;
+      if (relPath.toLowerCase().startsWith(destPrefix.toLowerCase())) {
+        relPath = relPath.slice(destPrefix.length) || '/';
+      } else {
+        try {
+          const parsed = new URL(relPath);
+          relPath = `${parsed.pathname}${parsed.search}`;
+        } catch {
+          // keep as-is
+        }
+      }
+      let data;
+      if (pending.body) {
+        try {
+          data = JSON.parse(pending.body);
+        } catch {
+          data = pending.body;
+        }
+      }
+      const result = await remote.send({
+        method: pending.method,
+        path: relPath,
+        headers: pending.headers,
+        data,
+      });
+      const bodyStr = typeof result === 'string' ? result : JSON.stringify(result ?? {});
+      return {
+        status: 200,
+        reason: 'OK',
+        headers: { 'Content-Type': 'application/json' },
+        body: bodyStr,
+      };
+    }
+
+    // Fallback to allowlisted native fetch for plain URLs
+    let hostname = '';
+    try {
+      hostname = new URL(pending.url).hostname.toLowerCase();
+    } catch {
+      hostname = '';
+    }
+    const allowed = allowOutbound.some((a) => {
+      const clean = String(a || '').trim().toLowerCase();
+      return clean === '*' || clean === hostname || hostname.endsWith(`.${clean}`);
+    });
+    if (!allowed) {
+      throw new AbapRuntimeError({
+        exceptionClass: 'CX_WEB_HTTP_CLIENT_ERROR',
+        message: `Outbound HTTP call to "${pending.url}" blocked: neither a configured CAP remote service nor in allowOutbound.`,
+      });
+    }
+    const fetchRes = await fetchImpl(pending.url, {
+      method: pending.method,
+      headers: pending.headers,
+      body:
+        pending.body && !['GET', 'HEAD'].includes(pending.method.toUpperCase())
+          ? pending.body
+          : undefined,
+    });
+    const respHeaders = {};
+    if (fetchRes.headers && typeof fetchRes.headers.forEach === 'function') {
+      fetchRes.headers.forEach((v, k) => {
+        respHeaders[k] = v;
+      });
+    }
+    return {
+      status: fetchRes.status,
+      reason: fetchRes.statusText || 'OK',
+      headers: respHeaders,
+      body: await fetchRes.text(),
+    };
+  };
 }
 
 function extractKeyFilter(entityDef, row) {
@@ -287,22 +409,36 @@ function createCapHandler(cds, srv, abapModule, target, options = {}) {
       snapshots[entityKey] = Array.isArray(rows) ? rows : [];
     }
 
-    // 2. Map CAP request user/tenant/locale to ABAP RuntimeContext (`cl_abap_context_info` / `sy`)
+    // 2. Map CAP request user/tenant/locale/roles to ABAP RuntimeContext (`cl_abap_context_info` / `sy` / `DCL`)
     const context = {
       uname: req?.user?.id || 'ANONYMOUS',
       mandt: req?.tenant ? String(req.tenant).slice(0, 3) : '100',
       langu: req?.user?.locale ? String(req.user.locale).slice(0, 1).toUpperCase() : 'E',
       sysid: 'CAP',
+      roles: extractUserRoles(req),
     };
 
+    const rawData =
+      req?.data && typeof req.data === 'object' && !Array.isArray(req.data)
+        ? req.data
+        : Array.isArray(req?.data)
+          ? { items: req.data }
+          : {};
     const params = isAfter
-      ? { results: afterResults, ...boundParams, ...(req?.data || {}) }
-      : { ...boundParams, ...(req?.data || {}) };
+      ? { results: afterResults, ...boundParams, ...rawData }
+      : { ...boundParams, ...rawData };
 
     // 3. Execute cached ABAP Cloud method inside fuel-capped WASM VM
-    //    (use `invokeAsync` when outbound HTTP options are configured so native fetch / destinations work!)
+    //    (use `invokeAsync` when outbound HTTP or CAP remote services are configured!)
     let res;
     try {
+      const effectiveHttpHandler =
+        options.httpHandler ||
+        (typeof cds?.connect?.to === 'function' &&
+        ((Array.isArray(options.remoteServices) && options.remoteServices.length > 0) ||
+          (cds?.env?.requires && Object.keys(cds.env.requires).length > 0))
+          ? createCapHttpHandler(cds, options)
+          : undefined);
       const invokeOpts = {
         tables: snapshots,
         context,
@@ -310,11 +446,11 @@ function createCapHandler(cds, srv, abapModule, target, options = {}) {
         maxFuel: options.maxFuel,
         allowOutbound: options.allowOutbound,
         destinations: options.destinations,
-        httpHandler: options.httpHandler,
+        httpHandler: effectiveHttpHandler,
       };
       const useAsync =
         typeof abapModule.invokeAsync === 'function' &&
-        (options.httpHandler ||
+        (effectiveHttpHandler ||
           (Array.isArray(options.allowOutbound) && options.allowOutbound.length > 0));
       res = useAsync
         ? await abapModule.invokeAsync(target, params, invokeOpts)
@@ -481,6 +617,7 @@ function registerCapPlugin(cds) {
 module.exports = {
   applyTableDeltasToCapTx,
   createCapHandler,
+  createCapHttpHandler,
   extractBoundParams,
   parseTableSpec,
   registerCapPlugin,

@@ -1,4 +1,4 @@
-# ABAP Cloud Scripting & Microservice Runtime (Phases 1–4)
+# ABAP Cloud Scripting & Microservice Runtime (Phases 1–5)
 
 > **Experimental Non-Production Developer Tooling**  
 > Built on `abap-cloud-rs` under the **[SAP Developer License Agreement (Version 3.2)](../LICENSE)** for non-production learning, local/CI business-rule prototyping, and side-by-side developer evaluation. All compile-time sandbox ceilings (`HARD_MAX_FUEL`, `HARD_MAX_HEAP_OBJECTS`, `MAX_WORKSPACE_FILES`, `MAX_DB_TABLE_ROWS`, and `CLOUD_SAP_NAMESPACE`) remain enforced on every execution path.
@@ -106,7 +106,7 @@ Implements standard SAP BTP ABAP Cloud HTTP service extension interfaces:
 ### CDS `SRVD` → OData V4 & `DCL` Authorization (`srvd_dcl_lower.rs`, `odata_runtime.rs`)
 
 - **`SRVD` (`DEFINE SERVICE <name> { EXPOSE <entity> [AS <alias>]; }`)**: Automatically mounted at `/odata/v4/<ServiceName>/` in `abap-cloud-serve` and via `module.handleOdata(...)` / `module.odataMiddleware(...)` in Node.js/CAP.
-  - Serves OData V4 Service Document (`/`), CSDL 4.0 XML (`/$metadata`), collection & single-entity `GET` (`$filter`, `$select`, `$orderby`, `$top`, `$skip`, `$count`), `POST`, `PATCH`, `DELETE`, and Managed RAP bound actions (`POST /<EntitySet>('<key>')/<Action>`).
+  - Serves OData V4 Service Document (`/`), CSDL 4.0 XML (`/$metadata` including `<NavigationProperty>` for CDS associations), collection & single-entity `GET` (`$filter`, `$select`, `$orderby`, `$top`, `$skip`, `$count`, **`$expand`** over CDS associations with DCL enforcement on expanded children), `POST`, `PATCH`, `DELETE`, Managed RAP bound actions (`POST /<EntitySet>('<key>')/<Action>`), and **`POST /$batch`** (both OData V4 JSON `$batch` and SAP Fiori Elements `multipart/mixed` with nested `changeset`s).
   - Writes automatically route through the Managed RAP runtime (`ON MODIFY` determinations, `ON SAVE` validations, managed early numbering, `COMMIT ENTITIES`) when a `BDEF` exists for the entity, or fall back to direct table DML otherwise.
 - **`DCL` (`DEFINE ROLE <name> { GRANT SELECT ON <entity> WHERE ...; }`)**: Evaluates `Compare`, `IsNull`, `aspect user` / `$session.user`, `$session.client`, `inheriting conditions from entity ...`, and `aspect pfcg_auth( OBJECT, FIELD, ACTVT = '03' )` against caller `RuntimeContext.roles` (extracted from `Authorization: Bearer <jwt>` claims, CAP `req.user.roles`, or `X-Roles` header).
 
@@ -160,10 +160,12 @@ Supported annotations & Phase 2 selective pushdown:
 - Unbound actions/functions: `@abap.on: 'zcl_cls=>method'`, optional `@abap.tables: [...]`.
 - Entities & bound actions: `@abap.before.<EVENT>`, `@abap.on.<EVENT>`, `@abap.after.<EVENT>` (`CREATE`, `READ`, `UPDATE`, `DELETE`, `*`), plus bound actions with automatic `req.params` key merging (`$params.<key>`).
 - Selective `@abap.tables` scoping:
-  - `'Books[ID=bookId]'` / `'Books[ID=$params.ID,currency="EUR"]'` — pushes `WHERE` filter directly into CAP `SELECT.from(entity).where(...)`.
+  - `'Books[ID=bookId]'` / `'Books[ID=$params.ID,currency="EUR"]'` — pushes `WHERE` filter directly into CAP `SELECT.from(entity).where(...)`. When the resolved parameter is an array (or batch `req.data` array), automatically emits an `IN` filter (`{ ID: { in: [...] } }`)!
   - `'Orders:write'` — write-only table (0 `SELECT` round-trips; only `INSERT`/`UPDATE`/`DELETE` deltas persisted).
   - `'Books'` (or omitting `@abap.tables` completely) — uses static WASM `reads`/`writes` analysis to auto-discover tables and automatically skip `SELECT` on write-only tables!
   - Object form `{ entity: 'Books', where: { ID: '$data.bookId' }, limit: 100, mode: 'readwrite' }`.
+- **Automatic CAP Remote Service Bridge (`createCapHttpHandler`):** When an ABAP Cloud handler calls `cl_http_destination_provider=>create_by_cloud_destination( i_name = 'S4_API' )`, `createCapHandler` automatically routes the call through `await cds.connect.to('S4_API')` whenever `S4_API` is configured in `cds.env.requires` (inheriting SAP BTP Destination Service, OAuth2/JWT propagation, and CAP mocking).
+- **CAP Role Forwarding:** `req.user.roles` is automatically forwarded into `RuntimeContext.roles` for CDS `DCL` checks.
 
 ### CAP CSN → ABAP Cloud Type Mapping (`src/csn-bridge.cjs`)
 
@@ -223,10 +225,10 @@ mod.dispose();
 
 ## 3. Standalone Pure-Rust HTTP Harness (`bins/abap-cloud-serve`)
 
-Run any ABAP Cloud `IF_HTTP_SERVICE_EXTENSION` class or static/instance RPC class as a multi-threaded HTTP/1.1 service backed by either the in-memory JSON store or **ACID transactional SQLite (`--sqlite`)**:
+Run any ABAP Cloud `IF_HTTP_SERVICE_EXTENSION` class, CDS `SRVD` OData V4 service, or static/instance RPC class as a multi-threaded HTTP/1.1 service backed by **in-memory/JSON**, **SQLite (`--sqlite`)**, **SAP HANA / SAP HANA Cloud (`--features hana`, `--hana`)**, or **PostgreSQL (`--features postgres`, `--postgres`)**:
 
 ```bash
-# With ACID SQLite persistence (auto-creates tables via compile_create_table_ddl + WAL mode)
+# With ACID SQLite persistence (default build)
 cargo run -p abap-cloud-serve -- \
   path/to/zcl_my_api.clas.abap \
   --bind 127.0.0.1:8080 \
@@ -234,10 +236,24 @@ cargo run -p abap-cloud-serve -- \
   --data seed-data.json \
   --sqlite ./service-data.db \
   --workers 4
+
+# With direct SAP HANA Cloud driver (`hdbconnect`) reading SAP BTP `VCAP_SERVICES` (or `HANA_URL`)
+cargo run -p abap-cloud-serve --features hana -- \
+  path/to/workspace/ \
+  --bind 0.0.0.0:8080 \
+  --tables tables.json \
+  --hana vcap
+
+# With PostgreSQL driver + HTTPS TLS outbound support
+cargo run -p abap-cloud-serve --features postgres,tls-outbound -- \
+  path/to/workspace/ \
+  --postgres vcap \
+  --allow-outbound api.example.com \
+  --destination FX_API=https://api.example.com
 ```
 
 Endpoints exposed:
-- **`GET /_health`** — Returns `{ status: "ok", runtime, storage: "sqlite" | "memory", classes, httpHandlers, services, tables }`.
+- **`GET /_health`** — Returns `{ status: "ok", runtime, storage: "hana" | "postgres" | "sqlite" | "memory", classes, httpHandlers, services, tables }`.
 - **`GET|POST|PATCH|DELETE /odata/v4/{ServiceName}/...`** — Auto-mounted OData V4 router for every CDS `DEFINE SERVICE` (`SRVD`) in the workspace, enforcing `DCL` roles from `Authorization: Bearer <jwt>` / `X-Roles` and persisting Managed RAP / table `tableDeltas` atomically via `StorageBackend`.
 - **`POST /_rpc/{class}/{method}`** — Uses static `analyze_method_table_access` to load only tables read by the target method, invokes the ABAP Cloud method with JSON body as `params`, applies `tableDeltas` atomically via `StorageBackend`, and returns `ScriptInvokeResult` JSON.
 - **All other paths/methods** — Dispatched to `IF_HTTP_SERVICE_EXTENSION~HANDLE_REQUEST` (passing `X-User`/JWT `sub` → `sy-uname`, `X-Tenant`/JWT `zid` → `sy-mandt`, real UTC `sy-datum`/`sy-uzeit`, and per-request UUID entropy).
@@ -268,3 +284,4 @@ cds compile examples/cap-abap-bookshop/srv/bookshop-service.cds --to json
 - **Phase 2 (Complete):** Static `reads`/`writes` table-access analyzer, pure-Rust `QueryPlan` → SQL compiler (SQLite/PostgreSQL/HANA), pluggable `StorageBackend` + ACID `--sqlite`, CAP selective `WHERE` pushdown (`Books[ID=bookId]`, `Orders:write`), bound actions, and `watchAbapWorkspace` hot-reload.
 - **Phase 3 (Complete):** CDS `SRVD` → OData V4 router (`$metadata`, CRUD, `$filter`/`$orderby`/`$select`/`$top`/`$skip`/`$count`, Managed RAP actions) + CDS `DCL` row-level authorization (`aspect user`, `aspect pfcg_auth`, `inheriting conditions`) + JWT/`X-Roles` extraction.
 - **Phase 4 (Complete):** Outbound HTTP (`CL_HTTP_DESTINATION_PROVIDER`, `CL_WEB_HTTP_CLIENT_MANAGER`, `IF_WEB_HTTP_CLIENT`) with SSRF allowlisting (`invokeAsync` native `fetch` replay & `--allow-outbound`), $O(1)$ `HASHED TABLE` + $O(\log n)$ `SORTED TABLE` indexing, and multi-dialect `compile_dml_delta_to_sql` (`ON CONFLICT` / `UPSERT ... WITH PRIMARY KEY`).
+- **Phase 5 (Complete):** Direct **SAP HANA / HANA Cloud (`hdbconnect`, `--features hana`, BTP `VCAP_SERVICES` binding)** & **PostgreSQL (`postgres`, `--features postgres`)** `StorageBackend` drivers, native HTTPS TLS outbound (`--features tls-outbound`), Fiori Elements **OData V4 `$expand`** (with `<NavigationProperty>` & child DCL) + **`POST /$batch`** (JSON & `multipart/mixed` changesets), CAP **`cds.connect.to(...)` destination bridge**, `IN`-filter pushdown, and live `@sap/cds` E2E test (`examples/cap-abap-bookshop/test/live-cap.test.cjs`).

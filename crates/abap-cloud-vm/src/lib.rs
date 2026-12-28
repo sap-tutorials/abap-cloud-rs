@@ -3211,4 +3211,167 @@ ENDCLASS.
         assert!(hana_sql[2].sql.contains("UPSERT \"/DMO/CARRIER\""));
         assert!(hana_sql[2].sql.contains("WITH PRIMARY KEY"));
     }
+
+    #[test]
+    fn p5_01_odata_v4_expand_and_batch_json_and_multipart() {
+        let files = vec![
+            SourceFileInput {
+                name: "zi_exp_booking.ddls.asddls".into(),
+                content: r#"
+@AccessControl.authorizationCheck: #NOT_REQUIRED
+define view entity ZI_Exp_Booking as select from /dmo/booking {
+  key travel_id    as TravelId,
+  key booking_id   as BookingId,
+      carrier_id   as CarrierId,
+      flight_price as FlightPrice
+}
+"#
+                .into(),
+            },
+            SourceFileInput {
+                name: "zi_exp_travel.ddls.asddls".into(),
+                content: r#"
+@AccessControl.authorizationCheck: #NOT_REQUIRED
+define root view entity ZI_Exp_Travel as select from /dmo/travel
+  association [0..*] to ZI_Exp_Booking  as _Booking  on $projection.TravelId = _Booking.TravelId
+  association [1..1] to /dmo/customer   as _Customer on $projection.CustomerId = _Customer.customer_id
+{
+  key travel_id      as TravelId,
+      customer_id    as CustomerId,
+      description    as Description,
+      overall_status as OverallStatus,
+      _Booking,
+      _Customer
+}
+"#
+                .into(),
+            },
+            SourceFileInput {
+                name: "zui_exp_travel.srvd.assrvd".into(),
+                content: r#"
+define service ZUI_Exp_Travel {
+  expose ZI_Exp_Travel  as Travel;
+  expose ZI_Exp_Booking as Booking;
+}
+"#
+                .into(),
+            },
+        ];
+
+        let ws = lower_workspace(&files);
+        assert!(!ws.has_errors(), "{:?}", ws.diagnostics);
+        let prog = compile_workspace(&ws);
+        let mut vm = Vm::with_context(&prog, VmConfig::default(), &RuntimeContext::default());
+
+        // 1. $metadata includes `<NavigationProperty>` for both `_BOOKING` (Collection) and `_CUSTOMER` (to-one)
+        let meta = vm.handle_odata_request(
+            None,
+            &HttpRequestData {
+                method: "GET".into(),
+                path: "/odata/v4/ZUI_Exp_Travel/$metadata".into(),
+                ..HttpRequestData::default()
+            },
+            JsonKeyMode::CamelCase,
+        );
+        assert!(
+            meta.response
+                .body
+                .contains(r#"<NavigationProperty Name="_BOOKING" Type="Collection("#)
+        );
+        assert!(
+            meta.response
+                .body
+                .contains(r#"<NavigationProperty Name="_CUSTOMER""#)
+        );
+
+        // 2. Single-entity GET with `$expand=_Booking($select=BookingId,CarrierId),_Customer`
+        let expanded = vm.handle_odata_request(
+            None,
+            &HttpRequestData {
+                method: "GET".into(),
+                path: "/odata/v4/ZUI_Exp_Travel/Travel('00000001')".into(),
+                query: std::collections::HashMap::from([(
+                    "$expand".into(),
+                    "_Booking($select=BookingId,CarrierId),_Customer".into(),
+                )]),
+                ..HttpRequestData::default()
+            },
+            JsonKeyMode::CamelCase,
+        );
+        assert_eq!(expanded.response.status, 200, "{}", expanded.response.body);
+        let ej: serde_json::Value = serde_json::from_str(&expanded.response.body).unwrap();
+        let bookings = ej["_Booking"].as_array().expect("_Booking array");
+        assert_eq!(bookings.len(), 2);
+        assert!(
+            bookings[0].get("flightPrice").is_none(),
+            "$select must prune flightPrice"
+        );
+        assert_eq!(bookings[0]["carrierId"], "LH");
+        assert!(ej["_Customer"].is_object(), "_Customer to-one object");
+
+        // 3. OData V4 JSON `$batch`
+        let json_batch = vm.handle_odata_request(
+            None,
+            &HttpRequestData {
+                method: "POST".into(),
+                path: "/odata/v4/ZUI_Exp_Travel/$batch".into(),
+                headers: std::collections::HashMap::from([(
+                    "Content-Type".into(),
+                    "application/json".into(),
+                )]),
+                body: serde_json::json!({
+                    "requests": [
+                        { "id": "r1", "method": "GET", "url": "Travel?$top=2&$count=true" },
+                        { "id": "r2", "method": "GET", "url": "Travel('00000001')?$expand=_Booking" }
+                    ]
+                })
+                .to_string(),
+                ..HttpRequestData::default()
+            },
+            JsonKeyMode::CamelCase,
+        );
+        assert_eq!(json_batch.response.status, 200);
+        let bj: serde_json::Value = serde_json::from_str(&json_batch.response.body).unwrap();
+        let resps = bj["responses"].as_array().unwrap();
+        assert_eq!(resps.len(), 2);
+        assert_eq!(resps[0]["id"], "r1");
+        assert_eq!(resps[0]["body"]["value"].as_array().unwrap().len(), 2);
+        assert_eq!(resps[1]["body"]["_Booking"].as_array().unwrap().len(), 2);
+
+        // 4. SAP Fiori Elements `multipart/mixed` `$batch`
+        let mp_body = concat!(
+            "--batch_ui5\r\n",
+            "Content-Type: application/http\r\n",
+            "Content-Transfer-Encoding: binary\r\n",
+            "\r\n",
+            "GET Travel('00000001') HTTP/1.1\r\n",
+            "Accept: application/json\r\n",
+            "\r\n",
+            "--batch_ui5\r\n",
+            "Content-Type: application/http\r\n",
+            "Content-Transfer-Encoding: binary\r\n",
+            "\r\n",
+            "GET Booking?$top=1 HTTP/1.1\r\n",
+            "\r\n",
+            "--batch_ui5--\r\n",
+        );
+        let mp_batch = vm.handle_odata_request(
+            None,
+            &HttpRequestData {
+                method: "POST".into(),
+                path: "/odata/v4/ZUI_Exp_Travel/$batch".into(),
+                headers: std::collections::HashMap::from([(
+                    "Content-Type".into(),
+                    "multipart/mixed; boundary=batch_ui5".into(),
+                )]),
+                body: mp_body.into(),
+                ..HttpRequestData::default()
+            },
+            JsonKeyMode::CamelCase,
+        );
+        assert_eq!(mp_batch.response.status, 200);
+        assert!(mp_batch.response.headers["Content-Type"].contains("multipart/mixed; boundary="));
+        assert!(mp_batch.response.body.contains("HTTP/1.1 200 OK"));
+        assert!(mp_batch.response.body.contains("\"travelId\":\"00000001\""));
+    }
 }

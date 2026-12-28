@@ -280,17 +280,29 @@ export function csnEntitiesToAbapTables(
   entityMap: Record<string, any>,
   onlyNames?: string[],
 ): ExternalTableDef[];
+export function createCapHttpHandler(
+  cds: any,
+  options?: {
+    remoteServices?: string[];
+    allowOutbound?: string[];
+    fetch?: typeof globalThis.fetch;
+  },
+): (req: OutboundHttpRequest) => Promise<OutboundHttpResponse>;
 export function createCapHandler(
   cds: any,
   srv: any,
   abapModule: CompiledAbapModule,
   target: string,
   options?: {
-    tables?: string[];
+    tables?: Array<string | TableSpec>;
     phase?: 'on' | 'before' | 'after';
     persistDeltas?: boolean;
     keyMode?: 'camelCase' | 'lower' | 'upper';
     maxFuel?: number;
+    allowOutbound?: string[];
+    destinations?: Record<string, string>;
+    remoteServices?: string[];
+    httpHandler?: (req: OutboundHttpRequest) => Promise<OutboundHttpResponse> | OutboundHttpResponse;
   },
 ): (...args: any[]) => Promise<any>;
 export function wireCapService(
