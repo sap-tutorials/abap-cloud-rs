@@ -1,6 +1,7 @@
 //! Runtime `AbapValue`, copy-on-write `Itab`, ABAP assignment conversions, and comparisons.
 
 use std::cmp::Ordering;
+use std::collections::HashMap;
 use std::rc::Rc;
 
 use serde::{Deserialize, Serialize};
@@ -40,6 +41,9 @@ pub struct SortSpec {
 pub struct ItabData {
     pub ty: Rc<TableType>,
     pub rows: Vec<AbapValue>,
+    /// O(1) primary-key lookup index for `TableKind::Hashed` (`canonical_key -> 0-based row idx`).
+    #[serde(skip, default)]
+    hash_index: HashMap<String, usize>,
 }
 
 impl ItabData {
@@ -48,6 +52,36 @@ impl ItabData {
         Self {
             ty,
             rows: Vec::new(),
+            hash_index: HashMap::new(),
+        }
+    }
+
+    #[must_use]
+    pub fn from_rows(ty: Rc<TableType>, rows: Vec<AbapValue>) -> Self {
+        let mut itab = Self {
+            ty,
+            rows,
+            hash_index: HashMap::new(),
+        };
+        itab.rebuild_hash_index();
+        itab
+    }
+
+    pub fn clear(&mut self) {
+        self.rows.clear();
+        self.hash_index.clear();
+    }
+
+    /// Rebuild the O(1) primary-key hash index for `HASHED TABLE` after bulk mutations or `DELETE`.
+    pub fn rebuild_hash_index(&mut self) {
+        self.hash_index.clear();
+        if !matches!(self.ty.kind, TableKind::Hashed) {
+            return;
+        }
+        self.hash_index.reserve(self.rows.len());
+        for (idx, row) in self.rows.iter().enumerate() {
+            let key = row_key_fingerprint(row, &self.ty.key_fields);
+            self.hash_index.entry(key).or_insert(idx);
         }
     }
 
@@ -102,14 +136,21 @@ impl ItabData {
                 Ok(Some(insert_at + 1))
             }
             TableKind::Hashed => {
-                let dup = self.rows.iter().any(|existing| {
-                    compare_row_keys(existing, &coerced, &self.ty.key_fields).is_eq()
-                });
-                if dup {
+                if self.hash_index.len() != self.rows.len() {
+                    self.rebuild_hash_index();
+                }
+                let fp = row_key_fingerprint(&coerced, &self.ty.key_fields);
+                if let Some(&existing_idx) = self.hash_index.get(&fp)
+                    && self.rows.get(existing_idx).is_some_and(|ex| {
+                        compare_row_keys(ex, &coerced, &self.ty.key_fields).is_eq()
+                    })
+                {
                     return Ok(None);
                 }
+                let new_idx = self.rows.len();
                 self.rows.push(coerced);
-                Ok(Some(self.rows.len()))
+                self.hash_index.insert(fp, new_idx);
+                Ok(Some(new_idx + 1))
             }
         }
     }
@@ -131,23 +172,47 @@ impl ItabData {
     }
 
     /// Key lookup (`READ TABLE ... WITH KEY k1 = v1 ...` or `lt_tab[ k1 = v1 ]`).
-    /// Returns `(1-based tabix, &AbapValue)`.
+    /// Uses O(1) hash lookup for `HASHED TABLE` and O(log n) binary search for `SORTED TABLE`
+    /// when predicates cover the declared primary key. Returns `(1-based tabix, &AbapValue)`.
     #[must_use]
     pub fn find_by_predicates(
         &self,
         predicates: &[(String, AbapValue)],
     ) -> Option<(usize, &AbapValue)> {
-        for (i, row) in self.rows.iter().enumerate() {
-            let matched = predicates.iter().all(|(field, expected)| {
-                if field.eq_ignore_ascii_case("table_line") || field.is_empty() {
-                    row.abap_eq(expected)
-                } else if let Some(val) = row.field(field) {
-                    val.abap_eq(expected)
-                } else {
-                    false
-                }
+        // Fast path 1: O(1) primary-key hash index for `HASHED TABLE`
+        if matches!(self.ty.kind, TableKind::Hashed)
+            && self.hash_index.len() == self.rows.len()
+            && let Some(fp) = predicates_key_fingerprint(predicates, &self.ty.key_fields)
+            && let Some(&idx) = self.hash_index.get(&fp)
+            && let Some(row) = self.rows.get(idx)
+            && row_matches_predicates(row, predicates)
+        {
+            return Some((idx + 1, row));
+        }
+
+        // Fast path 2: O(log n) binary search for `SORTED TABLE` when all key fields are supplied
+        if matches!(self.ty.kind, TableKind::Sorted)
+            && !self.rows.is_empty()
+            && let Some(probe_vals) = extract_ordered_key_preds(predicates, &self.ty.key_fields)
+        {
+            let pos = self.rows.partition_point(|row| {
+                compare_row_to_key_vals(row, &self.ty.key_fields, &probe_vals).is_lt()
             });
-            if matched {
+            let mut idx = pos;
+            while let Some(row) = self.rows.get(idx) {
+                if !compare_row_to_key_vals(row, &self.ty.key_fields, &probe_vals).is_eq() {
+                    break;
+                }
+                if row_matches_predicates(row, predicates) {
+                    return Some((idx + 1, row));
+                }
+                idx += 1;
+            }
+            return None;
+        }
+
+        for (i, row) in self.rows.iter().enumerate() {
+            if row_matches_predicates(row, predicates) {
                 return Some((i + 1, row));
             }
         }
@@ -172,6 +237,7 @@ impl ItabData {
                     ord
                 }
             });
+            self.rebuild_hash_index();
             return;
         }
         self.rows.sort_by(|a, b| {
@@ -191,7 +257,145 @@ impl ItabData {
             }
             Ordering::Equal
         });
+        self.rebuild_hash_index();
     }
+}
+
+fn row_matches_predicates(row: &AbapValue, predicates: &[(String, AbapValue)]) -> bool {
+    predicates.iter().all(|(field, expected)| {
+        if field.eq_ignore_ascii_case("table_line") || field.is_empty() {
+            row.abap_eq(expected)
+        } else if let Some(val) = row.field(field) {
+            val.abap_eq(expected)
+        } else {
+            false
+        }
+    })
+}
+
+/// Canonical string fingerprint for an `AbapValue` key component so ABAP-equal values
+/// (`Char("LH")` == `Str("LH  ")`, `Int4(42)` == `Int8(42)` == `Packed(42.00)`) hash identically.
+fn abap_value_fingerprint(val: &AbapValue) -> String {
+    match val {
+        AbapValue::Int4(n) => format!("N:{n}"),
+        AbapValue::Int8(n) => format!("N:{n}"),
+        AbapValue::Float(f) => {
+            if f.fract() == 0.0 && *f >= i64::MIN as f64 && *f <= i64::MAX as f64 {
+                format!("N:{}", *f as i64)
+            } else {
+                format!("F:{f}")
+            }
+        }
+        AbapValue::Packed(p) => {
+            let s = p.to_string();
+            let trimmed = if s.contains('.') {
+                s.trim_end_matches('0').trim_end_matches('.')
+            } else {
+                s.as_str()
+            };
+            format!("N:{trimmed}")
+        }
+        AbapValue::Bool(b) => {
+            if *b {
+                "S:X".into()
+            } else {
+                "S:".into()
+            }
+        }
+        other => format!("S:{}", other.to_abap_string().trim_end_matches(' ')),
+    }
+}
+
+fn row_key_fingerprint(row: &AbapValue, key_fields: &[String]) -> String {
+    if key_fields.is_empty() {
+        return abap_value_fingerprint(row);
+    }
+    let mut out = String::new();
+    for (i, k) in key_fields.iter().enumerate() {
+        if i > 0 {
+            out.push('\x1f');
+        }
+        if k.eq_ignore_ascii_case("table_line") {
+            out.push_str(&abap_value_fingerprint(row));
+        } else if let Some(v) = row.field(k) {
+            out.push_str(&abap_value_fingerprint(v));
+        }
+    }
+    out
+}
+
+fn predicates_key_fingerprint(
+    predicates: &[(String, AbapValue)],
+    key_fields: &[String],
+) -> Option<String> {
+    if key_fields.is_empty() {
+        let (_, v) = predicates
+            .iter()
+            .find(|(f, _)| f.is_empty() || f.eq_ignore_ascii_case("table_line"))?;
+        return Some(abap_value_fingerprint(v));
+    }
+    let mut out = String::new();
+    for (i, k) in key_fields.iter().enumerate() {
+        if i > 0 {
+            out.push('\x1f');
+        }
+        let (_, v) = if k.eq_ignore_ascii_case("table_line") {
+            predicates
+                .iter()
+                .find(|(f, _)| f.is_empty() || f.eq_ignore_ascii_case("table_line"))?
+        } else {
+            predicates.iter().find(|(f, _)| f.eq_ignore_ascii_case(k))?
+        };
+        out.push_str(&abap_value_fingerprint(v));
+    }
+    Some(out)
+}
+
+fn extract_ordered_key_preds<'a>(
+    predicates: &'a [(String, AbapValue)],
+    key_fields: &[String],
+) -> Option<Vec<&'a AbapValue>> {
+    if key_fields.is_empty() {
+        let (_, v) = predicates
+            .iter()
+            .find(|(f, _)| f.is_empty() || f.eq_ignore_ascii_case("table_line"))?;
+        return Some(vec![v]);
+    }
+    let mut vals = Vec::with_capacity(key_fields.len());
+    for k in key_fields {
+        let (_, v) = if k.eq_ignore_ascii_case("table_line") {
+            predicates
+                .iter()
+                .find(|(f, _)| f.is_empty() || f.eq_ignore_ascii_case("table_line"))?
+        } else {
+            predicates.iter().find(|(f, _)| f.eq_ignore_ascii_case(k))?
+        };
+        vals.push(v);
+    }
+    Some(vals)
+}
+
+fn compare_row_to_key_vals(
+    row: &AbapValue,
+    key_fields: &[String],
+    vals: &[&AbapValue],
+) -> Ordering {
+    if key_fields.is_empty() {
+        return vals.first().map_or(Ordering::Equal, |v| row.abap_cmp(v));
+    }
+    for (k, expected) in key_fields.iter().zip(vals) {
+        let ord = if k.eq_ignore_ascii_case("table_line") {
+            row.abap_cmp(expected)
+        } else if let Some(actual) = row.field(k) {
+            actual.abap_cmp(expected)
+        } else {
+            Ordering::Equal
+        };
+        if ord != Ordering::Equal {
+            return ord;
+        }
+    }
+    Ordering::Equal
 }
 
 fn compare_row_keys(a: &AbapValue, b: &AbapValue, key_fields: &[String]) -> Ordering {
@@ -751,7 +955,7 @@ impl AbapValue {
             }
             (Self::Table(dst_rc), Self::Table(src_rc)) => {
                 let dst_tab = Rc::make_mut(dst_rc);
-                dst_tab.rows.clear();
+                dst_tab.clear();
                 for srow in &src_rc.rows {
                     let mut drow = AbapValue::initial_for(&dst_tab.ty.row_type);
                     drow.move_corresponding_from(srow, mappings)?;

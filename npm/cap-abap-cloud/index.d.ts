@@ -32,6 +32,21 @@ export interface ExternalTableDef {
   columns: ExternalColumnDef[];
 }
 
+export interface OutboundHttpRequest {
+  method: string;
+  url: string;
+  headers: Record<string, string>;
+  body: string;
+  destination?: string;
+}
+
+export interface OutboundHttpResponse {
+  status: number;
+  reason?: string;
+  headers?: Record<string, string>;
+  body: string;
+}
+
 export interface RuntimeContext {
   uname?: string;
   mandt?: string;
@@ -43,6 +58,9 @@ export interface RuntimeContext {
   uuidSeed?: number;
   seedDmo?: boolean;
   roles?: string[];
+  destinations?: Record<string, string>;
+  outboundResponses?: Record<string, OutboundHttpResponse>;
+  allowAsyncHttpReplay?: boolean;
 }
 
 export interface TableDelta {
@@ -152,6 +170,15 @@ export interface ODataServiceInfo {
   }>;
 }
 
+export interface InvokeAsyncOptions extends InvokeOptions {
+  allowOutbound?: string[];
+  destinations?: Record<string, string>;
+  outboundResponses?: Record<string, OutboundHttpResponse>;
+  maxOutboundCalls?: number;
+  fetch?: typeof globalThis.fetch;
+  httpHandler?: (req: OutboundHttpRequest) => Promise<OutboundHttpResponse> | OutboundHttpResponse;
+}
+
 export class CompiledAbapModule {
   programId: number;
   classes: Array<{
@@ -181,6 +208,18 @@ export class CompiledAbapModule {
     opts?: InvokeOptions,
   ): ScriptInvokeResult;
 
+  invokeAsync(
+    target: string,
+    params?: Record<string, unknown>,
+    opts?: InvokeAsyncOptions,
+  ): Promise<ScriptInvokeResult>;
+  invokeAsync(
+    className: string,
+    methodName: string,
+    params?: Record<string, unknown>,
+    opts?: InvokeAsyncOptions,
+  ): Promise<ScriptInvokeResult>;
+
   handleHttp(
     request: HttpRequestData,
     opts?: InvokeOptions & { className?: string },
@@ -200,6 +239,11 @@ export class CompiledAbapModule {
     entityName: string,
     opts?: { dialect?: 'sqlite' | 'postgres' | 'hana'; params?: Record<string, string> },
   ): CompiledSql;
+
+  compileDeltaSql(
+    deltas: TableDelta | TableDelta[],
+    opts?: { dialect?: 'sqlite' | 'postgres' | 'hana' },
+  ): CompiledSql[];
 
   expressMiddleware(
     opts?: InvokeOptions & { className?: string },

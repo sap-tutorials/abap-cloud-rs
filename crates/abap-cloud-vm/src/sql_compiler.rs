@@ -916,6 +916,183 @@ pub fn compile_query_plan_to_sql(
     })
 }
 
+/// Generate dialect-native parameterized DML statements (`DELETE`, `UPDATE`, upsert `INSERT`)
+/// for a `TableDelta` targeting SQLite, PostgreSQL, or SAP HANA.
+#[must_use]
+pub fn compile_dml_delta_to_sql(
+    schema: &DdicTableSchema,
+    delta: &crate::script::TableDelta,
+    dialect: SqlDialect,
+) -> Vec<CompiledSql> {
+    let mut stmts = Vec::new();
+    let table_q = quote_ident(&schema.name);
+
+    let key_fields: Vec<&str> = if schema.key_fields.is_empty() {
+        schema
+            .row_type
+            .fields
+            .iter()
+            .map(|f| f.name.as_str())
+            .collect()
+    } else {
+        schema.key_fields.iter().map(String::as_str).collect()
+    };
+
+    let placeholder = |idx: usize| -> String {
+        match dialect {
+            SqlDialect::Postgres => format!("${idx}"),
+            SqlDialect::Sqlite | SqlDialect::Hana => "?".into(),
+        }
+    };
+
+    // 1. DELETEs
+    for row in &delta.deleted {
+        let mut params = Vec::with_capacity(key_fields.len());
+        let mut where_parts = Vec::with_capacity(key_fields.len());
+        for (i, k) in key_fields.iter().enumerate() {
+            where_parts.push(format!("{} = {}", quote_ident(k), placeholder(i + 1)));
+            params.push(extract_json_sql_param(schema, row, k));
+        }
+        stmts.push(CompiledSql {
+            dialect,
+            sql: format!("DELETE FROM {table_q} WHERE {}", where_parts.join(" AND ")),
+            params,
+        });
+    }
+
+    // 2. UPDATEs
+    let non_key_fields: Vec<&str> = schema
+        .row_type
+        .fields
+        .iter()
+        .map(|f| f.name.as_str())
+        .filter(|name| !key_fields.contains(name))
+        .collect();
+    for row in &delta.updated {
+        if non_key_fields.is_empty() {
+            continue;
+        }
+        let mut params = Vec::with_capacity(schema.row_type.fields.len());
+        let mut set_parts = Vec::with_capacity(non_key_fields.len());
+        for col in &non_key_fields {
+            params.push(extract_json_sql_param(schema, row, col));
+            set_parts.push(format!(
+                "{} = {}",
+                quote_ident(col),
+                placeholder(params.len())
+            ));
+        }
+        let mut where_parts = Vec::with_capacity(key_fields.len());
+        for k in &key_fields {
+            params.push(extract_json_sql_param(schema, row, k));
+            where_parts.push(format!(
+                "{} = {}",
+                quote_ident(k),
+                placeholder(params.len())
+            ));
+        }
+        stmts.push(CompiledSql {
+            dialect,
+            sql: format!(
+                "UPDATE {table_q} SET {} WHERE {}",
+                set_parts.join(", "),
+                where_parts.join(" AND ")
+            ),
+            params,
+        });
+    }
+
+    // 3. Dialect-native UPSERT / INSERT
+    let all_cols: Vec<String> = schema
+        .row_type
+        .fields
+        .iter()
+        .map(|f| quote_ident(&f.name))
+        .collect();
+    let cols_joined = all_cols.join(", ");
+    for row in &delta.inserted {
+        let mut params = Vec::with_capacity(schema.row_type.fields.len());
+        let mut placeholders = Vec::with_capacity(schema.row_type.fields.len());
+        for f in &schema.row_type.fields {
+            params.push(extract_json_sql_param(schema, row, &f.name));
+            placeholders.push(placeholder(params.len()));
+        }
+        let ph_joined = placeholders.join(", ");
+        let sql = match dialect {
+            SqlDialect::Sqlite => {
+                format!("INSERT OR REPLACE INTO {table_q} ({cols_joined}) VALUES ({ph_joined})")
+            }
+            SqlDialect::Hana => {
+                format!("UPSERT {table_q} ({cols_joined}) VALUES ({ph_joined}) WITH PRIMARY KEY")
+            }
+            SqlDialect::Postgres => {
+                if schema.key_fields.is_empty() || non_key_fields.is_empty() {
+                    format!(
+                        "INSERT INTO {table_q} ({cols_joined}) VALUES ({ph_joined}) ON CONFLICT DO NOTHING"
+                    )
+                } else {
+                    let pk_q: Vec<String> =
+                        schema.key_fields.iter().map(|k| quote_ident(k)).collect();
+                    let excl_set: Vec<String> = non_key_fields
+                        .iter()
+                        .map(|c| {
+                            let q = quote_ident(c);
+                            format!("{q} = EXCLUDED.{q}")
+                        })
+                        .collect();
+                    format!(
+                        "INSERT INTO {table_q} ({cols_joined}) VALUES ({ph_joined}) ON CONFLICT ({}) DO UPDATE SET {}",
+                        pk_q.join(", "),
+                        excl_set.join(", ")
+                    )
+                }
+            }
+        };
+        stmts.push(CompiledSql {
+            dialect,
+            sql,
+            params,
+        });
+    }
+
+    stmts
+}
+
+fn extract_json_sql_param(
+    schema: &DdicTableSchema,
+    row: &serde_json::Value,
+    abap_col: &str,
+) -> SqlParam {
+    let ext = schema
+        .external_field_names
+        .get(abap_col)
+        .map(String::as_str)
+        .unwrap_or(abap_col);
+    let obj = row.as_object();
+    let jv = obj
+        .and_then(|m| {
+            m.get(ext).or_else(|| m.get(abap_col)).or_else(|| {
+                m.iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case(ext) || k.eq_ignore_ascii_case(abap_col))
+                    .map(|(_, v)| v)
+            })
+        })
+        .unwrap_or(&serde_json::Value::Null);
+    match jv {
+        serde_json::Value::Null => SqlParam::Null,
+        serde_json::Value::Bool(b) => SqlParam::Bool(*b),
+        serde_json::Value::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                SqlParam::Int(i)
+            } else {
+                SqlParam::Float(n.as_f64().unwrap_or(0.0))
+            }
+        }
+        serde_json::Value::String(s) => SqlParam::Text(s.clone()),
+        other => SqlParam::Text(other.to_string()),
+    }
+}
+
 /// Convenience helper: compile a `QueryPlan` with string-encoded CDS parameter bindings.
 pub fn compile_query_plan_with_string_params(
     plan: &QueryPlan,

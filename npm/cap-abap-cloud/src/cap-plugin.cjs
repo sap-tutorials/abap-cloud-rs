@@ -300,14 +300,25 @@ function createCapHandler(cds, srv, abapModule, target, options = {}) {
       : { ...boundParams, ...(req?.data || {}) };
 
     // 3. Execute cached ABAP Cloud method inside fuel-capped WASM VM
+    //    (use `invokeAsync` when outbound HTTP options are configured so native fetch / destinations work!)
     let res;
     try {
-      res = abapModule.invoke(target, params, {
+      const invokeOpts = {
         tables: snapshots,
         context,
         keyMode: options.keyMode || 'camelCase',
         maxFuel: options.maxFuel,
-      });
+        allowOutbound: options.allowOutbound,
+        destinations: options.destinations,
+        httpHandler: options.httpHandler,
+      };
+      const useAsync =
+        typeof abapModule.invokeAsync === 'function' &&
+        (options.httpHandler ||
+          (Array.isArray(options.allowOutbound) && options.allowOutbound.length > 0));
+      res = useAsync
+        ? await abapModule.invokeAsync(target, params, invokeOpts)
+        : abapModule.invoke(target, params, invokeOpts);
     } catch (err) {
       if (err instanceof AbapRuntimeError) {
         if (typeof req?.reject === 'function') {

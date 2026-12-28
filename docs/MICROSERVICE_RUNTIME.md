@@ -1,4 +1,4 @@
-# ABAP Cloud Scripting & Microservice Runtime (Phases 1–3)
+# ABAP Cloud Scripting & Microservice Runtime (Phases 1–4)
 
 > **Experimental Non-Production Developer Tooling**  
 > Built on `abap-cloud-rs` under the **[SAP Developer License Agreement (Version 3.2)](../LICENSE)** for non-production learning, local/CI business-rule prototyping, and side-by-side developer evaluation. All compile-time sandbox ceilings (`HARD_MAX_FUEL`, `HARD_MAX_HEAP_OBJECTS`, `MAX_WORKSPACE_FILES`, `MAX_DB_TABLE_ROWS`, and `CLOUD_SAP_NAMESPACE`) remain enforced on every execution path.
@@ -89,8 +89,19 @@ Implements standard SAP BTP ABAP Cloud HTTP service extension interfaces:
 | `invokeScriptJson(reqJson)` | Execute a method against a cached `programId` (or inline `files`) with `params`, `tables`, `context`, and `keyMode`. |
 | `handleHttpJson(reqJson)` | Execute `IF_HTTP_SERVICE_EXTENSION~HANDLE_REQUEST` against a cached `programId`. |
 | `compileSqlJson(reqJson)` | Compile a workspace CDS View Entity into parameterized SQL + typed bind params for `sqlite`, `postgres`, or `hana`. |
+| `compileDeltaSqlJson(reqJson)` | Compile `TableDelta` batches into dialect-native parameterized DML (`INSERT OR REPLACE` for SQLite, `ON CONFLICT DO UPDATE` for PostgreSQL, `UPSERT ... WITH PRIMARY KEY` for SAP HANA). |
 | `handleOdataJson(reqJson)` | Execute OData V4 requests (`/$metadata`, CRUD, `$filter`/`$orderby`/`$select`/`$top`/`$skip`/`$count`, RAP bound actions) against a CDS `SRVD` with `DCL` enforcement. |
 | `disposeProgramJson(reqJson)` | Free a cached `programId` from WASM memory. |
+
+### Outbound HTTP Client (`CL_WEB_HTTP_CLIENT_MANAGER` / `IF_WEB_HTTP_CLIENT`) & Table Indexing (`http_client.rs`, `value.rs`)
+
+- **Standard ABAP Cloud Outbound HTTP API:**
+  - `cl_http_destination_provider=>create_by_url( i_url )` and `create_by_cloud_destination( i_name )` (resolving BTP / CAP destinations from `RuntimeContext.destinations`).
+  - `cl_web_http_client_manager=>create_by_http_destination( lo_dest )`, `lo_client->get_http_request( )` (`set_uri_path`, `set_query`, `set_header_field`, `set_content_type`, `set_text`), `lo_client->execute( i_method = if_web_http_client=>get|post|... )`, and `lo_client->close( )`.
+  - **SSRF-Safe by Default:** Unconfigured outbound requests raise `CX_WEB_HTTP_CLIENT_ERROR`.
+  - **Node.js / CAP Non-Blocking Replay (`module.invokeAsync`):** Uses deterministic effect replay (`pendingHttpRequest`) to execute outbound calls via Node's native `fetch` (gated by `allowOutbound: [...]`) or a custom `httpHandler` (e.g. CAP `cds.connect.to(destination)`) without blocking the event loop or requiring Asyncify.
+  - **Native `abap-cloud-serve`:** Pass `--allow-outbound <host>` and `--destination <NAME=URL>` for allowlisted HTTP/1.1 service-to-service calls.
+- **$O(1)$ `HASHED TABLE` & $O(\log n)$ `SORTED TABLE` Indexing (`crates/abap-cloud-value/src/value.rs`):** Primary-key hash indexing with ABAP-equality canonical key fingerprinting (automatically synced on insert, sort, delete, and clear) and binary-search lookup on `SORTED TABLE`.
 
 ### CDS `SRVD` → OData V4 & `DCL` Authorization (`srvd_dcl_lower.rs`, `odata_runtime.rs`)
 
@@ -251,6 +262,9 @@ cds compile examples/cap-abap-bookshop/srv/bookshop-service.cds --to json
 
 ---
 
-## 5. Planned Next Phases
+## 5. Roadmap Status
 
-- **Phase 4 — Outbound HTTP, Postgres/HANA Backends, & Performance:** Add `CL_WEB_HTTP_CLIENT_MANAGER` / `IF_WEB_HTTP_CLIENT`, PostgreSQL / SAP HANA (`hdbconnect`) implementations of `StorageBackend` using `sql_compiler.rs`, $O(1)$ hash indexing for `HASHED TABLE`, and flat expression bytecode compilation.
+- **Phase 1 (Complete):** External DDIC tables, typed `invoke_script_method`, `IF_HTTP_SERVICE_EXTENSION`, WASM `ProgramCache`, `@sap-tutorials/cap-abap-cloud` plugin & CSN bridge, and `abap-cloud-serve`.
+- **Phase 2 (Complete):** Static `reads`/`writes` table-access analyzer, pure-Rust `QueryPlan` → SQL compiler (SQLite/PostgreSQL/HANA), pluggable `StorageBackend` + ACID `--sqlite`, CAP selective `WHERE` pushdown (`Books[ID=bookId]`, `Orders:write`), bound actions, and `watchAbapWorkspace` hot-reload.
+- **Phase 3 (Complete):** CDS `SRVD` → OData V4 router (`$metadata`, CRUD, `$filter`/`$orderby`/`$select`/`$top`/`$skip`/`$count`, Managed RAP actions) + CDS `DCL` row-level authorization (`aspect user`, `aspect pfcg_auth`, `inheriting conditions`) + JWT/`X-Roles` extraction.
+- **Phase 4 (Complete):** Outbound HTTP (`CL_HTTP_DESTINATION_PROVIDER`, `CL_WEB_HTTP_CLIENT_MANAGER`, `IF_WEB_HTTP_CLIENT`) with SSRF allowlisting (`invokeAsync` native `fetch` replay & `--allow-outbound`), $O(1)$ `HASHED TABLE` + $O(\log n)$ `SORTED TABLE` indexing, and multi-dialect `compile_dml_delta_to_sql` (`ON CONFLICT` / `UPSERT ... WITH PRIMARY KEY`).

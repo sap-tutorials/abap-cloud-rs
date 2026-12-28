@@ -198,6 +198,11 @@ pub struct Vm<'p> {
     pub(crate) sy: SyState,
     pub(crate) system_url: String,
     pub(crate) caller_roles: Vec<String>,
+    pub(crate) destinations: HashMap<String, String>,
+    pub(crate) outbound_responses: HashMap<String, crate::http_client::OutboundHttpResponse>,
+    pub(crate) allow_async_http_replay: bool,
+    pub(crate) outbound_transport: Option<Box<dyn crate::http_client::OutboundHttpTransport>>,
+    pub(crate) pending_http_request: Option<crate::http_client::OutboundHttpRequest>,
     pub(crate) db: InMemoryDb,
     pub(crate) rap_buffer: RapTransactionalBuffer,
     heap: Vec<HeapObject>,
@@ -266,6 +271,11 @@ impl<'p> Vm<'p> {
             sy,
             system_url,
             caller_roles: ctx.roles.clone(),
+            destinations: ctx.destinations.clone(),
+            outbound_responses: ctx.outbound_responses.clone(),
+            allow_async_http_replay: ctx.allow_async_http_replay,
+            outbound_transport: None,
+            pending_http_request: None,
             db,
             rap_buffer: RapTransactionalBuffer::default(),
             heap,
@@ -276,6 +286,13 @@ impl<'p> Vm<'p> {
             uuid_counter: ctx.uuid_seed.unwrap_or(1),
             debug_recorder: None,
         }
+    }
+
+    pub fn set_outbound_transport(
+        &mut self,
+        transport: Box<dyn crate::http_client::OutboundHttpTransport>,
+    ) {
+        self.outbound_transport = Some(transport);
     }
 
     pub(crate) fn push_host_frame(
@@ -2390,7 +2407,12 @@ impl<'p> Vm<'p> {
                         tab_mut.rows = kept;
                     }
                 }
-                self.sy.subrc = if tab_mut.len() < before { 0 } else { 4 };
+                if tab_mut.len() < before {
+                    tab_mut.rebuild_hash_index();
+                    self.sy.subrc = 0;
+                } else {
+                    self.sy.subrc = 4;
+                }
                 self.write_place(table, AssignOp::Assign, AbapValue::Table(rc_tab), loc)?;
                 Ok(FlowOutcome::Normal)
             }

@@ -9,6 +9,7 @@ use abap_cloud_value::{AbapType, AbapValue, StructValue};
 use serde::{Deserialize, Serialize};
 
 use crate::console::MemoryConsole;
+use crate::http_client::{OutboundHttpRequest, OutboundHttpResponse};
 use crate::stdlib::SyState;
 use crate::stdlib_classes::{abap_to_json_value, format_json_key, json_to_abap_value};
 use crate::vm::{RuntimeError, Vm, VmSignal};
@@ -40,6 +41,16 @@ pub struct RuntimeContext {
     /// evaluated by CDS DCL `aspect pfcg_auth(...)` predicates.
     #[serde(default)]
     pub roles: Vec<String>,
+    /// Named BTP / CAP HTTP destinations (`NAME -> base URL`) for `cl_http_destination_provider=>create_by_cloud_destination`.
+    #[serde(default)]
+    pub destinations: HashMap<String, String>,
+    /// Cached or stubbed outbound HTTP responses (`"METHOD URL"`, `"URL"`, or `"DEST:<NAME>"`).
+    #[serde(default)]
+    pub outbound_responses: HashMap<String, OutboundHttpResponse>,
+    /// When `true`, uncached outbound HTTP calls halt cleanly with `pending_http_request`
+    /// so async hosts (Node.js / CAP `invokeAsync`) can execute native `fetch` and replay.
+    #[serde(default)]
+    pub allow_async_http_replay: bool,
 }
 
 fn default_seed_dmo() -> bool {
@@ -59,6 +70,9 @@ impl Default for RuntimeContext {
             uuid_seed: None,
             seed_dmo: true,
             roles: Vec::new(),
+            destinations: HashMap::new(),
+            outbound_responses: HashMap::new(),
+            allow_async_http_replay: false,
         }
     }
 }
@@ -119,6 +133,8 @@ pub struct ScriptInvokeResult {
     pub plain_console: String,
     pub sy: SyState,
     pub fuel_used: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pending_http_request: Option<OutboundHttpRequest>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub runtime_error: Option<RuntimeError>,
 }
@@ -339,11 +355,17 @@ impl Vm<'_> {
                     plain_console,
                     sy: self.sy.clone(),
                     fuel_used: self.config.max_fuel.saturating_sub(self.fuel_left),
+                    pending_http_request: None,
                     runtime_error: None,
                 }
             }
             Err(sig) => {
-                let rerr = self.signal_to_runtime_error(sig);
+                let pending = self.pending_http_request.clone();
+                let rerr = if pending.is_some() {
+                    None
+                } else {
+                    Some(self.signal_to_runtime_error(sig))
+                };
                 let plain_console = self.console.plain_text();
                 ScriptInvokeResult {
                     ok: false,
@@ -355,7 +377,8 @@ impl Vm<'_> {
                     plain_console,
                     sy: self.sy.clone(),
                     fuel_used: self.config.max_fuel.saturating_sub(self.fuel_left),
-                    runtime_error: Some(rerr),
+                    pending_http_request: pending,
+                    runtime_error: rerr,
                 }
             }
         }

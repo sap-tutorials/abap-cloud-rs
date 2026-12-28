@@ -18,6 +18,7 @@ use abap_cloud_vm::{
     analyze_method_table_access, compile_workspace,
 };
 
+use crate::outbound::AllowlistedTcpHttpTransport;
 use crate::storage::{MemoryJsonBackend, SqliteBackend, StorageBackend};
 
 const MAX_REQUEST_BODY_BYTES: usize = 4 * 1024 * 1024;
@@ -33,6 +34,8 @@ pub struct ServeConfig {
     pub max_fuel: u64,
     pub seed_dmo: bool,
     pub workers: usize,
+    pub allow_outbound: Vec<String>,
+    pub destinations: HashMap<String, String>,
 }
 
 #[derive(Debug, Clone)]
@@ -283,6 +286,11 @@ fn handle_connection(
         };
 
         let mut vm = Vm::with_context(prog, vm_cfg, &ctx);
+        if !cfg.allow_outbound.is_empty() {
+            vm.set_outbound_transport(Box::new(AllowlistedTcpHttpTransport::new(
+                cfg.allow_outbound.clone(),
+            )));
+        }
         let access = analyze_method_table_access(prog, cls, meth);
         if !access.reads.is_empty()
             && let Ok(snap) = storage.load_snapshot(Some(&access.reads))
@@ -332,6 +340,11 @@ fn handle_connection(
 
     // 3. Standard SAP ABAP Cloud `IF_HTTP_SERVICE_EXTENSION~HANDLE_REQUEST`
     let mut vm = Vm::with_context(prog, vm_cfg, &ctx);
+    if !cfg.allow_outbound.is_empty() {
+        vm.set_outbound_transport(Box::new(AllowlistedTcpHttpTransport::new(
+            cfg.allow_outbound.clone(),
+        )));
+    }
     if let Ok(snap) = storage.load_snapshot(None)
         && !snap.is_empty()
     {
@@ -435,6 +448,9 @@ fn build_request_context(
         uuid_seed: Some(seed.max(1)),
         seed_dmo: cfg.seed_dmo,
         roles,
+        destinations: cfg.destinations.clone(),
+        outbound_responses: HashMap::new(),
+        allow_async_http_replay: false,
     }
 }
 
@@ -731,6 +747,8 @@ ENDCLASS.
                 max_fuel: 250_000,
                 seed_dmo: false,
                 workers: 2,
+                allow_outbound: Vec::new(),
+                destinations: HashMap::new(),
             },
         )
         .expect("server started");
@@ -856,6 +874,8 @@ ENDCLASS.
                     max_fuel: 250_000,
                     seed_dmo: false,
                     workers: 2,
+                    allow_outbound: Vec::new(),
+                    destinations: HashMap::new(),
                 },
             )
             .expect("sqlite server 1 started");
@@ -897,6 +917,8 @@ ENDCLASS.
                     max_fuel: 250_000,
                     seed_dmo: false,
                     workers: 2,
+                    allow_outbound: Vec::new(),
+                    destinations: HashMap::new(),
                 },
             )
             .expect("sqlite server 2 started");
@@ -1016,6 +1038,8 @@ define role ZI_TaskRole {
                 max_fuel: 250_000,
                 seed_dmo: false,
                 workers: 2,
+                allow_outbound: Vec::new(),
+                destinations: HashMap::new(),
             },
         )
         .expect("odata server started");
@@ -1051,5 +1075,97 @@ define role ZI_TaskRole {
         assert!(admin_get.contains("Secret Bob Task"), "{admin_get}");
 
         srv.stop();
+    }
+
+    #[test]
+    fn standalone_http_microservice_outbound_http_client_calls_downstream_service() {
+        // Downstream microservice (pure ABAP Cloud HTTP service #1)
+        let downstream_abap = r#"
+CLASS zcl_rates_svc DEFINITION PUBLIC FINAL CREATE PUBLIC.
+  PUBLIC SECTION.
+    INTERFACES if_http_service_extension.
+ENDCLASS.
+CLASS zcl_rates_svc IMPLEMENTATION.
+  METHOD if_http_service_extension~handle_request.
+    response->set_status( i_code = 200 ).
+    response->set_content_type( 'application/json' ).
+    response->set_text( '{"rate":1.25}' ).
+  ENDMETHOD.
+ENDCLASS.
+"#;
+        let downstream = start_server(
+            "127.0.0.1:0",
+            ServeConfig {
+                files: vec![SourceFileInput {
+                    name: "zcl_rates_svc.clas.abap".into(),
+                    content: downstream_abap.into(),
+                }],
+                extra_tables: Vec::new(),
+                initial_data: HashMap::new(),
+                persist_path: None,
+                sqlite_path: None,
+                http_class: None,
+                max_fuel: 250_000,
+                seed_dmo: false,
+                workers: 1,
+                allow_outbound: Vec::new(),
+                destinations: HashMap::new(),
+            },
+        )
+        .expect("downstream started");
+
+        // Upstream microservice (#2) calls #1 via `cl_http_destination_provider` + `cl_web_http_client_manager`!
+        let upstream_abap = r#"
+CLASS zcl_price_gateway DEFINITION PUBLIC FINAL CREATE PUBLIC.
+  PUBLIC SECTION.
+    INTERFACES if_http_service_extension.
+ENDCLASS.
+CLASS zcl_price_gateway IMPLEMENTATION.
+  METHOD if_http_service_extension~handle_request.
+    DATA(lo_dest) = cl_http_destination_provider=>create_by_cloud_destination( i_name = 'RATES_SVC' ).
+    DATA(lo_client) = cl_web_http_client_manager=>create_by_http_destination( lo_dest ).
+    DATA(lo_req) = lo_client->get_http_request( ).
+    lo_req->set_uri_path( '/fx' ).
+    DATA(lo_resp) = lo_client->execute( i_method = if_web_http_client=>get ).
+    response->set_status( i_code = 200 ).
+    response->set_content_type( 'application/json' ).
+    response->set_text( lo_resp->get_text( ) ).
+    lo_client->close( ).
+  ENDMETHOD.
+ENDCLASS.
+"#;
+        let upstream = start_server(
+            "127.0.0.1:0",
+            ServeConfig {
+                files: vec![SourceFileInput {
+                    name: "zcl_price_gateway.clas.abap".into(),
+                    content: upstream_abap.into(),
+                }],
+                extra_tables: Vec::new(),
+                initial_data: HashMap::new(),
+                persist_path: None,
+                sqlite_path: None,
+                http_class: None,
+                max_fuel: 250_000,
+                seed_dmo: false,
+                workers: 1,
+                allow_outbound: vec!["127.0.0.1".into()],
+                destinations: HashMap::from([(
+                    "RATES_SVC".into(),
+                    format!("http://{}", downstream.addr),
+                )]),
+            },
+        )
+        .expect("upstream started");
+
+        let res = send_raw_http(
+            upstream.addr,
+            "GET /quote HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        );
+        assert!(res.starts_with("HTTP/1.1 200 OK"), "{res}");
+        assert!(res.contains(r#"{"rate":1.25}"#), "{res}");
+
+        upstream.stop();
+        downstream.stop();
     }
 }
