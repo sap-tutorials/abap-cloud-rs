@@ -1,6 +1,6 @@
 {
   "name": "@sap-tutorials/abap-cloud-wasm",
-  "version": "0.1.1",
+  "version": "0.2.0",
   "description": "Zero-backend ABAP Cloud (2611/2702), ABAP CDS View Entity, ABAP SQL, Managed RAP, Pretty Printer, Language Intelligence, and Time-Travel Debugger WebAssembly engine for SAP Developers tutorials and Web IDE.",
   "license": "SEE LICENSE IN LICENSE",
   "repository": {
