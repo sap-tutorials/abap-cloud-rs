@@ -34,7 +34,7 @@ Each browser logon automatically provisions an isolated, ephemeral in-memory san
 
 ---
 
-## Supported ADT Endpoints (Phase 1 MVP)
+## Supported ADT Endpoints
 
 | Category | Endpoints | Engine Backing |
 |---|---|---|
@@ -42,6 +42,8 @@ Each browser logon automatically provisions an isolated, ephemeral in-memory san
 | **Discovery** | `GET /sap/bc/adt/core/discovery`, `GET /sap/bc/adt/discovery`, `GET /sap/bc/adt/compatibility/graph` | AtomPub service document advertising only supported collections (graceful degradation) |
 | **Repository & Search** | `POST /sap/bc/adt/repository/nodestructure`, `GET /sap/bc/adt/packages/{name}`, `GET /sap/bc/adt/repository/informationsystem/search`, `POST /sap/bc/adt/cts/transportchecks` | `ZPLAYGROUND` + read-only `/DMO/FLIGHT` package; local-only (`RECORDING=N`) |
 | **Object CRUD & Locks** | `CLAS` (`/oo/classes` + `includes/{testclasses,definitions,implementations}`), `INTF`, `DDLS`, `BDEF`, `SRVD`, `DDLX`, `DCLS`, read-only `TABL` (`/DMO/*`) | Active/inactive working buffers, `ETag`, `LOCK`/`UNLOCK` handles, `CLOUD_SAP_NAMESPACE` enforcement |
+| **Code Intelligence & Outline** | `POST /sap/bc/adt/abapsource/codecompletion/{proposal,insertion,elementinfo}`, `GET /sap/bc/adt/oo/{classes,interfaces}/{name}/objectstructure` | `abap_cloud_hir::{complete_at, hover_at, document_symbols}` |
+| **ATC & 1-Click Quick Fixes** | `GET /sap/bc/adt/atc/{customizing,variants}`, `POST /sap/bc/adt/atc/runs`, `GET /sap/bc/adt/atc/worklists/{id}`, `POST /sap/bc/adt/quickfixes/{evaluation,mutation}` | ABAP Cloud Language Version 5 Gatekeeper diagnostics & deterministic Quick Fixes |
 | **Check & Activate** | `POST /sap/bc/adt/checkruns`, `POST /sap/bc/adt/activation`, `GET /sap/bc/adt/activation/inactiveobjects` | `abap_cloud_hir::lower_workspace` (ABAP Cloud v5 Gatekeeper) + `abap_cloud_vm::compile_workspace` |
 | **Run & Test** | `POST /sap/bc/adt/oo/classrun/{NAME}` (`F9`), `POST /sap/bc/adt/abapunit/testruns` | `abap_cloud_vm::Vm::execute(false / true)` |
-| **Format & Preview** | `POST /sap/bc/adt/abapsource/prettyprinter/format`, `POST /sap/bc/adt/datapreview/freestyle` | `abap_cloud_hir::format_source`, `abap_cloud_vm::Vm::preview_entity` |
+| **Format & Preview** | `POST /sap/bc/adt/abapsource/prettyprinter`, `GET/PUT .../prettyprinter/settings`, `POST /sap/bc/adt/datapreview/freestyle` | `abap_cloud_hir::format_source`, `abap_cloud_vm::Vm::preview_entity` |
