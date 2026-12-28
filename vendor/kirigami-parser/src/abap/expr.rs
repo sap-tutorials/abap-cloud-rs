@@ -175,19 +175,14 @@ impl Matcher<'_> {
             L::TemplateFull | L::TemplateHead => self.template(),
             L::Word
                 if !is_operator_word(self.text_of(t))
-                    && self.nth(1).is_some_and(|n| {
-                        n.glued && matches!(n.kind, L::StringLiteral | L::CharLiteral)
-                    }) =>
+                    && self
+                        .nth(1)
+                        .is_some_and(|n| n.glued && n.kind == L::StringLiteral) =>
             {
                 // ABAP 2611+ Typed Literal: `string`mystring``, `d`20271231``, `t`1253``, `b`true``, `i`42``
                 let m = self.start();
                 self.bump(K::Keyword);
-                let qk = if self.is_kind(0, L::CharLiteral) {
-                    K::CharLiteral
-                } else {
-                    K::StringLiteral
-                };
-                self.bump(qk);
+                self.bump(K::StringLiteral);
                 self.complete(m, K::Literal);
                 true
             }
@@ -431,9 +426,9 @@ impl Matcher<'_> {
             L::Word => {
                 let w = self.text_of(t);
                 if !is_operator_word(w)
-                    && self.nth(1).is_some_and(|n| {
-                        n.glued && matches!(n.kind, L::StringLiteral | L::CharLiteral)
-                    })
+                    && self
+                        .nth(1)
+                        .is_some_and(|n| n.glued && n.kind == L::StringLiteral)
                 {
                     return self.literal();
                 }
@@ -1109,50 +1104,22 @@ impl Matcher<'_> {
 
     fn compatible_type_spec(&mut self) -> bool {
         // ABAP 9.21 `IS [NOT] COMPATIBLE WITH`:
-        // `TYPE OF dobj`, `LINE TYPE OF itab`, `REF TYPE OF dobj`, `LINE OF ttype`, `REF TO name`,
-        // `ANY STRUCTURE`, `ANY TABLE`, `INDEX TABLE`, `SORTED TABLE`, `HASHED TABLE`, `[STANDARD] TABLE`, or `name`.
+        // `TYPE OF dobj`, `LINE TYPE OF itab`, `REF TYPE OF dobj`, or any `<type_spec>`
+        // (including `ANY STRUCTURE [CONTAINING ...]`, `[<table_kind>] TABLE ...`, `LINE OF`, `REF TO`, or `<type>`).
         if self.is_word(0, "TYPE") && self.is_word(1, "OF") {
             self.bump(K::Keyword);
             self.bump(K::Keyword);
             return self.operand();
         }
-        if self.is_word(0, "LINE") && self.is_word(1, "TYPE") && self.is_word(2, "OF") {
+        if (self.is_word(0, "LINE") || self.is_word(0, "REF"))
+            && self.is_word(1, "TYPE")
+            && self.is_word(2, "OF")
+        {
             self.bump(K::Keyword);
             self.bump(K::Keyword);
             self.bump(K::Keyword);
             return self.operand();
         }
-        if self.is_word(0, "REF") && self.is_word(1, "TYPE") && self.is_word(2, "OF") {
-            self.bump(K::Keyword);
-            self.bump(K::Keyword);
-            self.bump(K::Keyword);
-            return self.operand();
-        }
-        if (self.is_word(0, "LINE") && self.is_word(1, "OF"))
-            || (self.is_word(0, "REF") && self.is_word(1, "TO"))
-        {
-            self.bump(K::Keyword);
-            self.bump(K::Keyword);
-            return self.type_name();
-        }
-        if self.is_word(0, "ANY") && (self.is_word(1, "STRUCTURE") || self.is_word(1, "TABLE")) {
-            self.bump(K::Keyword);
-            self.bump(K::Keyword);
-            return true;
-        }
-        if self
-            .word(0)
-            .is_some_and(|w| one_of(w, &["STANDARD", "SORTED", "HASHED", "INDEX"]))
-            && self.is_word(1, "TABLE")
-        {
-            self.bump(K::Keyword);
-            self.bump(K::Keyword);
-            return true;
-        }
-        if self.is_word(0, "TABLE") {
-            self.bump(K::Keyword);
-            return true;
-        }
-        self.type_name()
+        self.rule("type_spec")
     }
 }
