@@ -610,6 +610,244 @@ ENDCLASS.
     ],
   },
   {
+    id: 'rap-composition-and-draft',
+    title: 'Managed RAP Composition & Draft (Travel → Booking)',
+    category: 'Full-Stack RAP',
+    summary:
+      'Parent–child `composition [0..*] of ZI_RAP_Booking`, `CREATE BY \\_Booking` with `%cid_ref`, `READ BY \\_Booking ... LINK`, and Managed Draft (`Edit` → `Prepare` → `Activate`).',
+    tags: ['RAP', 'Composition', 'Draft', 'EML', 'CREATE BY'],
+    defaultActiveFile: 'zcl_run_comp_draft.clas.abap',
+    files: [
+      {
+        name: 'zi_rap_travel_cd.ddls.asddls',
+        content: `@AccessControl.authorizationCheck: #NOT_REQUIRED
+@EndUserText.label: 'Travel Root with Booking Composition'
+define root view entity ZI_RAP_Travel_CD
+  as select from /dmo/travel
+  composition [0..*] of ZI_RAP_Booking_CD as _Booking
+{
+  key travel_id      as TravelId,
+      agency_id      as AgencyId,
+      customer_id    as CustomerId,
+      begin_date     as BeginDate,
+      end_date       as EndDate,
+      total_price    as TotalPrice,
+      currency_code  as CurrencyCode,
+      description    as Description,
+      overall_status as OverallStatus,
+      _Booking
+}
+`,
+      },
+      {
+        name: 'zi_rap_booking_cd.ddls.asddls',
+        content: `@AccessControl.authorizationCheck: #NOT_REQUIRED
+@EndUserText.label: 'Booking Child Entity'
+define view entity ZI_RAP_Booking_CD
+  as select from /dmo/booking
+  association to parent ZI_RAP_Travel_CD as _Travel
+    on $projection.TravelId = _Travel.TravelId
+{
+  key travel_id      as TravelId,
+  key booking_id     as BookingId,
+      booking_date   as BookingDate,
+      customer_id    as CustomerId,
+      carrier_id     as CarrierId,
+      connection_id  as ConnectionId,
+      flight_date    as FlightDate,
+      flight_price   as FlightPrice,
+      currency_code  as CurrencyCode,
+      booking_status as BookingStatus,
+      _Travel
+}
+`,
+      },
+      {
+        name: 'zi_rap_travel_cd.bdef.asbdef',
+        content: `managed implementation in class zbp_i_rap_travel_cd unique;
+strict ( 2 );
+with draft;
+
+define behavior for ZI_RAP_Travel_CD alias Travel
+persistent table /dmo/travel
+draft table zrap_d_travel
+lock master total etag BeginDate
+authorization master ( instance )
+{
+  create;
+  update;
+  delete;
+  field ( readonly, numbering : managed ) TravelId;
+  determination setInitialStatus on modify { create; }
+  validation validateDates on save { create; update; field BeginDate, EndDate; }
+  draft action Edit;
+  draft action Activate optimized;
+  draft action Discard;
+  draft action Resume;
+  draft determine action Prepare
+  {
+    validation validateDates;
+  }
+  association _Booking { create; }
+  mapping for /dmo/travel
+  {
+    TravelId      = travel_id;
+    AgencyId      = agency_id;
+    CustomerId    = customer_id;
+    BeginDate     = begin_date;
+    EndDate       = end_date;
+    TotalPrice    = total_price;
+    CurrencyCode  = currency_code;
+    Description   = description;
+    OverallStatus = overall_status;
+  }
+}
+
+define behavior for ZI_RAP_Booking_CD alias Booking
+persistent table /dmo/booking
+draft table zrap_d_booking
+lock dependent by _Travel
+authorization dependent by _Travel
+{
+  update;
+  delete;
+  field ( readonly ) TravelId;
+  field ( readonly, numbering : managed ) BookingId;
+  determination setBookingStatus on modify { create; }
+  association _Travel;
+  mapping for /dmo/booking
+  {
+    TravelId      = travel_id;
+    BookingId     = booking_id;
+    BookingDate   = booking_date;
+    CustomerId    = customer_id;
+    CarrierId     = carrier_id;
+    ConnectionId  = connection_id;
+    FlightDate    = flight_date;
+    FlightPrice   = flight_price;
+    CurrencyCode  = currency_code;
+    BookingStatus = booking_status;
+  }
+}
+`,
+      },
+      {
+        name: 'zbp_i_rap_travel_cd.clas.abap',
+        content: `CLASS lhc_travel DEFINITION INHERITING FROM cl_abap_behavior_handler.
+  PRIVATE SECTION.
+    METHODS setInitialStatus FOR DETERMINE ON MODIFY
+      IMPORTING keys FOR Travel~setInitialStatus.
+    METHODS setBookingStatus FOR DETERMINE ON MODIFY
+      IMPORTING keys FOR Booking~setBookingStatus.
+    METHODS validateDates FOR VALIDATE ON SAVE
+      IMPORTING keys FOR Travel~validateDates.
+ENDCLASS.
+
+CLASS lhc_travel IMPLEMENTATION.
+  METHOD setInitialStatus.
+    MODIFY ENTITIES OF ZI_RAP_Travel_CD IN LOCAL MODE
+      ENTITY Travel
+      UPDATE FIELDS ( OverallStatus )
+      WITH VALUE #( FOR k IN keys ( %tky = k-%tky OverallStatus = 'O' ) ).
+  ENDMETHOD.
+
+  METHOD setBookingStatus.
+    MODIFY ENTITIES OF ZI_RAP_Travel_CD IN LOCAL MODE
+      ENTITY Booking
+      UPDATE FIELDS ( BookingStatus )
+      WITH VALUE #( FOR k IN keys ( %tky = k-%tky BookingStatus = 'N' ) ).
+  ENDMETHOD.
+
+  METHOD validateDates.
+    READ ENTITIES OF ZI_RAP_Travel_CD IN LOCAL MODE
+      ENTITY Travel
+      FIELDS ( BeginDate EndDate )
+      WITH CORRESPONDING #( keys )
+      RESULT FINAL(lt_travels).
+
+    LOOP AT lt_travels INTO FINAL(ls_trv).
+      IF ls_trv-EndDate < ls_trv-BeginDate.
+        APPEND VALUE #( %tky = ls_trv-%tky %fail = \`END_BEFORE_BEGIN\` ) TO failed-travel.
+      ENDIF.
+    ENDLOOP.
+  ENDMETHOD.
+ENDCLASS.
+`,
+      },
+      {
+        name: 'zcl_run_comp_draft.clas.abap',
+        content: `CLASS zcl_run_comp_draft DEFINITION PUBLIC FINAL CREATE PUBLIC.
+  PUBLIC SECTION.
+    INTERFACES if_oo_adt_classrun.
+ENDCLASS.
+
+CLASS zcl_run_comp_draft IMPLEMENTATION.
+  METHOD if_oo_adt_classrun~main.
+    " 1. Create Parent Travel + 2 Child Bookings via CREATE BY \\_Booking (%cid_ref)
+    DATA lt_cba TYPE TABLE FOR CREATE ZI_RAP_Travel_CD\\_Booking.
+    lt_cba = VALUE #( (
+      %cid_ref = 'NEW_TRV'
+      %target  = VALUE #(
+        ( %cid = 'B1' BookingDate = '20270501' CustomerId = '000001' CarrierId = 'LH' ConnectionId = '0400' FlightDate = '20270601' FlightPrice = '640.00' CurrencyCode = 'EUR' )
+        ( %cid = 'B2' BookingDate = '20270501' CustomerId = '000001' CarrierId = 'SQ' ConnectionId = '0001' FlightDate = '20270605' FlightPrice = '980.00' CurrencyCode = 'EUR' )
+      )
+    ) ).
+
+    MODIFY ENTITIES OF ZI_RAP_Travel_CD
+      ENTITY Travel
+        CREATE FIELDS ( AgencyId CustomerId BeginDate EndDate TotalPrice CurrencyCode Description )
+        WITH VALUE #( ( %cid = 'NEW_TRV' AgencyId = '070001' CustomerId = '000001' BeginDate = '20270601' EndDate = '20270610' TotalPrice = '1620.00' CurrencyCode = 'EUR' Description = \`Multi-Leg Composed Trip\` ) )
+        CREATE BY \\_Booking FROM lt_cba
+      MAPPED FINAL(ls_mapped).
+
+    FINAL(lv_tid) = ls_mapped-travel[ 1 ]-TravelId.
+    COMMIT ENTITIES.
+
+    " 2. Read child Bookings via Association + LINK table
+    DATA lt_links TYPE TABLE FOR READ LINK ZI_RAP_Travel_CD\\_Booking.
+    READ ENTITIES OF ZI_RAP_Travel_CD
+      ENTITY Travel BY \\_Booking
+      ALL FIELDS WITH VALUE #( ( TravelId = lv_tid ) )
+      RESULT FINAL(lt_bookings)
+      LINK lt_links.
+
+    out->write( data = lt_bookings name = |Bookings Created via Composition (Links={ lines( lt_links ) })| ).
+
+    " 3. Managed Draft Lifecycle: Edit -> Modify Draft -> Prepare -> Activate -> Commit!
+    MODIFY ENTITIES OF ZI_RAP_Travel_CD
+      ENTITY Travel
+      EXECUTE Edit FROM VALUE #( ( TravelId = lv_tid ) )
+      MAPPED FINAL(ls_edit_map).
+
+    FINAL(ls_draft_tky) = ls_edit_map-travel[ 1 ]-%tky.
+    MODIFY ENTITIES OF ZI_RAP_Travel_CD
+      ENTITY Travel
+      UPDATE FIELDS ( Description )
+      WITH VALUE #( ( %tky = ls_draft_tky Description = \`Activated from Managed Draft!\` ) ).
+
+    MODIFY ENTITIES OF ZI_RAP_Travel_CD
+      ENTITY Travel
+      EXECUTE Prepare FROM VALUE #( ( %tky = ls_draft_tky ) )
+      FAILED FINAL(ls_prep_fail).
+
+    MODIFY ENTITIES OF ZI_RAP_Travel_CD
+      ENTITY Travel
+      EXECUTE Activate FROM VALUE #( ( %tky = ls_draft_tky ) )
+      FAILED FINAL(ls_act_fail).
+    COMMIT ENTITIES.
+
+    READ ENTITIES OF ZI_RAP_Travel_CD
+      ENTITY Travel
+      ALL FIELDS WITH VALUE #( ( TravelId = lv_tid ) )
+      RESULT FINAL(lt_final).
+    out->write( data = lt_final name = 'Final Active Travel After Draft Activation' ).
+  ENDMETHOD.
+ENDCLASS.
+`,
+      },
+    ],
+  },
+  {
     id: 'clean-core-gatekeeper',
     title: 'Clean Core Lab: Migrating Legacy R/3 to ABAP Cloud',
     category: 'Testing & Clean Core',

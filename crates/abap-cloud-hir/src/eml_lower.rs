@@ -73,6 +73,17 @@ pub fn lower_modify_entities(
 
         if kw_at(toks, cur, "CREATE") {
             cur += 1;
+            let mut by_assoc = None;
+            if kw_at(toks, cur, "BY") {
+                let assoc_raw = toks
+                    .get(cur + 1)
+                    .ok_or("expected association name after CREATE BY")?
+                    .text()
+                    .trim_start_matches('\\')
+                    .to_ascii_uppercase();
+                by_assoc = Some(assoc_raw);
+                cur += 2;
+            }
             let mut auto_fill_cid = false;
             if kw_at(toks, cur, "AUTO")
                 && kw_at(toks, cur + 1, "FILL")
@@ -88,12 +99,22 @@ pub fn lower_modify_entities(
             }
             let (rows, next_c2) = parse_eml_operand_expr(toks, cur, scope)?;
             cur = next_c2;
-            operations.push(EmlModifyOp::Create {
-                entity: current_entity.clone(),
-                auto_fill_cid,
-                fields,
-                rows,
-            });
+            if let Some(assoc) = by_assoc {
+                operations.push(EmlModifyOp::CreateByAssoc {
+                    entity: current_entity.clone(),
+                    assoc,
+                    auto_fill_cid,
+                    fields,
+                    rows,
+                });
+            } else {
+                operations.push(EmlModifyOp::Create {
+                    entity: current_entity.clone(),
+                    auto_fill_cid,
+                    fields,
+                    rows,
+                });
+            }
             continue;
         }
 
@@ -248,6 +269,7 @@ pub fn lower_read_entities(
         }
 
         if current_entity.is_empty()
+            && !kw_at(toks, cur, "BY")
             && !kw_at(toks, cur, "ALL")
             && !kw_at(toks, cur, "FIELDS")
             && !kw_at(toks, cur, "FROM")
@@ -262,11 +284,23 @@ pub fn lower_read_entities(
             }
         }
 
-        if kw_at(toks, cur, "ALL")
+        if kw_at(toks, cur, "BY")
+            || kw_at(toks, cur, "ALL")
             || kw_at(toks, cur, "FIELDS")
             || kw_at(toks, cur, "WITH")
             || kw_at(toks, cur, "FROM")
         {
+            let mut by_assoc = None;
+            if kw_at(toks, cur, "BY") {
+                let assoc_raw = toks
+                    .get(cur + 1)
+                    .ok_or("expected association name after BY")?
+                    .text()
+                    .trim_start_matches('\\')
+                    .to_ascii_uppercase();
+                by_assoc = Some(assoc_raw);
+                cur += 2;
+            }
             let (fields, mut next_c) = parse_optional_fields_list(toks, cur);
             if kw_at(toks, next_c, "WITH") && kw_at(toks, next_c + 1, "CHANGES") {
                 stmt_with_changes = true;
@@ -284,18 +318,29 @@ pub fn lower_read_entities(
                 next_c2 += 2;
             }
             let mut result_target = None;
-            if kw_at(toks, next_c2, "RESULT") {
-                let (rp, after_r) = parse_eml_place(toks, next_c2 + 1, scope)?;
-                result_target = Some(rp);
-                next_c2 = after_r;
+            let mut link_target = None;
+            loop {
+                if kw_at(toks, next_c2, "RESULT") {
+                    let (rp, after_r) = parse_eml_place(toks, next_c2 + 1, scope)?;
+                    result_target = Some(rp);
+                    next_c2 = after_r;
+                } else if kw_at(toks, next_c2, "LINK") {
+                    let (lp, after_l) = parse_eml_place(toks, next_c2 + 1, scope)?;
+                    link_target = Some(lp);
+                    next_c2 = after_l;
+                } else {
+                    break;
+                }
             }
             cur = next_c2;
             reads.push(EmlReadOp {
                 entity: current_entity.clone(),
+                by_assoc,
                 fields,
                 with_changes: cur_with_changes,
                 keys,
                 result_target,
+                link_target,
             });
             continue;
         }

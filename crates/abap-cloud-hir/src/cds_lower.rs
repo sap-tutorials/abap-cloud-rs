@@ -100,7 +100,77 @@ pub fn lower_cds_files(
         finalized.push(v);
     }
 
+    backfill_composition_conditions(&mut finalized);
     finalized
+}
+
+/// In ABAP CDS View Entities, `composition [0..*] of Child as _Child` omits `on ...` because
+/// the foreign-key `on` clause is declared on `Child`'s `association to parent Parent as _Parent`.
+/// Synthesize `a.on` on any `SqlCond::True` association whose target entity shares key columns!
+fn backfill_composition_conditions(views: &mut [CdsViewDef]) {
+    let view_keys: HashMap<String, (Vec<String>, HashSet<String>)> = views
+        .iter()
+        .map(|v| {
+            let mut keys = Vec::new();
+            for (idx, item) in v.query.projections.iter().enumerate() {
+                if let SelectItem::Expr {
+                    is_key: true,
+                    alias,
+                    expr,
+                } = item
+                    && let Some(k) = alias
+                        .clone()
+                        .or_else(|| infer_default_col_name(expr))
+                        .or_else(|| v.row_type.fields.get(idx).map(|f| f.name.clone()))
+                {
+                    keys.push(k);
+                }
+            }
+            let cols: HashSet<String> = v.row_type.fields.iter().map(|f| f.name.clone()).collect();
+            (v.name.clone(), (keys, cols))
+        })
+        .collect();
+
+    for v in views.iter_mut() {
+        let Some((my_keys, _)) = view_keys.get(&v.name) else {
+            continue;
+        };
+        for a in &mut v.query.associations {
+            if !matches!(a.on, SqlCond::True) {
+                continue;
+            }
+            let Some((_, target_cols)) = view_keys.get(&a.target) else {
+                continue;
+            };
+            let mut conds = Vec::new();
+            for pk in my_keys {
+                if target_cols.contains(pk) {
+                    conds.push(SqlCond::Compare {
+                        op: BinOp::Eq,
+                        lhs: SqlExpr::ProjectionRef(pk.clone()),
+                        rhs: SqlExpr::ColumnPath {
+                            segments: vec![
+                                PathSegment {
+                                    name: a.name.clone(),
+                                    filter: None,
+                                },
+                                PathSegment {
+                                    name: pk.clone(),
+                                    filter: None,
+                                },
+                            ],
+                        },
+                    });
+                }
+            }
+            if let Some(merged) = conds
+                .into_iter()
+                .reduce(|acc, c| SqlCond::And(Box::new(acc), Box::new(c)))
+            {
+                a.on = merged;
+            }
+        }
+    }
 }
 
 trait SourceFileExt {

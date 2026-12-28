@@ -17,7 +17,7 @@ use rowan::NodeOrToken;
 
 use crate::diagnostics::{CloudDiagnostic, Severity, SourceLoc, Utf16Map};
 use crate::rap_ir::{
-    RapActionDef, RapBdef, RapDerivedTypes, RapDeterminationDef, RapEntityBehavior,
+    RapActionDef, RapAssocDef, RapBdef, RapDerivedTypes, RapDeterminationDef, RapEntityBehavior,
     RapValidationDef,
 };
 use crate::sql_ir::{CdsViewDef, SelectItem};
@@ -97,14 +97,21 @@ fn lower_single_bdef(
     }
 
     let mut entities = Vec::with_capacity(behavior_defs.len());
+    let mut raw_assocs_per_entity: Vec<Vec<(String, bool)>> =
+        Vec::with_capacity(behavior_defs.len());
     for def in &behavior_defs {
-        entities.push(lower_entity_behavior(
+        let (ent, raw_assocs) = lower_entity_behavior(
             def,
             default_impl_class.as_deref(),
+            with_draft,
             cds_views,
             global_types,
-        )?);
+        )?;
+        entities.push(ent);
+        raw_assocs_per_entity.push(raw_assocs);
     }
+
+    populate_entity_associations(&mut entities, &raw_assocs_per_entity, cds_views, with_draft);
 
     let root_entity = entities[0].entity_name.clone();
 
@@ -168,9 +175,10 @@ fn lower_single_bdef(
 fn lower_entity_behavior(
     def: &Definition,
     default_impl: Option<&str>,
+    with_draft: bool,
     cds_views: &[CdsViewDef],
     global_types: &HashMap<String, AbapType>,
-) -> Result<RapEntityBehavior, String> {
+) -> Result<(RapEntityBehavior, Vec<(String, bool)>), String> {
     let entity_name = def
         .name()
         .ok_or("`define behavior for` missing entity name")?
@@ -180,9 +188,10 @@ fn lower_entity_behavior(
         .alias()
         .map_or_else(|| entity_name.clone(), |a| a.trim().to_ascii_uppercase());
 
-    // Header tokens before `{`: `persistent table /dmo/travel`, `implementation in class zbp_...`
+    // Header tokens before `{`: `persistent table /dmo/travel`, `draft table zrap_d_travel`, `implementation in class zbp_...`
     let header_toks = header_tokens_before_block(def.syntax());
-    let persistent_table = find_table_after_persistent(&header_toks);
+    let persistent_table = find_table_after_kw_pair(&header_toks, "persistent", "table");
+    let mut draft_table = find_table_after_kw_pair(&header_toks, "draft", "table");
     let impl_class = find_word_after(&header_toks, "class")
         .map(|s| s.to_ascii_uppercase())
         .or_else(|| default_impl.map(str::to_string));
@@ -196,6 +205,9 @@ fn lower_entity_behavior(
     let mut actions = Vec::new();
     let mut determinations = Vec::new();
     let mut validations = Vec::new();
+    let mut prepare_validations = Vec::new();
+    let mut prepare_determinations = Vec::new();
+    let mut raw_assocs: Vec<(String, bool)> = Vec::new();
     let mut field_mapping = Vec::new();
 
     for stmt in def.statements() {
@@ -208,6 +220,28 @@ fn lower_entity_behavior(
             has_update = true;
         } else if words == "delete" || words.starts_with("delete ") {
             has_delete = true;
+        } else if words.starts_with("draft table") {
+            if draft_table.is_none() {
+                draft_table = find_table_after_kw_pair(&toks, "draft", "table");
+            }
+        } else if words.starts_with("draft determine action") {
+            parse_prepare_block(&stmt, &mut prepare_validations, &mut prepare_determinations);
+        } else if words.starts_with("draft action") {
+            if let Some(act) = parse_action_stmt(&toks) {
+                actions.push(act);
+            }
+        } else if words.starts_with("association") {
+            if let Some(assoc_name) = find_word_after(&toks, "association") {
+                let norm = assoc_name.trim_start_matches('\\').to_ascii_uppercase();
+                let assoc_has_create = stmt.statements().into_iter().any(|s| {
+                    let sw = s.words();
+                    sw == "create" || sw.starts_with("create ")
+                }) || toks
+                    .iter()
+                    .skip(2)
+                    .any(|t| t.eq_ignore_ascii_case("create"));
+                raw_assocs.push((norm, assoc_has_create));
+            }
         } else if words.starts_with("field") {
             parse_field_characteristics(
                 stmt.syntax(),
@@ -234,27 +268,34 @@ fn lower_entity_behavior(
 
     // Resolve entity fields & key fields from `CdsViewDef` or `global_types`
     let (key_fields, all_fields) = resolve_entity_fields(&entity_name, cds_views, global_types);
-    let derived = build_entity_derived_types(&entity_name, &key_fields, &all_fields);
+    let derived = build_entity_derived_types(&entity_name, &key_fields, &all_fields, with_draft);
 
-    Ok(RapEntityBehavior {
-        entity_name,
-        alias,
-        persistent_table,
-        impl_class,
-        has_create,
-        has_update,
-        has_delete,
-        readonly_fields,
-        mandatory_fields,
-        managed_numbering_fields,
-        actions,
-        determinations,
-        validations,
-        field_mapping,
-        key_fields,
-        all_fields,
-        derived,
-    })
+    Ok((
+        RapEntityBehavior {
+            entity_name,
+            alias,
+            persistent_table,
+            draft_table,
+            impl_class,
+            has_create,
+            has_update,
+            has_delete,
+            readonly_fields,
+            mandatory_fields,
+            managed_numbering_fields,
+            actions,
+            determinations,
+            validations,
+            prepare_validations,
+            prepare_determinations,
+            associations: Vec::new(),
+            field_mapping,
+            key_fields,
+            all_fields,
+            derived,
+        },
+        raw_assocs,
+    ))
 }
 
 fn resolve_entity_fields(
@@ -314,8 +355,9 @@ fn build_entity_derived_types(
     entity_name: &str,
     key_fields: &[String],
     all_fields: &[(String, AbapType)],
+    with_draft: bool,
 ) -> RapDerivedTypes {
-    let key_struct_fields: Vec<StructField> = all_fields
+    let mut key_struct_fields: Vec<StructField> = all_fields
         .iter()
         .filter(|(n, _)| key_fields.contains(n))
         .map(|(n, ty)| StructField {
@@ -323,6 +365,12 @@ fn build_entity_derived_types(
             ty: ty.clone(),
         })
         .collect();
+    if with_draft {
+        key_struct_fields.push(StructField {
+            name: "%IS_DRAFT".into(),
+            ty: AbapType::Numc(2),
+        });
+    }
 
     let tky_struct = Rc::new(StructType {
         name: Some(format!("%TKY_{entity_name}")),
@@ -359,11 +407,17 @@ fn build_entity_derived_types(
         fields: key_row_fields,
     });
 
-    // `create_row` (`%CID`, all entity fields, `%CONTROL`)
+    // `create_row` (`%CID`, `%IS_DRAFT`?, all entity fields, `%CONTROL`)
     let mut create_fields = vec![StructField {
         name: "%CID".into(),
         ty: AbapType::String,
     }];
+    if with_draft {
+        create_fields.push(StructField {
+            name: "%IS_DRAFT".into(),
+            ty: AbapType::Numc(2),
+        });
+    }
     for (n, ty) in all_fields {
         create_fields.push(StructField {
             name: n.clone(),
@@ -379,7 +433,7 @@ fn build_entity_derived_types(
         fields: create_fields,
     });
 
-    // `update_row` (`%CID_REF`, `%TKY`, all entity fields, `%CONTROL`)
+    // `update_row` (`%CID_REF`, `%TKY`, `%IS_DRAFT`?, all entity fields, `%CONTROL`)
     let mut update_fields = vec![
         StructField {
             name: "%CID_REF".into(),
@@ -390,6 +444,12 @@ fn build_entity_derived_types(
             ty: AbapType::Struct(Rc::clone(&tky_struct)),
         },
     ];
+    if with_draft {
+        update_fields.push(StructField {
+            name: "%IS_DRAFT".into(),
+            ty: AbapType::Numc(2),
+        });
+    }
     for (n, ty) in all_fields {
         update_fields.push(StructField {
             name: n.clone(),
@@ -405,11 +465,17 @@ fn build_entity_derived_types(
         fields: update_fields,
     });
 
-    // `read_result_row` (`%TKY` + all entity fields)
+    // `read_result_row` (`%TKY`, `%IS_DRAFT`?, + all entity fields)
     let mut read_res_fields = vec![StructField {
         name: "%TKY".into(),
         ty: AbapType::Struct(Rc::clone(&tky_struct)),
     }];
+    if with_draft {
+        read_res_fields.push(StructField {
+            name: "%IS_DRAFT".into(),
+            ty: AbapType::Numc(2),
+        });
+    }
     for (n, ty) in all_fields {
         read_res_fields.push(StructField {
             name: n.clone(),
@@ -421,17 +487,21 @@ fn build_entity_derived_types(
         fields: read_res_fields.clone(),
     });
 
-    // ABAP 2611/2027 `read_changes_row` (`%TKY`, `%CHG` c(1), all entity fields, `%CONTROL`)
-    let mut read_chg_fields = vec![
-        StructField {
-            name: "%TKY".into(),
-            ty: AbapType::Struct(Rc::clone(&tky_struct)),
-        },
-        StructField {
-            name: "%CHG".into(),
-            ty: AbapType::Char(1),
-        },
-    ];
+    // ABAP 2611/2027 `read_changes_row` (`%TKY`, `%IS_DRAFT`?, `%CHG` c(1), all entity fields, `%CONTROL`)
+    let mut read_chg_fields = vec![StructField {
+        name: "%TKY".into(),
+        ty: AbapType::Struct(Rc::clone(&tky_struct)),
+    }];
+    if with_draft {
+        read_chg_fields.push(StructField {
+            name: "%IS_DRAFT".into(),
+            ty: AbapType::Numc(2),
+        });
+    }
+    read_chg_fields.push(StructField {
+        name: "%CHG".into(),
+        ty: AbapType::Char(1),
+    });
     for (n, ty) in all_fields {
         read_chg_fields.push(StructField {
             name: n.clone(),
@@ -546,6 +616,141 @@ fn build_entity_derived_types(
     }
 }
 
+fn populate_entity_associations(
+    entities: &mut [RapEntityBehavior],
+    raw_assocs_per_entity: &[Vec<(String, bool)>],
+    cds_views: &[CdsViewDef],
+    with_draft: bool,
+) {
+    let snapshot: Vec<RapEntityBehavior> = entities.to_vec();
+
+    for (idx, ent) in entities.iter_mut().enumerate() {
+        let cds_assocs = cds_views
+            .iter()
+            .find(|v| v.name == ent.entity_name)
+            .map(|v| v.query.associations.clone())
+            .unwrap_or_default();
+
+        let mut pairs = raw_assocs_per_entity.get(idx).cloned().unwrap_or_default();
+        // Also expose any CDS composition/association pointing to another entity in this BDEF
+        for ca in &cds_assocs {
+            if snapshot
+                .iter()
+                .any(|e| e.entity_name == ca.target || e.alias == ca.target)
+                && !pairs.iter().any(|(n, _)| n == &ca.name)
+            {
+                pairs.push((ca.name.clone(), false));
+            }
+        }
+
+        let mut built_assocs = Vec::new();
+        for (raw_name, has_create) in pairs {
+            let assoc_name = if raw_name.starts_with('_') {
+                raw_name
+            } else {
+                format!("_{raw_name}")
+            };
+            let Some(target_ent) = cds_assocs
+                .iter()
+                .find(|ca| ca.name == assoc_name)
+                .and_then(|ca| {
+                    snapshot
+                        .iter()
+                        .find(|e| e.entity_name == ca.target || e.alias == ca.target)
+                })
+                .or_else(|| {
+                    let guess = assoc_name.trim_start_matches('_');
+                    snapshot
+                        .iter()
+                        .find(|e| e.alias == guess || e.entity_name.ends_with(guess))
+                })
+            else {
+                continue;
+            };
+
+            // Determine `(source_key, target_key)` join pairs from shared key/attribute names
+            let mut join_keys = Vec::new();
+            for sk in &ent.key_fields {
+                if target_ent.all_fields.iter().any(|(tf, _)| tf == sk) {
+                    join_keys.push((sk.clone(), sk.clone()));
+                }
+            }
+            if join_keys.is_empty() {
+                for tk in &target_ent.key_fields {
+                    if ent.all_fields.iter().any(|(sf, _)| sf == tk) {
+                        join_keys.push((tk.clone(), tk.clone()));
+                    }
+                }
+            }
+
+            // `STRUCTURE FOR CREATE <Parent>\<Assoc>`: `%CID_REF`, `%TKY`, parent keys (`%IS_DRAFT`?), `%TARGET`
+            let mut cba_fields = vec![
+                StructField {
+                    name: "%CID_REF".into(),
+                    ty: AbapType::String,
+                },
+                StructField {
+                    name: "%TKY".into(),
+                    ty: AbapType::Struct(Rc::clone(&ent.derived.tky_struct)),
+                },
+            ];
+            for (n, ty) in &ent.all_fields {
+                if ent.key_fields.contains(n) {
+                    cba_fields.push(StructField {
+                        name: n.clone(),
+                        ty: ty.clone(),
+                    });
+                }
+            }
+            if with_draft {
+                cba_fields.push(StructField {
+                    name: "%IS_DRAFT".into(),
+                    ty: AbapType::Numc(2),
+                });
+            }
+            cba_fields.push(StructField {
+                name: "%TARGET".into(),
+                ty: std_tab(AbapType::Struct(Rc::clone(&target_ent.derived.create_row))),
+            });
+            let create_by_assoc_row = Rc::new(StructType {
+                name: Some(format!(
+                    "STRUCTURE FOR CREATE {}\\{assoc_name}",
+                    ent.entity_name
+                )),
+                fields: cba_fields,
+            });
+
+            // `STRUCTURE FOR READ LINK <Parent>\<Assoc>`: `SOURCE` + `TARGET`
+            let read_link_row = Rc::new(StructType {
+                name: Some(format!(
+                    "STRUCTURE FOR READ LINK {}\\{assoc_name}",
+                    ent.entity_name
+                )),
+                fields: vec![
+                    StructField {
+                        name: "SOURCE".into(),
+                        ty: AbapType::Struct(Rc::clone(&ent.derived.key_row)),
+                    },
+                    StructField {
+                        name: "TARGET".into(),
+                        ty: AbapType::Struct(Rc::clone(&target_ent.derived.key_row)),
+                    },
+                ],
+            });
+
+            built_assocs.push(RapAssocDef {
+                name: assoc_name,
+                target_entity: target_ent.entity_name.clone(),
+                has_create,
+                join_keys,
+                create_by_assoc_row,
+                read_link_row,
+            });
+        }
+        ent.associations = built_assocs;
+    }
+}
+
 fn register_bdef_derived_types(
     root_entity: &str,
     entities: &[RapEntityBehavior],
@@ -554,9 +759,11 @@ fn register_bdef_derived_types(
     reported_resp: &Rc<StructType>,
     global_types: &mut HashMap<String, AbapType>,
 ) {
-    for key_root in
-        std::iter::once(root_entity.to_string()).chain(entities.first().map(|e| e.alias.clone()))
-    {
+    for key_root in std::iter::once(root_entity.to_string()).chain(
+        entities
+            .iter()
+            .flat_map(|e| [e.entity_name.clone(), e.alias.clone()]),
+    ) {
         global_types.insert(
             format!("RAP::RESPONSE_MAPPED::{key_root}"),
             AbapType::Struct(Rc::clone(mapped_resp)),
@@ -626,6 +833,45 @@ fn register_bdef_derived_types(
                 format!("RAP::TABLE_FOR_ACTION_RESULT::{key}"),
                 std_tab(AbapType::Struct(Rc::clone(&ent.derived.action_result_row))),
             );
+        }
+
+        // Register `TABLE / STRUCTURE FOR (CREATE | READ LINK | READ RESULT | READ IMPORT) <Parent>\<Assoc>`
+        for assoc in &ent.associations {
+            let target_ent = entities
+                .iter()
+                .find(|e| e.entity_name == assoc.target_entity);
+            let bare_assoc = assoc.name.trim_start_matches('_');
+            for parent_key in [&ent.entity_name, &ent.alias] {
+                for assoc_suffix in [assoc.name.as_str(), bare_assoc] {
+                    let qual = format!("{parent_key}\\{assoc_suffix}");
+                    global_types.insert(
+                        format!("RAP::TABLE_FOR_CREATE::{qual}"),
+                        std_tab(AbapType::Struct(Rc::clone(&assoc.create_by_assoc_row))),
+                    );
+                    global_types.insert(
+                        format!("RAP::STRUCT_FOR_CREATE::{qual}"),
+                        AbapType::Struct(Rc::clone(&assoc.create_by_assoc_row)),
+                    );
+                    global_types.insert(
+                        format!("RAP::TABLE_FOR_READ_LINK::{qual}"),
+                        std_tab(AbapType::Struct(Rc::clone(&assoc.read_link_row))),
+                    );
+                    global_types.insert(
+                        format!("RAP::STRUCT_FOR_READ_LINK::{qual}"),
+                        AbapType::Struct(Rc::clone(&assoc.read_link_row)),
+                    );
+                    global_types.insert(
+                        format!("RAP::TABLE_FOR_READ_IMPORT::{qual}"),
+                        std_tab(AbapType::Struct(Rc::clone(&ent.derived.key_row))),
+                    );
+                    if let Some(te) = target_ent {
+                        global_types.insert(
+                            format!("RAP::TABLE_FOR_READ_RESULT::{qual}"),
+                            std_tab(AbapType::Struct(Rc::clone(&te.derived.read_result_row))),
+                        );
+                    }
+                }
+            }
         }
     }
 }
@@ -782,10 +1028,32 @@ fn find_word_after(toks: &[String], kw: &str) -> Option<String> {
     toks.get(pos + 1).cloned()
 }
 
-fn find_table_after_persistent(toks: &[String]) -> Option<String> {
-    let pos = toks.windows(2).position(|w| {
-        w[0].eq_ignore_ascii_case("persistent") && w[1].eq_ignore_ascii_case("table")
-    })?;
+fn parse_prepare_block(
+    stmt: &Stmt,
+    validations: &mut Vec<String>,
+    determinations: &mut Vec<String>,
+) {
+    for sub in stmt.statements() {
+        let stoks = stmt_tokens(sub.syntax());
+        if let Some(v) = find_word_after(&stoks, "validation") {
+            let v_up = v.trim_end_matches(';').to_ascii_uppercase();
+            if !validations.contains(&v_up) {
+                validations.push(v_up);
+            }
+        }
+        if let Some(d) = find_word_after(&stoks, "determination") {
+            let d_up = d.trim_end_matches(';').to_ascii_uppercase();
+            if !determinations.contains(&d_up) {
+                determinations.push(d_up);
+            }
+        }
+    }
+}
+
+fn find_table_after_kw_pair(toks: &[String], kw1: &str, kw2: &str) -> Option<String> {
+    let pos = toks
+        .windows(2)
+        .position(|w| w[0].eq_ignore_ascii_case(kw1) && w[1].eq_ignore_ascii_case(kw2))?;
     // Handle `/dmo/travel` whether 1 token or `/` `dmo` `/` `travel`
     let mut i = pos + 2;
     let mut name = String::new();
@@ -793,7 +1061,16 @@ fn find_table_after_persistent(toks: &[String]) -> Option<String> {
         let low = t.to_ascii_lowercase();
         if matches!(
             low.as_str(),
-            "lock" | "authorization" | "etag" | "draft" | "late" | "early" | "implementation" | "{"
+            "lock"
+                | "authorization"
+                | "etag"
+                | "draft"
+                | "persistent"
+                | "late"
+                | "early"
+                | "implementation"
+                | "{"
+                | ";"
         ) {
             break;
         }

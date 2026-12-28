@@ -1756,4 +1756,417 @@ out->write( |prem={ lv_premium } cheap='{ lv_cheap }' compat={ lv_compat } case=
             "prem=X cheap='' compat=X case=poly:920.00 tpl=X"
         );
     }
+
+    #[test]
+    fn polymorphic_struct_inline_length_and_decimals_multi_component() {
+        let res = eval_ok(
+            r#"
+CLASS lcl_fare_calc DEFINITION.
+  PUBLIC SECTION.
+    TYPES ty_fare_input TYPE ANY STRUCTURE CONTAINING
+      base_fare TYPE p LENGTH 8 DECIMALS 2
+      surcharge TYPE p LENGTH 8 DECIMALS 2.
+
+    CLASS-METHODS total_with_tax
+      IMPORTING is_fare TYPE ty_fare_input
+      RETURNING VALUE(rv_total) TYPE p.
+ENDCLASS.
+
+CLASS lcl_fare_calc IMPLEMENTATION.
+  METHOD total_with_tax.
+    rv_total = is_fare-base_fare + is_fare-surcharge.
+  ENDMETHOD.
+ENDCLASS.
+
+TYPES: BEGIN OF ty_b,
+         carrid    TYPE c LENGTH 3,
+         surcharge TYPE p LENGTH 8 DECIMALS 2,
+         base_fare TYPE p LENGTH 8 DECIMALS 2,
+       END OF ty_b.
+FINAL(ls_b) = VALUE ty_b( carrid = 'SQ' surcharge = p`20.00` base_fare = p`100.00` ).
+out->write( |sum={ lcl_fare_calc=>total_with_tax( ls_b ) }| ).
+"#,
+        );
+        assert_eq!(res.console.plain_text(), "sum=120");
+    }
+
+    #[test]
+    fn rap_phase2_parent_child_composition_create_and_read_by_booking() {
+        let files = vec![
+            SourceFileInput {
+                name: "zi_rap_travel_c.ddls.asddls".into(),
+                content: r#"
+@AccessControl.authorizationCheck: #NOT_REQUIRED
+define root view entity ZI_RAP_Travel_C
+  as select from /dmo/travel
+  composition [0..*] of ZI_RAP_Booking_C as _Booking
+{
+  key travel_id      as TravelId,
+      agency_id      as AgencyId,
+      customer_id    as CustomerId,
+      begin_date     as BeginDate,
+      end_date       as EndDate,
+      total_price    as TotalPrice,
+      currency_code  as CurrencyCode,
+      description    as Description,
+      overall_status as OverallStatus,
+      _Booking
+}
+"#
+                .into(),
+            },
+            SourceFileInput {
+                name: "zi_rap_booking_c.ddls.asddls".into(),
+                content: r#"
+@AccessControl.authorizationCheck: #NOT_REQUIRED
+define view entity ZI_RAP_Booking_C
+  as select from /dmo/booking
+  association to parent ZI_RAP_Travel_C as _Travel
+    on $projection.TravelId = _Travel.TravelId
+{
+  key travel_id      as TravelId,
+  key booking_id     as BookingId,
+      booking_date   as BookingDate,
+      customer_id    as CustomerId,
+      carrier_id     as CarrierId,
+      connection_id  as ConnectionId,
+      flight_date    as FlightDate,
+      flight_price   as FlightPrice,
+      currency_code  as CurrencyCode,
+      booking_status as BookingStatus,
+      _Travel
+}
+"#
+                .into(),
+            },
+            SourceFileInput {
+                name: "zi_rap_travel_c.bdef.asbdef".into(),
+                content: r#"
+managed implementation in class zbp_i_rap_travel_c unique;
+strict ( 2 );
+
+define behavior for ZI_RAP_Travel_C alias Travel
+persistent table /dmo/travel
+lock master
+authorization master ( instance )
+{
+  create;
+  update;
+  delete;
+  field ( readonly, numbering : managed ) TravelId;
+  determination setInitialStatus on modify { create; }
+  association _Booking { create; }
+  mapping for /dmo/travel
+  {
+    TravelId      = travel_id;
+    AgencyId      = agency_id;
+    CustomerId    = customer_id;
+    BeginDate     = begin_date;
+    EndDate       = end_date;
+    TotalPrice    = total_price;
+    CurrencyCode  = currency_code;
+    Description   = description;
+    OverallStatus = overall_status;
+  }
+}
+
+define behavior for ZI_RAP_Booking_C alias Booking
+persistent table /dmo/booking
+lock dependent by _Travel
+authorization dependent by _Travel
+{
+  update;
+  delete;
+  field ( readonly ) TravelId;
+  field ( readonly, numbering : managed ) BookingId;
+  determination setBookingStatus on modify { create; }
+  association _Travel;
+  mapping for /dmo/booking
+  {
+    TravelId      = travel_id;
+    BookingId     = booking_id;
+    BookingDate   = booking_date;
+    CustomerId    = customer_id;
+    CarrierId     = carrier_id;
+    ConnectionId  = connection_id;
+    FlightDate    = flight_date;
+    FlightPrice   = flight_price;
+    CurrencyCode  = currency_code;
+    BookingStatus = booking_status;
+  }
+}
+"#
+                .into(),
+            },
+            SourceFileInput {
+                name: "zbp_i_rap_travel_c.clas.abap".into(),
+                content: r#"
+CLASS lhc_travel DEFINITION INHERITING FROM cl_abap_behavior_handler.
+  PRIVATE SECTION.
+    METHODS setInitialStatus FOR DETERMINE ON MODIFY
+      IMPORTING keys FOR Travel~setInitialStatus.
+    METHODS setBookingStatus FOR DETERMINE ON MODIFY
+      IMPORTING keys FOR Booking~setBookingStatus.
+ENDCLASS.
+
+CLASS lhc_travel IMPLEMENTATION.
+  METHOD setInitialStatus.
+    MODIFY ENTITIES OF ZI_RAP_Travel_C IN LOCAL MODE
+      ENTITY Travel
+      UPDATE FIELDS ( OverallStatus )
+      WITH VALUE #( FOR k IN keys ( %tky = k-%tky OverallStatus = 'O' ) ).
+  ENDMETHOD.
+
+  METHOD setBookingStatus.
+    MODIFY ENTITIES OF ZI_RAP_Travel_C IN LOCAL MODE
+      ENTITY Booking
+      UPDATE FIELDS ( BookingStatus )
+      WITH VALUE #( FOR k IN keys ( %tky = k-%tky BookingStatus = 'N' ) ).
+  ENDMETHOD.
+ENDCLASS.
+"#
+                .into(),
+            },
+            SourceFileInput {
+                name: "zcl_run_comp.abap".into(),
+                content: r#"
+DATA lt_cba TYPE TABLE FOR CREATE ZI_RAP_Travel_C\_Booking.
+lt_cba = VALUE #( (
+  %cid_ref = 'NEW_TRV'
+  %target  = VALUE #(
+    ( %cid = 'B1' BookingDate = '20270501' CustomerId = '000001' CarrierId = 'LH' ConnectionId = '0400' FlightDate = '20270601' FlightPrice = '640.00' CurrencyCode = 'EUR' )
+    ( %cid = 'B2' BookingDate = '20270501' CustomerId = '000001' CarrierId = 'SQ' ConnectionId = '0001' FlightDate = '20270605' FlightPrice = '980.00' CurrencyCode = 'EUR' )
+  )
+) ).
+
+MODIFY ENTITIES OF ZI_RAP_Travel_C
+  ENTITY Travel
+    CREATE FIELDS ( AgencyId CustomerId BeginDate EndDate TotalPrice CurrencyCode Description )
+    WITH VALUE #( ( %cid = 'NEW_TRV' AgencyId = '070001' CustomerId = '000001' BeginDate = '20270601' EndDate = '20270610' TotalPrice = '1620.00' CurrencyCode = 'EUR' Description = `Multi-Leg Trip` ) )
+    CREATE BY \_Booking FROM lt_cba
+  MAPPED FINAL(ls_mapped)
+  FAILED FINAL(ls_failed).
+
+FINAL(lv_tid) = ls_mapped-travel[ 1 ]-TravelId.
+DATA lt_links TYPE TABLE FOR READ LINK ZI_RAP_Travel_C\_Booking.
+
+READ ENTITIES OF ZI_RAP_Travel_C
+  ENTITY Travel BY \_Booking
+  ALL FIELDS WITH VALUE #( ( TravelId = lv_tid ) )
+  RESULT FINAL(lt_bookings)
+  LINK lt_links.
+
+COMMIT ENTITIES.
+
+SELECT FROM /dmo/booking
+  FIELDS booking_id, carrier_id, booking_status
+  WHERE travel_id = @lv_tid
+  ORDER BY booking_id ASCENDING
+  INTO TABLE @FINAL(lt_db_bookings).
+
+out->write( |Trv={ lv_tid } MappedBookings={ lines( ls_mapped-booking ) } ReadBookings={ lines( lt_bookings ) } Links={ lines( lt_links ) } DbRows={ lines( lt_db_bookings ) } First={ lt_db_bookings[ 1 ]-carrier_id }/{ lt_db_bookings[ 1 ]-booking_status } Second={ lt_db_bookings[ 2 ]-carrier_id }/{ lt_db_bookings[ 2 ]-booking_status }| ).
+"#
+                .into(),
+            },
+        ];
+
+        let (ws, opt_res) = run_sources(&files, VmConfig::default(), false);
+        assert!(
+            ws.diagnostics.is_empty(),
+            "unexpected diagnostics: {:?}",
+            ws.diagnostics
+        );
+        let res = opt_res.unwrap();
+        assert!(res.runtime_error.is_none(), "{:?}", res.runtime_error);
+        assert_eq!(
+            res.console.plain_text(),
+            "Trv=00000007 MappedBookings=2 ReadBookings=2 Links=2 DbRows=2 First=LH/N Second=SQ/N"
+        );
+
+        // Also verify Time-Travel Debugger `/h` captures both `ZI_RAP_TRAVEL_C` and `ZI_RAP_BOOKING_C` in RAP buffer!
+        let prog = compile_workspace(&ws);
+        let mut dbg_vm = Vm::new(&prog, VmConfig::default());
+        let trace = dbg_vm.execute_with_trace(false, 500);
+        assert!(
+            trace.steps.iter().any(|s| {
+                s.rap_buffer
+                    .iter()
+                    .any(|b| b.entity_name == "ZI_RAP_BOOKING_C" && b.created_count == 2)
+            }),
+            "expected child ZI_RAP_BOOKING_C in Time-Travel RAP buffer!"
+        );
+    }
+
+    #[test]
+    fn rap_phase2_managed_draft_edit_prepare_activate_and_discard() {
+        let files = vec![
+            SourceFileInput {
+                name: "zi_rap_travel_d.ddls.asddls".into(),
+                content: r#"
+@AccessControl.authorizationCheck: #NOT_REQUIRED
+define root view entity ZI_RAP_Travel_D
+  as select from /dmo/travel
+{
+  key travel_id      as TravelId,
+      agency_id      as AgencyId,
+      customer_id    as CustomerId,
+      begin_date     as BeginDate,
+      end_date       as EndDate,
+      total_price    as TotalPrice,
+      currency_code  as CurrencyCode,
+      description    as Description,
+      overall_status as OverallStatus
+}
+"#
+                .into(),
+            },
+            SourceFileInput {
+                name: "zi_rap_travel_d.bdef.asbdef".into(),
+                content: r#"
+managed implementation in class zbp_i_rap_travel_d unique;
+strict ( 2 );
+with draft;
+
+define behavior for ZI_RAP_Travel_D alias Travel
+persistent table /dmo/travel
+draft table zrap_d_travel
+lock master total etag BeginDate
+authorization master ( instance )
+{
+  create;
+  update;
+  delete;
+  field ( readonly, numbering : managed ) TravelId;
+  validation validateDates on save { create; update; field BeginDate, EndDate; }
+  draft action Edit;
+  draft action Activate optimized;
+  draft action Discard;
+  draft action Resume;
+  draft determine action Prepare
+  {
+    validation validateDates;
+  }
+  mapping for /dmo/travel
+  {
+    TravelId      = travel_id;
+    AgencyId      = agency_id;
+    CustomerId    = customer_id;
+    BeginDate     = begin_date;
+    EndDate       = end_date;
+    TotalPrice    = total_price;
+    CurrencyCode  = currency_code;
+    Description   = description;
+    OverallStatus = overall_status;
+  }
+}
+"#
+                .into(),
+            },
+            SourceFileInput {
+                name: "zbp_i_rap_travel_d.clas.abap".into(),
+                content: r#"
+CLASS lhc_travel DEFINITION INHERITING FROM cl_abap_behavior_handler.
+  PRIVATE SECTION.
+    METHODS validateDates FOR VALIDATE ON SAVE
+      IMPORTING keys FOR Travel~validateDates.
+ENDCLASS.
+
+CLASS lhc_travel IMPLEMENTATION.
+  METHOD validateDates.
+    READ ENTITIES OF ZI_RAP_Travel_D IN LOCAL MODE
+      ENTITY Travel
+      FIELDS ( BeginDate EndDate )
+      WITH CORRESPONDING #( keys )
+      RESULT FINAL(lt_travels).
+
+    LOOP AT lt_travels INTO FINAL(ls_trv).
+      IF ls_trv-EndDate < ls_trv-BeginDate.
+        APPEND VALUE #( %tky = ls_trv-%tky %fail = `END_BEFORE_BEGIN` ) TO failed-travel.
+      ENDIF.
+    ENDLOOP.
+  ENDMETHOD.
+ENDCLASS.
+"#
+                .into(),
+            },
+            SourceFileInput {
+                name: "zcl_run_draft.abap".into(),
+                content: r#"
+" 1. Edit active Travel 00000001 into Draft (%is_draft = if_abap_behv=>mk-on = '01')
+MODIFY ENTITIES OF ZI_RAP_Travel_D
+  ENTITY Travel
+  EXECUTE Edit FROM VALUE #( ( TravelId = '00000001' ) )
+  MAPPED FINAL(ls_edit_map).
+
+FINAL(ls_draft_tky) = ls_edit_map-travel[ 1 ]-%tky.
+out->write( |DraftFlag={ ls_draft_tky-%is_draft } EqMkOn={ ls_draft_tky-%is_draft = if_abap_behv=>mk-on }| ).
+
+" 2. Modify draft with INVALID dates first and verify Prepare catches it without touching active DB
+MODIFY ENTITIES OF ZI_RAP_Travel_D
+  ENTITY Travel
+  UPDATE FIELDS ( BeginDate EndDate Description )
+  WITH VALUE #( ( %tky = ls_draft_tky BeginDate = '20271010' EndDate = '20271001' Description = `Draft V2` ) ).
+
+COMMIT ENTITIES.
+SELECT SINGLE description FROM /dmo/travel WHERE travel_id = '00000001' INTO @FINAL(lv_active_before).
+
+MODIFY ENTITIES OF ZI_RAP_Travel_D
+  ENTITY Travel
+  EXECUTE Prepare FROM VALUE #( ( %tky = ls_draft_tky ) )
+  FAILED FINAL(ls_prep_fail).
+out->write( |PrepInvalidFailed={ lines( ls_prep_fail-travel ) } ActiveChangedEarly={ lv_active_before = `Draft V2` }| ).
+
+" 3. Fix dates on draft, Prepare -> 0 failures, Activate + COMMIT ENTITIES -> promotes to active DB!
+MODIFY ENTITIES OF ZI_RAP_Travel_D
+  ENTITY Travel
+  UPDATE FIELDS ( EndDate )
+  WITH VALUE #( ( %tky = ls_draft_tky EndDate = '20271020' ) ).
+
+MODIFY ENTITIES OF ZI_RAP_Travel_D
+  ENTITY Travel
+  EXECUTE Activate FROM VALUE #( ( %tky = ls_draft_tky ) )
+  MAPPED FINAL(ls_act_map)
+  FAILED FINAL(ls_act_fail).
+COMMIT ENTITIES.
+
+SELECT SINGLE description FROM /dmo/travel WHERE travel_id = '00000001' INTO @FINAL(lv_active_after).
+out->write( |ActFlag={ ls_act_map-travel[ 1 ]-%is_draft } ActFail={ lines( ls_act_fail-travel ) } ActiveAfter={ lv_active_after }| ).
+
+" 4. Edit Travel 00000002 -> Discard -> READ WITH CHANGES must place discarded draft in FAILED (not RESULT)!
+MODIFY ENTITIES OF ZI_RAP_Travel_D
+  ENTITY Travel
+  EXECUTE Edit FROM VALUE #( ( TravelId = '00000002' ) )
+  MAPPED FINAL(ls_edit2).
+FINAL(ls_d2_tky) = ls_edit2-travel[ 1 ]-%tky.
+
+MODIFY ENTITIES OF ZI_RAP_Travel_D
+  ENTITY Travel
+  EXECUTE Discard FROM VALUE #( ( %tky = ls_d2_tky ) ).
+
+DATA lt_chg TYPE TABLE FOR READ CHANGES ZI_RAP_Travel_D.
+READ ENTITIES OF ZI_RAP_Travel_D IN LOCAL MODE
+  ENTITY Travel WITH CHANGES
+  ALL FIELDS WITH VALUE #( ( %tky = ls_d2_tky ) )
+  RESULT lt_chg
+  FAILED FINAL(ls_disc_fail).
+
+out->write( |DiscardedResult={ lines( lt_chg ) } DiscardedFailed={ lines( ls_disc_fail-travel ) }| ).
+"#
+                .into(),
+            },
+        ];
+
+        let (ws, opt_res) = run_sources(&files, VmConfig::default(), false);
+        assert!(
+            ws.diagnostics.is_empty(),
+            "unexpected diagnostics: {:?}",
+            ws.diagnostics
+        );
+        let res = opt_res.unwrap();
+        assert!(res.runtime_error.is_none(), "{:?}", res.runtime_error);
+        assert_eq!(
+            res.console.plain_text(),
+            "DraftFlag=01 EqMkOn=X\nPrepInvalidFailed=1 ActiveChangedEarly=\nActFlag=00 ActFail=0 ActiveAfter=Draft V2\nDiscardedResult=0 DiscardedFailed=1"
+        );
+    }
 }
