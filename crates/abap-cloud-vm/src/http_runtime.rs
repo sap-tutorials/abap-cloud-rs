@@ -247,9 +247,10 @@ impl Vm<'_> {
                         _ => None,
                     })
                     .unwrap_or(200);
-                let reason = self
-                    .get_stdlib_attr(resp_id, "__REASON")
-                    .map_or_else(|| default_reason_phrase(status).into(), |v| v.to_abap_string());
+                let reason = self.get_stdlib_attr(resp_id, "__REASON").map_or_else(
+                    || default_reason_phrase(status).into(),
+                    |v| v.to_abap_string(),
+                );
                 let body = self
                     .get_stdlib_attr(resp_id, "__BODY")
                     .map_or_else(String::new, |v| v.to_abap_string());

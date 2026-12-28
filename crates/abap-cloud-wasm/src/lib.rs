@@ -636,12 +636,8 @@ pub fn invoke_script_json(req_json: &str) -> String {
         if !req.tables.is_empty() {
             vm.load_table_rows(&req.tables);
         }
-        let res = vm.invoke_script_method(
-            &req.class_name,
-            &req.method_name,
-            &req.params,
-            req.key_mode,
-        );
+        let res =
+            vm.invoke_script_method(&req.class_name, &req.method_name, &req.params, req.key_mode);
         serde_json::to_string(&InvokeScriptResponse {
             ok: res.ok,
             diagnostics,
@@ -752,7 +748,13 @@ pub fn dispose_program_json(req_json: &str) -> String {
         Ok(r) => r,
         Err(e) => return err_json(format!("invalid disposeProgram request JSON: {e}")),
     };
-    let disposed = PROGRAM_CACHE.with(|cache| cache.borrow_mut().programs.remove(&req.program_id).is_some());
+    let disposed = PROGRAM_CACHE.with(|cache| {
+        cache
+            .borrow_mut()
+            .programs
+            .remove(&req.program_id)
+            .is_some()
+    });
     serde_json::json!({
         "ok": true,
         "disposed": disposed,

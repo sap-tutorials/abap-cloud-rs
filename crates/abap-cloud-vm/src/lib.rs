@@ -2545,7 +2545,10 @@ ENDCLASS.
             .unwrap();
         assert_eq!(orders_delta.inserted.len(), 1);
         assert_eq!(orders_delta.inserted[0]["book_ID"], serde_json::json!("B1"));
-        assert_eq!(orders_delta.inserted[0]["totalPrice"], serde_json::json!(148.5));
+        assert_eq!(
+            orders_delta.inserted[0]["totalPrice"],
+            serde_json::json!(148.5)
+        );
     }
 
     #[test]

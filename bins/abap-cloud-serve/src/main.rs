@@ -60,39 +60,45 @@ fn collect_source_files(paths: &[PathBuf]) -> Result<Vec<SourceFileInput>, Strin
     let mut out = Vec::new();
     for p in paths {
         if p.is_dir() {
-            let entries =
-                fs::read_dir(p).map_err(|e| format!("failed to read dir `{}`: {e}", p.display()))?;
+            let entries = fs::read_dir(p)
+                .map_err(|e| format!("failed to read dir `{}`: {e}", p.display()))?;
             let mut sub: Vec<PathBuf> = entries
                 .filter_map(Result::ok)
                 .map(|e| e.path())
                 .filter(|sp| {
                     sp.is_file()
-                        && sp
-                            .extension()
-                            .and_then(|s| s.to_str())
-                            .is_some_and(|ext| {
-                                matches!(
-                                    ext.to_ascii_lowercase().as_str(),
-                                    "abap" | "asddls" | "ddls" | "asbdef" | "bdef" | "asddlx" | "asdcls" | "assrvd"
-                                )
-                            })
+                        && sp.extension().and_then(|s| s.to_str()).is_some_and(|ext| {
+                            matches!(
+                                ext.to_ascii_lowercase().as_str(),
+                                "abap"
+                                    | "asddls"
+                                    | "ddls"
+                                    | "asbdef"
+                                    | "bdef"
+                                    | "asddlx"
+                                    | "asdcls"
+                                    | "assrvd"
+                            )
+                        })
                 })
                 .collect();
             sub.sort();
             for sp in sub {
                 let content = fs::read_to_string(&sp)
                     .map_err(|e| format!("failed to read `{}`: {e}", sp.display()))?;
-                let name = sp
-                    .file_name()
-                    .map_or_else(|| sp.display().to_string(), |s| s.to_string_lossy().into_owned());
+                let name = sp.file_name().map_or_else(
+                    || sp.display().to_string(),
+                    |s| s.to_string_lossy().into_owned(),
+                );
                 out.push(SourceFileInput { name, content });
             }
         } else {
             let content = fs::read_to_string(p)
                 .map_err(|e| format!("failed to read `{}`: {e}", p.display()))?;
-            let name = p
-                .file_name()
-                .map_or_else(|| p.display().to_string(), |s| s.to_string_lossy().into_owned());
+            let name = p.file_name().map_or_else(
+                || p.display().to_string(),
+                |s| s.to_string_lossy().into_owned(),
+            );
             out.push(SourceFileInput { name, content });
         }
     }
@@ -116,7 +122,8 @@ fn main() -> ExitCode {
 
     let extra_tables: Vec<ExternalTableDef> = if let Some(tp) = &cli.tables {
         match fs::read_to_string(tp).and_then(|s| {
-            serde_json::from_str(&s).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+            serde_json::from_str(&s)
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
         }) {
             Ok(t) => t,
             Err(e) => {
@@ -168,7 +175,10 @@ fn main() -> ExitCode {
             println!("  http handlers: {:?}", srv.meta.http_handlers);
             println!("  extra tables:  {:?}", srv.meta.tables);
             println!("  health:        http://{}/_health", srv.addr);
-            println!("  rpc:           POST http://{}/_rpc/{{class}}/{{method}}", srv.addr);
+            println!(
+                "  rpc:           POST http://{}/_rpc/{{class}}/{{method}}",
+                srv.addr
+            );
             srv.join();
             ExitCode::SUCCESS
         }

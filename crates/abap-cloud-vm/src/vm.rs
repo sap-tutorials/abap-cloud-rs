@@ -276,7 +276,12 @@ impl<'p> Vm<'p> {
         }
     }
 
-    pub(crate) fn push_host_frame(&mut self, tag: &str, locals: HashMap<String, AbapValue>, loc: SourceLoc) {
+    pub(crate) fn push_host_frame(
+        &mut self,
+        tag: &str,
+        locals: HashMap<String, AbapValue>,
+        loc: SourceLoc,
+    ) {
         self.frames.push(CallFrame {
             class_name: tag.into(),
             method_name: tag.into(),

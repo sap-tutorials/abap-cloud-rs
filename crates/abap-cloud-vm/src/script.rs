@@ -159,10 +159,13 @@ fn rows_same_key(schema: &DdicTableSchema, a: &StructValue, b: &StructValue) -> 
     if schema.key_fields.is_empty() {
         return rows_all_fields_eq(a, b);
     }
-    schema.key_fields.iter().all(|k| match (a.get(k), b.get(k)) {
-        (Some(va), Some(vb)) => va.abap_eq(vb),
-        _ => false,
-    })
+    schema
+        .key_fields
+        .iter()
+        .all(|k| match (a.get(k), b.get(k)) {
+            (Some(va), Some(vb)) => va.abap_eq(vb),
+            _ => false,
+        })
 }
 
 fn rows_all_fields_eq(a: &StructValue, b: &StructValue) -> bool {
@@ -220,9 +223,7 @@ impl Vm<'_> {
     pub(crate) fn snapshot_tables(&self, track_only_extra: bool) -> TableSnapshot {
         let mut snap = HashMap::new();
         for (name, store) in &self.db.tables {
-            if track_only_extra
-                && !self.program.extra_tables.iter().any(|t| t.name == *name)
-            {
+            if track_only_extra && !self.program.extra_tables.iter().any(|t| t.name == *name) {
                 continue;
             }
             snap.insert(name.clone(), store.rows.clone());
@@ -403,10 +404,7 @@ impl Vm<'_> {
         // Normalize incoming param keys for ergonomic camelCase / snake_case / IV_* matching.
         let find_input_param = |abap_param: &str| -> Option<&serde_json::Value> {
             let norm = normalize_param_key(abap_param);
-            if let Some((_, v)) = params
-                .iter()
-                .find(|(k, _)| normalize_param_key(k) == norm)
-            {
+            if let Some((_, v)) = params.iter().find(|(k, _)| normalize_param_key(k) == norm) {
                 return Some(v);
             }
             // Also allow SAP Hungarian prefix stripping (`IV_BOOK_ID` -> `bookId`, `IS_DATA` -> `data`, `IT_ITEMS` -> `items`).
@@ -455,10 +453,8 @@ impl Vm<'_> {
                             && matches!(p.ty, AbapType::Struct(_))
                             && !params.is_empty()
                         {
-                            let obj: serde_json::Map<String, serde_json::Value> = params
-                                .iter()
-                                .map(|(k, v)| (k.clone(), v.clone()))
-                                .collect();
+                            let obj: serde_json::Map<String, serde_json::Value> =
+                                params.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
                             Some(serde_json::Value::Object(obj))
                         } else {
                             None

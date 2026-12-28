@@ -104,17 +104,14 @@ impl SharedDb {
             let Some(store_rows) = self.rows.get_mut(&table_up) else {
                 continue;
             };
-            let keys = self
-                .key_fields
-                .get(&table_up)
-                .cloned()
-                .unwrap_or_default();
+            let keys = self.key_fields.get(&table_up).cloned().unwrap_or_default();
 
             let same_key = |a: &serde_json::Value, b: &serde_json::Value| -> bool {
                 if keys.is_empty() {
                     return a == b;
                 }
-                keys.iter().all(|k| json_field_ci(a, k) == json_field_ci(b, k))
+                keys.iter()
+                    .all(|k| json_field_ci(a, k) == json_field_ci(b, k))
             };
 
             for del in &delta.deleted {
@@ -207,8 +204,8 @@ pub fn start_server(bind_addr: &str, cfg: ServeConfig) -> Result<RunningServer, 
     };
     drop(prog);
 
-    let listener = TcpListener::bind(bind_addr)
-        .map_err(|e| format!("failed to bind `{bind_addr}`: {e}"))?;
+    let listener =
+        TcpListener::bind(bind_addr).map_err(|e| format!("failed to bind `{bind_addr}`: {e}"))?;
     let addr = listener
         .local_addr()
         .map_err(|e| format!("failed to read local_addr: {e}"))?;
@@ -255,14 +252,7 @@ pub fn start_server(bind_addr: &str, cfg: ServeConfig) -> Result<RunningServer, 
                         Err(_) => break,
                     }
                 };
-                handle_connection(
-                    stream,
-                    &w_prog,
-                    &w_cfg,
-                    &w_db,
-                    &w_counter,
-                    &w_meta,
-                );
+                handle_connection(stream, &w_prog, &w_cfg, &w_db, &w_counter, &w_meta);
             }
         }));
     }
@@ -402,7 +392,11 @@ fn handle_connection(
         }
 
         let status = if inv.ok { 200 } else { 500 };
-        let reason = if inv.ok { "OK" } else { "Internal Server Error" };
+        let reason = if inv.ok {
+            "OK"
+        } else {
+            "Internal Server Error"
+        };
         let body = serde_json::to_string(&inv).unwrap_or_else(|_| "{}".into());
         let _ = write_http_response(
             &mut stream,
@@ -506,7 +500,9 @@ fn parse_http_request(stream: &mut TcpStream) -> Result<HttpRequestData, String>
     if n == 0 {
         return Err("empty connection".into());
     }
-    let mut parts = request_line.trim_end_matches(['\r', '\n']).split_whitespace();
+    let mut parts = request_line
+        .trim_end_matches(['\r', '\n'])
+        .split_whitespace();
     let method = parts
         .next()
         .ok_or_else(|| "missing method".to_string())?
