@@ -5,14 +5,16 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use abap_cloud_hir::{SourceFileInput, expand_scratchpad_to_adt_class, lower_workspace};
-use abap_cloud_vm::{Vm, VmConfig, compile_workspace, disassemble_program};
+use abap_cloud_vm::{
+    HARD_MAX_FUEL, HARD_MAX_PREVIEW_ROWS, Vm, VmConfig, compile_workspace, disassemble_program,
+};
 use clap::{Parser, Subcommand};
 
 #[derive(Parser)]
 #[command(
     name = "abap-cloud",
     version,
-    about = "Lightweight pure-Rust ABAP Cloud compiler, Gatekeeper, and VM"
+    about = "Internal educational ABAP Cloud sandbox CLI (SAP Developer License 3.2; /DMO/ sample data only; not a production ABAP runtime)"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -137,13 +139,19 @@ fn main() -> ExitCode {
                 print_diagnostics(&ws.diagnostics);
                 return ExitCode::FAILURE;
             }
+            if max_fuel > HARD_MAX_FUEL {
+                eprintln!(
+                    "note: --max-fuel {max_fuel} clamped to educational sandbox ceiling ({HARD_MAX_FUEL})"
+                );
+            }
             let prog = compile_workspace(&ws);
             let mut vm = Vm::new(
                 &prog,
                 VmConfig {
                     max_fuel,
                     ..VmConfig::default()
-                },
+                }
+                .clamped(),
             );
             let res = vm.execute(false);
             if json {
@@ -184,13 +192,19 @@ fn main() -> ExitCode {
                 print_diagnostics(&ws.diagnostics);
                 return ExitCode::FAILURE;
             }
+            if max_fuel > HARD_MAX_FUEL {
+                eprintln!(
+                    "note: --max-fuel {max_fuel} clamped to educational sandbox ceiling ({HARD_MAX_FUEL})"
+                );
+            }
             let prog = compile_workspace(&ws);
             let mut vm = Vm::new(
                 &prog,
                 VmConfig {
                     max_fuel,
                     ..VmConfig::default()
-                },
+                }
+                .clamped(),
             );
             let res = vm.execute(true);
             let mut failed = 0usize;
@@ -263,9 +277,18 @@ fn main() -> ExitCode {
                 print_diagnostics(&ws.diagnostics);
                 return ExitCode::FAILURE;
             }
+            if max_rows > HARD_MAX_PREVIEW_ROWS {
+                eprintln!(
+                    "note: --max-rows {max_rows} clamped to educational sandbox ceiling ({HARD_MAX_PREVIEW_ROWS})"
+                );
+            }
             let prog = compile_workspace(&ws);
             let mut vm = Vm::new(&prog, VmConfig::default());
-            match vm.preview_entity(&entity, &std::collections::HashMap::new(), max_rows) {
+            match vm.preview_entity(
+                &entity,
+                &std::collections::HashMap::new(),
+                max_rows.clamp(1, HARD_MAX_PREVIEW_ROWS),
+            ) {
                 Ok(prev) => {
                     let cols: Vec<&str> = prev.columns.iter().map(|(c, _)| c.as_str()).collect();
                     println!("{}", cols.join(" | "));

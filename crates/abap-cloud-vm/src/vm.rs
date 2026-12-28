@@ -26,13 +26,39 @@ use crate::rap_exec::RapTransactionalBuffer;
 use crate::stdlib::{SyState, eval_in_range_table, eval_pure_builtin, std_exception_superclass};
 use crate::stdlib_classes::std_rtti_superclass;
 
+/// Hard compile-time ceiling on VM instruction/loop fuel steps per execution.
+pub const HARD_MAX_FUEL: u64 = 1_000_000;
+
+/// Hard compile-time ceiling on heap object allocations per execution.
+pub const HARD_MAX_HEAP_OBJECTS: usize = 100_000;
+
+/// Hard compile-time ceiling on rows stored in any in-memory `/DMO/*` database table.
+pub const MAX_DB_TABLE_ROWS: usize = 5_000;
+
+/// Hard compile-time ceiling on Time-Travel Debugger trace snapshots.
+pub const HARD_MAX_TRACE_STEPS: usize = 5_000;
+
+/// Hard compile-time ceiling on `F8` Data Preview rows returned.
+pub const HARD_MAX_PREVIEW_ROWS: usize = 500;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct VmConfig {
-    /// Maximum VM instruction/loop steps before halting cleanly (`default = 250_000`).
+    /// Maximum VM instruction/loop steps before halting cleanly (`default = 250_000`, clamped to `HARD_MAX_FUEL`).
     pub max_fuel: u64,
-    /// Maximum heap object allocations (`default = 50_000`).
+    /// Maximum heap object allocations (`default = 50_000`, clamped to `HARD_MAX_HEAP_OBJECTS`).
     pub max_heap_objects: usize,
+}
+
+impl VmConfig {
+    /// Clamp caller-supplied resource limits to the educational sandbox hard ceilings.
+    #[must_use]
+    pub fn clamped(self) -> Self {
+        Self {
+            max_fuel: self.max_fuel.clamp(1, HARD_MAX_FUEL),
+            max_heap_objects: self.max_heap_objects.clamp(16, HARD_MAX_HEAP_OBJECTS),
+        }
+    }
 }
 
 impl Default for VmConfig {
@@ -184,6 +210,7 @@ pub struct Vm<'p> {
 impl<'p> Vm<'p> {
     #[must_use]
     pub fn new(program: &'p CompiledProgram, config: VmConfig) -> Self {
+        let config = config.clamped();
         // Heap slot 0 = built-in `out` (`IF_OO_ADT_CLASSRUN_OUT`) singleton
         let heap = vec![HeapObject {
             class_name: "IF_OO_ADT_CLASSRUN_OUT".into(),
@@ -258,7 +285,9 @@ impl<'p> Vm<'p> {
         run_unit_tests: bool,
         max_trace_steps: usize,
     ) -> DebugSessionTrace {
-        self.debug_recorder = Some(DebugRecorder::new(max_trace_steps.clamp(10, 5_000)));
+        self.debug_recorder = Some(DebugRecorder::new(
+            max_trace_steps.clamp(10, HARD_MAX_TRACE_STEPS),
+        ));
         let execution = self.execute(run_unit_tests);
         let rec = self
             .debug_recorder
@@ -314,7 +343,7 @@ impl<'p> Vm<'p> {
             having: None,
             order_by: Vec::new(),
             up_to_rows: Some(abap_cloud_hir::SqlExpr::Literal(AbapValue::Int4(
-                max_rows.clamp(1, 1000) as i32,
+                max_rows.clamp(1, HARD_MAX_PREVIEW_ROWS) as i32,
             ))),
             unions: Vec::new(),
         };
@@ -2692,6 +2721,7 @@ impl<'p> Vm<'p> {
                 let incoming = extract_dml_rows(&val, &row_ty);
                 let mut affected = 0i32;
                 let mut had_dup = false;
+                let mut hit_row_limit = false;
 
                 for r in incoming {
                     let dup_idx = store.rows.iter().position(|ex| {
@@ -2709,9 +2739,24 @@ impl<'p> Vm<'p> {
                             had_dup = true;
                         }
                     } else {
+                        if store.rows.len() >= MAX_DB_TABLE_ROWS {
+                            hit_row_limit = true;
+                            break;
+                        }
                         store.rows.push(r);
                         affected += 1;
                     }
+                }
+                if hit_row_limit {
+                    return Err(VmSignalKind::Fatal(RuntimeError {
+                        exception_class: "CX_ABAP_PLAYGROUND_DB_LIMIT".into(),
+                        message: format!(
+                            "In-memory table `{table}` reached the educational playground ceiling of {MAX_DB_TABLE_ROWS} rows."
+                        ),
+                        loc: loc.clone(),
+                        stack_trace: self.capture_stack_trace(),
+                    })
+                    .into());
                 }
                 self.sy.dbcnt = affected;
                 self.sy.subrc = if had_dup { 4 } else { 0 };

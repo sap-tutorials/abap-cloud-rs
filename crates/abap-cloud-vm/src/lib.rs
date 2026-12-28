@@ -17,13 +17,14 @@ pub use bytecode::{
     Chunk, CompiledClass, CompiledMethod, CompiledProgram, Op, disassemble_program,
 };
 pub use compiler::compile_workspace;
-pub use console::{ConsoleEntry, MemoryConsole};
+pub use console::{ConsoleEntry, MAX_CONSOLE_ENTRIES, MAX_CONSOLE_TEXT_BYTES, MemoryConsole};
 pub use debug::{DebugSessionTrace, DebugStepSnapshot, DebugValueView, RapBufferEntitySnapshot};
 pub use dmo_seed::{DbTableStore, InMemoryDb};
 pub use stdlib::SyState;
 pub use vm::{
-    DataPreviewResult, ExecutionResult, RuntimeError, StackFrameInfo, UnitMethodResult, Vm,
-    VmConfig,
+    DataPreviewResult, ExecutionResult, HARD_MAX_FUEL, HARD_MAX_HEAP_OBJECTS,
+    HARD_MAX_PREVIEW_ROWS, HARD_MAX_TRACE_STEPS, MAX_DB_TABLE_ROWS, RuntimeError, StackFrameInfo,
+    UnitMethodResult, Vm, VmConfig,
 };
 
 /// Convenience helper: parse + Gatekeeper check + HIR lower + bytecode compile + execute.
@@ -2168,5 +2169,78 @@ out->write( |DiscardedResult={ lines( lt_chg ) } DiscardedFailed={ lines( ls_dis
             res.console.plain_text(),
             "DraftFlag=01 EqMkOn=X\nPrepInvalidFailed=1 ActiveChangedEarly=\nActFlag=00 ActFail=0 ActiveAfter=Draft V2\nDiscardedResult=0 DiscardedFailed=1"
         );
+    }
+
+    #[test]
+    fn sandbox_clamps_fuel_and_heap_config_to_hard_ceilings() {
+        let clamped = VmConfig {
+            max_fuel: u64::MAX,
+            max_heap_objects: usize::MAX,
+        }
+        .clamped();
+        assert_eq!(clamped.max_fuel, HARD_MAX_FUEL);
+        assert_eq!(clamped.max_heap_objects, HARD_MAX_HEAP_OBJECTS);
+
+        let (_, opt_res) = run_sources(
+            &[SourceFileInput {
+                name: "z_loop.abap".into(),
+                content: "DO.\nENDDO.".into(),
+            }],
+            VmConfig {
+                max_fuel: u64::MAX,
+                max_heap_objects: usize::MAX,
+            },
+            false,
+        );
+        let res = opt_res.unwrap();
+        let err = res.runtime_error.expect("expected fuel limit error");
+        assert_eq!(err.exception_class, "CX_ABAP_PLAYGROUND_FUEL_LIMIT");
+        assert!(res.fuel_used <= HARD_MAX_FUEL);
+    }
+
+    #[test]
+    fn sandbox_enforces_console_output_and_db_row_limits() {
+        let (_, opt_console) = run_sources(
+            &[SourceFileInput {
+                name: "z_spam.abap".into(),
+                content: "DO 1100 TIMES.\n  out->write( sy-index ).\nENDDO.".into(),
+            }],
+            VmConfig::default(),
+            false,
+        );
+        let console_res = opt_console.unwrap();
+        assert!(console_res.runtime_error.is_none());
+        assert_eq!(console_res.console.entries.len(), MAX_CONSOLE_ENTRIES + 1);
+        assert!(
+            console_res
+                .console
+                .plain_text()
+                .contains("Console output truncated")
+        );
+
+        let db_code = format!(
+            r#"
+DATA lt_rows TYPE STANDARD TABLE OF /dmo/travel WITH EMPTY KEY.
+DO {} TIMES.
+  APPEND VALUE #( travel_id = sy-index description = `Bulk` ) TO lt_rows.
+ENDDO.
+INSERT /dmo/travel FROM TABLE @lt_rows.
+"#,
+            MAX_DB_TABLE_ROWS + 10
+        );
+        let (_, opt_db) = run_sources(
+            &[SourceFileInput {
+                name: "z_bulk_db.abap".into(),
+                content: db_code,
+            }],
+            VmConfig {
+                max_fuel: HARD_MAX_FUEL,
+                ..VmConfig::default()
+            },
+            false,
+        );
+        let db_res = opt_db.unwrap();
+        let err = db_res.runtime_error.expect("expected DB row limit error");
+        assert_eq!(err.exception_class, "CX_ABAP_PLAYGROUND_DB_LIMIT");
     }
 }

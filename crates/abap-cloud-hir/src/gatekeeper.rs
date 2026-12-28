@@ -9,6 +9,29 @@ use kirigami_parser::abap::ast::{AstNode, SourceFile, Statement};
 
 use crate::diagnostics::{CloudDiagnostic, QuickFix, Severity, SourceLoc, Utf16Map};
 
+/// Returns `true` if `name` belongs to an allowed customer (`Z*`/`Y*`), local ABAP
+/// (`LCL_*`, `LIF_*`, `LTC_*`, `LTCL_*`, `LHC_*`, `LSC_*`, `LCX_*`), or `/DMO/*`
+/// Flight Reference namespace. SAP standard / reserved namespaces (`CL_*`, `IF_*`,
+/// `I_*`, `C_*`, `/SAP*`, etc.) are rejected when declaring objects in the playground.
+#[must_use]
+pub fn is_allowed_playground_object_name(name: &str) -> bool {
+    let up = name.trim().to_ascii_uppercase();
+    if up.is_empty() {
+        return false;
+    }
+    up == "__SCRATCHPAD"
+        || up.starts_with('Z')
+        || up.starts_with('Y')
+        || up.starts_with("LCL_")
+        || up.starts_with("LIF_")
+        || up.starts_with("LTC_")
+        || up.starts_with("LTCL_")
+        || up.starts_with("LHC_")
+        || up.starts_with("LSC_")
+        || up.starts_with("LCX_")
+        || up.starts_with("/DMO/")
+}
+
 #[must_use]
 pub fn check_abap_cloud_rules(
     file_name: &str,
@@ -18,6 +41,31 @@ pub fn check_abap_cloud_rules(
     sf: &SourceFile,
 ) -> Vec<CloudDiagnostic> {
     let mut out = Vec::new();
+
+    for blk in sf.blocks() {
+        if matches!(blk.kind(), K::ClassDefinitionBlock | K::InterfaceBlock)
+            && let Some(name) = blk.name()
+            && !is_allowed_playground_object_name(&name)
+        {
+            let range = blk.syntax().text_range();
+            let span = Span::new(range.start().into(), range.end().into());
+            let loc = SourceLoc::from_span_utf16(file_name, line_index, u16_map, span);
+            let kind_label = if blk.kind() == K::InterfaceBlock {
+                "interface"
+            } else {
+                "class"
+            };
+            out.push(CloudDiagnostic {
+                code: "CLOUD_SAP_NAMESPACE".into(),
+                severity: Severity::Error,
+                message: format!(
+                    "Declaring {kind_label} `{name}` in an SAP-reserved namespace is forbidden in the ABAP Cloud Playground. Use a customer (`Z*` / `Y*`), local (`LCL_*` / `LIF_*` / `LTCL_*` / `LHC_*` / `LCX_*`), or `/DMO/*` name."
+                ),
+                loc,
+                quick_fix: None,
+            });
+        }
+    }
 
     for stmt in sf.statements() {
         let range = stmt.trimmed_range();

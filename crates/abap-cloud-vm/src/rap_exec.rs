@@ -1851,8 +1851,11 @@ impl Vm<'_> {
             }
         }
 
-        // 3. Creates
+        // 3. Creates (capped at educational playground table row ceiling)
         for cr in &created {
+            if store.rows.len() >= crate::vm::MAX_DB_TABLE_ROWS {
+                break;
+            }
             let db_row = map_cds_to_db(&cr.cds_row);
             store.rows.push(db_row);
         }

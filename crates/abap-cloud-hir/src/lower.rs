@@ -29,6 +29,12 @@ use crate::types_lower::{
 
 pub const SCRATCHPAD_CLASS_NAME: &str = "__SCRATCHPAD";
 
+/// Hard compile-time ceiling on the number of files in a playground workspace.
+pub const MAX_WORKSPACE_FILES: usize = 20;
+
+/// Hard compile-time ceiling on total source size across all workspace files (256 KiB).
+pub const MAX_WORKSPACE_SOURCE_BYTES: usize = 256 * 1024;
+
 #[derive(Clone)]
 enum BodyItem {
     Stmt(Statement),
@@ -41,8 +47,50 @@ struct ParsedUnit {
     parse: kirigami_parser::abap::Parse,
 }
 
+fn empty_error_workspace(diag: CloudDiagnostic) -> HirWorkspace {
+    HirWorkspace {
+        mode: ExecutionMode::Scratchpad,
+        entrypoint_class: None,
+        test_classes: Vec::new(),
+        interfaces: Vec::new(),
+        classes: Vec::new(),
+        cds_views: Vec::new(),
+        bdefs: Vec::new(),
+        global_types: HashMap::new(),
+        diagnostics: vec![diag],
+    }
+}
+
 #[must_use]
 pub fn lower_workspace(files: &[SourceFileInput]) -> HirWorkspace {
+    if files.len() > MAX_WORKSPACE_FILES {
+        let first_file = files.first().map_or("workspace", |f| f.name.as_str());
+        return empty_error_workspace(CloudDiagnostic {
+            code: "SANDBOX_LIMIT_FILES".into(),
+            severity: Severity::Error,
+            message: format!(
+                "Workspace exceeds the educational playground ceiling of {MAX_WORKSPACE_FILES} files (received {}). Use SAP BTP ABAP Environment / ADT for full multi-package projects.",
+                files.len()
+            ),
+            loc: SourceLoc::synthetic(first_file),
+            quick_fix: None,
+        });
+    }
+
+    let total_bytes: usize = files.iter().map(|f| f.content.len()).sum();
+    if total_bytes > MAX_WORKSPACE_SOURCE_BYTES {
+        let first_file = files.first().map_or("workspace", |f| f.name.as_str());
+        return empty_error_workspace(CloudDiagnostic {
+            code: "SANDBOX_LIMIT_SIZE".into(),
+            severity: Severity::Error,
+            message: format!(
+                "Workspace source size ({total_bytes} bytes) exceeds the educational playground ceiling of {MAX_WORKSPACE_SOURCE_BYTES} bytes (256 KiB). Use SAP BTP ABAP Environment / ADT for larger codebases."
+            ),
+            loc: SourceLoc::synthetic(first_file),
+            quick_fix: None,
+        });
+    }
+
     let mut diagnostics = Vec::new();
     let mut units = Vec::new();
     let mut cds_sources: Vec<(String, SourceText)> = Vec::new();

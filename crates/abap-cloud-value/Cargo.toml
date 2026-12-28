@@ -4,7 +4,8 @@ description = "ABAP Cloud runtime types, exact packed decimals, date/time arithm
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-license.workspace = true
+license-file.workspace = true
+publish = false
 authors.workspace = true
 repository.workspace = true
 

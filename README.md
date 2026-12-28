@@ -1,13 +1,54 @@
 # abap-cloud-rs
 
-Pure-Rust ABAP Cloud (`abap_for_cloud_development`, Language Version 5) & ABAP CDS (`DDLS`) compiler, Gatekeeper, Language Intelligence engine, deterministic bytecode VM, and in-memory relational engine compiled to WebAssembly (`wasm32-unknown-unknown`).
+Educational pure-Rust **ABAP Cloud** (`abap_for_cloud_development`, Language Version 5) & **ABAP CDS** (`DDLS` / `BDEF`) WebAssembly playground powering interactive tutorials and the Fiori Horizon Web IDE on [`developers.sap.com`](https://developers.sap.com).
+
+> **Educational Sandbox — Not a Production ABAP Runtime**  
+> `abap-cloud-rs` is a stateless, in-memory learning sandbox pre-seeded solely with the public `/DMO/` Flight Reference dataset. It is licensed under the **[SAP Developer License Agreement (Version 3.2)](LICENSE)** for non-production learning, tutorial execution, and development targeting **SAP BTP ABAP Environment** and **SAP S/4HANA Cloud**. It **cannot** and **may not** be used to run SAP S/4HANA standard code, host production workloads, or bypass SAP system licensing.
+
+---
+
+## Intended Purpose & Clean Core Role
+
+- **Zero-Friction Onboarding to ABAP Cloud:** Lets learners try modern ABAP Cloud (`2611` / `2702`), ABAP CDS View Entities, ABAP SQL, and Managed RAP directly inside `developers.sap.com` tutorials without waiting to provision a trial account for a 5-minute syntax exercise.
+- **Clean Core Funnel into SAP BTP & ADT:** Every exercise enforces `abap_for_cloud_development` (Language Version 5) from line 1, flags classic R/3 syntax with 1-click Quick Fixes, and provides **1-click Expand to ADT Class** and **abapGit `.zip` export** to move code directly into ABAP Development Tools (ADT) on SAP BTP ABAP Environment or SAP S/4HANA Cloud.
+
+---
+
+## Scope Boundaries & Why SAP S/4HANA Code Cannot Execute Here
+
+`abap-cloud-rs` is intentionally architected as a **snippet-scale educational sandbox**, not a standalone ABAP Application Server:
+
+1. **Zero SAP Standard Objects, Schemas, or Business Logic:** SAP S/4HANA relies on hundreds of millions of lines of standard ABAP code, DDIC types, customizing tables, authorization objects, number ranges, BAdIs, and thousands of released `I_*` CDS views. None of these exist here. Only the 7 public `/DMO/*` Flight Reference tables (48 seed rows total) and ~10 minimal utility classes (JSON, UUID, basic RTTI, regex, CSV, timestamps, codepage) are implemented.
+2. **Classic ABAP / R/3 Is Actively Rejected:** The ABAP Cloud Gatekeeper (`crates/abap-cloud-hir/src/gatekeeper.rs`) blocks `REPORT`, `PROGRAM`, `WRITE`, `FORM`/`PERFORM`, `TABLES`, `OCCURS`/`HEADER LINE`, `CALL TRANSACTION`, `CALL SCREEN`, `PARAMETERS`/`SELECT-OPTIONS`, `MOVE`, macros, and `EXEC SQL`. There is no RFC, BAPI, `CALL FUNCTION`, `SUBMIT`, Dynpro/SAP GUI, ICF/OData server, background job scheduler, enqueue/lock server, update task, or transport system.
+3. **Zero Unmanaged I/O or Persistence:** The WebAssembly engine (`crates/abap-cloud-wasm`) has no direct OS, filesystem, or raw socket access from ABAP code. In the `developers.sap.com` playground, the in-memory `/DMO/` database resets on every run.
+4. **Explicit Non-Goals:** This project will **never** become a standalone S/4HANA replacement or classic ABAP application server — it explicitly excludes classic R/3 compatibility, SAP S/4HANA standard business objects/customizing tables, RFC/BAPI/Dynpro servers, and direct unmanaged filesystem/database access from ABAP code.
+
+---
+
+## Technical & Governance Safeguards
+
+Every execution path (WASM, Web IDE, and internal CLI test harness) enforces **compile-time hard ceilings** that cannot be disabled by caller configuration:
+
+| Safeguard | Constant / Rule | Hard Limit / Behavior | Enforced In |
+|---|---|---|---|
+| **SAP-Reserved Namespace Block** | `CLOUD_SAP_NAMESPACE` | Rejects declaring `CLASS`, `INTERFACE`, or `DEFINE VIEW ENTITY` outside customer (`Z*`/`Y*`), local (`LCL_*`, `LIF_*`, `LTC_*`, `LTCL_*`, `LHC_*`, `LSC_*`, `LCX_*`), or `/DMO/*` namespaces — preventing verbatim SAP standard objects (`CL_*`, `IF_*`, `I_*`, `C_*`, `/SAP*`) from compiling. | `crates/abap-cloud-hir/src/gatekeeper.rs`, `cds_lower.rs` |
+| **Instruction Fuel Ceiling** | `HARD_MAX_FUEL` | Clamped to `1,000,000` VM instructions (`default = 250,000`); halts deterministically with `CX_ABAP_PLAYGROUND_FUEL_LIMIT`. | `crates/abap-cloud-vm/src/vm.rs` |
+| **Heap Allocation Ceiling** | `HARD_MAX_HEAP_OBJECTS` | Clamped to `100,000` heap objects (`default = 50,000`). | `crates/abap-cloud-vm/src/vm.rs` |
+| **Workspace File Count Limit** | `MAX_WORKSPACE_FILES` | Rejects workspaces with `> 20` files (`SANDBOX_LIMIT_FILES`). | `crates/abap-cloud-hir/src/lower.rs` |
+| **Workspace Source Size Limit** | `MAX_WORKSPACE_SOURCE_BYTES` | Rejects workspaces exceeding `256 KiB` total source (`SANDBOX_LIMIT_SIZE`). | `crates/abap-cloud-hir/src/lower.rs` |
+| **In-Memory DB Row Limit** | `MAX_DB_TABLE_ROWS` | Caps any `/DMO/*` table at `5,000` rows (`CX_ABAP_PLAYGROUND_DB_LIMIT`). | `crates/abap-cloud-vm/src/vm.rs`, `rap_exec.rs` |
+| **Console Output Cap** | `MAX_CONSOLE_ENTRIES` / `MAX_CONSOLE_TEXT_BYTES` | Truncates cleanly at `1,000` entries or `256 KiB` text. | `crates/abap-cloud-vm/src/console.rs` |
+| **Debugger & Preview Caps** | `HARD_MAX_TRACE_STEPS` / `HARD_MAX_PREVIEW_ROWS` | Clamped to `5,000` trace steps and `500` preview rows. | `crates/abap-cloud-vm/src/vm.rs`, `abap-cloud-wasm` |
+| **Crate Registry Protection** | `publish = false` | All Rust crates and the internal `abap-cloud` CLI harness are blocked from accidental crates.io publication. | `crates/*/Cargo.toml`, `bins/abap-cloud-cli/Cargo.toml` |
+
+---
 
 ## Capabilities
 
 - **Lossless Lexer & CST Parser (`vendor/abap-syntax`, `vendor/kirigami-parser`)** — MIT-licensed, error-tolerant `rowan` syntax trees for ABAP and all 5 CDS dialects (`DDLS`, `DDLX`, `DCL`, `BDEF`, `SRVD`).
 - **ABAP Cloud Gatekeeper & Dual-Mode HIR (`crates/abap-cloud-hir`)**:
   - **Scratchpad Mode** (zero-shift source spans, implicit `out`) + **Strict ADT Class Mode** (`if_oo_adt_classrun`) + 1-click **Expand to ADT Class**.
-  - Rejects classic R/3 statements (`WRITE`, `PERFORM`, `MOVE`, `REPORT`, `TABLES`, `OCCURS`, `EXEC SQL`) with educational diagnostics and **1-click Quick Fixes**.
+  - Rejects classic R/3 statements (`WRITE`, `PERFORM`, `MOVE`, `REPORT`, `TABLES`, `OCCURS`, `EXEC SQL`) with educational diagnostics and **1-click Quick Fixes**, and rejects declarations in SAP-reserved namespaces (`CLOUD_SAP_NAMESPACE`).
   - **IDE Intelligence (`intel.rs`):** Context-sensitive semantic token highlighting (ABAP + CDS), static inline-type inference (`FINAL(...)`, `DATA(...)`, `SELECT ... INTO TABLE @FINAL(...)`), hover type cards, and context-aware autocomplete (`->`, `=>`, `-`, `itab[ ... ]`, `VALUE`, CDS `@` annotations).
 - **Pure-Rust Relational Engine + Pre-Seeded `/DMO/` Flight DB (`crates/abap-cloud-vm`)**:
   - Pre-seeded `/DMO/CARRIER`, `/DMO/CONNECTION`, `/DMO/FLIGHT`, `/DMO/AGENCY`, `/DMO/CUSTOMER`, `/DMO/TRAVEL`, `/DMO/BOOKING` (plus `/DMO/I_*` released views).
@@ -17,26 +58,29 @@ Pure-Rust ABAP Cloud (`abap_for_cloud_development`, Language Version 5) & ABAP C
   - **ABAP 2611 / 2702 Language Additions:** Typed literals (``string`...` ``, ``d`20271231` ``, ``t`1253` ``, ``b`true` ``, ``int8`...` ``), native Boolean datatype `TYPE b` (`true` / `false`) and first-class Boolean Value Expressions in all expression positions, polymorphic structures (`TYPES ... TYPE ANY STRUCTURE CONTAINING ...`), `IS [NOT] COMPATIBLE WITH` & `CASE DATA TYPE OF`, `DELETE DUPLICATES FROM itab` without sorting, self-recursive & circular structure references (`TYPE REF TO ty_node`), `CALL TRANSFORMATION id OPTIONS name_handling = 'lower_camel_case'`, `CL_CSV_WRITER`, and RAP `READ ENTITY ... WITH CHANGES` (`TYPE TABLE FOR READ CHANGES`, `%chg`, `if_abap_behv=>cop`).
   - **Released Cloud APIs (`stdlib_classes.rs` & `stdlib.rs`):** `/ui2/cl_json`, `xco_cp_json`, `cl_system_uuid`, `cl_abap_typedescr` / `cl_abap_structdescr` / `cl_abap_tabledescr` (RTTI), `cl_abap_regex` & `cl_abap_matcher` + PCRE built-ins (`matches`, `match`, `replace`, `find`, `count`), `cl_abap_random_int`, `cl_abap_conv_codepage`, `cl_abap_char_utilities`, `cl_abap_context_info`, `cl_abap_tstmp`, `utclong_*`, `segment`, `to_mixed` / `from_mixed`, `shift_left` / `shift_right`, `distance`, `LET ... IN`, `RANGE OF`, and `LOOP AT ... GROUP BY` / `LOOP AT GROUP`.
 - **Managed RAP Runtime (`BDEF` + Behavior Pools + EML in `bdef_lower.rs`, `eml_lower.rs`, `rap_exec.rs`)**:
-  - Parses `.bdef.asbdef` behavior definitions (`create`, `update`, `delete`, `field ( readonly, mandatory, numbering : managed )`, `action ... result [1] $self`, `determination ... on modify|save`, `validation ... on save`, `mapping for <dbtab>`).
-  - Synthesizes **RAP Derived Types** (`TYPE TABLE FOR CREATE/UPDATE/DELETE/READ RESULT/ACTION IMPORT/ACTION RESULT`, `TYPE RESPONSE FOR MAPPED/FAILED/REPORTED`, `%cid`, `%tky`, `%param`, `%msg`, `%control`) — visible on hover and autocomplete in the editor!
-  - Executes `MODIFY ENTITIES`, `READ ENTITIES`, `COMMIT ENTITIES`, and `ROLLBACK ENTITIES` against an in-memory **RAP Transactional Buffer**, dispatching `cl_abap_behavior_handler` local handler methods (`FOR MODIFY`, `FOR DETERMINE`, `FOR VALIDATE`) and enforcing the RAP Save Sequence.
+  - Parses `.bdef.asbdef` behavior definitions (`create`, `update`, `delete`, `field ( readonly, mandatory, numbering : managed )`, `action ... result [1] $self`, `determination ... on modify|save`, `validation ... on save`, `mapping for <dbtab>`, parent–child `composition`, and Managed Draft `Edit` / `Prepare` / `Activate` / `Discard`).
+  - Synthesizes **RAP Derived Types** (`TYPE TABLE FOR CREATE/UPDATE/DELETE/READ RESULT/ACTION IMPORT/ACTION RESULT`, `TYPE RESPONSE FOR MAPPED/FAILED/REPORTED`, `%cid`, `%tky`, `%param`, `%msg`, `%control`).
+  - Executes `MODIFY ENTITIES`, `READ ENTITIES`, `COMMIT ENTITIES`, and `ROLLBACK ENTITIES` against an in-memory **RAP Transactional Buffer**, dispatching `cl_abap_behavior_handler` local handler methods and enforcing the RAP Save Sequence.
 - **Deterministic Fuel-Capped Bytecode VM & ABAP Unit Runner**:
   - Exact `TYPE p LENGTH l DECIMALS d` commercial rounding, proleptic Gregorian `d` arithmetic, `Rc::make_mut` copy-on-write internal tables, row-mutating `FIELD-SYMBOLS`, OO inheritance/polymorphism, `TRY/CATCH/CLEANUP` stack unwinding, `if_oo_adt_classrun_out` console tables, and `FOR TESTING` ABAP Unit (`cl_abap_unit_assert`).
 - **Interactive Time-Travel ABAP Debugger (`/h` in `debug.rs` & `debugWorkspaceJson`)**:
   - Deterministic statement-level execution trace with **zero `SharedArrayBuffer` / COOP-COEP header requirements** (safe for any `developers.sap.com` tutorial page or iframe).
   - Supports clickable CodeMirror 6 red `●` gutter breakpoints across tabs, explicit `BREAK-POINT.` statements, **`◀ Step Back` (reverse time-travel)**, `Step Into (F5)`, `Step Over (F6)`, `Step Out (F7)`, `▶ Continue (F8)`, live `sy` strip, Call Stack, **Live Uncommitted RAP Transactional Buffer view**, and expandable Variable & Internal Table inspectors.
-  - Total WASM binary size: **`~424 KB` gzipped** (`#forbid(unsafe_code)` across all core crates, zero C/SQLite dependencies, zero JS `eval`).
+  - `#![forbid(unsafe_code)]` across all core crates, zero C/SQLite dependencies, zero JS `eval`.
+
+---
 
 ## Development & Verification
 
 ```bash
-# Run all 114 workspace unit, property, and golden conformance tests
+# Run all workspace unit, property, safeguard, and golden conformance tests
 cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings
 
-# Build optimized WebAssembly bundle (populates both playground-poc/ and web-ide/)
+# Build optimized WebAssembly bundle (populates playground-poc/, web-ide/, and npm/abap-cloud-wasm/)
 bash scripts/build-wasm.sh
 npm --prefix playground-poc test
+npm --prefix npm/abap-cloud-wasm test
 
 # Start the SAP Fiori Horizon Web IDE (`@sap-tutorials/abap-playground`) at http://localhost:5180
 npm --prefix web-ide run dev
@@ -46,6 +90,23 @@ npm --prefix web-ide run build
 npx --prefix web-ide vitest run src/__tests__/ide-utils.test.ts
 ```
 
+> **Note on `bins/abap-cloud-cli`:** The `abap-cloud` binary is an internal developer and CI test harness (`publish = false`) and is **not** distributed as a standalone runtime.
+
+---
+
 ## Licensing
 
-Copyright 2026 SAP SE or an SAP affiliate company and abap-cloud-rs contributors (`Apache-2.0`). Vendored parser crates under `vendor/` are Copyright 2026 Nils Lutz (`MIT`); see [`REUSE.toml`](REUSE.toml).
+Copyright 2026 SAP SE or an SAP affiliate company and `abap-cloud-rs` contributors.
+
+This project is licensed under the **SAP Developer License Agreement, Version 3.2** — see [`LICENSE`](LICENSE) and [`REUSE.toml`](REUSE.toml).
+
+Under the SAP Developer License Agreement:
+- **Permitted:** Non-production learning, tutorial execution, evaluation, and application development for licensed SAP platforms (such as **SAP BTP ABAP Environment** and **SAP S/4HANA Cloud**).
+- **Prohibited:**
+  - Bypassing or circumventing SAP software license restrictions, or providing unlicensed access to SAP software (Section 1(b)).
+  - Executing proprietary SAP S/4HANA standard source code or metadata outside a licensed SAP system (Section 2(a)(g)).
+  - Creating derivative works (such as standalone or server-side ABAP runtimes), redistributing the tools to third parties, or running production workloads (Section 2(a)).
+  - Using the tools, APIs, or outputs for artificial intelligence model training or text/data mining (Section 3).
+
+### Third-Party FOSS Components
+Vendored parser crates under `vendor/abap-syntax/` and `vendor/kirigami-parser/` are third-party Free and Open Source Software (FOSS) components (Copyright 2026 Nils Lutz), licensed under the **MIT License** — see [`LICENSES/MIT.txt`](LICENSES/MIT.txt) and [`REUSE.toml`](REUSE.toml). Per Section 4 of the SAP Developer License Agreement, their MIT license terms continue to govern those vendored crates.

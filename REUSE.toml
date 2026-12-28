@@ -7,7 +7,7 @@ SPDX-PackageDownloadLocation = "https://github.com/sap-tutorials/abap-cloud-rs"
 path = "**"
 precedence = "aggregate"
 SPDX-FileCopyrightText = "2026 SAP SE or an SAP affiliate company and abap-cloud-rs contributors"
-SPDX-License-Identifier = "Apache-2.0"
+SPDX-License-Identifier = "LicenseRef-SAP-Developer-License-3.2"
 
 [[annotations]]
 path = ["vendor/abap-syntax/**", "vendor/kirigami-parser/**"]
