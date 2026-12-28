@@ -1,6 +1,7 @@
 //! `abap-cloud-serve` — Lightweight pure-Rust ABAP Cloud HTTP microservice runtime.
 
 mod server;
+mod storage;
 
 use std::collections::HashMap;
 use std::fs;
@@ -42,6 +43,10 @@ struct Cli {
     /// Persist table mutations back to the `--data` JSON file after each write request.
     #[arg(long)]
     persist: bool,
+
+    /// Path to a SQLite database file (or `:memory:`) for ACID transactional table persistence.
+    #[arg(long)]
+    sqlite: Option<PathBuf>,
 
     /// Worker thread count (each thread holds a precompiled program).
     #[arg(long, default_value_t = 4)]
@@ -163,6 +168,7 @@ fn main() -> ExitCode {
             extra_tables,
             initial_data,
             persist_path,
+            sqlite_path: cli.sqlite,
             http_class: cli.class,
             max_fuel: cli.max_fuel,
             seed_dmo: !cli.no_dmo,
@@ -171,6 +177,7 @@ fn main() -> ExitCode {
     ) {
         Ok(srv) => {
             println!("abap-cloud-serve listening on http://{}", srv.addr);
+            println!("  storage:       {}", srv.meta.storage_backend);
             println!("  classes:       {:?}", srv.meta.classes);
             println!("  http handlers: {:?}", srv.meta.http_handlers);
             println!("  extra tables:  {:?}", srv.meta.tables);

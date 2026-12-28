@@ -1,7 +1,11 @@
 'use strict';
 
 const path = require('node:path');
-const { AbapRuntimeError, compileAbapWorkspace } = require('./runtime.cjs');
+const {
+  AbapRuntimeError,
+  compileAbapWorkspace,
+  watchAbapWorkspace,
+} = require('./runtime.cjs');
 const { csnEntitiesToAbapTables, defaultAbapTableName } = require('./csn-bridge.cjs');
 
 /**
@@ -24,6 +28,120 @@ function resolveCapEntity(srv, name) {
     }
   }
   return null;
+}
+
+/**
+ * Parse a declarative `@abap.tables` entry into a normalized `TableSpec`.
+ *
+ * Supported formats:
+ * - `'Books'` -> `{ entity: 'Books', mode: 'auto', where: null, limit: null }`
+ * - `'Orders:write'` -> `{ entity: 'Orders', mode: 'write', where: null, limit: null }`
+ * - `'Books:read'` -> `{ entity: 'Books', mode: 'read', where: null, limit: null }`
+ * - `'Books[ID=bookId]'` -> `{ entity: 'Books', mode: 'readwrite', where: { ID: 'bookId' }, limit: null }`
+ * - `'Books[ID=$params.ID,currency="EUR"]'`
+ * - `{ entity: 'Books', where: { ID: '$data.bookId' }, limit: 100, mode: 'readwrite' }`
+ */
+function parseTableSpec(entry) {
+  if (entry && typeof entry === 'object' && !Array.isArray(entry)) {
+    return {
+      entity: String(entry.entity || entry.name || '').trim(),
+      mode: entry.mode || 'auto',
+      where: entry.where || null,
+      limit: Number.isInteger(entry.limit) ? entry.limit : null,
+    };
+  }
+  const raw = String(entry || '').trim();
+  const bracketMatch = /^([^:\[]+)\[([^\]]+)\](?::(read|write|readwrite|auto))?$/i.exec(raw);
+  if (bracketMatch) {
+    const entity = bracketMatch[1].trim();
+    const filterExpr = bracketMatch[2].trim();
+    const mode = (bracketMatch[3] || 'readwrite').toLowerCase();
+    const where = {};
+    for (const part of filterExpr.split(',')) {
+      const eqIdx = part.indexOf('=');
+      if (eqIdx <= 0) continue;
+      const col = part.slice(0, eqIdx).trim();
+      const val = part.slice(eqIdx + 1).trim();
+      if (col) where[col] = val;
+    }
+    return {
+      entity,
+      mode,
+      where: Object.keys(where).length > 0 ? where : null,
+      limit: null,
+    };
+  }
+
+  const colonMatch = /^([^:]+):(read|write|readwrite|auto)$/i.exec(raw);
+  if (colonMatch) {
+    return {
+      entity: colonMatch[1].trim(),
+      mode: colonMatch[2].toLowerCase(),
+      where: null,
+      limit: null,
+    };
+  }
+
+  return { entity: raw, mode: 'auto', where: null, limit: null };
+}
+
+/**
+ * Extract bound entity key-value pairs from CAP `req.params` (e.g. `[{ ID: 'B1' }]`).
+ */
+function extractBoundParams(req) {
+  const out = {};
+  if (!Array.isArray(req?.params)) return out;
+  for (const seg of req.params) {
+    if (seg && typeof seg === 'object' && !Array.isArray(seg)) {
+      Object.assign(out, seg);
+    }
+  }
+  return out;
+}
+
+/**
+ * Resolve a scoping value expression in `where` against CAP `req` (`$data.*`, `$params.*`, `$user.id`, `$tenant`, literals).
+ */
+function resolveScopeValue(rawExpr, req, boundParams) {
+  if (typeof rawExpr !== 'string') return rawExpr;
+  const expr = rawExpr.trim();
+  // Explicit quoted literal: `'EUR'` or `"EUR"`
+  if (
+    (expr.startsWith("'") && expr.endsWith("'")) ||
+    (expr.startsWith('"') && expr.endsWith('"'))
+  ) {
+    return expr.slice(1, -1);
+  }
+  if (expr === '$user.id') return req?.user?.id;
+  if (expr === '$tenant') return req?.tenant;
+  if (expr.startsWith('$data.')) {
+    return req?.data?.[expr.slice(6)];
+  }
+  if (expr.startsWith('$params.')) {
+    return boundParams[expr.slice(8)];
+  }
+  // Bare identifier shorthand inside `Books[ID=bookId]`: check `req.data`, then bound `req.params`
+  if (req?.data && Object.prototype.hasOwnProperty.call(req.data, expr)) {
+    return req.data[expr];
+  }
+  if (Object.prototype.hasOwnProperty.call(boundParams, expr)) {
+    return boundParams[expr];
+  }
+  return undefined;
+}
+
+function resolveWhereFilter(whereSpec, req, boundParams) {
+  if (!whereSpec) return null;
+  const resolved = {};
+  for (const [col, expr] of Object.entries(whereSpec)) {
+    const val = resolveScopeValue(expr, req, boundParams);
+    if (val === undefined) {
+      // If a referenced key is missing on this request, skip pushdown filter rather than filtering by undefined.
+      return null;
+    }
+    resolved[col] = val;
+  }
+  return Object.keys(resolved).length > 0 ? resolved : null;
 }
 
 function extractKeyFilter(entityDef, row) {
@@ -93,19 +211,17 @@ async function applyTableDeltasToCapTx(cds, srv, tx, tableDeltas) {
 /**
  * Create a CAP event handler (`srv.on` / `srv.before` / `srv.after`) backed by a compiled ABAP Cloud method.
  *
- * @param {object} cds - `@sap/cds` facade
- * @param {object} srv - CAP ApplicationService instance
- * @param {import('./runtime.cjs').CompiledAbapModule} abapModule
- * @param {string} target - `'zcl_class=>method'`
- * @param {object} [options]
- * @param {string[]} [options.tables] - CAP entity names to snapshot into the ABAP VM and persist deltas back from
- * @param {'on'|'before'|'after'} [options.phase]
- * @param {boolean} [options.persistDeltas] - Persist `tableDeltas` back into `cds.tx(req)` (default `true`)
+ * Phase 2 enhancements:
+ * - Selective `WHERE` / key-scoped pre-fetching (`'Books[ID=bookId]'`, `{ entity, where, limit }`)
+ * - Write-only table skip (`'Orders:write'` OR automatic skip via static WASM `reads` analysis!)
+ * - Automatic table discovery when `options.tables` is omitted
+ * - Bound action key extraction from `req.params`
  */
 function createCapHandler(cds, srv, abapModule, target, options = {}) {
-  const tableNames = options.tables || [];
+  const explicitSpecs = (options.tables || []).map(parseTableSpec).filter((s) => s.entity);
   const phase = options.phase || 'on';
   const persistDeltas = options.persistDeltas !== false;
+  const autoOptimizeReads = options.autoOptimizeReads !== false;
   const log = typeof cds.log === 'function' ? cds.log('abap') : null;
 
   return async function abapCapHandler(reqOrResults, maybeReq) {
@@ -116,14 +232,59 @@ function createCapHandler(cds, srv, abapModule, target, options = {}) {
 
     const tx = cds.tx(req);
     const { SELECT } = cds.ql;
+    const boundParams = extractBoundParams(req);
 
-    // 1. Read declared CAP entities inside the active request transaction
+    // Static read/write analysis from the compiled ABAP bytecode (supports hot-reload too!)
+    const access =
+      typeof abapModule.getMethodTableAccess === 'function'
+        ? abapModule.getMethodTableAccess(target)
+        : null;
+    const staticReads = access ? new Set(access.reads.map((r) => r.toUpperCase())) : null;
+
+    // Determine effective table specs: explicit `@abap.tables` OR auto-discovered from static `reads`!
+    const specs =
+      explicitSpecs.length > 0
+        ? explicitSpecs
+        : access
+          ? access.reads.map((tbl) => ({
+              entity: tbl,
+              mode: 'read',
+              where: null,
+              limit: null,
+            }))
+          : [];
+
+    // 1. Read only required CAP entities (with optional `WHERE` / `LIMIT` pushdown) inside `cds.tx(req)`
     const snapshots = {};
-    for (const tname of tableNames) {
-      const entity = resolveCapEntity(srv, tname);
+    for (const spec of specs) {
+      const entity = resolveCapEntity(srv, spec.entity);
       if (!entity) continue;
-      const rows = await tx.run(SELECT.from(entity));
-      snapshots[entity.name || tname] = Array.isArray(rows) ? rows : [];
+
+      const entityKey = entity.name || spec.entity;
+      const abapName = defaultAbapTableName(entityKey);
+
+      // Write-only skip: explicit `:write` OR static analysis confirms ABAP never SELECTs from this table!
+      if (
+        spec.mode === 'write' ||
+        (spec.mode === 'auto' &&
+          autoOptimizeReads &&
+          staticReads &&
+          !staticReads.has(abapName))
+      ) {
+        snapshots[entityKey] = [];
+        continue;
+      }
+
+      let query = SELECT.from(entity);
+      const whereFilter = resolveWhereFilter(spec.where, req, boundParams);
+      if (whereFilter && typeof query.where === 'function') {
+        query = query.where(whereFilter);
+      }
+      if (spec.limit && typeof query.limit === 'function') {
+        query = query.limit(spec.limit);
+      }
+      const rows = await tx.run(query);
+      snapshots[entityKey] = Array.isArray(rows) ? rows : [];
     }
 
     // 2. Map CAP request user/tenant/locale to ABAP RuntimeContext (`cl_abap_context_info` / `sy`)
@@ -135,8 +296,8 @@ function createCapHandler(cds, srv, abapModule, target, options = {}) {
     };
 
     const params = isAfter
-      ? { results: afterResults, ...(req?.data || {}) }
-      : { ...(req?.data || {}) };
+      ? { results: afterResults, ...boundParams, ...(req?.data || {}) }
+      : { ...boundParams, ...(req?.data || {}) };
 
     // 3. Execute cached ABAP Cloud method inside fuel-capped WASM VM
     let res;
@@ -198,12 +359,6 @@ function createCapHandler(cds, srv, abapModule, target, options = {}) {
 
 /**
  * Inspect `@abap.*` CDS annotations on a CAP service and auto-wire ABAP Cloud handlers.
- *
- * Supported CDS annotations:
- * - On actions/functions: `@abap.on: 'zcl_cls=>method'`, `@abap.tables: ['Books', 'Orders']`
- * - On entities: `@abap.before.CREATE`, `@abap.before.UPDATE`, `@abap.before.DELETE`,
- *   `@abap.on.CREATE`, `@abap.after.READ`, `@abap.tables: [...]`
- * - On service: `@abap.dir: 'srv/abap'`
  */
 function wireCapService(cds, srv, options = {}) {
   const bindings = [];
@@ -224,7 +379,7 @@ function wireCapService(cds, srv, options = {}) {
   }
 
   // 2. Collect bindings on entities (and bound actions)
-  for (const [entName, entDef] of Object.entries(srv.entities || {})) {
+  for (const [, entDef] of Object.entries(srv.entities || {})) {
     for (const [annKey, annVal] of Object.entries(entDef || {})) {
       const m = /^@abap\.(before|on|after)\.([A-Z*]+)$/i.exec(annKey);
       if (m && typeof annVal === 'string') {
@@ -262,15 +417,17 @@ function wireCapService(cds, srv, options = {}) {
     : path.resolve(cds.root || process.cwd(), abapDir);
 
   const tables = csnEntitiesToAbapTables(srv.entities);
+  const enableWatch = Boolean(options.watch ?? srvDef['@abap.watch'] ?? abapEnv.watch);
+  const compileOpts = {
+    dir: options.files ? undefined : resolvedDir,
+    files: options.files,
+    tables,
+    maxFuel: options.maxFuel ?? abapEnv.maxFuel ?? 250_000,
+    seedDmo: options.seedDmo ?? abapEnv.seedDmo ?? false,
+  };
   const abapModule =
     options.module ||
-    compileAbapWorkspace({
-      dir: options.files ? undefined : resolvedDir,
-      files: options.files,
-      tables,
-      maxFuel: options.maxFuel ?? abapEnv.maxFuel ?? 250_000,
-      seedDmo: options.seedDmo ?? abapEnv.seedDmo ?? false,
-    });
+    (enableWatch ? watchAbapWorkspace(compileOpts) : compileAbapWorkspace(compileOpts));
 
   for (const b of bindings) {
     const fn = createCapHandler(cds, srv, abapModule, b.target, {
@@ -289,8 +446,8 @@ function wireCapService(cds, srv, options = {}) {
 
 function normalizeTablesList(raw) {
   if (!raw) return [];
-  if (Array.isArray(raw)) return raw.map(String);
-  return [String(raw)];
+  if (Array.isArray(raw)) return raw;
+  return [raw];
 }
 
 /**
@@ -313,6 +470,8 @@ function registerCapPlugin(cds) {
 module.exports = {
   applyTableDeltasToCapTx,
   createCapHandler,
+  extractBoundParams,
+  parseTableSpec,
   registerCapPlugin,
   resolveCapEntity,
   wireCapService,

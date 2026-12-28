@@ -288,12 +288,138 @@ class CompiledAbapModule {
     };
   }
 
+  /**
+   * Look up static database table read/write metadata for a compiled method.
+   * @returns {{ reads: string[], writes: string[] } | null}
+   */
+  getMethodTableAccess(classOrTarget, maybeMethod) {
+    const { className, methodName } = parseTarget(classOrTarget, maybeMethod);
+    const clsUp = className.toUpperCase();
+    const methUp = methodName.toUpperCase();
+    const cls = this.classes.find((c) => c.name.toUpperCase() === clsUp);
+    if (!cls) return null;
+    const meth = (cls.methods || []).find((m) => m.name.toUpperCase() === methUp);
+    if (!meth) return null;
+    return {
+      reads: Array.isArray(meth.reads) ? [...meth.reads] : [],
+      writes: Array.isArray(meth.writes) ? [...meth.writes] : [],
+    };
+  }
+
+  /**
+   * Compile a workspace ABAP CDS View Entity into parameterized SQL (`sqlite` | `postgres` | `hana`).
+   */
+  compileSql(entityName, opts = {}) {
+    this._assertAlive();
+    const resp = JSON.parse(
+      wasm.compileSqlJson(
+        JSON.stringify({
+          programId: this.programId,
+          entityName,
+          dialect: opts.dialect || 'sqlite',
+          params: opts.params || {},
+        }),
+      ),
+    );
+    if (!resp.ok) {
+      throw new Error(resp.error || `Failed to compile SQL for entity "${entityName}"`);
+    }
+    return resp.compiled;
+  }
+
   dispose() {
     if (!this._disposed) {
       wasm.disposeProgramJson(JSON.stringify({ programId: this.programId }));
       this._disposed = true;
     }
   }
+}
+
+/**
+ * Dev-mode hot-reloading wrapper around `compileAbapWorkspace` for `cds watch`.
+ * Watches `options.dir` for `.abap` / CDS edits, compiles a fresh `programId`,
+ * swaps atomically, and disposes the previous bytecode program.
+ */
+function watchAbapWorkspace(options = {}) {
+  let current = compileAbapWorkspace(options);
+  let watcher = null;
+  let timer = null;
+  const debounceMs = options.debounceMs ?? 120;
+
+  const reload = () => {
+    const next = compileAbapWorkspace(options);
+    const prev = current;
+    current = next;
+    prev.dispose();
+    if (typeof options.onReload === 'function') {
+      options.onReload(current);
+    }
+    return current;
+  };
+
+  if (options.dir && fs.existsSync(options.dir)) {
+    watcher = fs.watch(options.dir, { recursive: true }, (_event, filename) => {
+      if (filename) {
+        const ext = path.extname(String(filename)).toLowerCase();
+        if (!ABAP_EXTENSIONS.has(ext)) return;
+      }
+      if (timer) clearTimeout(timer);
+      timer = setTimeout(() => {
+        timer = null;
+        try {
+          reload();
+        } catch (err) {
+          if (typeof options.onError === 'function') {
+            options.onError(err);
+          }
+        }
+      }, debounceMs);
+      if (typeof timer.unref === 'function') timer.unref();
+    });
+    if (typeof watcher.unref === 'function') watcher.unref();
+  }
+
+  return {
+    get programId() {
+      return current.programId;
+    },
+    get classes() {
+      return current.classes;
+    },
+    get httpHandlers() {
+      return current.httpHandlers;
+    },
+    get tables() {
+      return current.tables;
+    },
+    invoke(...args) {
+      return current.invoke(...args);
+    },
+    handleHttp(...args) {
+      return current.handleHttp(...args);
+    },
+    getMethodTableAccess(...args) {
+      return current.getMethodTableAccess(...args);
+    },
+    compileSql(...args) {
+      return current.compileSql(...args);
+    },
+    expressMiddleware(opts) {
+      return (req, res, next) => current.expressMiddleware(opts)(req, res, next);
+    },
+    reload,
+    dispose() {
+      if (timer) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      if (watcher) {
+        watcher.close();
+        watcher = null;
+      }
+      current.dispose();
+    },
+  };
 }
 
 /**
@@ -339,4 +465,5 @@ module.exports = {
   mapAbapExceptionToHttpStatus,
   parseTarget,
   wasm,
+  watchAbapWorkspace,
 };

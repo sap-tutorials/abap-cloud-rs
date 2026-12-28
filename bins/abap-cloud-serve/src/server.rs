@@ -2,12 +2,11 @@
 //! (`IF_HTTP_SERVICE_EXTENSION` + `/_rpc/{class}/{method}` + shared persistent table store).
 
 use std::collections::HashMap;
-use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock, mpsc};
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -15,9 +14,11 @@ use abap_cloud_hir::{
     DdicTableSchema, ExternalTableDef, SourceFileInput, lower_workspace_with_tables,
 };
 use abap_cloud_vm::{
-    HttpRequestData, HttpResponseData, JsonKeyMode, RuntimeContext, TableDelta, Vm, VmConfig,
-    compile_workspace,
+    HttpRequestData, HttpResponseData, JsonKeyMode, RuntimeContext, Vm, VmConfig,
+    analyze_method_table_access, compile_workspace,
 };
+
+use crate::storage::{MemoryJsonBackend, SqliteBackend, StorageBackend};
 
 const MAX_REQUEST_BODY_BYTES: usize = 4 * 1024 * 1024;
 
@@ -27,6 +28,7 @@ pub struct ServeConfig {
     pub extra_tables: Vec<ExternalTableDef>,
     pub initial_data: HashMap<String, Vec<serde_json::Value>>,
     pub persist_path: Option<PathBuf>,
+    pub sqlite_path: Option<PathBuf>,
     pub http_class: Option<String>,
     pub max_fuel: u64,
     pub seed_dmo: bool,
@@ -35,120 +37,10 @@ pub struct ServeConfig {
 
 #[derive(Debug, Clone)]
 pub struct ServerMeta {
+    pub storage_backend: String,
     pub classes: Vec<String>,
     pub http_handlers: Vec<String>,
     pub tables: Vec<String>,
-}
-
-/// Thread-safe shared table store (`Send + Sync`) holding JSON rows across worker threads.
-struct SharedDb {
-    rows: HashMap<String, Vec<serde_json::Value>>,
-    key_fields: HashMap<String, Vec<String>>,
-    persist_path: Option<PathBuf>,
-}
-
-impl SharedDb {
-    fn new(
-        tables: &[ExternalTableDef],
-        initial_data: HashMap<String, Vec<serde_json::Value>>,
-        persist_path: Option<PathBuf>,
-    ) -> Self {
-        let mut rows = HashMap::new();
-        let mut key_fields = HashMap::new();
-
-        for t in tables {
-            let ddic = t.to_ddic_schema();
-            let keys: Vec<String> = ddic
-                .key_fields
-                .iter()
-                .map(|k| {
-                    ddic.external_field_names
-                        .get(k)
-                        .cloned()
-                        .unwrap_or_else(|| k.clone())
-                })
-                .collect();
-            key_fields.insert(ddic.name.clone(), keys);
-
-            let seed = initial_data
-                .iter()
-                .find(|(k, _)| {
-                    k.eq_ignore_ascii_case(&ddic.name)
-                        || ddic
-                            .external_name
-                            .as_deref()
-                            .is_some_and(|e| e.eq_ignore_ascii_case(k))
-                })
-                .map(|(_, v)| v.clone())
-                .unwrap_or_default();
-            rows.insert(ddic.name, seed);
-        }
-
-        Self {
-            rows,
-            key_fields,
-            persist_path,
-        }
-    }
-
-    fn snapshot(&self) -> HashMap<String, Vec<serde_json::Value>> {
-        self.rows.clone()
-    }
-
-    fn apply_deltas(&mut self, deltas: &[TableDelta]) {
-        if deltas.is_empty() {
-            return;
-        }
-        for delta in deltas {
-            let table_up = delta.table.to_ascii_uppercase();
-            let Some(store_rows) = self.rows.get_mut(&table_up) else {
-                continue;
-            };
-            let keys = self.key_fields.get(&table_up).cloned().unwrap_or_default();
-
-            let same_key = |a: &serde_json::Value, b: &serde_json::Value| -> bool {
-                if keys.is_empty() {
-                    return a == b;
-                }
-                keys.iter()
-                    .all(|k| json_field_ci(a, k) == json_field_ci(b, k))
-            };
-
-            for del in &delta.deleted {
-                store_rows.retain(|r| !same_key(r, del));
-            }
-            for upd in &delta.updated {
-                if let Some(slot) = store_rows.iter_mut().find(|r| same_key(r, upd)) {
-                    *slot = upd.clone();
-                } else {
-                    store_rows.push(upd.clone());
-                }
-            }
-            for ins in &delta.inserted {
-                if let Some(slot) = store_rows.iter_mut().find(|r| same_key(r, ins)) {
-                    *slot = ins.clone();
-                } else {
-                    store_rows.push(ins.clone());
-                }
-            }
-        }
-
-        if let Some(path) = &self.persist_path
-            && let Ok(text) = serde_json::to_string_pretty(&self.rows)
-        {
-            let _ = fs::write(path, text);
-        }
-    }
-}
-
-fn json_field_ci<'a>(v: &'a serde_json::Value, key: &str) -> Option<&'a serde_json::Value> {
-    let obj = v.as_object()?;
-    if let Some(exact) = obj.get(key) {
-        return Some(exact);
-    }
-    obj.iter()
-        .find(|(k, _)| k.eq_ignore_ascii_case(key))
-        .map(|(_, val)| val)
 }
 
 pub struct RunningServer {
@@ -196,8 +88,23 @@ pub fn start_server(bind_addr: &str, cfg: ServeConfig) -> Result<RunningServer, 
         }
         return Err(msg);
     }
+    let storage: Arc<dyn StorageBackend> = if let Some(sqlite_path) = &cfg.sqlite_path {
+        Arc::new(SqliteBackend::open(
+            sqlite_path,
+            &cfg.extra_tables,
+            &cfg.initial_data,
+        )?)
+    } else {
+        Arc::new(MemoryJsonBackend::new(
+            &cfg.extra_tables,
+            &cfg.initial_data,
+            cfg.persist_path.clone(),
+        ))
+    };
+
     let prog = compile_workspace(&ws);
     let meta = ServerMeta {
+        storage_backend: storage.backend_name().into(),
         classes: prog.class_order.clone(),
         http_handlers: prog.http_handler_classes(),
         tables: prog.extra_tables.iter().map(|t| t.name.clone()).collect(),
@@ -210,11 +117,6 @@ pub fn start_server(bind_addr: &str, cfg: ServeConfig) -> Result<RunningServer, 
         .local_addr()
         .map_err(|e| format!("failed to read local_addr: {e}"))?;
 
-    let shared_db = Arc::new(RwLock::new(SharedDb::new(
-        &cfg.extra_tables,
-        cfg.initial_data.clone(),
-        cfg.persist_path.clone(),
-    )));
     let req_counter = Arc::new(AtomicU64::new(1));
     let shutdown = Arc::new(AtomicBool::new(false));
     let meta_arc = Arc::new(meta.clone());
@@ -227,7 +129,7 @@ pub fn start_server(bind_addr: &str, cfg: ServeConfig) -> Result<RunningServer, 
     for _ in 0..num_workers {
         let w_rx = Arc::clone(&rx);
         let w_cfg = cfg.clone();
-        let w_db = Arc::clone(&shared_db);
+        let w_db = Arc::clone(&storage);
         let w_counter = Arc::clone(&req_counter);
         let w_meta = Arc::clone(&meta_arc);
 
@@ -289,7 +191,7 @@ fn handle_connection(
     mut stream: TcpStream,
     prog: &abap_cloud_vm::CompiledProgram,
     cfg: &ServeConfig,
-    shared_db: &Arc<RwLock<SharedDb>>,
+    storage: &Arc<dyn StorageBackend>,
     req_counter: &Arc<AtomicU64>,
     meta: &ServerMeta,
 ) {
@@ -311,6 +213,7 @@ fn handle_connection(
         let body = serde_json::json!({
             "status": "ok",
             "runtime": "abap-cloud-serve",
+            "storage": meta.storage_backend,
             "classes": meta.classes,
             "httpHandlers": meta.http_handlers,
             "tables": meta.tables,
@@ -377,18 +280,16 @@ fn handle_connection(
         };
 
         let mut vm = Vm::with_context(prog, vm_cfg, &ctx);
-        if let Ok(guard) = shared_db.read() {
-            let snap = guard.snapshot();
-            if !snap.is_empty() {
-                vm.load_table_rows(&snap);
-            }
+        let access = analyze_method_table_access(prog, cls, meth);
+        if !access.reads.is_empty()
+            && let Ok(snap) = storage.load_snapshot(Some(&access.reads))
+            && !snap.is_empty()
+        {
+            vm.load_table_rows(&snap);
         }
         let inv = vm.invoke_script_method(cls, meth, &params, JsonKeyMode::CamelCase);
-        if inv.ok
-            && !inv.table_deltas.is_empty()
-            && let Ok(mut guard) = shared_db.write()
-        {
-            guard.apply_deltas(&inv.table_deltas);
+        if inv.ok && !inv.table_deltas.is_empty() {
+            let _ = storage.apply_deltas(&inv.table_deltas);
         }
 
         let status = if inv.ok { 200 } else { 500 };
@@ -412,18 +313,14 @@ fn handle_connection(
 
     // 3. Standard SAP ABAP Cloud `IF_HTTP_SERVICE_EXTENSION~HANDLE_REQUEST`
     let mut vm = Vm::with_context(prog, vm_cfg, &ctx);
-    if let Ok(guard) = shared_db.read() {
-        let snap = guard.snapshot();
-        if !snap.is_empty() {
-            vm.load_table_rows(&snap);
-        }
+    if let Ok(snap) = storage.load_snapshot(None)
+        && !snap.is_empty()
+    {
+        vm.load_table_rows(&snap);
     }
     let res = vm.handle_http_request(cfg.http_class.as_deref(), &req, JsonKeyMode::CamelCase);
-    if res.ok
-        && !res.table_deltas.is_empty()
-        && let Ok(mut guard) = shared_db.write()
-    {
-        guard.apply_deltas(&res.table_deltas);
+    if res.ok && !res.table_deltas.is_empty() {
+        let _ = storage.apply_deltas(&res.table_deltas);
     }
     let _ = write_http_response(&mut stream, &res.response);
 }
@@ -715,6 +612,7 @@ ENDCLASS.
                     vec![serde_json::json!({ "id": "1", "name": "Widget" })],
                 )]),
                 persist_path: None,
+                sqlite_path: None,
                 http_class: None,
                 max_fuel: 250_000,
                 seed_dmo: false,
@@ -755,5 +653,157 @@ ENDCLASS.
         assert!(rpc.contains(r#""returning":2"#), "{rpc}");
 
         srv.stop();
+    }
+
+    #[test]
+    fn standalone_http_microservice_sqlite_persists_across_restarts() {
+        let abap = r#"
+CLASS zcl_notes_api DEFINITION PUBLIC FINAL CREATE PUBLIC.
+  PUBLIC SECTION.
+    INTERFACES if_http_service_extension.
+    CLASS-METHODS add_note
+      IMPORTING iv_id TYPE string iv_body TYPE string
+      RETURNING VALUE(rv_ok) TYPE string.
+    CLASS-METHODS count_notes RETURNING VALUE(rv_cnt) TYPE i.
+ENDCLASS.
+
+CLASS zcl_notes_api IMPLEMENTATION.
+  METHOD add_note.
+    DATA ls_n TYPE notes.
+    ls_n-id = iv_id.
+    ls_n-body = iv_body.
+    INSERT notes FROM @ls_n.
+    rv_ok = iv_id.
+  ENDMETHOD.
+
+  METHOD count_notes.
+    SELECT id FROM notes INTO TABLE @DATA(lt_all).
+    rv_cnt = lines( lt_all ).
+  ENDMETHOD.
+
+  METHOD if_http_service_extension~handle_request.
+    SELECT id, body FROM notes ORDER BY id INTO TABLE @DATA(lt_notes).
+    response->set_status( i_code = 200 ).
+    response->set_content_type( 'application/json' ).
+    response->set_text( /ui2/cl_json=>serialize( data = lt_notes pretty_name = /ui2/cl_json=>pretty_mode-camel_case ) ).
+  ENDMETHOD.
+ENDCLASS.
+"#;
+
+        let notes_table = ExternalTableDef {
+            name: "NOTES".into(),
+            external_name: None,
+            key_fields: vec!["ID".into()],
+            columns: vec![
+                ExternalColumnDef {
+                    name: "ID".into(),
+                    external_name: Some("id".into()),
+                    col_type: "string".into(),
+                    length: None,
+                    decimals: None,
+                    key: true,
+                },
+                ExternalColumnDef {
+                    name: "BODY".into(),
+                    external_name: Some("body".into()),
+                    col_type: "string".into(),
+                    length: None,
+                    decimals: None,
+                    key: false,
+                },
+            ],
+        };
+
+        let db_file = std::env::temp_dir().join(format!(
+            "abap_cloud_serve_test_{}.sqlite3",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+
+        // Instance 1: seed row "1" and add row "2" via write-only RPC
+        {
+            let srv1 = start_server(
+                "127.0.0.1:0",
+                ServeConfig {
+                    files: vec![SourceFileInput {
+                        name: "zcl_notes_api.clas.abap".into(),
+                        content: abap.into(),
+                    }],
+                    extra_tables: vec![notes_table.clone()],
+                    initial_data: HashMap::from([(
+                        "NOTES".into(),
+                        vec![serde_json::json!({ "id": "1", "body": "First" })],
+                    )]),
+                    persist_path: None,
+                    sqlite_path: Some(db_file.clone()),
+                    http_class: None,
+                    max_fuel: 250_000,
+                    seed_dmo: false,
+                    workers: 2,
+                },
+            )
+            .expect("sqlite server 1 started");
+
+            let health = send_raw_http(
+                srv1.addr,
+                "GET /_health HTTP/1.1\r\nHost: localhost\r\n\r\n",
+            );
+            assert!(health.contains(r#""storage":"sqlite""#), "{health}");
+
+            let payload = r#"{"id":"2","body":"Persisted in SQLite"}"#;
+            let rpc_add = send_raw_http(
+                srv1.addr,
+                &format!(
+                    "POST /_rpc/zcl_notes_api/add_note HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{}",
+                    payload.len(),
+                    payload
+                ),
+            );
+            assert!(rpc_add.starts_with("HTTP/1.1 200 OK"), "{rpc_add}");
+            assert!(rpc_add.contains(r#""returning":"2""#), "{rpc_add}");
+            srv1.stop();
+        }
+
+        // Instance 2: restart against the SAME SQLite file with NO initial_data -> rows must still exist!
+        {
+            let srv2 = start_server(
+                "127.0.0.1:0",
+                ServeConfig {
+                    files: vec![SourceFileInput {
+                        name: "zcl_notes_api.clas.abap".into(),
+                        content: abap.into(),
+                    }],
+                    extra_tables: vec![notes_table],
+                    initial_data: HashMap::new(),
+                    persist_path: None,
+                    sqlite_path: Some(db_file.clone()),
+                    http_class: None,
+                    max_fuel: 250_000,
+                    seed_dmo: false,
+                    workers: 2,
+                },
+            )
+            .expect("sqlite server 2 started");
+
+            let get = send_raw_http(srv2.addr, "GET /notes HTTP/1.1\r\nHost: localhost\r\n\r\n");
+            assert!(get.starts_with("HTTP/1.1 200 OK"), "{get}");
+            assert!(
+                get.contains("First") && get.contains("Persisted in SQLite"),
+                "{get}"
+            );
+
+            let cnt = send_raw_http(
+                srv2.addr,
+                "POST /_rpc/zcl_notes_api/count_notes HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\n\r\n{}",
+            );
+            assert!(cnt.contains(r#""returning":2"#), "{cnt}");
+            srv2.stop();
+        }
+
+        let _ = std::fs::remove_file(&db_file);
+        let _ = std::fs::remove_file(db_file.with_extension("sqlite3-wal"));
+        let _ = std::fs::remove_file(db_file.with_extension("sqlite3-shm"));
     }
 }
