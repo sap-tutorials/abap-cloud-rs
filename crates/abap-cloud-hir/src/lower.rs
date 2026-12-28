@@ -109,9 +109,9 @@ pub fn lower_workspace_with_tables(
         let src = SourceText::from_normalized(f.content.clone());
         let u16_map = Utf16Map::new(src.text());
 
-        // For CDS files (`.asddls`, `.ddls`, `.asbdef`, `.bdef`, `.asdcls`, `.asddlx`, `.assrvd`),
+        // For CDS files (`.asddls`, `.ddls`, `.acds`, `.asbdef`, `.bdef`, `.asdcls`, `.asddlx`, `.assrvd`),
         // run the CDS parser for syntax diagnostics and collect DDLS + BDEF sources.
-        if let Some(dialect) = detect_cds_dialect(&f.name) {
+        if let Some(dialect) = detect_cds_dialect_with_content(&f.name, src.text()) {
             let cds_parse = kirigami_parser::cds::parse(&src, dialect);
             let li = LineIndex::new(src.text());
             for err in cds_parse.errors() {
@@ -415,19 +415,109 @@ pub fn lower_workspace_with_tables(
 pub fn detect_cds_dialect(file_name: &str) -> Option<abap_syntax::cds::Dialect> {
     use abap_syntax::cds::Dialect;
     let lower = file_name.to_ascii_lowercase();
-    if lower.ends_with(".asddls") || lower.ends_with(".ddls") || lower.ends_with(".cds") {
+    if lower.ends_with(".asddls")
+        || lower.ends_with(".ddls")
+        || lower.ends_with(".ddls.acds")
+        || lower.ends_with(".cds")
+    {
         Some(Dialect::Ddls)
-    } else if lower.ends_with(".asddlx") || lower.ends_with(".ddlx") {
+    } else if lower.ends_with(".asddlx")
+        || lower.ends_with(".ddlx")
+        || lower.ends_with(".ddlx.acds")
+    {
         Some(Dialect::Ddlx)
-    } else if lower.ends_with(".asdcls") || lower.ends_with(".dcl") || lower.ends_with(".dcls") {
+    } else if lower.ends_with(".asdcls")
+        || lower.ends_with(".dcl")
+        || lower.ends_with(".dcls")
+        || lower.ends_with(".dcls.acds")
+        || lower.ends_with(".dcl.acds")
+    {
         Some(Dialect::Dcl)
-    } else if lower.ends_with(".asbdef") || lower.ends_with(".bdef") {
+    } else if lower.ends_with(".asbdef")
+        || lower.ends_with(".bdef")
+        || lower.ends_with(".bdef.acds")
+    {
         Some(Dialect::Bdef)
-    } else if lower.ends_with(".assrvd") || lower.ends_with(".srvd") {
+    } else if lower.ends_with(".assrvd")
+        || lower.ends_with(".srvd")
+        || lower.ends_with(".srvd.acds")
+    {
         Some(Dialect::Srvd)
+    } else if lower.ends_with(".acds") {
+        // Generic `SAPSE.adt-vscode` `.acds` extension defaults to DDLS when content isn't available.
+        Some(Dialect::Ddls)
     } else {
         None
     }
+}
+
+/// Detect CDS dialect from filename, refining generic `*.acds` files (used by `SAPSE.adt-vscode`)
+/// by inspecting leading non-comment, non-annotation declarations.
+pub fn detect_cds_dialect_with_content(
+    file_name: &str,
+    content: &str,
+) -> Option<abap_syntax::cds::Dialect> {
+    let lower = file_name.to_ascii_lowercase();
+    if lower.ends_with(".acds")
+        && !lower.ends_with(".ddls.acds")
+        && !lower.ends_with(".ddlx.acds")
+        && !lower.ends_with(".dcls.acds")
+        && !lower.ends_with(".dcl.acds")
+        && !lower.ends_with(".bdef.acds")
+        && !lower.ends_with(".srvd.acds")
+    {
+        return Some(sniff_acds_dialect(content));
+    }
+    detect_cds_dialect(file_name)
+}
+
+fn sniff_acds_dialect(content: &str) -> abap_syntax::cds::Dialect {
+    use abap_syntax::cds::Dialect;
+    let mut in_block_comment = false;
+    for raw_line in content.lines() {
+        let mut line = raw_line.trim();
+        if in_block_comment {
+            if let Some(end) = line.find("*/") {
+                in_block_comment = false;
+                line = line[end + 2..].trim();
+            } else {
+                continue;
+            }
+        }
+        while line.starts_with("/*") {
+            if let Some(end) = line.find("*/") {
+                line = line[end + 2..].trim();
+            } else {
+                in_block_comment = true;
+                line = "";
+                break;
+            }
+        }
+        if line.is_empty() || line.starts_with("//") || line.starts_with('@') {
+            continue;
+        }
+        let low = line.to_ascii_lowercase();
+        if low.starts_with("managed")
+            || low.starts_with("unmanaged")
+            || low.starts_with("projection")
+            || low.starts_with("abstract")
+            || low.starts_with("interface;")
+            || low.starts_with("define behavior")
+        {
+            return Dialect::Bdef;
+        }
+        if low.starts_with("annotate ") {
+            return Dialect::Ddlx;
+        }
+        if low.starts_with("define role") || low.starts_with("define accesspolicy") {
+            return Dialect::Dcl;
+        }
+        if low.starts_with("define service") {
+            return Dialect::Srvd;
+        }
+        return Dialect::Ddls;
+    }
+    Dialect::Ddls
 }
 
 fn collect_body_items(container: &SyntaxNode) -> Vec<BodyItem> {
