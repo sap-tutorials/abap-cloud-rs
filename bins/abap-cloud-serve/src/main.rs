@@ -3,6 +3,8 @@
 mod outbound;
 mod server;
 mod storage;
+mod storage_hana;
+mod storage_postgres;
 
 use std::collections::HashMap;
 use std::fs;
@@ -48,6 +50,14 @@ struct Cli {
     /// Path to a SQLite database file (or `:memory:`) for ACID transactional table persistence.
     #[arg(long)]
     sqlite: Option<PathBuf>,
+
+    /// SAP HANA connection URL (`hdbsqls://...`) or `vcap` (reads BTP `VCAP_SERVICES` / `HANA_URL`). Requires `--features hana`.
+    #[arg(long, env = "HANA_URL")]
+    hana: Option<String>,
+
+    /// PostgreSQL connection URL (`postgres://...`) or `vcap` (reads BTP `VCAP_SERVICES` / `DATABASE_URL`). Requires `--features postgres`.
+    #[arg(long, env = "DATABASE_URL")]
+    postgres: Option<String>,
 
     /// Worker thread count (each thread holds a precompiled program).
     #[arg(long, default_value_t = 4)]
@@ -184,6 +194,8 @@ fn main() -> ExitCode {
             initial_data,
             persist_path,
             sqlite_path: cli.sqlite,
+            hana_url: cli.hana,
+            postgres_url: cli.postgres,
             http_class: cli.class,
             max_fuel: cli.max_fuel,
             seed_dmo: !cli.no_dmo,

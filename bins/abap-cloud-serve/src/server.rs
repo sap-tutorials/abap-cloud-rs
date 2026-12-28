@@ -30,6 +30,8 @@ pub struct ServeConfig {
     pub initial_data: HashMap<String, Vec<serde_json::Value>>,
     pub persist_path: Option<PathBuf>,
     pub sqlite_path: Option<PathBuf>,
+    pub hana_url: Option<String>,
+    pub postgres_url: Option<String>,
     pub http_class: Option<String>,
     pub max_fuel: u64,
     pub seed_dmo: bool,
@@ -92,7 +94,41 @@ pub fn start_server(bind_addr: &str, cfg: ServeConfig) -> Result<RunningServer, 
         }
         return Err(msg);
     }
-    let storage: Arc<dyn StorageBackend> = if let Some(sqlite_path) = &cfg.sqlite_path {
+    let storage: Arc<dyn StorageBackend> = if let Some(hana_spec) = &cfg.hana_url {
+        #[cfg(feature = "hana")]
+        {
+            Arc::new(crate::storage_hana::HanaBackend::connect(
+                hana_spec,
+                &cfg.extra_tables,
+                &cfg.initial_data,
+            )?)
+        }
+        #[cfg(not(feature = "hana"))]
+        {
+            let _ = hana_spec;
+            return Err(
+                "SAP HANA driver is not enabled in this build. Rebuild with `cargo build -p abap-cloud-serve --features hana`."
+                    .into(),
+            );
+        }
+    } else if let Some(pg_spec) = &cfg.postgres_url {
+        #[cfg(feature = "postgres")]
+        {
+            Arc::new(crate::storage_postgres::PostgresBackend::connect(
+                pg_spec,
+                &cfg.extra_tables,
+                &cfg.initial_data,
+            )?)
+        }
+        #[cfg(not(feature = "postgres"))]
+        {
+            let _ = pg_spec;
+            return Err(
+                "PostgreSQL driver is not enabled in this build. Rebuild with `cargo build -p abap-cloud-serve --features postgres`."
+                    .into(),
+            );
+        }
+    } else if let Some(sqlite_path) = &cfg.sqlite_path {
         Arc::new(SqliteBackend::open(
             sqlite_path,
             &cfg.extra_tables,
@@ -743,6 +779,8 @@ ENDCLASS.
                 )]),
                 persist_path: None,
                 sqlite_path: None,
+                hana_url: None,
+                postgres_url: None,
                 http_class: None,
                 max_fuel: 250_000,
                 seed_dmo: false,
@@ -870,6 +908,8 @@ ENDCLASS.
                     )]),
                     persist_path: None,
                     sqlite_path: Some(db_file.clone()),
+                    hana_url: None,
+                    postgres_url: None,
                     http_class: None,
                     max_fuel: 250_000,
                     seed_dmo: false,
@@ -913,6 +953,8 @@ ENDCLASS.
                     initial_data: HashMap::new(),
                     persist_path: None,
                     sqlite_path: Some(db_file.clone()),
+                    hana_url: None,
+                    postgres_url: None,
                     http_class: None,
                     max_fuel: 250_000,
                     seed_dmo: false,
@@ -1034,6 +1076,8 @@ define role ZI_TaskRole {
                 )]),
                 persist_path: None,
                 sqlite_path: Some(PathBuf::from(":memory:")),
+                hana_url: None,
+                postgres_url: None,
                 http_class: None,
                 max_fuel: 250_000,
                 seed_dmo: false,
@@ -1104,6 +1148,8 @@ ENDCLASS.
                 initial_data: HashMap::new(),
                 persist_path: None,
                 sqlite_path: None,
+                hana_url: None,
+                postgres_url: None,
                 http_class: None,
                 max_fuel: 250_000,
                 seed_dmo: false,
@@ -1145,6 +1191,8 @@ ENDCLASS.
                 initial_data: HashMap::new(),
                 persist_path: None,
                 sqlite_path: None,
+                hana_url: None,
+                postgres_url: None,
                 http_class: None,
                 max_fuel: 250_000,
                 seed_dmo: false,

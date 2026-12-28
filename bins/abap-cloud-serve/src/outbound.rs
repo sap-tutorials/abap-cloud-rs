@@ -37,6 +37,17 @@ impl AllowlistedTcpHttpTransport {
 
 impl OutboundHttpTransport for AllowlistedTcpHttpTransport {
     fn execute(&mut self, req: &OutboundHttpRequest) -> Result<OutboundHttpResponse, String> {
+        #[cfg(feature = "tls-outbound")]
+        if req.url.trim().starts_with("https://") {
+            let host = extract_host_from_https(&req.url)?;
+            if !self.is_host_allowed(&host) {
+                return Err(format!(
+                    "Outbound HTTPS host `{host}` is not in --allow-outbound allowlist"
+                ));
+            }
+            return execute_with_ureq(req, self.timeout);
+        }
+
         let parsed = parse_http_url(&req.url)?;
         if !self.is_host_allowed(&parsed.host) {
             return Err(format!(
@@ -162,5 +173,104 @@ fn parse_http_url(raw: &str) -> Result<ParsedHttpUrl, String> {
         port,
         host_header: authority.to_string(),
         path_and_query,
+    })
+}
+
+#[cfg(feature = "tls-outbound")]
+fn extract_host_from_https(raw: &str) -> Result<String, String> {
+    let rest = raw
+        .trim()
+        .strip_prefix("https://")
+        .ok_or_else(|| format!("Expected https:// URL, got `{raw}`"))?;
+    let authority = rest.split('/').next().unwrap_or(rest);
+    let host = match authority.rsplit_once(':') {
+        Some((h, _)) if !h.contains(']') => h,
+        _ => authority,
+    };
+    if host.is_empty() {
+        return Err(format!("Missing host in `{raw}`"));
+    }
+    Ok(host.to_string())
+}
+
+#[cfg(feature = "tls-outbound")]
+fn execute_with_ureq(
+    req: &OutboundHttpRequest,
+    timeout: Duration,
+) -> Result<OutboundHttpResponse, String> {
+    let agent = ureq::Agent::new_with_config(
+        ureq::Agent::config_builder()
+            .timeout_global(Some(timeout))
+            .http_status_as_error(false)
+            .build(),
+    );
+    let method = req.method.to_ascii_uppercase();
+    let response = match method.as_str() {
+        "POST" => {
+            let mut b = agent.post(&req.url);
+            for (k, v) in &req.headers {
+                b = b.header(k.as_str(), v.as_str());
+            }
+            b.send(req.body.as_str())
+        }
+        "PUT" => {
+            let mut b = agent.put(&req.url);
+            for (k, v) in &req.headers {
+                b = b.header(k.as_str(), v.as_str());
+            }
+            b.send(req.body.as_str())
+        }
+        "PATCH" => {
+            let mut b = agent.patch(&req.url);
+            for (k, v) in &req.headers {
+                b = b.header(k.as_str(), v.as_str());
+            }
+            b.send(req.body.as_str())
+        }
+        "DELETE" => {
+            let mut b = agent.delete(&req.url);
+            for (k, v) in &req.headers {
+                b = b.header(k.as_str(), v.as_str());
+            }
+            b.call()
+        }
+        "HEAD" => {
+            let mut b = agent.head(&req.url);
+            for (k, v) in &req.headers {
+                b = b.header(k.as_str(), v.as_str());
+            }
+            b.call()
+        }
+        _ => {
+            let mut b = agent.get(&req.url);
+            for (k, v) in &req.headers {
+                b = b.header(k.as_str(), v.as_str());
+            }
+            b.call()
+        }
+    }
+    .map_err(|e| format!("HTTPS outbound call failed: {e}"))?;
+
+    let status = response.status().as_u16();
+    let reason = response
+        .status()
+        .canonical_reason()
+        .unwrap_or("OK")
+        .to_string();
+    let mut headers = HashMap::new();
+    for (k, v) in response.headers() {
+        if let Ok(vs) = v.to_str() {
+            headers.insert(k.to_string(), vs.to_string());
+        }
+    }
+    let body = response
+        .into_body()
+        .read_to_string()
+        .map_err(|e| format!("Failed reading HTTPS response body: {e}"))?;
+    Ok(OutboundHttpResponse {
+        status,
+        reason,
+        headers,
+        body,
     })
 }

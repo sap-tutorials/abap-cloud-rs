@@ -16,9 +16,9 @@ use std::fmt::Write as _;
 use std::rc::Rc;
 
 use abap_cloud_hir::{
-    DclCompareOp, DclRule, DclValue, EmlModifyOp, HirEmlCommit, HirEmlModify, HirExpr, HirPlace,
-    QueryPlan, RapBdef, RapEntityBehavior, SelectItem, ServiceDefinition, SourceLoc, SqlSource,
-    SqlSourceKind,
+    BinOp, CdsAssociation, DclCompareOp, DclRule, DclValue, EmlModifyOp, HirEmlCommit,
+    HirEmlModify, HirExpr, HirPlace, QueryPlan, RapBdef, RapEntityBehavior, SelectItem,
+    ServiceDefinition, SourceLoc, SqlCond, SqlExpr, SqlSource, SqlSourceKind,
 };
 use abap_cloud_value::{
     AbapType, AbapValue, ItabData, StructType, StructValue, TableKind, TableType,
@@ -453,84 +453,92 @@ impl Vm<'_> {
             }
         } else if trimmed.eq_ignore_ascii_case("$metadata") {
             self.odata_metadata_xml(&resolved_srv)
-        } else {
-            match parse_odata_entity_path(trimmed) {
-                None => odata_error_response(
-                    400,
-                    "ODATA_BAD_PATH",
-                    &format!("Invalid OData V4 path `{trimmed}`"),
-                ),
-                Some(parsed) => {
-                    let Some(exposure) = resolved_srv.exposures.iter().find(|e| {
-                        e.alias.eq_ignore_ascii_case(&parsed.entity_set)
-                            || e.entity_name.eq_ignore_ascii_case(&parsed.entity_set)
-                    }) else {
-                        return self.finish_odata_response(
-                            odata_error_response(
-                                404,
-                                "ODATA_ENTITY_NOT_FOUND",
-                                &format!(
-                                    "EntitySet `{}` is not exposed by service `{}`",
-                                    parsed.entity_set, resolved_srv.display_name
-                                ),
-                            ),
-                            &before_snap,
-                            key_mode,
-                            false,
-                        );
-                    };
-
-                    let entity_upper = exposure.entity_name.clone();
-                    let alias = exposure.alias.clone();
-
-                    match (
-                        method.as_str(),
-                        parsed.keys.is_empty(),
-                        parsed.action.as_deref(),
-                    ) {
-                        ("GET", true, None) => {
-                            self.odata_get_collection(&entity_upper, &alias, &req.query, key_mode)
-                        }
-                        ("GET", false, None) => self.odata_get_single(
-                            &entity_upper,
-                            &alias,
-                            &parsed.keys,
-                            &req.query,
-                            key_mode,
-                        ),
-                        ("POST", true, None) => {
-                            self.odata_create_entity(&entity_upper, &alias, &req.body, key_mode)
-                        }
-                        ("PATCH" | "PUT", false, None) => self.odata_update_entity(
-                            &entity_upper,
-                            &alias,
-                            &parsed.keys,
-                            &req.body,
-                            key_mode,
-                        ),
-                        ("DELETE", false, None) => {
-                            self.odata_delete_entity(&entity_upper, &parsed.keys)
-                        }
-                        ("POST", false, Some(act)) => self.odata_execute_action(
-                            &entity_upper,
-                            &alias,
-                            &parsed.keys,
-                            act,
-                            &req.body,
-                            key_mode,
-                        ),
-                        _ => odata_error_response(
-                            405,
-                            "METHOD_NOT_ALLOWED",
-                            &format!("Unsupported OData V4 operation `{method} /{trimmed}`"),
-                        ),
-                    }
-                }
+        } else if trimmed.eq_ignore_ascii_case("$batch") {
+            if method != "POST" {
+                odata_error_response(405, "METHOD_NOT_ALLOWED", "$batch only supports POST")
+            } else {
+                self.odata_handle_batch(&resolved_srv, req, key_mode)
             }
+        } else {
+            self.dispatch_odata_entity_request(&resolved_srv, &method, trimmed, req, key_mode)
         };
 
         let ok = response.status < 400;
         self.finish_odata_response(response, &before_snap, key_mode, ok)
+    }
+
+    fn dispatch_odata_entity_request(
+        &mut self,
+        resolved_srv: &ServiceDefinition,
+        method: &str,
+        trimmed: &str,
+        req: &HttpRequestData,
+        key_mode: JsonKeyMode,
+    ) -> HttpResponseData {
+        match parse_odata_entity_path(trimmed) {
+            None => odata_error_response(
+                400,
+                "ODATA_BAD_PATH",
+                &format!("Invalid OData V4 path `{trimmed}`"),
+            ),
+            Some(parsed) => {
+                let Some(exposure) = resolved_srv.exposures.iter().find(|e| {
+                    e.alias.eq_ignore_ascii_case(&parsed.entity_set)
+                        || e.entity_name.eq_ignore_ascii_case(&parsed.entity_set)
+                }) else {
+                    return odata_error_response(
+                        404,
+                        "ODATA_ENTITY_NOT_FOUND",
+                        &format!(
+                            "EntitySet `{}` is not exposed by service `{}`",
+                            parsed.entity_set, resolved_srv.display_name
+                        ),
+                    );
+                };
+
+                let entity_upper = exposure.entity_name.clone();
+                let alias = exposure.alias.clone();
+
+                match (method, parsed.keys.is_empty(), parsed.action.as_deref()) {
+                    ("GET", true, None) => {
+                        self.odata_get_collection(&entity_upper, &alias, &req.query, key_mode)
+                    }
+                    ("GET", false, None) => self.odata_get_single(
+                        &entity_upper,
+                        &alias,
+                        &parsed.keys,
+                        &req.query,
+                        key_mode,
+                    ),
+                    ("POST", true, None) => {
+                        self.odata_create_entity(&entity_upper, &alias, &req.body, key_mode)
+                    }
+                    ("PATCH" | "PUT", false, None) => self.odata_update_entity(
+                        &entity_upper,
+                        &alias,
+                        &parsed.keys,
+                        &req.body,
+                        key_mode,
+                    ),
+                    ("DELETE", false, None) => {
+                        self.odata_delete_entity(&entity_upper, &parsed.keys)
+                    }
+                    ("POST", false, Some(act)) => self.odata_execute_action(
+                        &entity_upper,
+                        &alias,
+                        &parsed.keys,
+                        act,
+                        &req.body,
+                        key_mode,
+                    ),
+                    _ => odata_error_response(
+                        405,
+                        "METHOD_NOT_ALLOWED",
+                        &format!("Unsupported OData V4 operation `{method} /{trimmed}`"),
+                    ),
+                }
+            }
+        }
     }
 
     fn finish_odata_response(
@@ -661,6 +669,26 @@ impl Vm<'_> {
                     let prop = format_odata_prop_name(&f.name, &disp, "X");
                     let edm = abap_type_to_edm(&f.ty);
                     let _ = writeln!(xml, r#"        <Property Name="{prop}" Type="{edm}"/>"#);
+                }
+            }
+            if let Some(view) = self.program.cds_views.get(&ex.entity_name) {
+                for assoc in &view.query.associations {
+                    let target_alias = srv
+                        .exposures
+                        .iter()
+                        .find(|e| e.entity_name == assoc.target)
+                        .map(|e| e.alias.as_str())
+                        .unwrap_or(assoc.target.as_str());
+                    let nav_ty = if assoc.is_to_one {
+                        format!("{ns}.{target_alias}Type")
+                    } else {
+                        format!("Collection({ns}.{target_alias}Type)")
+                    };
+                    let _ = writeln!(
+                        xml,
+                        r#"        <NavigationProperty Name="{}" Type="{nav_ty}"/>"#,
+                        assoc.name
+                    );
                 }
             }
             let _ = writeln!(xml, r#"      </EntityType>"#);
@@ -842,9 +870,18 @@ impl Vm<'_> {
 
         let disp = self.program.resolve_field_display_names(entity_upper);
         let ui2 = key_mode.as_ui2_mode();
+        let expand_specs = get_query_ci(query, "$expand")
+            .map(|s| parse_odata_expand(s))
+            .unwrap_or_default();
+        let expanded_data = self.preload_expand_targets(entity_upper, &expand_specs);
+
         let value: Vec<serde_json::Value> = paged
             .iter()
-            .map(|r| serialize_odata_row(r, select_fields.as_deref(), &disp, ui2))
+            .map(|r| {
+                let mut jv = serialize_odata_row(r, select_fields.as_deref(), &disp, ui2);
+                attach_expanded_fields(&mut jv, r, &expanded_data, ui2);
+                jv
+            })
             .collect();
 
         let mut payload = serde_json::Map::new();
@@ -890,12 +927,15 @@ impl Vm<'_> {
                 .collect()
         });
         let disp = self.program.resolve_field_display_names(entity_upper);
-        let mut obj = match serialize_odata_row(
-            found,
-            select_fields.as_deref(),
-            &disp,
-            key_mode.as_ui2_mode(),
-        ) {
+        let ui2 = key_mode.as_ui2_mode();
+        let expand_specs = get_query_ci(query, "$expand")
+            .map(|s| parse_odata_expand(s))
+            .unwrap_or_default();
+        let expanded_data = self.preload_expand_targets(entity_upper, &expand_specs);
+
+        let mut row_json = serialize_odata_row(found, select_fields.as_deref(), &disp, ui2);
+        attach_expanded_fields(&mut row_json, found, &expanded_data, ui2);
+        let mut obj = match row_json {
             serde_json::Value::Object(m) => m,
             _ => serde_json::Map::new(),
         };
@@ -1917,4 +1957,577 @@ fn tokenize_odata_filter(input: &str) -> Vec<String> {
         }
     }
     out
+}
+
+// ─── 4. OData V4 `$expand` over CDS Associations ─────────────────────────────
+
+#[derive(Debug, Clone)]
+struct ExpandSpec {
+    /// Original requested property name (e.g. `_Booking`, `_Customer`).
+    prop_name: String,
+    select: Option<Vec<String>>,
+    top: Option<usize>,
+}
+
+struct PreloadedExpand {
+    prop_name: String,
+    is_to_one: bool,
+    /// `(parent_col, target_col)` equality predicates extracted from CDS `ON` clause.
+    join_pairs: Vec<(String, String)>,
+    target_rows: Vec<StructValue>,
+    target_display_names: HashMap<String, String>,
+    select: Option<Vec<String>>,
+    top: Option<usize>,
+}
+
+/// Parse OData V4 `$expand=_Booking,_Customer($select=FirstName,LastName;$top=5)`.
+fn parse_odata_expand(raw: &str) -> Vec<ExpandSpec> {
+    let mut specs = Vec::new();
+    let mut depth = 0usize;
+    let mut start = 0usize;
+    let bytes = raw.as_bytes();
+    let mut parts = Vec::new();
+    for (i, &b) in bytes.iter().enumerate() {
+        match b {
+            b'(' => depth += 1,
+            b')' => depth = depth.saturating_sub(1),
+            b',' if depth == 0 => {
+                parts.push(raw[start..i].trim());
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    if start < raw.len() {
+        parts.push(raw[start..].trim());
+    }
+
+    for part in parts {
+        if part.is_empty() {
+            continue;
+        }
+        if let Some(open) = part.find('(')
+            && let Some(close) = part.rfind(')')
+            && close > open
+        {
+            let name = part[..open].trim().to_string();
+            let inner = &part[open + 1..close];
+            let mut select = None;
+            let mut top = None;
+            for opt in inner.split(';') {
+                if let Some((k, v)) = opt.split_once('=') {
+                    let k_low = k.trim().to_ascii_lowercase();
+                    if k_low == "$select" {
+                        select = Some(
+                            v.split(',')
+                                .map(|f| normalize_ident(f.trim()))
+                                .filter(|f| !f.is_empty())
+                                .collect(),
+                        );
+                    } else if k_low == "$top" {
+                        top = v.trim().parse::<usize>().ok();
+                    }
+                }
+            }
+            specs.push(ExpandSpec {
+                prop_name: name,
+                select,
+                top,
+            });
+        } else {
+            specs.push(ExpandSpec {
+                prop_name: part.to_string(),
+                select: None,
+                top: None,
+            });
+        }
+    }
+    specs
+}
+
+fn extract_assoc_join_pairs(assoc: &CdsAssociation) -> Vec<(String, String)> {
+    let mut pairs = Vec::new();
+    collect_eq_join_pairs(&assoc.on, &assoc.name, &mut pairs);
+    pairs
+}
+
+fn collect_eq_join_pairs(cond: &SqlCond, assoc_name: &str, out: &mut Vec<(String, String)>) {
+    match cond {
+        SqlCond::And(a, b) => {
+            collect_eq_join_pairs(a, assoc_name, out);
+            collect_eq_join_pairs(b, assoc_name, out);
+        }
+        SqlCond::Compare {
+            op: BinOp::Eq,
+            lhs,
+            rhs,
+        } => {
+            let l_info = classify_assoc_expr(lhs, assoc_name);
+            let r_info = classify_assoc_expr(rhs, assoc_name);
+            match (l_info, r_info) {
+                (Some((false, p_col)), Some((true, t_col)))
+                | (Some((true, t_col)), Some((false, p_col))) => {
+                    out.push((p_col, t_col));
+                }
+                _ => {}
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Returns `Some((is_target_side, column_name))`.
+fn classify_assoc_expr(expr: &SqlExpr, assoc_name: &str) -> Option<(bool, String)> {
+    match expr {
+        SqlExpr::ProjectionRef(col) => Some((false, col.clone())),
+        SqlExpr::ColumnPath { segments } if !segments.is_empty() => {
+            if segments.len() >= 2 {
+                let qual = &segments[segments.len() - 2].name;
+                let col = &segments[segments.len() - 1].name;
+                let is_target = qual.eq_ignore_ascii_case(assoc_name);
+                Some((is_target, col.clone()))
+            } else {
+                Some((false, segments[0].name.clone()))
+            }
+        }
+        _ => None,
+    }
+}
+
+impl Vm<'_> {
+    fn preload_expand_targets(
+        &mut self,
+        entity_upper: &str,
+        specs: &[ExpandSpec],
+    ) -> Vec<PreloadedExpand> {
+        if specs.is_empty() {
+            return Vec::new();
+        }
+        let assocs: Vec<CdsAssociation> = self
+            .program
+            .cds_views
+            .get(entity_upper)
+            .map(|v| v.query.associations.clone())
+            .unwrap_or_default();
+        if assocs.is_empty() {
+            return Vec::new();
+        }
+
+        let mut loaded = Vec::new();
+        for spec in specs {
+            let req_norm = normalize_ident(&spec.prop_name);
+            let Some(assoc) = assocs.iter().find(|a| {
+                a.name.eq_ignore_ascii_case(&spec.prop_name) || normalize_ident(&a.name) == req_norm
+            }) else {
+                continue;
+            };
+            let join_pairs = extract_assoc_join_pairs(assoc);
+            if join_pairs.is_empty() {
+                continue;
+            }
+            // Enforce DCL authorization on the expanded target entity too!
+            let Ok((_, target_rows)) = self.load_authorized_entity_rows(&assoc.target) else {
+                continue;
+            };
+            let target_display_names = self.program.resolve_field_display_names(&assoc.target);
+            loaded.push(PreloadedExpand {
+                prop_name: spec.prop_name.clone(),
+                is_to_one: assoc.is_to_one,
+                join_pairs,
+                target_rows,
+                target_display_names,
+                select: spec.select.clone(),
+                top: spec.top,
+            });
+        }
+        loaded
+    }
+}
+
+fn attach_expanded_fields(
+    parent_json: &mut serde_json::Value,
+    parent_row: &StructValue,
+    expands: &[PreloadedExpand],
+    ui2_mode: &str,
+) {
+    if expands.is_empty() {
+        return;
+    }
+    let Some(obj) = parent_json.as_object_mut() else {
+        return;
+    };
+    for exp in expands {
+        let mut matched: Vec<serde_json::Value> = exp
+            .target_rows
+            .iter()
+            .filter(|trow| {
+                exp.join_pairs.iter().all(|(p_col, t_col)| {
+                    match (
+                        lookup_row_field_fuzzy(parent_row, p_col),
+                        lookup_row_field_fuzzy(trow, t_col),
+                    ) {
+                        (Some(pv), Some(tv)) => pv.abap_eq(tv),
+                        _ => false,
+                    }
+                })
+            })
+            .take(exp.top.unwrap_or(usize::MAX))
+            .map(|trow| {
+                serialize_odata_row(
+                    trow,
+                    exp.select.as_deref(),
+                    &exp.target_display_names,
+                    ui2_mode,
+                )
+            })
+            .collect();
+
+        if exp.is_to_one {
+            let val = matched.drain(..).next().unwrap_or(serde_json::Value::Null);
+            obj.insert(exp.prop_name.clone(), val);
+        } else {
+            obj.insert(exp.prop_name.clone(), serde_json::Value::Array(matched));
+        }
+    }
+}
+
+// ─── 5. OData V4 `POST /$batch` (JSON & Fiori Elements `multipart/mixed`) ────
+
+impl Vm<'_> {
+    fn odata_handle_batch(
+        &mut self,
+        srv: &ServiceDefinition,
+        req: &HttpRequestData,
+        key_mode: JsonKeyMode,
+    ) -> HttpResponseData {
+        let content_type = req
+            .headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+            .map(|(_, v)| v.as_str())
+            .unwrap_or("");
+        let trimmed_body = req.body.trim();
+
+        if content_type
+            .to_ascii_lowercase()
+            .contains("application/json")
+            || trimmed_body.starts_with('{')
+        {
+            return self.odata_handle_json_batch(srv, trimmed_body, key_mode);
+        }
+        self.odata_handle_multipart_batch(srv, content_type, &req.body, key_mode)
+    }
+
+    fn odata_handle_json_batch(
+        &mut self,
+        srv: &ServiceDefinition,
+        body: &str,
+        key_mode: JsonKeyMode,
+    ) -> HttpResponseData {
+        let parsed: serde_json::Value = match serde_json::from_str(body) {
+            Ok(v) => v,
+            Err(e) => {
+                return odata_error_response(
+                    400,
+                    "ODATA_INVALID_BATCH_JSON",
+                    &format!("Invalid JSON $batch body: {e}"),
+                );
+            }
+        };
+        let Some(reqs) = parsed.get("requests").and_then(serde_json::Value::as_array) else {
+            return odata_error_response(
+                400,
+                "ODATA_INVALID_BATCH_JSON",
+                "JSON $batch body must contain a `requests` array",
+            );
+        };
+
+        let mut responses = Vec::with_capacity(reqs.len());
+        for (idx, item) in reqs.iter().enumerate() {
+            let id = item
+                .get("id")
+                .and_then(serde_json::Value::as_str)
+                .map_or_else(|| (idx + 1).to_string(), str::to_string);
+            let method = item
+                .get("method")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("GET")
+                .to_ascii_uppercase();
+            let raw_url = item
+                .get("url")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("");
+            let sub_headers: HashMap<String, String> = item
+                .get("headers")
+                .and_then(serde_json::Value::as_object)
+                .map(|m| {
+                    m.iter()
+                        .map(|(k, v)| (k.clone(), v.as_str().unwrap_or("").to_string()))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let sub_body = match item.get("body") {
+                Some(serde_json::Value::String(s)) => s.clone(),
+                Some(v) if !v.is_null() => v.to_string(),
+                _ => String::new(),
+            };
+
+            let sub_resp = self.exec_odata_batch_subrequest(
+                srv,
+                &method,
+                raw_url,
+                sub_headers,
+                sub_body,
+                key_mode,
+            );
+            let body_val = serde_json::from_str::<serde_json::Value>(&sub_resp.body)
+                .unwrap_or(serde_json::Value::String(sub_resp.body));
+            responses.push(serde_json::json!({
+                "id": id,
+                "status": sub_resp.status,
+                "headers": sub_resp.headers,
+                "body": body_val,
+            }));
+        }
+
+        odata_json_response(200, serde_json::json!({ "responses": responses }))
+    }
+
+    fn odata_handle_multipart_batch(
+        &mut self,
+        srv: &ServiceDefinition,
+        content_type: &str,
+        body: &str,
+        key_mode: JsonKeyMode,
+    ) -> HttpResponseData {
+        let Some(boundary) = extract_multipart_boundary(content_type, body) else {
+            return odata_error_response(
+                400,
+                "ODATA_INVALID_BATCH_BOUNDARY",
+                "Missing multipart/mixed boundary in $batch request",
+            );
+        };
+
+        let resp_boundary = "batchresponse_abap_cloud";
+        let mut out = String::new();
+        let parts = split_multipart_parts(body, &boundary);
+
+        for part in parts {
+            let trimmed = part.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            // Check for nested changeset (`Content-Type: multipart/mixed; boundary=...`)
+            let (part_hdrs, part_body) = split_http_headers_and_body(trimmed);
+            let part_ct = part_hdrs
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+                .map(|(_, v)| v.as_str())
+                .unwrap_or("");
+            if part_ct.to_ascii_lowercase().contains("multipart/mixed")
+                && let Some(cs_boundary) = extract_multipart_boundary(part_ct, part_body)
+            {
+                let cs_resp_boundary = "changesetresponse_abap_cloud";
+                let _ = write!(
+                    out,
+                    "--{resp_boundary}\r\nContent-Type: multipart/mixed; boundary={cs_resp_boundary}\r\n\r\n"
+                );
+                for cs_part in split_multipart_parts(part_body, &cs_boundary) {
+                    let cs_trim = cs_part.trim();
+                    if cs_trim.is_empty() {
+                        continue;
+                    }
+                    let (_, inner_http) = split_http_headers_and_body(cs_trim);
+                    if let Some((method, url, hdrs, req_body)) = parse_embedded_http(inner_http) {
+                        let sub = self.exec_odata_batch_subrequest(
+                            srv, &method, &url, hdrs, req_body, key_mode,
+                        );
+                        write_multipart_http_part(&mut out, cs_resp_boundary, &sub);
+                    }
+                }
+                let _ = write!(out, "--{cs_resp_boundary}--\r\n");
+                continue;
+            }
+
+            if let Some((method, url, hdrs, req_body)) = parse_embedded_http(part_body) {
+                let sub =
+                    self.exec_odata_batch_subrequest(srv, &method, &url, hdrs, req_body, key_mode);
+                write_multipart_http_part(&mut out, resp_boundary, &sub);
+            }
+        }
+        let _ = write!(out, "--{resp_boundary}--\r\n");
+
+        HttpResponseData {
+            status: 200,
+            reason: "OK".into(),
+            headers: HashMap::from([
+                (
+                    "Content-Type".into(),
+                    format!("multipart/mixed; boundary={resp_boundary}"),
+                ),
+                ("OData-Version".into(), "4.0".into()),
+            ]),
+            body: out,
+        }
+    }
+
+    fn exec_odata_batch_subrequest(
+        &mut self,
+        srv: &ServiceDefinition,
+        method: &str,
+        raw_url: &str,
+        headers: HashMap<String, String>,
+        body: String,
+        key_mode: JsonKeyMode,
+    ) -> HttpResponseData {
+        let (path_part, query_part) = match raw_url.split_once('?') {
+            Some((p, q)) => (p, q),
+            None => (raw_url, ""),
+        };
+        let mut query = HashMap::new();
+        for kv in query_part.split('&') {
+            if kv.is_empty() {
+                continue;
+            }
+            if let Some((k, v)) = kv.split_once('=') {
+                query.insert(batch_url_decode(k), batch_url_decode(v));
+            }
+        }
+        let trimmed = path_part.trim_matches('/');
+        let sub_req = HttpRequestData {
+            method: method.to_string(),
+            path: format!("/{trimmed}"),
+            query,
+            headers,
+            body,
+        };
+        if trimmed.is_empty() {
+            self.odata_service_document(srv)
+        } else if trimmed.eq_ignore_ascii_case("$metadata") {
+            self.odata_metadata_xml(srv)
+        } else {
+            self.dispatch_odata_entity_request(srv, method, trimmed, &sub_req, key_mode)
+        }
+    }
+}
+
+fn write_multipart_http_part(out: &mut String, boundary: &str, resp: &HttpResponseData) {
+    let _ = write!(
+        out,
+        "--{boundary}\r\nContent-Type: application/http\r\nContent-Transfer-Encoding: binary\r\n\r\nHTTP/1.1 {} {}\r\n",
+        resp.status, resp.reason
+    );
+    for (k, v) in &resp.headers {
+        let _ = write!(out, "{k}: {v}\r\n");
+    }
+    let _ = write!(
+        out,
+        "Content-Length: {}\r\n\r\n{}\r\n",
+        resp.body.len(),
+        resp.body
+    );
+}
+
+fn extract_multipart_boundary(content_type: &str, body: &str) -> Option<String> {
+    for part in content_type.split(';') {
+        let t = part.trim();
+        if let Some(rest) = t
+            .strip_prefix("boundary=")
+            .or_else(|| t.strip_prefix("BOUNDARY="))
+        {
+            let clean = rest.trim().trim_matches('"');
+            if !clean.is_empty() {
+                return Some(clean.to_string());
+            }
+        }
+    }
+    for line in body.lines() {
+        let t = line.trim();
+        if let Some(b) = t.strip_prefix("--")
+            && !b.is_empty()
+            && !b.ends_with("--")
+        {
+            return Some(b.to_string());
+        }
+    }
+    None
+}
+
+fn split_multipart_parts<'a>(body: &'a str, boundary: &str) -> Vec<&'a str> {
+    let delim = format!("--{boundary}");
+    let mut parts = Vec::new();
+    for seg in body.split(&delim).skip(1) {
+        if seg.trim_start().starts_with("--") {
+            break;
+        }
+        parts.push(seg);
+    }
+    parts
+}
+
+fn split_http_headers_and_body(raw: &str) -> (HashMap<String, String>, &str) {
+    let (hdr_block, body) = if let Some((h, b)) = raw.split_once("\r\n\r\n") {
+        (h, b)
+    } else if let Some((h, b)) = raw.split_once("\n\n") {
+        (h, b)
+    } else {
+        (raw, "")
+    };
+    let mut headers = HashMap::new();
+    for line in hdr_block.lines() {
+        if let Some((k, v)) = line.split_once(':') {
+            headers.insert(k.trim().to_string(), v.trim().to_string());
+        }
+    }
+    (headers, body)
+}
+
+fn parse_embedded_http(raw: &str) -> Option<(String, String, HashMap<String, String>, String)> {
+    let trimmed = raw.trim_start_matches(['\r', '\n']);
+    let mut lines = trimmed.lines();
+    let req_line = lines.next()?.trim();
+    let mut parts = req_line.split_whitespace();
+    let method = parts.next()?.to_ascii_uppercase();
+    let url = parts.next()?.to_string();
+
+    let after_first_line = trimmed.find('\n').map_or("", |idx| &trimmed[idx + 1..]);
+    let (headers, body) =
+        if after_first_line.starts_with('\r') || after_first_line.starts_with('\n') {
+            (HashMap::new(), after_first_line.trim())
+        } else {
+            let (h, b) = split_http_headers_and_body(after_first_line);
+            (h, b.trim())
+        };
+    Some((method, url, headers, body.to_string()))
+}
+
+fn batch_url_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'+' {
+            out.push(b' ');
+            i += 1;
+        } else if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
 }

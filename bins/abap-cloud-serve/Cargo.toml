@@ -13,14 +13,24 @@ repository.workspace = true
 name = "abap-cloud-serve"
 path = "src/main.rs"
 
+[features]
+default = []
+hana = ["dep:hdbconnect"]
+postgres = ["dep:postgres"]
+tls-outbound = ["dep:ureq"]
+all-backends = ["hana", "postgres", "tls-outbound"]
+
 [dependencies]
 abap-cloud-hir = { path = "../../crates/abap-cloud-hir", version = "0.1.0" }
 abap-cloud-value = { path = "../../crates/abap-cloud-value", version = "0.1.0" }
 abap-cloud-vm = { path = "../../crates/abap-cloud-vm", version = "0.1.0" }
 clap.workspace = true
+hdbconnect = { version = "0.33", optional = true }
+postgres = { version = "0.19", optional = true }
 rusqlite = { version = "0.37", features = ["bundled"] }
 serde.workspace = true
 serde_json.workspace = true
+ureq = { version = "3", optional = true }
 
 [lints]
 workspace = true

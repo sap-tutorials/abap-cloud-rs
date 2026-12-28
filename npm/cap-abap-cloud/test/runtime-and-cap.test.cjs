@@ -11,6 +11,7 @@ const {
   AbapCompileError,
   AbapRuntimeError,
   compileAbapWorkspace,
+  createCapHandler,
   csnEntitiesToAbapTables,
   parseTableSpec,
   watchAbapWorkspace,
@@ -854,5 +855,205 @@ ENDCLASS.
   } finally {
     mod.dispose();
     srv.close();
+  }
+});
+
+test('Phase 5: CAP cds.connect.to destination bridge, IN-filter pushdown, and OData V4 $expand/$batch', async () => {
+  const mod = compileAbapWorkspace({
+    files: [
+      {
+        name: 'zcl_cap_remote.clas.abap',
+        content: `
+CLASS zcl_cap_remote DEFINITION PUBLIC FINAL CREATE PUBLIC.
+  PUBLIC SECTION.
+    TYPES: BEGIN OF ty_s4_rate,
+             factor TYPE p LENGTH 8 DECIMALS 2,
+           END OF ty_s4_rate.
+    TYPES ty_ids TYPE STANDARD TABLE OF string WITH EMPTY KEY.
+    CLASS-METHODS reprice_books
+      IMPORTING it_book_ids TYPE ty_ids
+      RETURNING VALUE(rv_updated) TYPE i.
+ENDCLASS.
+
+CLASS zcl_cap_remote IMPLEMENTATION.
+  METHOD reprice_books.
+    DATA(lo_dest) = cl_http_destination_provider=>create_by_cloud_destination( i_name = 'S4_FX_API' ).
+    DATA(lo_client) = cl_web_http_client_manager=>create_by_http_destination( lo_dest ).
+    DATA(lo_req) = lo_client->get_http_request( ).
+    lo_req->set_uri_path( '/v1/factor' ).
+    DATA(lo_resp) = lo_client->execute( i_method = if_web_http_client=>get ).
+    DATA ls_rate TYPE ty_s4_rate.
+    /ui2/cl_json=>deserialize( EXPORTING json = lo_resp->get_text( ) CHANGING data = ls_rate ).
+    lo_client->close( ).
+
+    SELECT id, price FROM books INTO TABLE @DATA(lt_books).
+    LOOP AT lt_books INTO DATA(ls_b).
+      DATA(lv_new_price) = ls_b-price * ls_rate-factor.
+      UPDATE books SET price = @lv_new_price WHERE id = @ls_b-id.
+      rv_updated = rv_updated + 1.
+    ENDLOOP.
+  ENDMETHOD.
+ENDCLASS.
+`,
+      },
+      {
+        name: 'zi_p5_booking.ddls.asddls',
+        content: `
+@AccessControl.authorizationCheck: #NOT_REQUIRED
+define view entity ZI_P5_Booking as select from /dmo/booking {
+  key travel_id  as TravelId,
+  key booking_id as BookingId,
+      carrier_id as CarrierId
+}
+`,
+      },
+      {
+        name: 'zi_p5_travel.ddls.asddls',
+        content: `
+@AccessControl.authorizationCheck: #NOT_REQUIRED
+define root view entity ZI_P5_Travel as select from /dmo/travel
+  association [0..*] to ZI_P5_Booking as _Booking on $projection.TravelId = _Booking.TravelId
+{
+  key travel_id   as TravelId,
+      description as Description,
+      _Booking
+}
+`,
+      },
+      {
+        name: 'zui_p5_travel.srvd.assrvd',
+        content: `
+define service ZUI_P5_Travel {
+  expose ZI_P5_Travel  as Travel;
+  expose ZI_P5_Booking as Booking;
+}
+`,
+      },
+    ],
+    tables: [
+      {
+        name: 'BOOKS',
+        externalName: 'CatalogService.Books',
+        keyFields: ['ID'],
+        columns: [
+          { name: 'ID', externalName: 'ID', type: 'string', key: true },
+          { name: 'PRICE', externalName: 'price', type: 'packed', length: 8, decimals: 2 },
+        ],
+      },
+    ],
+    seedDmo: true,
+  });
+
+  try {
+    const BooksEntity = {
+      name: 'CatalogService.Books',
+      elements: {
+        ID: { key: true, type: 'cds.String' },
+        price: { type: 'cds.Decimal', precision: 10, scale: 2 },
+      },
+    };
+    const rows = [
+      { ID: 'B1', price: 10 },
+      { ID: 'B2', price: 20 },
+      { ID: 'B3', price: 30 },
+    ];
+    let capturedWhere = null;
+    let remoteCalled = null;
+
+    const cdsMock = {
+      env: { requires: { S4_FX_API: { kind: 'rest' } } },
+      connect: {
+        async to(name) {
+          return {
+            async send(req) {
+              remoteCalled = { name, ...req };
+              return { factor: 1.5 };
+            },
+          };
+        },
+      },
+      ql: {
+        SELECT: {
+          from(ent) {
+            const q = { op: 'SELECT', entity: ent.name, whereFilter: null };
+            q.where = (f) => {
+              q.whereFilter = f;
+              return q;
+            };
+            return q;
+          },
+        },
+        INSERT: { into: () => ({ entries: () => ({ op: 'NOOP' }) }) },
+        UPDATE(ent) {
+          return {
+            set(data) {
+              return {
+                where(filter) {
+                  return { op: 'UPDATE', entity: ent.name, data, filter };
+                },
+              };
+            },
+          };
+        },
+        DELETE: { from: () => ({ where: () => ({ op: 'NOOP' }) }) },
+      },
+      tx() {
+        return {
+          async run(q) {
+            if (q.op === 'SELECT') {
+              capturedWhere = q.whereFilter;
+              if (q.whereFilter?.ID?.in) {
+                return rows.filter((r) => q.whereFilter.ID.in.includes(r.ID)).map((r) => ({ ...r }));
+              }
+              return rows.map((r) => ({ ...r }));
+            }
+            if (q.op === 'UPDATE') {
+              for (const r of rows) {
+                if (r.ID === q.filter.ID) Object.assign(r, q.data);
+              }
+            }
+            return 1;
+          },
+        };
+      },
+    };
+
+    const srvMock = { entities: { Books: BooksEntity } };
+    const handler = createCapHandler(cdsMock, srvMock, mod, 'zcl_cap_remote=>reprice_books', {
+      tables: ['Books[ID=bookIds]'],
+    });
+
+    const updatedCount = await handler({
+      data: { bookIds: ['B1', 'B3'] },
+      user: { id: 'ALICE', roles: { Admin: true } },
+    });
+
+    // 1. Verified IN-filter pushdown `{ ID: { in: ['B1', 'B3'] } }`!
+    assert.deepEqual(capturedWhere, { ID: { in: ['B1', 'B3'] } });
+    // 2. Verified automatic `cds.connect.to('S4_FX_API')` routing!
+    assert.equal(remoteCalled.name, 'S4_FX_API');
+    assert.equal(remoteCalled.path, '/v1/factor');
+    // 3. Verified ONLY B1 & B3 were repriced (10->15, 30->45), B2 untouched (20)!
+    assert.equal(updatedCount, 2);
+    assert.equal(rows[0].price, 15);
+    assert.equal(rows[1].price, 20);
+    assert.equal(rows[2].price, 45);
+
+    // 4. Verified OData V4 `$expand` + JSON `$batch` through WASM!
+    const batchRes = mod.handleOdata({
+      method: 'POST',
+      path: '/odata/v4/ZUI_P5_Travel/$batch',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        requests: [
+          { id: '1', method: 'GET', url: "Travel('00000001')?$expand=_Booking" },
+        ],
+      }),
+    });
+    assert.equal(batchRes.response.status, 200);
+    const parsedBatch = JSON.parse(batchRes.response.body);
+    assert.equal(parsedBatch.responses[0].body._Booking.length, 2);
+  } finally {
+    mod.dispose();
   }
 });
