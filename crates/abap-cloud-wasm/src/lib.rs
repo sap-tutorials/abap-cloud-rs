@@ -168,9 +168,7 @@ pub fn run_workspace_json(req_json: &str) -> String {
     let exec = vm.execute(req.run_unit_tests);
     let plain = exec.console.plain_text();
     let ok = exec.runtime_error.is_none() && exec.unit_tests.iter().all(|u| u.passed);
-    let (table_deltas, updated_tables) = if ok
-        && let Some(snap) = &before_snap
-    {
+    let (table_deltas, updated_tables) = if ok && let Some(snap) = &before_snap {
         let deltas = vm.compute_all_table_deltas(snap, JsonKeyMode::CamelCase);
         let updated = export_mutated_tables(&vm, &deltas);
         (deltas, updated)
@@ -1260,7 +1258,8 @@ ENDCLASS.
         assert_eq!(post_resp["ok"], true, "post_resp: {post_resp}");
         assert_eq!(post_resp["result"]["response"]["status"], 201);
         let created_body: serde_json::Value =
-            serde_json::from_str(post_resp["result"]["response"]["body"].as_str().unwrap()).unwrap();
+            serde_json::from_str(post_resp["result"]["response"]["body"].as_str().unwrap())
+                .unwrap();
         let created_id = created_body["TravelId"]
             .as_str()
             .or_else(|| created_body["travelId"].as_str())
@@ -1301,7 +1300,10 @@ ENDCLASS.
         .unwrap();
         assert_eq!(prev_resp["ok"], true, "prev_resp: {prev_resp}");
         let prev_json = prev_resp["preview"].to_string();
-        assert!(prev_json.contains("Seeded via F9"), "missing F9 row: {prev_json}");
+        assert!(
+            prev_json.contains("Seeded via F9"),
+            "missing F9 row: {prev_json}"
+        );
         assert!(
             prev_json.contains("Created via OData POST"),
             "missing OData POST row: {prev_json}"
