@@ -8,12 +8,12 @@ use abap_syntax::SourceText;
 use kirigami_parser::abap::SyntaxKind as AK;
 use rowan::NodeOrToken;
 
-use crate::lower::detect_cds_dialect;
+use crate::lower::detect_cds_dialect_with_content;
 
 #[must_use]
 pub fn format_source(file_name: &str, content: &str) -> String {
     let src = SourceText::from_normalized(content);
-    if let Some(dialect) = detect_cds_dialect(file_name) {
+    if let Some(dialect) = detect_cds_dialect_with_content(file_name, src.text()) {
         return format_cds_source(&src, dialect);
     }
     format_abap_source(&src)

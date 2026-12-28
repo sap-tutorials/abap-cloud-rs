@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::cds_lower::{infer_default_col_name, infer_sql_expr_type};
 use crate::diagnostics::{Utf16Map, utf16_to_byte_offset};
-use crate::lower::{SCRATCHPAD_CLASS_NAME, detect_cds_dialect, lower_workspace};
+use crate::lower::{SCRATCHPAD_CLASS_NAME, detect_cds_dialect_with_content, lower_workspace};
 use crate::model::{
     CallReceiver, HirClass, HirExpr, HirMethod, HirMethodSig, HirPlace, HirStmt, HirStmtKind,
     HirWorkspace, LoopTarget, ParamKind, ReadTarget, SourceFileInput,
@@ -88,6 +88,20 @@ pub struct HoverInfo {
     pub fields: Vec<(String, String)>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DocumentSymbol {
+    pub name: String,
+    /// `"class"`, `"interface"`, `"method"`, `"attribute"`, `"constant"`, `"type"`, `"cds_view"`, `"bdef"`, `"action"`, `"determination"`, `"validation"`
+    pub kind: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub container_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    pub line: u32,
+    pub col: u32,
+}
+
 // ─── 1. Semantic Token Highlighting (ABAP + 5 CDS Dialects) ──────────────────
 
 #[must_use]
@@ -95,7 +109,7 @@ pub fn highlight_source(file_name: &str, content: &str) -> Vec<HighlightSpan> {
     let src = SourceText::from_normalized(content);
     let u16_map = Utf16Map::new(src.text());
 
-    if let Some(dialect) = detect_cds_dialect(file_name) {
+    if let Some(dialect) = detect_cds_dialect_with_content(file_name, src.text()) {
         return highlight_cds_tree(&src, dialect, &u16_map);
     }
     highlight_abap_tree(&src, &u16_map)
@@ -1336,7 +1350,7 @@ pub fn complete_at(
     let from_utf16 = u16_map.byte_to_utf16(word_start_byte as u32);
 
     // CDS Dialect completion
-    if detect_cds_dialect(&file.name).is_some() {
+    if detect_cds_dialect_with_content(&file.name, text).is_some() {
         let mut items = cds_completion_items(&before[..word_start_byte]);
         filter_and_sort_completions(&mut items, &prefix_lower);
         return CompletionResponse {
@@ -2300,7 +2314,7 @@ pub fn hover_at(
     let u16_map = Utf16Map::new(text);
     let byte_pos = utf16_to_byte_offset(text, utf16_offset);
 
-    if detect_cds_dialect(&file.name).is_some() {
+    if detect_cds_dialect_with_content(&file.name, text).is_some() {
         return None;
     }
 
@@ -2841,4 +2855,253 @@ fn filter_and_sort_completions(items: &mut Vec<CompletionItem>, prefix_lower: &s
     // Deduplicate by `(label, kind)`
     let mut seen = std::collections::HashSet::new();
     items.retain(|it| seen.insert((it.label.clone(), it.kind.clone())));
+}
+
+// ─── 5. Flat Document Symbols (`abap_object_get_document_symbols`) ───────────
+
+/// Return a flat list of symbols declared in a single ABAP or CDS source file
+/// (matching the outline shape of `SAPSE.adt-vscode`'s `abap_object_get_document_symbols`).
+#[must_use]
+pub fn document_symbols(file_name: &str, content: &str) -> Vec<DocumentSymbol> {
+    let ws = lower_workspace(&[SourceFileInput {
+        name: file_name.to_owned(),
+        content: content.to_owned(),
+    }]);
+    let src = SourceText::from_normalized(content);
+    let text = src.text();
+    let mut out = Vec::new();
+
+    for intf in &ws.interfaces {
+        let (line, col) = find_decl_line_col(text, "INTERFACE", &intf.name);
+        out.push(DocumentSymbol {
+            name: intf.name.clone(),
+            kind: "interface".into(),
+            container_name: None,
+            detail: None,
+            line,
+            col,
+        });
+        let mut type_names: Vec<_> = intf.types.keys().cloned().collect();
+        type_names.sort();
+        for tname in type_names {
+            let (tline, tcol) = find_decl_line_col(text, "TYPES", &tname);
+            out.push(DocumentSymbol {
+                name: tname.clone(),
+                kind: "type".into(),
+                container_name: Some(intf.name.clone()),
+                detail: intf.types.get(&tname).map(AbapType::label),
+                line: tline,
+                col: tcol,
+            });
+        }
+        for c in &intf.constants {
+            let (cline, ccol) = find_decl_line_col(text, "CONSTANTS", &c.name);
+            out.push(DocumentSymbol {
+                name: c.name.clone(),
+                kind: "constant".into(),
+                container_name: Some(intf.name.clone()),
+                detail: Some(c.ty.label()),
+                line: cline,
+                col: ccol,
+            });
+        }
+        for m in &intf.methods {
+            let kw = if m.is_static {
+                "CLASS-METHODS"
+            } else {
+                "METHODS"
+            };
+            let (mline, mcol) = find_decl_line_col(text, kw, &m.name);
+            out.push(DocumentSymbol {
+                name: m.name.clone(),
+                kind: "method".into(),
+                container_name: Some(intf.name.clone()),
+                detail: Some(format_method_sig(m)),
+                line: mline,
+                col: mcol,
+            });
+        }
+    }
+
+    for cls in &ws.classes {
+        if cls.name == SCRATCHPAD_CLASS_NAME {
+            continue;
+        }
+        let (line, col) = find_decl_line_col(text, "CLASS", &cls.name);
+        let detail = if cls.is_for_testing {
+            Some("FOR TESTING".into())
+        } else {
+            cls.superclass
+                .as_ref()
+                .map(|s| format!("INHERITING FROM {s}"))
+        };
+        out.push(DocumentSymbol {
+            name: cls.name.clone(),
+            kind: "class".into(),
+            container_name: None,
+            detail,
+            line,
+            col,
+        });
+        let mut type_names: Vec<_> = cls.types.keys().cloned().collect();
+        type_names.sort();
+        for tname in type_names {
+            let (tline, tcol) = find_decl_line_col(text, "TYPES", &tname);
+            out.push(DocumentSymbol {
+                name: tname.clone(),
+                kind: "type".into(),
+                container_name: Some(cls.name.clone()),
+                detail: cls.types.get(&tname).map(AbapType::label),
+                line: tline,
+                col: tcol,
+            });
+        }
+        for attr in &cls.attributes {
+            let kind = if attr.is_constant {
+                "constant"
+            } else {
+                "attribute"
+            };
+            let kw = if attr.is_constant {
+                "CONSTANTS"
+            } else if attr.is_static {
+                "CLASS-DATA"
+            } else {
+                "DATA"
+            };
+            let (aline, acol) = find_decl_line_col(text, kw, &attr.name);
+            out.push(DocumentSymbol {
+                name: attr.name.clone(),
+                kind: kind.into(),
+                container_name: Some(cls.name.clone()),
+                detail: Some(attr.ty.label()),
+                line: aline,
+                col: acol,
+            });
+        }
+        for m in &cls.methods {
+            let (mline, mcol) = if m.loc.line > 0 {
+                (m.loc.line, m.loc.column.max(1))
+            } else {
+                let kw = if m.sig.is_static {
+                    "CLASS-METHODS"
+                } else {
+                    "METHODS"
+                };
+                find_decl_line_col(text, kw, &m.sig.name)
+            };
+            out.push(DocumentSymbol {
+                name: m.sig.name.clone(),
+                kind: "method".into(),
+                container_name: Some(cls.name.clone()),
+                detail: Some(format_method_sig(&m.sig)),
+                line: mline,
+                col: mcol,
+            });
+        }
+    }
+
+    for view in &ws.cds_views {
+        let (line, col) = find_decl_line_col(text, "ENTITY", &view.name);
+        out.push(DocumentSymbol {
+            name: view.name.clone(),
+            kind: "cds_view".into(),
+            container_name: None,
+            detail: view.label.clone(),
+            line,
+            col,
+        });
+    }
+
+    for bdef in &ws.bdefs {
+        for ent in &bdef.entities {
+            let (line, col) = find_decl_line_col(text, "FOR", &ent.entity_name);
+            let detail = if ent.alias.is_empty() {
+                None
+            } else {
+                Some(format!("alias {}", ent.alias))
+            };
+            out.push(DocumentSymbol {
+                name: ent.entity_name.clone(),
+                kind: "bdef".into(),
+                container_name: None,
+                detail,
+                line,
+                col,
+            });
+            for act in &ent.actions {
+                let (aline, acol) = find_decl_line_col(text, "ACTION", &act.name);
+                out.push(DocumentSymbol {
+                    name: act.name.clone(),
+                    kind: "action".into(),
+                    container_name: Some(ent.entity_name.clone()),
+                    detail: None,
+                    line: aline,
+                    col: acol,
+                });
+            }
+            for det in &ent.determinations {
+                let (dline, dcol) = find_decl_line_col(text, "DETERMINATION", &det.name);
+                out.push(DocumentSymbol {
+                    name: det.name.clone(),
+                    kind: "determination".into(),
+                    container_name: Some(ent.entity_name.clone()),
+                    detail: None,
+                    line: dline,
+                    col: dcol,
+                });
+            }
+            for val in &ent.validations {
+                let (vline, vcol) = find_decl_line_col(text, "VALIDATION", &val.name);
+                out.push(DocumentSymbol {
+                    name: val.name.clone(),
+                    kind: "validation".into(),
+                    container_name: Some(ent.entity_name.clone()),
+                    detail: None,
+                    line: vline,
+                    col: vcol,
+                });
+            }
+        }
+    }
+
+    out
+}
+
+fn find_decl_line_col(text: &str, keyword_upper: &str, ident_upper: &str) -> (u32, u32) {
+    let needle = ident_upper.to_ascii_uppercase();
+    for (idx, line) in text.lines().enumerate() {
+        let up = line.to_ascii_uppercase();
+        if up.contains(keyword_upper)
+            && let Some(pos) = find_ident_word(&up, &needle)
+        {
+            return ((idx + 1) as u32, (pos + 1) as u32);
+        }
+    }
+    for (idx, line) in text.lines().enumerate() {
+        let up = line.to_ascii_uppercase();
+        if let Some(pos) = find_ident_word(&up, &needle) {
+            return ((idx + 1) as u32, (pos + 1) as u32);
+        }
+    }
+    (1, 1)
+}
+
+fn find_ident_word(haystack_upper: &str, needle_upper: &str) -> Option<usize> {
+    let mut start = 0;
+    let bytes = haystack_upper.as_bytes();
+    while let Some(rel) = haystack_upper[start..].find(needle_upper) {
+        let abs = start + rel;
+        let end = abs + needle_upper.len();
+        let left_ok = abs == 0
+            || !(bytes[abs - 1].is_ascii_alphanumeric()
+                || matches!(bytes[abs - 1], b'_' | b'/' | b'~'));
+        let right_ok = end == bytes.len()
+            || !(bytes[end].is_ascii_alphanumeric() || matches!(bytes[end], b'_' | b'/'));
+        if left_ok && right_ok {
+            return Some(abs);
+        }
+        start = abs + 1;
+    }
+    None
 }

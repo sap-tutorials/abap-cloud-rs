@@ -1,0 +1,39 @@
+_schema-version: "3.3.0"
+ID: abap-cloud-mcp
+version: 0.1.0
+description: "Stateless pure-Rust ABAP Cloud Playground MCP Server for https://developers.sap.com/mcp/abap (zero BTP bindings)"
+
+parameters:
+  enable-parallel-deployments: true
+
+modules:
+  - name: abap-cloud-mcp
+    type: custom
+    path: ../..
+    parameters:
+      buildpack: binary_buildpack
+      stack: cflinuxfs5
+      memory: 128M
+      disk-quota: 128M
+      instances: 1
+      command: chmod +x ./abap-cloud-mcp && exec ./abap-cloud-mcp --stateless
+      health-check-type: http
+      health-check-http-endpoint: /health/ready
+      health-check-invocation-timeout: 5
+      readiness-health-check-type: http
+      readiness-health-check-http-endpoint: /health/ready
+      timeout: 60
+    properties:
+      ABAP_MCP_STATELESS: "true"
+      ABAP_MCP_HOST: "0.0.0.0"
+      ABAP_MCP_MAX_CONCURRENT: "8"
+      ABAP_MCP_RATE_LIMIT_RPM: "120"
+    provides:
+      - name: srv-mcp-abap-api
+        properties:
+          srv-url: ${default-url}
+    build-parameters:
+      builder: custom
+      commands:
+        - bash scripts/build-mta-bin.sh abap-cloud-mcp
+      build-result: dist

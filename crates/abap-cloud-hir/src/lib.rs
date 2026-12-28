@@ -27,12 +27,12 @@ pub use expand::expand_scratchpad_to_adt_class;
 pub use format::format_source;
 pub use gatekeeper::is_allowed_playground_object_name;
 pub use intel::{
-    CompletionItem, CompletionResponse, HighlightKind, HighlightSpan, HoverInfo, complete_at,
-    highlight_source, hover_at,
+    CompletionItem, CompletionResponse, DocumentSymbol, HighlightKind, HighlightSpan, HoverInfo,
+    complete_at, document_symbols, highlight_source, hover_at,
 };
 pub use lower::{
     MAX_WORKSPACE_FILES, MAX_WORKSPACE_SOURCE_BYTES, SCRATCHPAD_CLASS_NAME, detect_cds_dialect,
-    lower_workspace, lower_workspace_with_tables,
+    detect_cds_dialect_with_content, lower_workspace, lower_workspace_with_tables,
 };
 pub use model::*;
 pub use rap_ir::*;
@@ -272,6 +272,91 @@ out->
         }]);
         assert!(ws_size.has_errors());
         assert_eq!(ws_size.diagnostics[0].code, "SANDBOX_LIMIT_SIZE");
+    }
+
+    #[test]
+    fn acds_extension_detects_all_cds_dialects_and_sniffs_plain_acds() {
+        use abap_syntax::cds::Dialect;
+        assert_eq!(
+            detect_cds_dialect("zi_travel.ddls.acds"),
+            Some(Dialect::Ddls)
+        );
+        assert_eq!(
+            detect_cds_dialect("zi_travel.bdef.acds"),
+            Some(Dialect::Bdef)
+        );
+        assert_eq!(
+            detect_cds_dialect("zi_travel.ddlx.acds"),
+            Some(Dialect::Ddlx)
+        );
+        assert_eq!(
+            detect_cds_dialect("zi_travel.dcls.acds"),
+            Some(Dialect::Dcl)
+        );
+        assert_eq!(
+            detect_cds_dialect("zui_travel.srvd.acds"),
+            Some(Dialect::Srvd)
+        );
+        assert_eq!(
+            detect_cds_dialect_with_content(
+                "zi_travel.acds",
+                "// comment\nmanaged implementation in class zbp_i_travel unique;\ndefine behavior for ZI_Travel { create; }"
+            ),
+            Some(Dialect::Bdef)
+        );
+        assert_eq!(
+            detect_cds_dialect_with_content(
+                "zi_travel.acds",
+                "@EndUserText.label: 'Travel'\ndefine view entity ZI_Travel as select from /dmo/travel { key travel_id }"
+            ),
+            Some(Dialect::Ddls)
+        );
+        assert_eq!(
+            detect_cds_dialect_with_content(
+                "zui_travel.acds",
+                "define service ZUI_Travel { expose ZI_Travel; }"
+            ),
+            Some(Dialect::Srvd)
+        );
+    }
+
+    #[test]
+    fn document_symbols_extracts_classes_methods_types_and_cds_views() {
+        let abap = r#"CLASS zcl_outline DEFINITION PUBLIC FINAL CREATE PUBLIC.
+  PUBLIC SECTION.
+    TYPES ty_id TYPE i.
+    CONSTANTS c_max TYPE i VALUE 10.
+    METHODS compute IMPORTING iv_x TYPE i RETURNING VALUE(rv_y) TYPE i.
+ENDCLASS.
+CLASS zcl_outline IMPLEMENTATION.
+  METHOD compute.
+    rv_y = iv_x + c_max.
+  ENDMETHOD.
+ENDCLASS."#;
+        let syms = document_symbols("zcl_outline.clas.abap", abap);
+        assert!(
+            syms.iter()
+                .any(|s| s.kind == "class" && s.name == "ZCL_OUTLINE" && s.line == 1)
+        );
+        assert!(
+            syms.iter()
+                .any(|s| s.kind == "type" && s.name == "TY_ID" && s.line == 3)
+        );
+        assert!(
+            syms.iter()
+                .any(|s| s.kind == "constant" && s.name == "C_MAX" && s.line == 4)
+        );
+        assert!(
+            syms.iter()
+                .any(|s| s.kind == "method" && s.name == "COMPUTE")
+        );
+
+        let cds =
+            "define view entity ZI_Sym as select from /dmo/travel { key travel_id as TravelId }";
+        let cds_syms = document_symbols("zi_sym.ddls.acds", cds);
+        assert_eq!(cds_syms.len(), 1);
+        assert_eq!(cds_syms[0].kind, "cds_view");
+        assert_eq!(cds_syms[0].name, "ZI_SYM");
     }
 
     #[test]

@@ -1,0 +1,118 @@
+name: Release abap-cloud-mcp Binaries
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. abap-cloud-mcp/v0.1.0)"
+        required: true
+        type: string
+  push:
+    tags:
+      - "abap-cloud-mcp/v*"
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: Build ${{ matrix.artifact }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-musl
+            artifact: abap-cloud-mcp-linux-x64-musl
+            ext: ""
+            musl: true
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            artifact: abap-cloud-mcp-darwin-arm64
+            ext: ""
+            musl: false
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            artifact: abap-cloud-mcp-win32-x64.exe
+            ext: ".exe"
+            musl: false
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Install musl-tools
+        if: matrix.musl
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: mcp-${{ matrix.target }}
+
+      - name: Build abap-cloud-mcp (${{ matrix.target }})
+        run: cargo build --release --target ${{ matrix.target }} --bin abap-cloud-mcp
+
+      - name: Stage artifact
+        shell: bash
+        run: |
+          mkdir -p release-dist
+          cp "target/${{ matrix.target }}/release/abap-cloud-mcp${{ matrix.ext }}" "release-dist/${{ matrix.artifact }}"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: release-dist/${{ matrix.artifact }}
+
+  publish:
+    name: Publish GitHub Release
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve release tag
+        id: meta
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="${{ inputs.tag }}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          if ! echo "$TAG" | grep -qE '^abap-cloud-mcp/v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'; then
+            echo "::error::Tag must match abap-cloud-mcp/v<semver>, got '$TAG'"
+            exit 1
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-dist
+          merge-multiple: true
+
+      - name: Generate SHA-256 checksums
+        working-directory: release-dist
+        run: |
+          chmod +x abap-cloud-mcp-linux-x64-musl abap-cloud-mcp-darwin-arm64
+          sha256sum abap-cloud-mcp-* > SHA256SUMS.txt
+          ls -lh
+          cat SHA256SUMS.txt
+
+      - name: Publish GitHub Release
+        working-directory: release-dist
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" * --clobber
+          else
+            gh release create "$TAG" * \
+              --title "abap-cloud-mcp ${TAG#abap-cloud-mcp/}" \
+              --notes "Prebuilt pure-Rust \`abap-cloud-mcp\` binaries (Linux x64 static musl for Cloud Foundry & Linux, macOS Apple Silicon, Windows x64). Surface-compatible with \`SAPSE.adt-vscode\`. Verify downloads against \`SHA256SUMS.txt\`."
+          fi
