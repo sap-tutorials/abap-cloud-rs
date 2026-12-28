@@ -3,6 +3,22 @@
 version = 4
 
 [[package]]
+name = "abap-cloud-adt"
+version = "0.1.0"
+dependencies = [
+ "abap-cloud-hir",
+ "abap-cloud-value",
+ "abap-cloud-vm",
+ "axum",
+ "http-body-util",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tower",
+ "uuid",
+]
+
+[[package]]
 name = "abap-cloud-aff"
 version = "0.1.0"
 dependencies = [
@@ -43,6 +59,7 @@ dependencies = [
 name = "abap-cloud-mcp"
 version = "0.1.0"
 dependencies = [
+ "abap-cloud-adt",
  "abap-cloud-aff",
  "abap-cloud-hir",
  "abap-cloud-value",

@@ -5,6 +5,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
 
+use abap_cloud_adt::{AdtState, SessionStore};
 use clap::Args;
 use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -14,7 +15,7 @@ use crate::hardening::RateLimiter;
 use crate::protocol::{JsonRpcRequest, JsonRpcResponse};
 use crate::tools::ToolRuntime;
 use crate::workspace::WorkspaceStore;
-use crate::{McpState, build_router, handle_rpc_request};
+use crate::{McpState, build_router_with_adt, handle_rpc_request};
 
 /// Shared CLI flags for launching the ADT-compatible ABAP Cloud Playground MCP Server.
 #[derive(Debug, Clone, Args)]
@@ -60,10 +61,15 @@ pub struct McpServerArgs {
     /// Per-IP requests per minute limit (0 = unlimited; default: 120 in `--stateless` mode, 0 locally).
     #[arg(long, env = "ABAP_MCP_RATE_LIMIT_RPM")]
     pub rate_limit_rpm: Option<u32>,
+
+    /// Enable the SAP ADT HTTP/XML emulator (`/sap/bc/adt/*`) for `SAPSE.adt-vscode`.
+    #[arg(long, env = "ABAP_ADT_ENABLED", default_value_t = true, action = clap::ArgAction::Set)]
+    pub enable_adt: bool,
 }
 
 /// Start the ABAP Cloud Playground MCP server in `--stdio` or Streamable HTTP mode.
 pub async fn run_mcp_server(cli: McpServerArgs) -> ExitCode {
+    let workspace_dir = cli.workspace.clone();
     let workspace = if cli.stateless {
         WorkspaceStore::stateless()
     } else if let Some(dir) = cli.workspace {
@@ -144,8 +150,32 @@ pub async fn run_mcp_server(cli: McpServerArgs) -> ExitCode {
         }
     };
 
+    let adt_state = if cli.enable_adt {
+        let adt_store = if cli.stateless {
+            SessionStore::ephemeral()
+        } else if let Some(dir) = workspace_dir {
+            match SessionStore::local(dir) {
+                Ok(s) => s,
+                Err(e) => {
+                    eprintln!("error: failed to initialize ADT local store: {e}");
+                    return ExitCode::FAILURE;
+                }
+            }
+        } else {
+            SessionStore::ephemeral()
+        };
+        Some(AdtState::new(adt_store, cli.max_concurrent))
+    } else {
+        None
+    };
+
     eprintln!("abap-cloud-mcp listening on http://{addr}/mcp (and /mcp/abap)");
     eprintln!("  mode:           {}", state.mode_label());
+    if adt_state.is_some() {
+        eprintln!(
+            "  ADT endpoint:   http://{addr}/sap/bc/adt/discovery (note: SAPSE.adt-vscode requires HTTPS proxy or CF TLS route)"
+        );
+    }
     if let Some(root) = state.runtime.workspace.root_display() {
         eprintln!("  workspace:      {root}");
         eprintln!("  edit-file tool: {enable_edit_file}");
@@ -160,7 +190,7 @@ pub async fn run_mcp_server(cli: McpServerArgs) -> ExitCode {
         eprintln!("  auth:           none (public anonymous)");
     }
 
-    let app = build_router(state);
+    let app = build_router_with_adt(state, adt_state);
     if let Err(e) = axum::serve(listener, app)
         .with_graceful_shutdown(shutdown_signal())
         .await
