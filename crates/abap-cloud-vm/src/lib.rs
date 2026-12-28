@@ -30,7 +30,7 @@ pub use http_client::{
 };
 pub use http_runtime::{HttpInvokeResult, HttpRequestData, HttpResponseData};
 pub use odata_runtime::{ODataServiceInfo, ServiceEntityInfo};
-pub use script::{JsonKeyMode, RuntimeContext, ScriptInvokeResult, TableDelta};
+pub use script::{JsonKeyMode, RuntimeContext, ScriptInvokeResult, TableDelta, TableSnapshot};
 pub use sql_compiler::{
     CompiledSql, MethodTableAccess, SqlDialect, SqlParam, analyze_method_table_access,
     compile_create_table_ddl, compile_dml_delta_to_sql, compile_query_plan_to_sql,

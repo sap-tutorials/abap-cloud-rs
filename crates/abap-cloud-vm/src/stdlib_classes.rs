@@ -1539,6 +1539,16 @@ pub(crate) fn json_to_abap_value(jv: &serde_json::Value, target_ty: &AbapType) -
                 AbapValue::initial_for(&AbapType::Date)
             }
         }
+        AbapType::Time => {
+            if let serde_json::Value::String(s) = jv {
+                let digits: String = s.chars().filter(char::is_ascii_digit).collect();
+                AbapValue::Str(Rc::from(digits))
+                    .convert_to(&AbapType::Time)
+                    .unwrap_or_else(|_| AbapValue::initial_for(&AbapType::Time))
+            } else {
+                AbapValue::initial_for(&AbapType::Time)
+            }
+        }
         AbapType::Packed { len, decimals } => {
             let raw_s = match jv {
                 serde_json::Value::Number(n) => n.to_string(),

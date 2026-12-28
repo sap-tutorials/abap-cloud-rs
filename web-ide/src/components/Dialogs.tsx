@@ -98,11 +98,17 @@ export function NewArtifactDialog() {
     switch (k) {
       case 'class':
         return 'zcl_custom_demo';
+      case 'http':
+        return 'zcl_custom_http_api';
       case 'unit':
         return 'ltcl_custom_test';
       case 'cds':
         return 'ZI_Custom_Travel';
       case 'bdef':
+        return 'ZI_Custom_Travel';
+      case 'srvd':
+        return 'ZUI_Custom_Travel_O4';
+      case 'dcl':
         return 'ZI_Custom_Travel';
       case 'scratchpad':
         return 'scratch_notes';
@@ -148,11 +154,20 @@ export function NewArtifactDialog() {
             <Option data-kind="class" selected={kind === 'class'}>
               Global ABAP Class (if_oo_adt_classrun)
             </Option>
+            <Option data-kind="http" selected={kind === 'http'}>
+              HTTP Service Handler (if_http_service_extension)
+            </Option>
             <Option data-kind="cds" selected={kind === 'cds'}>
               CDS View Entity (.ddls.asddls)
             </Option>
             <Option data-kind="bdef" selected={kind === 'bdef'}>
               RAP Behavior Definition (.bdef.asbdef)
+            </Option>
+            <Option data-kind="srvd" selected={kind === 'srvd'}>
+              CDS Service Definition (.srvd.srvdsrv)
+            </Option>
+            <Option data-kind="dcl" selected={kind === 'dcl'}>
+              CDS Access Control (.dcls.asdcls)
             </Option>
             <Option data-kind="unit" selected={kind === 'unit'}>
               ABAP Unit Test Class (FOR TESTING)
@@ -186,6 +201,8 @@ export function CommandPaletteDialog() {
     const st = usePlaygroundStore.getState();
     return [
       { id: 'run', label: 'Run ABAP Console (F9)', run: () => void st.runConsole() },
+      { id: 'publish', label: 'Publish & Test OData V4 / HTTP Services', run: () => void st.publishServices() },
+      { id: 'reset-db', label: 'Reset In-Memory /DMO/ Sandbox DB', run: () => void st.resetSandboxDb() },
       { id: 'debug', label: 'Start Interactive ABAP Debugger (/h)', run: () => void st.startDebug() },
       { id: 'preview', label: 'Open ADT Data Preview (F8)', run: () => void st.runDataPreview(null) },
       { id: 'unit', label: 'Run ABAP Unit Tests (FOR TESTING)', run: () => void st.runUnitTests() },

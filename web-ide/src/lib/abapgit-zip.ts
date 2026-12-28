@@ -50,6 +50,10 @@ function normalizeAbapGitFilename(name: string): string {
   }
   if (lower.endsWith('.asddls')) return lower.replace(/\.asddls$/, '.ddls.asddls');
   if (lower.endsWith('.asbdef')) return lower.replace(/\.asbdef$/, '.bdef.asbdef');
+  if (lower.endsWith('.srvdsrv')) return lower.replace(/\.srvdsrv$/, '.srvd.srvdsrv');
+  if (lower.endsWith('.assrvd')) return lower.replace(/\.assrvd$/, '.srvd.srvdsrv');
+  if (lower.endsWith('.asdcls')) return lower.replace(/\.asdcls$/, '.dcls.asdcls');
+  if (lower.endsWith('.asddlxs')) return lower.replace(/\.asddlxs$/, '.ddlx.asddlxs');
   if (lower.endsWith('.abap')) {
     const stem = lower.replace(/\.abap$/, '');
     return `${stem}.prog.abap`;

@@ -441,6 +441,7 @@ pub fn detect_cds_dialect(file_name: &str) -> Option<abap_syntax::cds::Dialect> 
     {
         Some(Dialect::Ddls)
     } else if lower.ends_with(".asddlx")
+        || lower.ends_with(".asddlxs")
         || lower.ends_with(".ddlx")
         || lower.ends_with(".ddlx.acds")
     {
@@ -458,6 +459,7 @@ pub fn detect_cds_dialect(file_name: &str) -> Option<abap_syntax::cds::Dialect> 
     {
         Some(Dialect::Bdef)
     } else if lower.ends_with(".assrvd")
+        || lower.ends_with(".srvdsrv")
         || lower.ends_with(".srvd")
         || lower.ends_with(".srvd.acds")
     {

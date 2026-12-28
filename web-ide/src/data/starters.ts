@@ -848,6 +848,219 @@ ENDCLASS.
     ],
   },
   {
+    id: 'rap-odata-v4-service',
+    title: 'Published RAP OData V4 Service (CDS + BDEF + SRVD + DCL)',
+    category: 'Full-Stack RAP',
+    summary:
+      'Publish a Managed RAP Travel BO as a live OData V4 service with CSDL $metadata, CRUD, acceptTravel bound action, and CDS DCL row-level authorization.',
+    tags: ['OData V4', 'SRVD', 'DCL', 'RAP', 'Service Binding'],
+    defaultActiveFile: 'zui_travel_o4.srvd.srvdsrv',
+    publishOnLoad: true,
+    files: [
+      {
+        name: 'zi_rap_travel_o4.ddls.asddls',
+        content: `@AccessControl.authorizationCheck: #CHECK
+@EndUserText.label: 'Managed RAP Travel OData V4 BO'
+define root view entity ZI_RAP_Travel_O4
+  as select from /dmo/travel as Travel
+  association [0..1] to /dmo/customer as _Customer
+    on $projection.CustomerId = _Customer.customer_id
+{
+  key Travel.travel_id      as TravelId,
+      Travel.agency_id      as AgencyId,
+      Travel.customer_id    as CustomerId,
+      _Customer.last_name   as CustomerName,
+      Travel.begin_date     as BeginDate,
+      Travel.end_date       as EndDate,
+      Travel.booking_fee    as BookingFee,
+      Travel.total_price    as TotalPrice,
+      Travel.currency_code  as CurrencyCode,
+      Travel.description    as Description,
+      Travel.overall_status as OverallStatus,
+      _Customer
+}
+`,
+      },
+      {
+        name: 'zi_rap_travel_o4.bdef.asbdef',
+        content: `managed implementation in class zbp_i_rap_travel_o4 unique;
+strict ( 2 );
+
+define behavior for ZI_RAP_Travel_O4 alias Travel
+persistent table /dmo/travel
+lock master
+authorization master ( instance )
+{
+  create;
+  update;
+  delete;
+
+  field ( readonly, numbering : managed ) TravelId;
+
+  action acceptTravel result [1] $self;
+  action rejectTravel result [1] $self;
+
+  determination setInitialStatus on modify { create; }
+  validation validateDates on save { create; update; field BeginDate, EndDate; }
+
+  mapping for /dmo/travel
+  {
+    TravelId      = travel_id;
+    AgencyId      = agency_id;
+    CustomerId    = customer_id;
+    BeginDate     = begin_date;
+    EndDate       = end_date;
+    BookingFee    = booking_fee;
+    TotalPrice    = total_price;
+    CurrencyCode  = currency_code;
+    Description   = description;
+    OverallStatus = overall_status;
+  }
+}
+`,
+      },
+      {
+        name: 'zbp_i_rap_travel_o4.clas.abap',
+        content: `CLASS lhc_travel DEFINITION INHERITING FROM cl_abap_behavior_handler.
+  PRIVATE SECTION.
+    METHODS setInitialStatus FOR DETERMINE ON MODIFY
+      IMPORTING keys FOR Travel~setInitialStatus.
+    METHODS validateDates FOR VALIDATE ON SAVE
+      IMPORTING keys FOR Travel~validateDates.
+    METHODS acceptTravel FOR MODIFY
+      IMPORTING keys FOR ACTION Travel~acceptTravel RESULT result.
+    METHODS rejectTravel FOR MODIFY
+      IMPORTING keys FOR ACTION Travel~rejectTravel RESULT result.
+ENDCLASS.
+
+CLASS lhc_travel IMPLEMENTATION.
+  METHOD setInitialStatus.
+    READ ENTITIES OF ZI_RAP_Travel_O4 IN LOCAL MODE
+      ENTITY Travel FIELDS ( OverallStatus ) WITH CORRESPONDING #( keys )
+      RESULT FINAL(lt_travels).
+
+    MODIFY ENTITIES OF ZI_RAP_Travel_O4 IN LOCAL MODE
+      ENTITY Travel UPDATE FIELDS ( OverallStatus )
+      WITH VALUE #( FOR t IN lt_travels WHERE ( OverallStatus IS INITIAL )
+                    ( %tky = t-%tky OverallStatus = 'O' ) ).
+  ENDMETHOD.
+
+  METHOD validateDates.
+    READ ENTITIES OF ZI_RAP_Travel_O4 IN LOCAL MODE
+      ENTITY Travel FIELDS ( BeginDate EndDate ) WITH CORRESPONDING #( keys )
+      RESULT FINAL(lt_travels).
+
+    LOOP AT lt_travels INTO FINAL(ls_trv).
+      IF ls_trv-EndDate < ls_trv-BeginDate.
+        APPEND VALUE #( %tky = ls_trv-%tky ) TO failed-travel.
+        APPEND VALUE #(
+          %tky = ls_trv-%tky
+          %msg = new_message_with_text( text = \`EndDate must not precede BeginDate\` )
+        ) TO reported-travel.
+      ENDIF.
+    ENDLOOP.
+  ENDMETHOD.
+
+  METHOD acceptTravel.
+    MODIFY ENTITIES OF ZI_RAP_Travel_O4 IN LOCAL MODE
+      ENTITY Travel UPDATE FIELDS ( OverallStatus )
+      WITH VALUE #( FOR k IN keys ( %tky = k-%tky OverallStatus = 'A' ) ).
+
+    READ ENTITIES OF ZI_RAP_Travel_O4 IN LOCAL MODE
+      ENTITY Travel ALL FIELDS WITH CORRESPONDING #( keys )
+      RESULT FINAL(lt_updated).
+    result = VALUE #( FOR t IN lt_updated ( %tky = t-%tky %param = t ) ).
+  ENDMETHOD.
+
+  METHOD rejectTravel.
+    MODIFY ENTITIES OF ZI_RAP_Travel_O4 IN LOCAL MODE
+      ENTITY Travel UPDATE FIELDS ( OverallStatus )
+      WITH VALUE #( FOR k IN keys ( %tky = k-%tky OverallStatus = 'X' ) ).
+
+    READ ENTITIES OF ZI_RAP_Travel_O4 IN LOCAL MODE
+      ENTITY Travel ALL FIELDS WITH CORRESPONDING #( keys )
+      RESULT FINAL(lt_updated).
+    result = VALUE #( FOR t IN lt_updated ( %tky = t-%tky %param = t ) ).
+  ENDMETHOD.
+ENDCLASS.
+`,
+      },
+      {
+        name: 'zi_rap_travel_o4.dcls.asdcls',
+        content: `@EndUserText.label: 'DCL Access Control for Travel OData V4 Service'
+@MappingRole: true
+define role ZI_RAP_Travel_O4 {
+  grant select on ZI_RAP_Travel_O4
+    where OverallStatus = 'A'
+       or ( AgencyId ) = aspect pfcg_auth( ZAGENCY, AGENCY, ACTVT = '03' );
+}
+`,
+      },
+      {
+        name: 'zui_travel_o4.srvd.srvdsrv',
+        content: `@EndUserText.label: 'Travel Processing OData V4 UI Service'
+define service ZUI_Travel_O4 {
+  expose ZI_RAP_Travel_O4 as Travel;
+  expose /DMO/I_Customer  as Customer;
+}
+`,
+      },
+    ],
+  },
+  {
+    id: 'abap-http-service',
+    title: 'ABAP Cloud HTTP Service (IF_HTTP_SERVICE_EXTENSION)',
+    category: 'Full-Stack RAP',
+    summary:
+      'Build and test a live ICM HTTP handler implementing IF_HTTP_SERVICE_EXTENSION serving JSON from /DMO/FLIGHT with query filtering.',
+    tags: ['ICM', 'HTTP', 'IF_HTTP_SERVICE_EXTENSION', 'JSON', 'REST'],
+    defaultActiveFile: 'zcl_flight_http_api.clas.abap',
+    publishOnLoad: true,
+    files: [
+      {
+        name: 'zcl_flight_http_api.clas.abap',
+        content: `CLASS zcl_flight_http_api DEFINITION PUBLIC FINAL CREATE PUBLIC.
+  PUBLIC SECTION.
+    INTERFACES if_http_service_extension.
+ENDCLASS.
+
+CLASS zcl_flight_http_api IMPLEMENTATION.
+  METHOD if_http_service_extension~handle_request.
+    FINAL(lv_method)  = request->get_method( ).
+    FINAL(lv_path)    = request->get_uri_path( ).
+    FINAL(lv_carrier) = to_upper( request->get_form_field( \`carrier\` ) ).
+
+    response->set_header_field( i_name = \`Content-Type\` i_value = \`application/json\` ).
+
+    IF lv_method = \`GET\`.
+      IF lv_carrier IS NOT INITIAL.
+        SELECT FROM /dmo/flight
+          FIELDS carrier_id, connection_id, flight_date, price, currency_code, seats_occupied, seats_max
+          WHERE carrier_id = @lv_carrier
+          ORDER BY flight_date ASCENDING
+          INTO TABLE @FINAL(lt_filtered).
+        response->set_status( i_code = 200 i_reason = \`OK\` ).
+        response->set_text( /ui2/cl_json=>serialize( data = lt_filtered pretty_name = /ui2/cl_json=>pretty_mode-camel_case ) ).
+      ELSE.
+        SELECT FROM /dmo/flight
+          FIELDS carrier_id, connection_id, flight_date, price, currency_code
+          ORDER BY price ASCENDING
+          INTO TABLE @FINAL(lt_all)
+          UP TO 10 ROWS.
+        response->set_status( i_code = 200 i_reason = \`OK\` ).
+        response->set_text( /ui2/cl_json=>serialize( data = lt_all pretty_name = /ui2/cl_json=>pretty_mode-camel_case ) ).
+      ENDIF.
+    ELSE.
+      response->set_status( i_code = 405 i_reason = \`Method Not Allowed\` ).
+      response->set_text( |\\{"error":"Unsupported method { lv_method } on { lv_path }"\\}| ).
+    ENDIF.
+  ENDMETHOD.
+ENDCLASS.
+`,
+      },
+    ],
+  },
+  {
     id: 'clean-core-gatekeeper',
     title: 'Clean Core Lab: Migrating Legacy R/3 to ABAP Cloud',
     category: 'Testing & Clean Core',
@@ -869,7 +1082,7 @@ WRITE lv_final.
   },
 ];
 
-export type ArtifactKind = 'class' | 'unit' | 'cds' | 'bdef' | 'scratchpad';
+export type ArtifactKind = 'class' | 'http' | 'unit' | 'cds' | 'bdef' | 'srvd' | 'dcl' | 'scratchpad';
 
 export function buildNewArtifactFile(kind: ArtifactKind, rawName: string): SourceFile {
   const clean = rawName
@@ -883,6 +1096,11 @@ export function buildNewArtifactFile(kind: ArtifactKind, rawName: string): Sourc
       return {
         name: `${low}.clas.abap`,
         content: `CLASS ${low} DEFINITION\n  PUBLIC\n  FINAL\n  CREATE PUBLIC.\n\n  PUBLIC SECTION.\n    INTERFACES if_oo_adt_classrun.\nENDCLASS.\n\nCLASS ${low} IMPLEMENTATION.\n  METHOD if_oo_adt_classrun~main.\n    out->write( \`Hello from ${low}!\` ).\n  ENDMETHOD.\nENDCLASS.\n`,
+      };
+    case 'http':
+      return {
+        name: `${low}.clas.abap`,
+        content: `CLASS ${low} DEFINITION\n  PUBLIC\n  FINAL\n  CREATE PUBLIC.\n\n  PUBLIC SECTION.\n    INTERFACES if_http_service_extension.\nENDCLASS.\n\nCLASS ${low} IMPLEMENTATION.\n  METHOD if_http_service_extension~handle_request.\n    response->set_status( i_code = 200 i_reason = \`OK\` ).\n    response->set_header_field( i_name = \`Content-Type\` i_value = \`application/json\` ).\n    response->set_text( |\\{"service":"${low}","path":"{ request->get_uri_path( ) }"\\}| ).\n  ENDMETHOD.\nENDCLASS.\n`,
       };
     case 'unit':
       return {
@@ -898,6 +1116,16 @@ export function buildNewArtifactFile(kind: ArtifactKind, rawName: string): Sourc
       return {
         name: `${low}.bdef.asbdef`,
         content: `managed implementation in class zbp_${low} unique;\nstrict ( 2 );\n\ndefine behavior for ${clean} alias Entity\npersistent table /dmo/travel\nlock master\n{\n  create;\n  update;\n  delete;\n}\n`,
+      };
+    case 'srvd':
+      return {
+        name: `${low}.srvd.srvdsrv`,
+        content: `@EndUserText.label: 'OData V4 Service ${clean}'\ndefine service ${clean} {\n  expose /DMO/I_Travel_U as Travel;\n}\n`,
+      };
+    case 'dcl':
+      return {
+        name: `${low}.dcls.asdcls`,
+        content: `@EndUserText.label: 'Access Control for ${clean}'\n@MappingRole: true\ndefine role ${clean} {\n  grant select on ${clean}\n    where true;\n}\n`,
       };
     case 'scratchpad':
       return {

@@ -180,7 +180,72 @@ export interface StarterTemplate {
   files: SourceFile[];
   defaultActiveFile?: string;
   runUnitOnLoad?: boolean;
+  publishOnLoad?: boolean;
 }
 
-export type OutputTabId = 'console' | 'debug' | 'preview' | 'unit' | 'problems' | 'disasm';
+export interface TableDelta {
+  table: string;
+  externalName?: string;
+  inserted: Array<Record<string, unknown>>;
+  updated: Array<Record<string, unknown>>;
+  deleted: Array<Record<string, unknown>>;
+}
+
+export interface ServiceEntityInfo {
+  alias: string;
+  entityName: string;
+  keys: string[];
+  actions: string[];
+  hasBdef: boolean;
+  hasDcl: boolean;
+}
+
+export interface ODataServiceInfo {
+  name: string;
+  displayName: string;
+  label?: string;
+  basePath: string;
+  entities: ServiceEntityInfo[];
+}
+
+export interface HttpRequestData {
+  method: string;
+  path: string;
+  query?: Record<string, string>;
+  headers?: Record<string, string>;
+  body?: string;
+}
+
+export interface HttpResponseData {
+  status: number;
+  reason: string;
+  headers: Record<string, string>;
+  body: string;
+}
+
+export interface HttpInvokeResult {
+  ok: boolean;
+  response: HttpResponseData;
+  tableDeltas?: TableDelta[];
+  console: { entries: ConsoleEntry[] };
+  plainConsole: string;
+  sy: SyState;
+  fuelUsed: number;
+  runtimeError?: RuntimeError;
+}
+
+export interface ServiceHistoryEntry {
+  id: number;
+  timestamp: string;
+  kind: 'odata' | 'http';
+  target: string;
+  method: string;
+  path: string;
+  status: number;
+  elapsedMs: number;
+  fuelUsed: number;
+  deltaCount: number;
+}
+
+export type OutputTabId = 'console' | 'services' | 'debug' | 'preview' | 'unit' | 'problems' | 'disasm';
 export type DockPosition = 'right' | 'bottom';
