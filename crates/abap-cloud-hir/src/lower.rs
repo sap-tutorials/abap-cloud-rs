@@ -11,7 +11,7 @@ use kirigami_parser::abap::ast::{AstNode, Block, ChainStmt, Statement};
 use crate::bdef_lower::lower_bdef_files;
 use crate::cds_lower::lower_cds_files;
 use crate::diagnostics::{CloudDiagnostic, Severity, SourceLoc, Utf16Map};
-use crate::dmo_schema::register_dmo_types;
+use crate::dmo_schema::{DdicTableSchema, register_dmo_types, register_table_schemas};
 use crate::eml_lower::{lower_commit_entities, lower_modify_entities, lower_read_entities};
 use crate::expr_lower::ExprParser;
 use crate::gatekeeper::check_abap_cloud_rules;
@@ -56,6 +56,7 @@ fn empty_error_workspace(diag: CloudDiagnostic) -> HirWorkspace {
         classes: Vec::new(),
         cds_views: Vec::new(),
         bdefs: Vec::new(),
+        extra_tables: Vec::new(),
         global_types: HashMap::new(),
         diagnostics: vec![diag],
     }
@@ -63,6 +64,14 @@ fn empty_error_workspace(diag: CloudDiagnostic) -> HirWorkspace {
 
 #[must_use]
 pub fn lower_workspace(files: &[SourceFileInput]) -> HirWorkspace {
+    lower_workspace_with_tables(files, &[])
+}
+
+#[must_use]
+pub fn lower_workspace_with_tables(
+    files: &[SourceFileInput],
+    extra_tables: &[DdicTableSchema],
+) -> HirWorkspace {
     if files.len() > MAX_WORKSPACE_FILES {
         let first_file = files.first().map_or("workspace", |f| f.name.as_str());
         return empty_error_workspace(CloudDiagnostic {
@@ -155,6 +164,9 @@ pub fn lower_workspace(files: &[SourceFileInput]) -> HirWorkspace {
     let mut known_nominals: HashSet<String> = [
         "IF_OO_ADT_CLASSRUN",
         "IF_OO_ADT_CLASSRUN_OUT",
+        "IF_HTTP_SERVICE_EXTENSION",
+        "IF_WEB_HTTP_REQUEST",
+        "IF_WEB_HTTP_RESPONSE",
         "CL_ABAP_UNIT_ASSERT",
         "CX_ROOT",
         "CX_STATIC_CHECK",
@@ -205,6 +217,7 @@ pub fn lower_workspace(files: &[SourceFileInput]) -> HirWorkspace {
 
     let mut global_types: HashMap<String, AbapType> = HashMap::new();
     register_dmo_types(&mut global_types);
+    register_table_schemas(&mut global_types, extra_tables);
     let cds_views = lower_cds_files(&cds_sources, &mut global_types, &mut diagnostics);
     let bdefs = lower_bdef_files(
         &bdef_sources,
@@ -392,6 +405,7 @@ pub fn lower_workspace(files: &[SourceFileInput]) -> HirWorkspace {
         classes,
         cds_views,
         bdefs,
+        extra_tables: extra_tables.to_vec(),
         global_types,
         diagnostics,
     }
@@ -812,6 +826,31 @@ fn default_known_interface_sig(mname: &str) -> HirMethodSig {
                 is_optional: false,
                 default_expr: None,
             }],
+            raising: Vec::new(),
+            rap_handler: None,
+        };
+    }
+    if mname == "IF_HTTP_SERVICE_EXTENSION~HANDLE_REQUEST" {
+        return HirMethodSig {
+            name: mname.into(),
+            is_static: false,
+            is_for_testing: false,
+            params: vec![
+                HirParam {
+                    name: "REQUEST".into(),
+                    ty: AbapType::ObjRef("IF_WEB_HTTP_REQUEST".into()),
+                    kind: ParamKind::Importing,
+                    is_optional: false,
+                    default_expr: None,
+                },
+                HirParam {
+                    name: "RESPONSE".into(),
+                    ty: AbapType::ObjRef("IF_WEB_HTTP_RESPONSE".into()),
+                    kind: ParamKind::Importing,
+                    is_optional: false,
+                    default_expr: None,
+                },
+            ],
             raising: Vec::new(),
             rap_handler: None,
         };

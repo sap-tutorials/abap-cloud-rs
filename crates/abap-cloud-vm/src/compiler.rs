@@ -99,6 +99,7 @@ pub fn compile_workspace(ws: &HirWorkspace) -> CompiledProgram {
         cds_views,
         cds_view_order,
         bdefs,
+        extra_tables: ws.extra_tables.clone(),
         global_types: ws.global_types.clone(),
     }
 }

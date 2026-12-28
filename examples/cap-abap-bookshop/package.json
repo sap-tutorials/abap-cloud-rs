@@ -1,0 +1,14 @@
+{
+  "name": "cap-abap-bookshop-example",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Sample SAP CAP Bookshop service executing business rules & ABAP SQL in ABAP Cloud via @sap-tutorials/cap-abap-cloud",
+  "dependencies": {
+    "@sap/cds": "^8 || ^9 || ^10",
+    "@sap-tutorials/cap-abap-cloud": "file:../../npm/cap-abap-cloud"
+  },
+  "scripts": {
+    "start": "cds-serve",
+    "watch": "cds watch"
+  }
+}

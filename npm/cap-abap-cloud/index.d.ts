@@ -1,0 +1,181 @@
+export interface SourceFileInput {
+  name: string;
+  content: string;
+}
+
+export interface ExternalColumnDef {
+  name: string;
+  externalName?: string;
+  type:
+    | 'string'
+    | 'int4'
+    | 'int8'
+    | 'float'
+    | 'bool'
+    | 'date'
+    | 'time'
+    | 'utclong'
+    | 'char'
+    | 'numc'
+    | 'packed'
+    | 'uuid'
+    | 'xstring';
+  length?: number;
+  decimals?: number;
+  key?: boolean;
+}
+
+export interface ExternalTableDef {
+  name: string;
+  externalName?: string;
+  keyFields?: string[];
+  columns: ExternalColumnDef[];
+}
+
+export interface RuntimeContext {
+  uname?: string;
+  mandt?: string;
+  datum?: string;
+  uzeit?: string;
+  langu?: string;
+  sysid?: string;
+  systemUrl?: string;
+  uuidSeed?: number;
+  seedDmo?: boolean;
+}
+
+export interface TableDelta {
+  table: string;
+  externalName?: string;
+  inserted: Array<Record<string, unknown>>;
+  updated: Array<Record<string, unknown>>;
+  deleted: Array<Record<string, unknown>>;
+}
+
+export interface ScriptInvokeResult {
+  ok: boolean;
+  returning?: unknown;
+  exporting?: Record<string, unknown>;
+  changing?: Record<string, unknown>;
+  tableDeltas?: TableDelta[];
+  plainConsole: string;
+  fuelUsed: number;
+  runtimeError?: {
+    exceptionClass: string;
+    message: string;
+    loc: { file: string; line: number; column: number };
+    stackTrace: Array<{ className: string; methodName: string }>;
+  };
+}
+
+export interface HttpRequestData {
+  method?: string;
+  path?: string;
+  query?: Record<string, string>;
+  headers?: Record<string, string>;
+  body?: string;
+}
+
+export interface HttpInvokeResult {
+  ok: boolean;
+  response: {
+    status: number;
+    reason: string;
+    headers: Record<string, string>;
+    body: string;
+  };
+  tableDeltas?: TableDelta[];
+  plainConsole: string;
+  fuelUsed: number;
+}
+
+export interface CompileOptions {
+  files?: SourceFileInput[];
+  dir?: string;
+  tables?: ExternalTableDef[];
+  maxFuel?: number;
+  maxHeapObjects?: number;
+  seedDmo?: boolean;
+}
+
+export interface InvokeOptions {
+  tables?: Record<string, Array<Record<string, unknown>>>;
+  context?: RuntimeContext;
+  keyMode?: 'camelCase' | 'lower' | 'upper';
+  maxFuel?: number;
+  maxHeapObjects?: number;
+  throwOnError?: boolean;
+}
+
+export class AbapCompileError extends Error {
+  diagnostics: unknown[];
+}
+
+export class AbapRuntimeError extends Error {
+  exceptionClass: string;
+  status: number;
+  fuelUsed: number;
+  plainConsole: string;
+}
+
+export class CompiledAbapModule {
+  programId: number;
+  classes: Array<{ name: string; interfaces: string[]; methods: unknown[] }>;
+  httpHandlers: string[];
+  tables: string[];
+
+  invoke(
+    target: string,
+    params?: Record<string, unknown>,
+    opts?: InvokeOptions,
+  ): ScriptInvokeResult;
+  invoke(
+    className: string,
+    methodName: string,
+    params?: Record<string, unknown>,
+    opts?: InvokeOptions,
+  ): ScriptInvokeResult;
+
+  handleHttp(
+    request: HttpRequestData,
+    opts?: InvokeOptions & { className?: string },
+  ): HttpInvokeResult;
+
+  expressMiddleware(
+    opts?: InvokeOptions & { className?: string },
+  ): (req: any, res: any, next?: any) => void;
+
+  dispose(): void;
+}
+
+export function compileAbapWorkspace(options: CompileOptions): CompiledAbapModule;
+export function loadAbapDirectory(dirPath: string): SourceFileInput[];
+export function toAbapIdentifier(name: string): string;
+export function csnEntityToAbapTable(
+  entityName: string,
+  entityDef: any,
+  options?: { abapName?: string },
+): ExternalTableDef;
+export function csnEntitiesToAbapTables(
+  entityMap: Record<string, any>,
+  onlyNames?: string[],
+): ExternalTableDef[];
+export function createCapHandler(
+  cds: any,
+  srv: any,
+  abapModule: CompiledAbapModule,
+  target: string,
+  options?: {
+    tables?: string[];
+    phase?: 'on' | 'before' | 'after';
+    persistDeltas?: boolean;
+    keyMode?: 'camelCase' | 'lower' | 'upper';
+    maxFuel?: number;
+  },
+): (...args: any[]) => Promise<any>;
+export function wireCapService(
+  cds: any,
+  srv: any,
+  options?: CompileOptions & { module?: CompiledAbapModule },
+): { module: CompiledAbapModule; bindings: any[] } | null;
+export function registerCapPlugin(cds: any): any[];

@@ -4,8 +4,8 @@ use std::collections::HashMap;
 use std::fmt::Write as _;
 
 use abap_cloud_hir::{
-    AssignOp, BinOp, CdsViewDef, ExecutionMode, HirAttrDecl, HirExpr, HirLoopAt, HirMethodSig,
-    HirPlace, HirSelect, HirStmtKind, RapBdef, SourceLoc, UnaryOp,
+    AssignOp, BinOp, CdsViewDef, DdicTableSchema, ExecutionMode, HirAttrDecl, HirExpr, HirLoopAt,
+    HirMethodSig, HirPlace, HirSelect, HirStmtKind, RapBdef, SourceLoc, UnaryOp,
 };
 use abap_cloud_value::{AbapType, AbapValue};
 
@@ -164,7 +164,28 @@ pub struct CompiledProgram {
     pub cds_views: HashMap<String, CdsViewDef>,
     pub cds_view_order: Vec<String>,
     pub bdefs: HashMap<String, RapBdef>,
+    pub extra_tables: Vec<DdicTableSchema>,
     pub global_types: HashMap<String, AbapType>,
+}
+
+impl CompiledProgram {
+    /// Returns all classes in the workspace implementing `IF_HTTP_SERVICE_EXTENSION`.
+    #[must_use]
+    pub fn http_handler_classes(&self) -> Vec<String> {
+        self.class_order
+            .iter()
+            .filter(|cname| {
+                self.classes.get(*cname).is_some_and(|c| {
+                    c.interfaces
+                        .iter()
+                        .any(|i| i.eq_ignore_ascii_case("IF_HTTP_SERVICE_EXTENSION"))
+                        || c.methods
+                            .contains_key("IF_HTTP_SERVICE_EXTENSION~HANDLE_REQUEST")
+                })
+            })
+            .cloned()
+            .collect()
+    }
 }
 
 #[must_use]

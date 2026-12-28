@@ -8,13 +8,18 @@
 #[allow(unsafe_code)]
 pub mod wasm;
 
+use std::cell::RefCell;
+use std::collections::HashMap;
+
 use abap_cloud_hir::{
-    CloudDiagnostic, ExecutionMode, HighlightSpan, HoverInfo, SourceFileInput, complete_at,
-    expand_scratchpad_to_adt_class, format_source, highlight_source, hover_at, lower_workspace,
+    CloudDiagnostic, ExecutionMode, ExternalTableDef, HighlightSpan, HoverInfo, SourceFileInput,
+    complete_at, expand_scratchpad_to_adt_class, format_source, highlight_source, hover_at,
+    lower_workspace, lower_workspace_with_tables,
 };
 use abap_cloud_vm::{
-    DataPreviewResult, DebugSessionTrace, ExecutionResult, HARD_MAX_PREVIEW_ROWS,
-    HARD_MAX_TRACE_STEPS, Vm, VmConfig, compile_workspace, disassemble_program,
+    CompiledProgram, DataPreviewResult, DebugSessionTrace, ExecutionResult, HARD_MAX_PREVIEW_ROWS,
+    HARD_MAX_TRACE_STEPS, HttpInvokeResult, HttpRequestData, JsonKeyMode, RuntimeContext,
+    ScriptInvokeResult, Vm, VmConfig, compile_workspace, disassemble_program,
 };
 use serde::{Deserialize, Serialize};
 
@@ -407,4 +412,418 @@ pub fn hover_at_json(req_json: &str) -> String {
     };
     let hover = hover_at(&req.files, &req.active_file, req.utf16_offset);
     serde_json::to_string(&HoverResponse { hover }).unwrap_or_else(|e| err_json(e.to_string()))
+}
+
+// ─── Scripting & Microservice Runtime Cache + Exports ────────────────────────
+
+#[derive(Default)]
+struct ProgramCache {
+    next_id: u64,
+    programs: HashMap<u64, CompiledProgram>,
+}
+
+thread_local! {
+    static PROGRAM_CACHE: RefCell<ProgramCache> = RefCell::new(ProgramCache {
+        next_id: 1,
+        programs: HashMap::new(),
+    });
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CompileScriptRequest {
+    pub files: Vec<SourceFileInput>,
+    #[serde(default)]
+    pub extra_tables: Vec<ExternalTableDef>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CompiledMethodInfo {
+    pub name: String,
+    pub is_static: bool,
+    pub params: Vec<String>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CompiledClassInfo {
+    pub name: String,
+    pub interfaces: Vec<String>,
+    pub methods: Vec<CompiledMethodInfo>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CompileScriptResponse {
+    pub ok: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub program_id: Option<u64>,
+    pub diagnostics: Vec<CloudDiagnostic>,
+    pub classes: Vec<CompiledClassInfo>,
+    pub http_handlers: Vec<String>,
+    pub tables: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InvokeScriptRequest {
+    #[serde(default)]
+    pub program_id: Option<u64>,
+    #[serde(default)]
+    pub files: Vec<SourceFileInput>,
+    #[serde(default)]
+    pub extra_tables: Vec<ExternalTableDef>,
+    pub class_name: String,
+    pub method_name: String,
+    #[serde(default)]
+    pub params: HashMap<String, serde_json::Value>,
+    #[serde(default)]
+    pub tables: HashMap<String, Vec<serde_json::Value>>,
+    #[serde(default)]
+    pub context: RuntimeContext,
+    #[serde(default)]
+    pub key_mode: JsonKeyMode,
+    #[serde(default)]
+    pub max_fuel: Option<u64>,
+    #[serde(default)]
+    pub max_heap_objects: Option<usize>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InvokeScriptResponse {
+    pub ok: bool,
+    pub diagnostics: Vec<CloudDiagnostic>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub result: Option<ScriptInvokeResult>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HandleHttpRequest {
+    #[serde(default)]
+    pub program_id: Option<u64>,
+    #[serde(default)]
+    pub files: Vec<SourceFileInput>,
+    #[serde(default)]
+    pub extra_tables: Vec<ExternalTableDef>,
+    #[serde(default)]
+    pub class_name: Option<String>,
+    pub request: HttpRequestData,
+    #[serde(default)]
+    pub tables: HashMap<String, Vec<serde_json::Value>>,
+    #[serde(default)]
+    pub context: RuntimeContext,
+    #[serde(default)]
+    pub key_mode: JsonKeyMode,
+    #[serde(default)]
+    pub max_fuel: Option<u64>,
+    #[serde(default)]
+    pub max_heap_objects: Option<usize>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HandleHttpResponse {
+    pub ok: bool,
+    pub diagnostics: Vec<CloudDiagnostic>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub result: Option<HttpInvokeResult>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DisposeProgramRequest {
+    pub program_id: u64,
+}
+
+fn build_vm_config(max_fuel: Option<u64>, max_heap_objects: Option<usize>) -> VmConfig {
+    let mut cfg = VmConfig::default();
+    if let Some(f) = max_fuel {
+        cfg.max_fuel = f;
+    }
+    if let Some(h) = max_heap_objects {
+        cfg.max_heap_objects = h;
+    }
+    cfg
+}
+
+/// Compile ABAP Cloud + optional external (e.g. CAP CSN) tables once and cache the bytecode
+/// under a reusable `programId` for fast per-request scripting & microservice invocation.
+#[must_use]
+pub fn compile_script_workspace_json(req_json: &str) -> String {
+    let req: CompileScriptRequest = match serde_json::from_str(req_json) {
+        Ok(r) => r,
+        Err(e) => return err_json(format!("invalid compileScript request JSON: {e}")),
+    };
+    let ddic: Vec<_> = req
+        .extra_tables
+        .iter()
+        .map(ExternalTableDef::to_ddic_schema)
+        .collect();
+    let ws = lower_workspace_with_tables(&req.files, &ddic);
+    if ws.has_errors() {
+        return serde_json::to_string(&CompileScriptResponse {
+            ok: false,
+            program_id: None,
+            diagnostics: ws.diagnostics,
+            classes: Vec::new(),
+            http_handlers: Vec::new(),
+            tables: Vec::new(),
+        })
+        .unwrap_or_else(|e| err_json(e.to_string()));
+    }
+
+    let prog = compile_workspace(&ws);
+    let classes: Vec<CompiledClassInfo> = prog
+        .class_order
+        .iter()
+        .filter_map(|cn| prog.classes.get(cn))
+        .map(|c| CompiledClassInfo {
+            name: c.name.clone(),
+            interfaces: c.interfaces.clone(),
+            methods: c
+                .method_order
+                .iter()
+                .filter_map(|mn| c.methods.get(mn))
+                .map(|m| CompiledMethodInfo {
+                    name: m.sig.name.clone(),
+                    is_static: m.sig.is_static,
+                    params: m.sig.params.iter().map(|p| p.name.clone()).collect(),
+                })
+                .collect(),
+        })
+        .collect();
+    let http_handlers = prog.http_handler_classes();
+    let tables = prog.extra_tables.iter().map(|t| t.name.clone()).collect();
+
+    let program_id = PROGRAM_CACHE.with(|cache| {
+        let mut c = cache.borrow_mut();
+        let id = c.next_id;
+        c.next_id = c.next_id.wrapping_add(1).max(1);
+        c.programs.insert(id, prog);
+        id
+    });
+
+    serde_json::to_string(&CompileScriptResponse {
+        ok: true,
+        program_id: Some(program_id),
+        diagnostics: ws.diagnostics,
+        classes,
+        http_handlers,
+        tables,
+    })
+    .unwrap_or_else(|e| err_json(e.to_string()))
+}
+
+/// Invoke a typed ABAP Cloud method against a cached `programId` (or inline workspace)
+/// with JSON parameters, table row snapshots, and host `RuntimeContext`.
+#[must_use]
+pub fn invoke_script_json(req_json: &str) -> String {
+    let req: InvokeScriptRequest = match serde_json::from_str(req_json) {
+        Ok(r) => r,
+        Err(e) => return err_json(format!("invalid invokeScript request JSON: {e}")),
+    };
+    let cfg = build_vm_config(req.max_fuel, req.max_heap_objects);
+
+    let run_with_prog = |prog: &CompiledProgram, diagnostics: Vec<CloudDiagnostic>| -> String {
+        let mut vm = Vm::with_context(prog, cfg.clone(), &req.context);
+        if !req.tables.is_empty() {
+            vm.load_table_rows(&req.tables);
+        }
+        let res =
+            vm.invoke_script_method(&req.class_name, &req.method_name, &req.params, req.key_mode);
+        serde_json::to_string(&InvokeScriptResponse {
+            ok: res.ok,
+            diagnostics,
+            result: Some(res),
+            error: None,
+        })
+        .unwrap_or_else(|e| err_json(e.to_string()))
+    };
+
+    if let Some(pid) = req.program_id {
+        return PROGRAM_CACHE.with(|cache| {
+            let c = cache.borrow();
+            match c.programs.get(&pid) {
+                Some(prog) => run_with_prog(prog, Vec::new()),
+                None => serde_json::to_string(&InvokeScriptResponse {
+                    ok: false,
+                    diagnostics: Vec::new(),
+                    result: None,
+                    error: Some(format!("Unknown or disposed programId `{pid}`")),
+                })
+                .unwrap_or_else(|e| err_json(e.to_string())),
+            }
+        });
+    }
+
+    let ddic: Vec<_> = req
+        .extra_tables
+        .iter()
+        .map(ExternalTableDef::to_ddic_schema)
+        .collect();
+    let ws = lower_workspace_with_tables(&req.files, &ddic);
+    if ws.has_errors() {
+        return serde_json::to_string(&InvokeScriptResponse {
+            ok: false,
+            diagnostics: ws.diagnostics,
+            result: None,
+            error: Some("Workspace failed ABAP Cloud compilation.".into()),
+        })
+        .unwrap_or_else(|e| err_json(e.to_string()));
+    }
+    let prog = compile_workspace(&ws);
+    run_with_prog(&prog, ws.diagnostics)
+}
+
+/// Dispatch an HTTP request to a cached (or inline) ABAP Cloud `IF_HTTP_SERVICE_EXTENSION` class.
+#[must_use]
+pub fn handle_http_json(req_json: &str) -> String {
+    let req: HandleHttpRequest = match serde_json::from_str(req_json) {
+        Ok(r) => r,
+        Err(e) => return err_json(format!("invalid handleHttp request JSON: {e}")),
+    };
+    let cfg = build_vm_config(req.max_fuel, req.max_heap_objects);
+
+    let run_with_prog = |prog: &CompiledProgram, diagnostics: Vec<CloudDiagnostic>| -> String {
+        let mut vm = Vm::with_context(prog, cfg.clone(), &req.context);
+        if !req.tables.is_empty() {
+            vm.load_table_rows(&req.tables);
+        }
+        let res = vm.handle_http_request(req.class_name.as_deref(), &req.request, req.key_mode);
+        serde_json::to_string(&HandleHttpResponse {
+            ok: res.ok,
+            diagnostics,
+            result: Some(res),
+            error: None,
+        })
+        .unwrap_or_else(|e| err_json(e.to_string()))
+    };
+
+    if let Some(pid) = req.program_id {
+        return PROGRAM_CACHE.with(|cache| {
+            let c = cache.borrow();
+            match c.programs.get(&pid) {
+                Some(prog) => run_with_prog(prog, Vec::new()),
+                None => serde_json::to_string(&HandleHttpResponse {
+                    ok: false,
+                    diagnostics: Vec::new(),
+                    result: None,
+                    error: Some(format!("Unknown or disposed programId `{pid}`")),
+                })
+                .unwrap_or_else(|e| err_json(e.to_string())),
+            }
+        });
+    }
+
+    let ddic: Vec<_> = req
+        .extra_tables
+        .iter()
+        .map(ExternalTableDef::to_ddic_schema)
+        .collect();
+    let ws = lower_workspace_with_tables(&req.files, &ddic);
+    if ws.has_errors() {
+        return serde_json::to_string(&HandleHttpResponse {
+            ok: false,
+            diagnostics: ws.diagnostics,
+            result: None,
+            error: Some("Workspace failed ABAP Cloud compilation.".into()),
+        })
+        .unwrap_or_else(|e| err_json(e.to_string()));
+    }
+    let prog = compile_workspace(&ws);
+    run_with_prog(&prog, ws.diagnostics)
+}
+
+/// Dispose a previously compiled & cached `programId` to release memory.
+#[must_use]
+pub fn dispose_program_json(req_json: &str) -> String {
+    let req: DisposeProgramRequest = match serde_json::from_str(req_json) {
+        Ok(r) => r,
+        Err(e) => return err_json(format!("invalid disposeProgram request JSON: {e}")),
+    };
+    let disposed = PROGRAM_CACHE.with(|cache| {
+        cache
+            .borrow_mut()
+            .programs
+            .remove(&req.program_id)
+            .is_some()
+    });
+    serde_json::json!({
+        "ok": true,
+        "disposed": disposed,
+    })
+    .to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compile_cache_invoke_http_and_dispose_roundtrip() {
+        let compile_req = serde_json::json!({
+            "files": [{
+                "name": "zcl_srv.clas.abap",
+                "content": r#"
+CLASS zcl_srv DEFINITION PUBLIC FINAL CREATE PUBLIC.
+  PUBLIC SECTION.
+    INTERFACES if_http_service_extension.
+    CLASS-METHODS double IMPORTING iv_x TYPE i RETURNING VALUE(rv) TYPE i.
+ENDCLASS.
+CLASS zcl_srv IMPLEMENTATION.
+  METHOD double.
+    rv = iv_x * 2.
+  ENDMETHOD.
+  METHOD if_http_service_extension~handle_request.
+    response->set_status( i_code = 200 ).
+    response->set_text( |OK:{ request->get_uri_path( ) }| ).
+  ENDMETHOD.
+ENDCLASS.
+"#
+            }]
+        });
+
+        let c_resp: serde_json::Value =
+            serde_json::from_str(&compile_script_workspace_json(&compile_req.to_string())).unwrap();
+        assert_eq!(c_resp["ok"], true);
+        let pid = c_resp["programId"].as_u64().unwrap();
+        assert_eq!(c_resp["httpHandlers"], serde_json::json!(["ZCL_SRV"]));
+
+        let inv_req = serde_json::json!({
+            "programId": pid,
+            "className": "zcl_srv",
+            "methodName": "double",
+            "params": { "x": 21 }
+        });
+        let inv_resp: serde_json::Value =
+            serde_json::from_str(&invoke_script_json(&inv_req.to_string())).unwrap();
+        assert_eq!(inv_resp["ok"], true);
+        assert_eq!(inv_resp["result"]["returning"], 42);
+
+        let http_req = serde_json::json!({
+            "programId": pid,
+            "request": { "method": "GET", "path": "/books" }
+        });
+        let http_resp: serde_json::Value =
+            serde_json::from_str(&handle_http_json(&http_req.to_string())).unwrap();
+        assert_eq!(http_resp["ok"], true);
+        assert_eq!(http_resp["result"]["response"]["body"], "OK:/books");
+
+        let disp_resp: serde_json::Value = serde_json::from_str(&dispose_program_json(
+            &serde_json::json!({ "programId": pid }).to_string(),
+        ))
+        .unwrap();
+        assert_eq!(disp_resp["disposed"], true);
+
+        let after_dispose: serde_json::Value =
+            serde_json::from_str(&invoke_script_json(&inv_req.to_string())).unwrap();
+        assert_eq!(after_dispose["ok"], false);
+    }
 }

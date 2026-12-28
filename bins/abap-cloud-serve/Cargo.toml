@@ -1,0 +1,24 @@
+[package]
+name = "abap-cloud-serve"
+description = "Pure-Rust ABAP Cloud HTTP microservice runtime (IF_HTTP_SERVICE_EXTENSION + JSON RPC)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license-file.workspace = true
+publish = false
+authors.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "abap-cloud-serve"
+path = "src/main.rs"
+
+[dependencies]
+abap-cloud-hir = { path = "../../crates/abap-cloud-hir", version = "0.1.0" }
+abap-cloud-vm = { path = "../../crates/abap-cloud-vm", version = "0.1.0" }
+clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

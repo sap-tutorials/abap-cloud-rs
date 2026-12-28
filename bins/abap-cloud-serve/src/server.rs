@@ -1,0 +1,759 @@
+//! Pure-Rust multi-threaded HTTP/1.1 microservice host for ABAP Cloud
+//! (`IF_HTTP_SERVICE_EXTENSION` + `/_rpc/{class}/{method}` + shared persistent table store).
+
+use std::collections::HashMap;
+use std::fs;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock, mpsc};
+use std::thread;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use abap_cloud_hir::{
+    DdicTableSchema, ExternalTableDef, SourceFileInput, lower_workspace_with_tables,
+};
+use abap_cloud_vm::{
+    HttpRequestData, HttpResponseData, JsonKeyMode, RuntimeContext, TableDelta, Vm, VmConfig,
+    compile_workspace,
+};
+
+const MAX_REQUEST_BODY_BYTES: usize = 4 * 1024 * 1024;
+
+#[derive(Debug, Clone)]
+pub struct ServeConfig {
+    pub files: Vec<SourceFileInput>,
+    pub extra_tables: Vec<ExternalTableDef>,
+    pub initial_data: HashMap<String, Vec<serde_json::Value>>,
+    pub persist_path: Option<PathBuf>,
+    pub http_class: Option<String>,
+    pub max_fuel: u64,
+    pub seed_dmo: bool,
+    pub workers: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct ServerMeta {
+    pub classes: Vec<String>,
+    pub http_handlers: Vec<String>,
+    pub tables: Vec<String>,
+}
+
+/// Thread-safe shared table store (`Send + Sync`) holding JSON rows across worker threads.
+struct SharedDb {
+    rows: HashMap<String, Vec<serde_json::Value>>,
+    key_fields: HashMap<String, Vec<String>>,
+    persist_path: Option<PathBuf>,
+}
+
+impl SharedDb {
+    fn new(
+        tables: &[ExternalTableDef],
+        initial_data: HashMap<String, Vec<serde_json::Value>>,
+        persist_path: Option<PathBuf>,
+    ) -> Self {
+        let mut rows = HashMap::new();
+        let mut key_fields = HashMap::new();
+
+        for t in tables {
+            let ddic = t.to_ddic_schema();
+            let keys: Vec<String> = ddic
+                .key_fields
+                .iter()
+                .map(|k| {
+                    ddic.external_field_names
+                        .get(k)
+                        .cloned()
+                        .unwrap_or_else(|| k.clone())
+                })
+                .collect();
+            key_fields.insert(ddic.name.clone(), keys);
+
+            let seed = initial_data
+                .iter()
+                .find(|(k, _)| {
+                    k.eq_ignore_ascii_case(&ddic.name)
+                        || ddic
+                            .external_name
+                            .as_deref()
+                            .is_some_and(|e| e.eq_ignore_ascii_case(k))
+                })
+                .map(|(_, v)| v.clone())
+                .unwrap_or_default();
+            rows.insert(ddic.name, seed);
+        }
+
+        Self {
+            rows,
+            key_fields,
+            persist_path,
+        }
+    }
+
+    fn snapshot(&self) -> HashMap<String, Vec<serde_json::Value>> {
+        self.rows.clone()
+    }
+
+    fn apply_deltas(&mut self, deltas: &[TableDelta]) {
+        if deltas.is_empty() {
+            return;
+        }
+        for delta in deltas {
+            let table_up = delta.table.to_ascii_uppercase();
+            let Some(store_rows) = self.rows.get_mut(&table_up) else {
+                continue;
+            };
+            let keys = self.key_fields.get(&table_up).cloned().unwrap_or_default();
+
+            let same_key = |a: &serde_json::Value, b: &serde_json::Value| -> bool {
+                if keys.is_empty() {
+                    return a == b;
+                }
+                keys.iter()
+                    .all(|k| json_field_ci(a, k) == json_field_ci(b, k))
+            };
+
+            for del in &delta.deleted {
+                store_rows.retain(|r| !same_key(r, del));
+            }
+            for upd in &delta.updated {
+                if let Some(slot) = store_rows.iter_mut().find(|r| same_key(r, upd)) {
+                    *slot = upd.clone();
+                } else {
+                    store_rows.push(upd.clone());
+                }
+            }
+            for ins in &delta.inserted {
+                if let Some(slot) = store_rows.iter_mut().find(|r| same_key(r, ins)) {
+                    *slot = ins.clone();
+                } else {
+                    store_rows.push(ins.clone());
+                }
+            }
+        }
+
+        if let Some(path) = &self.persist_path
+            && let Ok(text) = serde_json::to_string_pretty(&self.rows)
+        {
+            let _ = fs::write(path, text);
+        }
+    }
+}
+
+fn json_field_ci<'a>(v: &'a serde_json::Value, key: &str) -> Option<&'a serde_json::Value> {
+    let obj = v.as_object()?;
+    if let Some(exact) = obj.get(key) {
+        return Some(exact);
+    }
+    obj.iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case(key))
+        .map(|(_, val)| val)
+}
+
+pub struct RunningServer {
+    pub addr: SocketAddr,
+    pub meta: ServerMeta,
+    #[cfg_attr(not(test), allow(dead_code))]
+    shutdown: Arc<AtomicBool>,
+    accept_handle: Option<thread::JoinHandle<()>>,
+}
+
+impl RunningServer {
+    #[cfg(test)]
+    pub fn stop(mut self) {
+        self.shutdown.store(true, Ordering::SeqCst);
+        // Poke the listener so accept() wakes up immediately.
+        let _ = TcpStream::connect(self.addr);
+        if let Some(h) = self.accept_handle.take() {
+            let _ = h.join();
+        }
+    }
+
+    pub fn join(mut self) {
+        if let Some(h) = self.accept_handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+/// Validate compilation upfront, bind `bind_addr`, spawn worker pool, and start serving HTTP/1.1.
+pub fn start_server(bind_addr: &str, cfg: ServeConfig) -> Result<RunningServer, String> {
+    // Validate workspace compiles cleanly before binding socket.
+    let ddic: Vec<DdicTableSchema> = cfg
+        .extra_tables
+        .iter()
+        .map(ExternalTableDef::to_ddic_schema)
+        .collect();
+    let ws = lower_workspace_with_tables(&cfg.files, &ddic);
+    if ws.has_errors() {
+        let mut msg = String::from("ABAP Cloud compilation failed:\n");
+        for d in &ws.diagnostics {
+            msg.push_str(&format!(
+                "  {}:{}:{}: [{}] {}\n",
+                d.loc.file, d.loc.line, d.loc.column, d.code, d.message
+            ));
+        }
+        return Err(msg);
+    }
+    let prog = compile_workspace(&ws);
+    let meta = ServerMeta {
+        classes: prog.class_order.clone(),
+        http_handlers: prog.http_handler_classes(),
+        tables: prog.extra_tables.iter().map(|t| t.name.clone()).collect(),
+    };
+    drop(prog);
+
+    let listener =
+        TcpListener::bind(bind_addr).map_err(|e| format!("failed to bind `{bind_addr}`: {e}"))?;
+    let addr = listener
+        .local_addr()
+        .map_err(|e| format!("failed to read local_addr: {e}"))?;
+
+    let shared_db = Arc::new(RwLock::new(SharedDb::new(
+        &cfg.extra_tables,
+        cfg.initial_data.clone(),
+        cfg.persist_path.clone(),
+    )));
+    let req_counter = Arc::new(AtomicU64::new(1));
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let meta_arc = Arc::new(meta.clone());
+
+    let (tx, rx) = mpsc::channel::<TcpStream>();
+    let rx = Arc::new(Mutex::new(rx));
+
+    let num_workers = cfg.workers.clamp(1, 32);
+    let mut worker_handles = Vec::with_capacity(num_workers);
+    for _ in 0..num_workers {
+        let w_rx = Arc::clone(&rx);
+        let w_cfg = cfg.clone();
+        let w_db = Arc::clone(&shared_db);
+        let w_counter = Arc::clone(&req_counter);
+        let w_meta = Arc::clone(&meta_arc);
+
+        worker_handles.push(thread::spawn(move || {
+            // Each worker thread compiles & owns its `CompiledProgram` (zero lock contention!).
+            let w_ddic: Vec<DdicTableSchema> = w_cfg
+                .extra_tables
+                .iter()
+                .map(ExternalTableDef::to_ddic_schema)
+                .collect();
+            let w_ws = lower_workspace_with_tables(&w_cfg.files, &w_ddic);
+            let w_prog = compile_workspace(&w_ws);
+
+            loop {
+                let stream = {
+                    let guard = match w_rx.lock() {
+                        Ok(g) => g,
+                        Err(_) => break,
+                    };
+                    match guard.recv() {
+                        Ok(s) => s,
+                        Err(_) => break,
+                    }
+                };
+                handle_connection(stream, &w_prog, &w_cfg, &w_db, &w_counter, &w_meta);
+            }
+        }));
+    }
+
+    let accept_shutdown = Arc::clone(&shutdown);
+    let accept_handle = thread::spawn(move || {
+        for incoming in listener.incoming() {
+            if accept_shutdown.load(Ordering::SeqCst) {
+                break;
+            }
+            if let Ok(stream) = incoming {
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+                let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
+                if tx.send(stream).is_err() {
+                    break;
+                }
+            }
+        }
+        drop(tx);
+        for wh in worker_handles {
+            let _ = wh.join();
+        }
+    });
+
+    Ok(RunningServer {
+        addr,
+        meta,
+        shutdown,
+        accept_handle: Some(accept_handle),
+    })
+}
+
+fn handle_connection(
+    mut stream: TcpStream,
+    prog: &abap_cloud_vm::CompiledProgram,
+    cfg: &ServeConfig,
+    shared_db: &Arc<RwLock<SharedDb>>,
+    req_counter: &Arc<AtomicU64>,
+    meta: &ServerMeta,
+) {
+    let Ok(req) = parse_http_request(&mut stream) else {
+        let _ = write_http_response(
+            &mut stream,
+            &HttpResponseData {
+                status: 400,
+                reason: "Bad Request".into(),
+                headers: HashMap::from([("Content-Type".into(), "application/json".into())]),
+                body: r#"{"error":"malformed HTTP request"}"#.into(),
+            },
+        );
+        return;
+    };
+
+    // 1. Built-in health endpoint
+    if req.method.eq_ignore_ascii_case("GET") && req.path == "/_health" {
+        let body = serde_json::json!({
+            "status": "ok",
+            "runtime": "abap-cloud-serve",
+            "classes": meta.classes,
+            "httpHandlers": meta.http_handlers,
+            "tables": meta.tables,
+        })
+        .to_string();
+        let _ = write_http_response(
+            &mut stream,
+            &HttpResponseData {
+                status: 200,
+                reason: "OK".into(),
+                headers: HashMap::from([("Content-Type".into(), "application/json".into())]),
+                body,
+            },
+        );
+        return;
+    }
+
+    let ctx = build_request_context(&req, cfg, req_counter);
+    let vm_cfg = VmConfig {
+        max_fuel: cfg.max_fuel,
+        ..VmConfig::default()
+    };
+
+    // 2. Direct typed JSON RPC endpoint: POST /_rpc/{class}/{method}
+    if req.method.eq_ignore_ascii_case("POST")
+        && let Some(rest) = req.path.strip_prefix("/_rpc/")
+    {
+        let mut parts = rest.splitn(2, '/');
+        let (Some(cls), Some(meth)) = (parts.next(), parts.next()) else {
+            let _ = write_http_response(
+                &mut stream,
+                &HttpResponseData {
+                    status: 400,
+                    reason: "Bad Request".into(),
+                    headers: HashMap::from([("Content-Type".into(), "application/json".into())]),
+                    body: r#"{"error":"expected /_rpc/{class}/{method}"}"#.into(),
+                },
+            );
+            return;
+        };
+
+        let params: HashMap<String, serde_json::Value> = if req.body.trim().is_empty() {
+            HashMap::new()
+        } else {
+            match serde_json::from_str(&req.body) {
+                Ok(p) => p,
+                Err(e) => {
+                    let _ = write_http_response(
+                        &mut stream,
+                        &HttpResponseData {
+                            status: 400,
+                            reason: "Bad Request".into(),
+                            headers: HashMap::from([(
+                                "Content-Type".into(),
+                                "application/json".into(),
+                            )]),
+                            body: serde_json::json!({ "error": format!("invalid JSON body: {e}") })
+                                .to_string(),
+                        },
+                    );
+                    return;
+                }
+            }
+        };
+
+        let mut vm = Vm::with_context(prog, vm_cfg, &ctx);
+        if let Ok(guard) = shared_db.read() {
+            let snap = guard.snapshot();
+            if !snap.is_empty() {
+                vm.load_table_rows(&snap);
+            }
+        }
+        let inv = vm.invoke_script_method(cls, meth, &params, JsonKeyMode::CamelCase);
+        if inv.ok
+            && !inv.table_deltas.is_empty()
+            && let Ok(mut guard) = shared_db.write()
+        {
+            guard.apply_deltas(&inv.table_deltas);
+        }
+
+        let status = if inv.ok { 200 } else { 500 };
+        let reason = if inv.ok {
+            "OK"
+        } else {
+            "Internal Server Error"
+        };
+        let body = serde_json::to_string(&inv).unwrap_or_else(|_| "{}".into());
+        let _ = write_http_response(
+            &mut stream,
+            &HttpResponseData {
+                status,
+                reason: reason.into(),
+                headers: HashMap::from([("Content-Type".into(), "application/json".into())]),
+                body,
+            },
+        );
+        return;
+    }
+
+    // 3. Standard SAP ABAP Cloud `IF_HTTP_SERVICE_EXTENSION~HANDLE_REQUEST`
+    let mut vm = Vm::with_context(prog, vm_cfg, &ctx);
+    if let Ok(guard) = shared_db.read() {
+        let snap = guard.snapshot();
+        if !snap.is_empty() {
+            vm.load_table_rows(&snap);
+        }
+    }
+    let res = vm.handle_http_request(cfg.http_class.as_deref(), &req, JsonKeyMode::CamelCase);
+    if res.ok
+        && !res.table_deltas.is_empty()
+        && let Ok(mut guard) = shared_db.write()
+    {
+        guard.apply_deltas(&res.table_deltas);
+    }
+    let _ = write_http_response(&mut stream, &res.response);
+}
+
+fn build_request_context(
+    req: &HttpRequestData,
+    cfg: &ServeConfig,
+    req_counter: &AtomicU64,
+) -> RuntimeContext {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    let secs = now.as_secs();
+    let (datum, uzeit) = unix_secs_to_utc_abap(secs);
+
+    let seq = req_counter.fetch_add(1, Ordering::Relaxed);
+    let seed = (now.as_nanos() as u64)
+        .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        .wrapping_add(seq);
+
+    let find_hdr = |name: &str| -> Option<String> {
+        req.headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.clone())
+    };
+
+    RuntimeContext {
+        uname: find_hdr("x-user").or_else(|| Some("HTTP_USER".into())),
+        mandt: find_hdr("x-tenant"),
+        datum: Some(datum),
+        uzeit: Some(uzeit),
+        langu: find_hdr("accept-language")
+            .and_then(|s| s.chars().next())
+            .map(|c| c.to_ascii_uppercase().to_string()),
+        sysid: Some("SRV".into()),
+        system_url: find_hdr("host").map(|h| format!("http://{h}")),
+        uuid_seed: Some(seed.max(1)),
+        seed_dmo: cfg.seed_dmo,
+    }
+}
+
+/// Howard Hinnant's civil-from-days algorithm: zero-dependency UTC `YYYYMMDD` + `HHMMSS`.
+fn unix_secs_to_utc_abap(unix_secs: u64) -> (String, String) {
+    let days = (unix_secs / 86_400) as i64;
+    let rem = unix_secs % 86_400;
+    let hh = rem / 3_600;
+    let mm = (rem % 3_600) / 60;
+    let ss = rem % 60;
+
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + i64::from(m <= 2);
+
+    (
+        format!("{year:04}{m:02}{d:02}"),
+        format!("{hh:02}{mm:02}{ss:02}"),
+    )
+}
+
+fn parse_http_request(stream: &mut TcpStream) -> Result<HttpRequestData, String> {
+    let mut reader = BufReader::new(stream.try_clone().map_err(|e| e.to_string())?);
+    let mut request_line = String::new();
+    let n = reader
+        .read_line(&mut request_line)
+        .map_err(|e| e.to_string())?;
+    if n == 0 {
+        return Err("empty connection".into());
+    }
+    let mut parts = request_line
+        .trim_end_matches(['\r', '\n'])
+        .split_whitespace();
+    let method = parts
+        .next()
+        .ok_or_else(|| "missing method".to_string())?
+        .to_ascii_uppercase();
+    let target = parts
+        .next()
+        .ok_or_else(|| "missing path".to_string())?
+        .to_string();
+
+    let (path, query) = split_path_and_query(&target);
+
+    let mut headers = HashMap::new();
+    let mut content_length: usize = 0;
+    loop {
+        let mut line = String::new();
+        let read = reader.read_line(&mut line).map_err(|e| e.to_string())?;
+        if read == 0 || line == "\r\n" || line == "\n" {
+            break;
+        }
+        if let Some((k, v)) = line.split_once(':') {
+            let key = k.trim().to_string();
+            let val = v.trim().to_string();
+            if key.eq_ignore_ascii_case("content-length") {
+                content_length = val.parse::<usize>().unwrap_or(0);
+            }
+            headers.insert(key, val);
+        }
+    }
+
+    if content_length > MAX_REQUEST_BODY_BYTES {
+        return Err("request body exceeds 4 MiB limit".into());
+    }
+    let mut body_bytes = vec![0u8; content_length];
+    if content_length > 0 {
+        reader
+            .read_exact(&mut body_bytes)
+            .map_err(|e| e.to_string())?;
+    }
+    let body = String::from_utf8_lossy(&body_bytes).into_owned();
+
+    Ok(HttpRequestData {
+        method,
+        path,
+        query,
+        headers,
+        body,
+    })
+}
+
+fn split_path_and_query(target: &str) -> (String, HashMap<String, String>) {
+    let Some((raw_path, raw_query)) = target.split_once('?') else {
+        return (target.to_string(), HashMap::new());
+    };
+    let mut query = HashMap::new();
+    for pair in raw_query.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        if let Some((k, v)) = pair.split_once('=') {
+            query.insert(percent_decode(k), percent_decode(v));
+        } else {
+            query.insert(percent_decode(pair), String::new());
+        }
+    }
+    (raw_path.to_string(), query)
+}
+
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'+' {
+            out.push(b' ');
+            i += 1;
+        } else if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn write_http_response(stream: &mut TcpStream, resp: &HttpResponseData) -> std::io::Result<()> {
+    let body_bytes = resp.body.as_bytes();
+    let mut head = format!("HTTP/1.1 {} {}\r\n", resp.status, resp.reason);
+    let mut has_ct = false;
+    for (k, v) in &resp.headers {
+        if k.eq_ignore_ascii_case("content-length") || k.eq_ignore_ascii_case("connection") {
+            continue;
+        }
+        if k.eq_ignore_ascii_case("content-type") {
+            has_ct = true;
+        }
+        let clean_k = k.replace(['\r', '\n'], "");
+        let clean_v = v.replace(['\r', '\n'], "");
+        head.push_str(&format!("{clean_k}: {clean_v}\r\n"));
+    }
+    if !has_ct {
+        head.push_str("Content-Type: text/plain; charset=utf-8\r\n");
+    }
+    head.push_str(&format!(
+        "Content-Length: {}\r\nConnection: close\r\n\r\n",
+        body_bytes.len()
+    ));
+    stream.write_all(head.as_bytes())?;
+    stream.write_all(body_bytes)?;
+    stream.flush()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use abap_cloud_hir::ExternalColumnDef;
+
+    fn send_raw_http(addr: SocketAddr, raw: &str) -> String {
+        let mut s = TcpStream::connect(addr).unwrap();
+        s.write_all(raw.as_bytes()).unwrap();
+        s.flush().unwrap();
+        let mut buf = String::new();
+        s.read_to_string(&mut buf).unwrap();
+        buf
+    }
+
+    #[test]
+    fn standalone_http_microservice_persists_state_and_serves_rpc() {
+        let abap = r#"
+CLASS zcl_items_api DEFINITION PUBLIC FINAL CREATE PUBLIC.
+  PUBLIC SECTION.
+    INTERFACES if_http_service_extension.
+    CLASS-METHODS count_items RETURNING VALUE(rv_cnt) TYPE i.
+ENDCLASS.
+
+CLASS zcl_items_api IMPLEMENTATION.
+  METHOD count_items.
+    SELECT id FROM items INTO TABLE @DATA(lt_all).
+    rv_cnt = lines( lt_all ).
+  ENDMETHOD.
+
+  METHOD if_http_service_extension~handle_request.
+    DATA(lv_method) = request->get_method( ).
+    response->set_content_type( 'application/json' ).
+
+    IF lv_method = 'POST'.
+      DATA(lv_id) = request->get_form_field( i_name = 'id' ).
+      DATA ls_item TYPE items.
+      ls_item-id = lv_id.
+      ls_item-name = request->get_text( ).
+      INSERT items FROM @ls_item.
+      response->set_status( i_code = 201 ).
+      response->set_text( |\{"created":"{ lv_id }"\}| ).
+    ELSE.
+      SELECT id, name FROM items ORDER BY id INTO TABLE @DATA(lt_items).
+      response->set_status( i_code = 200 ).
+      response->set_text( /ui2/cl_json=>serialize( data = lt_items pretty_name = /ui2/cl_json=>pretty_mode-camel_case ) ).
+    ENDIF.
+  ENDMETHOD.
+ENDCLASS.
+"#;
+
+        let items_table = ExternalTableDef {
+            name: "ITEMS".into(),
+            external_name: None,
+            key_fields: vec!["ID".into()],
+            columns: vec![
+                ExternalColumnDef {
+                    name: "ID".into(),
+                    external_name: Some("id".into()),
+                    col_type: "string".into(),
+                    length: None,
+                    decimals: None,
+                    key: true,
+                },
+                ExternalColumnDef {
+                    name: "NAME".into(),
+                    external_name: Some("name".into()),
+                    col_type: "string".into(),
+                    length: None,
+                    decimals: None,
+                    key: false,
+                },
+            ],
+        };
+
+        let srv = start_server(
+            "127.0.0.1:0",
+            ServeConfig {
+                files: vec![SourceFileInput {
+                    name: "zcl_items_api.clas.abap".into(),
+                    content: abap.into(),
+                }],
+                extra_tables: vec![items_table],
+                initial_data: HashMap::from([(
+                    "ITEMS".into(),
+                    vec![serde_json::json!({ "id": "1", "name": "Widget" })],
+                )]),
+                persist_path: None,
+                http_class: None,
+                max_fuel: 250_000,
+                seed_dmo: false,
+                workers: 2,
+            },
+        )
+        .expect("server started");
+
+        // 1. Health check
+        let health = send_raw_http(srv.addr, "GET /_health HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        assert!(health.starts_with("HTTP/1.1 200 OK"), "{health}");
+        assert!(health.contains("ZCL_ITEMS_API"), "{health}");
+
+        // 2. POST creates a row in shared store
+        let post_body = "Gadget";
+        let post = send_raw_http(
+            srv.addr,
+            &format!(
+                "POST /items?id=2 HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{}",
+                post_body.len(),
+                post_body
+            ),
+        );
+        assert!(post.starts_with("HTTP/1.1 201 Created"), "{post}");
+        assert!(post.contains(r#"{"created":"2"}"#), "{post}");
+
+        // 3. Subsequent GET sees both rows persisted across requests
+        let get = send_raw_http(srv.addr, "GET /items HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        assert!(get.starts_with("HTTP/1.1 200 OK"), "{get}");
+        assert!(get.contains("Widget") && get.contains("Gadget"), "{get}");
+
+        // 4. Direct JSON RPC endpoint
+        let rpc = send_raw_http(
+            srv.addr,
+            "POST /_rpc/zcl_items_api/count_items HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\n\r\n{}",
+        );
+        assert!(rpc.starts_with("HTTP/1.1 200 OK"), "{rpc}");
+        assert!(rpc.contains(r#""returning":2"#), "{rpc}");
+
+        srv.stop();
+    }
+}

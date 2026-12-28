@@ -1,0 +1,229 @@
+# ABAP Cloud Scripting & Microservice Runtime (Phase 1)
+
+> **Experimental Non-Production Developer Tooling**  
+> Built on `abap-cloud-rs` under the **[SAP Developer License Agreement (Version 3.2)](../LICENSE)** for non-production learning, local/CI business-rule prototyping, and side-by-side developer evaluation. All compile-time sandbox ceilings (`HARD_MAX_FUEL`, `HARD_MAX_HEAP_OBJECTS`, `MAX_WORKSPACE_FILES`, `MAX_DB_TABLE_ROWS`, and `CLOUD_SAP_NAMESPACE`) remain enforced on every execution path.
+
+This document describes the architecture, APIs, and verification workflow for running **ABAP Cloud** (Language Version 5) business logic in two new host environments:
+
+1. **Embedded ABAP Cloud Scripting in Node.js & SAP CAP (`npm/cap-abap-cloud`)** via pure-Rust WebAssembly (`@sap-tutorials/abap-cloud-wasm`, zero native compilation).
+2. **Standalone Pure-Rust HTTP Microservice Harness (`bins/abap-cloud-serve`)** supporting SAP ABAP Cloud `IF_HTTP_SERVICE_EXTENSION` and typed JSON RPC (`POST /_rpc/{class}/{method}`).
+
+---
+
+## Architecture Overview
+
+```
+                     ┌────────────────────────────────────────────────────────┐
+                     │                Host Application Layer                  │
+                     │                                                        │
+                     │  SAP CAP Service (@abap.* / cds-plugin.js)             │
+                     │    ├── CSN -> ExternalTableDef bridge (csn-bridge.cjs) │
+                     │    ├── Reads snapshots via cds.tx(req) + SELECT.from   │
+                     │    ├── Invokes cached WASM programId                   │
+                     │    └── Persists TableDeltas via cds.ql INSERT/UPD/DEL  │
+                     │                                                        │
+                     │  OR Standalone Rust HTTP Server (bins/abap-cloud-serve)│
+                     │    ├── Thread pool (each worker owns CompiledProgram)  │
+                     │    ├── Shared RwLock<SharedDb> (+ optional --persist)  │
+                     │    └── Routes HTTP -> IF_HTTP_SERVICE_EXTENSION / _rpc │
+                     └──────────────────────────┬─────────────────────────────┘
+                                                │ JSON / Rust API
+                     ┌──────────────────────────▼─────────────────────────────┐
+                     │        abap-cloud-wasm (ProgramCache by programId)     │
+                     │  compileScriptWorkspaceJson | invokeScriptJson         │
+                     │  handleHttpJson             | disposeProgramJson       │
+                     └──────────────────────────┬─────────────────────────────┘
+                                                │
+                     ┌──────────────────────────▼─────────────────────────────┐
+                     │               abap-cloud-vm + abap-cloud-hir           │
+                     │  • lower_workspace_with_tables(files, extra_tables)    │
+                     │  • Vm::with_context (real UTC clock, user, UUID seed)  │
+                     │  • Vm::load_table_rows + exact TableDelta diffing      │
+                     │  • Vm::invoke_script_method (typed JSON <-> AbapValue) │
+                     │  • Vm::handle_http_request (IF_HTTP_SERVICE_EXTENSION) │
+                     └────────────────────────────────────────────────────────┘
+```
+
+### Design Highlights
+
+- **Compile once, execute per request:** `CompiledProgram` bytecode is cached in WASM (under `programId`) or per worker thread in `abap-cloud-serve`. Each request instantiates a fresh `Vm` and drops it on completion — matching ABAP's internal-session / LUW isolation with zero GC pauses.
+- **Transactional CAP Persistence via Snapshots & Deltas:** Because WASM calls are synchronous, CAP reads only the declared `@abap.tables` inside `cds.tx(req)`, passes the rows into the VM, and applies the returned `tableDeltas` (`inserted`, `updated`, `deleted`) back through `cds.ql` (`INSERT.into`, `UPDATE`, `DELETE.from`). CAP commits or rolls back everything atomically.
+- **Zero Native Addons / Zero New Rust Crates:** Node.js/CAP runs the same `#![forbid(unsafe_code)]` WASM binary across Windows, macOS, Linux, Cloud Foundry, and Kyma. `abap-cloud-serve` uses `std::net::TcpListener` + `std::thread` with zero extra crates.
+- **Authentic ABAP Cloud Semantics:** Commercial `TYPE p` half-away-from-zero rounding, proleptic Gregorian `d` math, `SELECT` / `JOIN` / `GROUP BY` / CTEs / Window Functions / DML, Managed RAP, `/ui2/cl_json`, `cl_system_uuid`, `cl_abap_context_info`, and `CX_*` exception unwinding (including `super->constructor( )`).
+
+---
+
+## 1. Core Rust APIs (`abap-cloud-hir`, `abap-cloud-vm`, `abap-cloud-wasm`)
+
+### Custom External DDIC Tables (`crates/abap-cloud-hir/src/dmo_schema.rs`)
+
+Register host-defined tables (such as CAP CSN entities) alongside or instead of `/DMO/*`:
+
+- `ExternalTableDef` (`name`, `externalName`, `keyFields`, `columns: ExternalColumnDef[]`)
+- `ExternalColumnDef` (`name`, `externalName`, `type`, `length`, `decimals`, `key`)
+- `lower_workspace_with_tables(files, &ddic_schemas)` registers both struct type `<TABLE>` and table type `T_<TABLE>` into `global_types`, making them first-class targets for `DATA ls TYPE books`, `SELECT ... FROM books`, `UPDATE books SET ...`, `INSERT books FROM ...`, and `DELETE FROM books`.
+- Preserves `external_name` and `external_field_names` (e.g., `BOOK_ID` ↔ `book_ID`, `TOTAL_PRICE` ↔ `totalPrice`) so `TableDelta` rows emit exact host/CAP property names.
+
+### Host Context & Typed Method Invocation (`crates/abap-cloud-vm/src/script.rs`)
+
+- **`RuntimeContext`**: Injects `uname`, `mandt`, `datum` (`YYYYMMDD`), `uzeit` (`HHMMSS`), `langu`, `sysid`, `system_url`, `uuid_seed`, and `seed_dmo` into `Vm::with_context(...)`. When omitted, deterministic playground defaults remain unchanged.
+- **`Vm::invoke_script_method(class, method, params, key_mode)`**:
+  - Automatically handles both static (`CLASS-METHODS`) and instance (`METHODS`) calls.
+  - Matches incoming JSON parameter keys case- and underscore-insensitively, including SAP Hungarian prefix stripping (`iv_book_id` ↔ `bookId`, `is_order` ↔ `order`, `cv_note` ↔ `note`).
+  - If a method declares a single `IMPORTING` structure parameter (e.g. `is_order TYPE ty_order_check`) and the caller passes a flat object (`req.data`), maps the top-level object directly into the structure.
+  - Automatically injects `out TYPE REF TO if_oo_adt_classrun_out` if declared as a parameter.
+  - Returns `ScriptInvokeResult { ok, returning, exporting, changing, table_deltas, console, plain_console, sy, fuel_used, runtime_error }`.
+
+### `IF_HTTP_SERVICE_EXTENSION` (`crates/abap-cloud-vm/src/http_runtime.rs`)
+
+Implements standard SAP BTP ABAP Cloud HTTP service extension interfaces:
+
+- **`IF_WEB_HTTP_REQUEST`**: `get_method()`, `get_uri_path()`, `get_text()`, `get_binary()`, `get_header_field( i_name )`, `get_header_fields()`, `get_form_field( i_name )`, `get_form_fields()`.
+- **`IF_WEB_HTTP_RESPONSE`**: `set_status( i_code, i_reason )`, `set_text( i_text )`, `set_binary( i_data )`, `set_header_field( i_name, i_value )`, `set_content_type( i_content_type )`, `get_status()`, `get_text()`.
+
+### WASM Program Cache Exports (`crates/abap-cloud-wasm/src/lib.rs`)
+
+| Export | Purpose |
+|---|---|
+| `compileScriptWorkspaceJson(reqJson)` | Lower & compile ABAP/CDS files + `extraTables` once; returns `{ ok, programId, diagnostics, classes, httpHandlers, tables }`. |
+| `invokeScriptJson(reqJson)` | Execute a method against a cached `programId` (or inline `files`) with `params`, `tables`, `context`, and `keyMode`. |
+| `handleHttpJson(reqJson)` | Execute `IF_HTTP_SERVICE_EXTENSION~HANDLE_REQUEST` against a cached `programId`. |
+| `disposeProgramJson(reqJson)` | Free a cached `programId` from WASM memory. |
+
+---
+
+## 2. Node.js SDK & SAP CAP Plugin (`npm/cap-abap-cloud`)
+
+### Declarative CAP Annotations (`cds-plugin.js`)
+
+When `@sap-tutorials/cap-abap-cloud` is listed in a CAP project's `dependencies`, CAP automatically loads `cds-plugin.js` and wires any service annotated with `@abap.*`:
+
+```cds
+@abap.dir: 'srv/abap'
+service BookshopService {
+  entity Books as projection on db.Books;
+
+  @abap.before.CREATE: 'zcl_bookshop_rules=>validate_order'
+  @abap.tables: ['Books']
+  entity Orders as projection on db.Orders;
+
+  @abap.on: 'zcl_bookshop_rules=>submit_order'
+  @abap.tables: ['Books', 'Orders']
+  action submitOrder(bookId: String, quantity: Integer) returns {
+    orderId     : String;
+    bookTitle   : String;
+    quantity    : Integer;
+    discountPct : Integer;
+    totalPrice  : Decimal(10, 2);
+    stockLeft   : Integer;
+    orderedBy   : String;
+    orderedOn   : Date;
+  };
+}
+```
+
+Supported annotations:
+- Service level: `@abap.dir: 'srv/abap'` (defaults to `cds.env.abap.dir`).
+- Unbound actions/functions: `@abap.on: 'zcl_cls=>method'`, `@abap.tables: ['EntityA', 'EntityB']`.
+- Entities: `@abap.before.<EVENT>`, `@abap.on.<EVENT>`, `@abap.after.<EVENT>` (`CREATE`, `READ`, `UPDATE`, `DELETE`, `*`), plus bound actions with `@abap.on` and `@abap.tables`.
+
+### CAP CSN → ABAP Cloud Type Mapping (`src/csn-bridge.cjs`)
+
+| CAP CSN Type | ABAP Cloud Column Type | Notes |
+|---|---|---|
+| `cds.UUID` | `CHAR(36)` (`uuid`) | Preserves hyphenated UUID string |
+| `cds.String`, `cds.LargeString` | `STRING` | Variable-length UTF-8 text |
+| `cds.Integer`, `cds.Int32`, `cds.Int16`, `cds.UInt8` | `I` (`int4`) | 32-bit signed integer |
+| `cds.Integer64`, `cds.Int64` | `INT8` | 64-bit signed integer |
+| `cds.Decimal(p, s)` | `P LENGTH ceil((p+1)/2) DECIMALS s` | Exact commercial rounding |
+| `cds.Double` | `F` (`float`) | 64-bit IEEE float |
+| `cds.Boolean` | `B` (`bool`) | Native ABAP boolean |
+| `cds.Date` | `D` (`YYYYMMDD`) | ISO `YYYY-MM-DD` on JSON boundary |
+| `cds.Time` | `T` (`HHMMSS`) | ISO `HH:MM:SS` on JSON boundary |
+| `cds.DateTime`, `cds.Timestamp` | `STRING` (`utclong`) | ISO-8601 UTC string |
+| `cds.Binary`, `cds.LargeBinary` | `XSTRING` | Byte sequence |
+| `cds.Association`, `cds.Composition`, `@virtual` | *(skipped)* | Foreign-key scalar columns (e.g. `book_ID`) are mapped automatically |
+
+### ABAP Exception → HTTP Status Mapping
+
+When an ABAP Cloud handler raises an exception (`RAISE EXCEPTION ...`), `createCapHandler` calls `req.reject(status, message)`:
+
+| ABAP Exception Pattern | HTTP Status |
+|---|---|
+| `CX_SY_ITAB_LINE_NOT_FOUND` or `*NOT_FOUND*` | `404` |
+| `*AUTH*` or `*FORBIDDEN*` | `403` |
+| `*CONFLICT*` or `*DUPLICATE*` | `409` |
+| `*FUEL_LIMIT*` or `*HEAP_LIMIT*` | `503` |
+| All other `CX_*` / `ZCX_*` exceptions | `400` |
+
+### Programmatic Node.js & Express Middleware Usage
+
+```js
+const { compileAbapWorkspace } = require('@sap-tutorials/cap-abap-cloud');
+
+const mod = compileAbapWorkspace({
+  dir: './srv/abap',
+  tables: [/* ExternalTableDef[] */],
+});
+
+// 1. Typed method invocation
+const res = mod.invoke('zcl_bookshop_rules=>submit_order', {
+  bookId: 'B1',
+  quantity: 5,
+}, {
+  tables: { Books: [{ ID: 'B1', title: 'Clean ABAP', stock: 12, price: 50.00 }], Orders: [] },
+  context: { uname: 'ALICE' },
+});
+
+// 2. Express / CAP cds.app middleware for IF_HTTP_SERVICE_EXTENSION
+app.use('/abap', mod.expressMiddleware());
+
+mod.dispose();
+```
+
+---
+
+## 3. Standalone Pure-Rust HTTP Harness (`bins/abap-cloud-serve`)
+
+Run any ABAP Cloud `IF_HTTP_SERVICE_EXTENSION` class or static/instance RPC class as a multi-threaded HTTP/1.1 service:
+
+```bash
+cargo run -p abap-cloud-serve -- \
+  path/to/zcl_my_api.clas.abap \
+  --bind 127.0.0.1:8080 \
+  --tables tables.json \
+  --data data.json \
+  --persist \
+  --workers 4
+```
+
+Endpoints exposed:
+- **`GET /_health`** — Returns `{ status: "ok", classes, httpHandlers, tables }`.
+- **`POST /_rpc/{class}/{method}`** — Invokes any ABAP Cloud method with JSON body as `params`, applies `tableDeltas` to the shared store, and returns `ScriptInvokeResult` JSON.
+- **All other paths/methods** — Dispatched to `IF_HTTP_SERVICE_EXTENSION~HANDLE_REQUEST` (passing `X-User` → `sy-uname`, `X-Tenant` → `sy-mandt`, real UTC `sy-datum`/`sy-uzeit`, and per-request UUID entropy).
+
+---
+
+## 4. Verification Commands
+
+```bash
+# Full Rust workspace tests & clippy (0 warnings)
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+
+# Rebuild Node.js & Web WASM bundles and test
+bash scripts/build-wasm.sh
+npm --prefix npm/abap-cloud-wasm test
+npm --prefix npm/cap-abap-cloud test
+
+# Verify against real CAP CSN output (`@sap/cds-dk`)
+cds compile examples/cap-abap-bookshop/srv/bookshop-service.cds --to json
+```
+
+---
+
+## 5. Planned Next Phases
+
+- **Phase 2 — Live Storage Backend & Selective Pushdown:** Support `WHERE`-filtered CAP entity pre-fetching (e.g. `@abap.tables` with key/query scoping) and pluggable SQL persistence (SQLite / PostgreSQL / SAP HANA via `hdbconnect`) for `abap-cloud-serve`.
+- **Phase 3 — `SRVD` → OData V4 & `DCL` Authorization:** Lower CDS Service Definitions (`SRVD`) and Access Controls (`DCL`) in `abap-cloud-hir` to auto-expose Managed RAP business objects as OData V4 endpoints with JWT-backed user context.
+- **Phase 4 — Outbound HTTP & Performance:** Add `CL_WEB_HTTP_CLIENT_MANAGER` / `IF_WEB_HTTP_CLIENT`, $O(1)$ hash indexing for `HASHED TABLE`, and flat expression bytecode compilation.

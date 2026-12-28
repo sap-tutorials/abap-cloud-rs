@@ -239,6 +239,8 @@ impl Vm<'_> {
                 Some(self.invoke_csv_writer(me_id, dyn_up, m_up, args, loc))
             }
             "CL_ABAP_TSTMP" => Some(self.invoke_tstmp(m_up, args, loc)),
+            "IF_WEB_HTTP_REQUEST" => Some(self.invoke_http_request(me_id, m_up, args, loc)),
+            "IF_WEB_HTTP_RESPONSE" => Some(self.invoke_http_response(me_id, m_up, args, loc)),
             _ => None,
         }
     }
@@ -253,9 +255,7 @@ impl Vm<'_> {
             "GET_USER_TIME_ZONE" => AbapValue::Str(Rc::from("UTC")),
             "GET_USER_LANGUAGE_ABAP_FORMAT" => self.sy.get_field("LANGU"),
             "GET_USER_LANGUAGE_ISO_FORMAT" => AbapValue::Str(Rc::from("EN")),
-            "GET_SYSTEM_URL" => {
-                AbapValue::Str(Rc::from("https://developers.sap.com/abap-playground"))
-            }
+            "GET_SYSTEM_URL" => AbapValue::Str(Rc::from(self.system_url.as_str())),
             _ => AbapValue::Str(Rc::from("")),
         })
     }
@@ -1402,7 +1402,11 @@ impl Vm<'_> {
 
 // ─── JSON <-> `AbapValue` Conversion Helpers ──────────────────────────────────
 
-fn abap_to_json_value(val: &AbapValue, pretty_mode: &str, compress: bool) -> serde_json::Value {
+pub(crate) fn abap_to_json_value(
+    val: &AbapValue,
+    pretty_mode: &str,
+    compress: bool,
+) -> serde_json::Value {
     match val {
         AbapValue::Int4(n) => serde_json::Value::Number((*n).into()),
         AbapValue::Int8(n) => serde_json::Value::Number((*n).into()),
@@ -1449,7 +1453,7 @@ fn abap_to_json_value(val: &AbapValue, pretty_mode: &str, compress: bool) -> ser
     }
 }
 
-fn format_json_key(abap_name: &str, mode: &str) -> String {
+pub(crate) fn format_json_key(abap_name: &str, mode: &str) -> String {
     match mode {
         "X" | "Y" => {
             // `CAMEL_CASE`: `TRAVEL_ID` -> `travelId`
@@ -1482,7 +1486,7 @@ fn normalize_field_match_key(name: &str) -> String {
         .collect()
 }
 
-fn json_to_abap_value(jv: &serde_json::Value, target_ty: &AbapType) -> AbapValue {
+pub(crate) fn json_to_abap_value(jv: &serde_json::Value, target_ty: &AbapType) -> AbapValue {
     match target_ty {
         AbapType::Struct(st) => {
             let mut out = match AbapValue::initial_for(target_ty) {

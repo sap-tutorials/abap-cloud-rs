@@ -24,6 +24,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "abap-cloud-serve"
+version = "0.1.0"
+dependencies = [
+ "abap-cloud-hir",
+ "abap-cloud-vm",
+ "clap",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "abap-cloud-value"
 version = "0.1.0"
 dependencies = [

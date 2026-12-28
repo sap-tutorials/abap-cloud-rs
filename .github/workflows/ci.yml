@@ -49,6 +49,7 @@ jobs:
         run: |
           node playground-poc/test-wasm.mjs
           node npm/abap-cloud-wasm/test/smoke.test.mjs
+          npm --prefix npm/cap-abap-cloud test
       - name: Build & test SAP Fiori Horizon Web IDE
         working-directory: web-ide
         run: |
