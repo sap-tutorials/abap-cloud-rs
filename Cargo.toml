@@ -7,6 +7,7 @@ members = [
     "crates/abap-cloud-hir",
     "crates/abap-cloud-vm",
     "crates/abap-cloud-wasm",
+    "crates/abap-cloud-adt",
     "bins/abap-cloud-cli",
     "bins/abap-cloud-serve",
     "bins/abap-cloud-mcp",

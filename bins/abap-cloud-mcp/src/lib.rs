@@ -49,12 +49,24 @@ impl McpState {
 /// - `POST /mcp` (local `SAPSE.adt-vscode`-compatible path: `http://localhost:<port>/mcp`)
 /// - `POST /mcp/abap` (`developers.sap.com` public approuter path: `https://developers.sap.com/mcp/abap`)
 pub fn build_router(state: McpState) -> Router {
-    Router::new()
+    build_router_with_adt(state, None)
+}
+
+/// Build the Axum router with optional SAP ADT HTTP/XML emulator endpoints
+/// (`/sap/bc/adt/*` and `/sap/public/bc/icf/logoff`) for `SAPSE.adt-vscode`.
+pub fn build_router_with_adt(state: McpState, adt: Option<abap_cloud_adt::AdtState>) -> Router {
+    let base = Router::new()
         .route("/health/ready", get(health_ready))
         .route("/mcp", post(mcp_http_handler))
         .route("/mcp/abap", post(mcp_http_handler))
         .layer(DefaultBodyLimit::max(MAX_MCP_BODY_BYTES))
-        .with_state(state)
+        .with_state(state);
+
+    if let Some(adt_state) = adt {
+        base.merge(abap_cloud_adt::build_adt_router(adt_state))
+    } else {
+        base
+    }
 }
 
 async fn health_ready(State(state): State<McpState>) -> Response {
