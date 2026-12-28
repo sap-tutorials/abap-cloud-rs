@@ -61,6 +61,8 @@ jobs:
       - name: Smoke-test native binary
         if: "!matrix.musl"
         shell: bash
+        env:
+          MSYS_NO_PATHCONV: "1"
         run: |
           "target/${{ matrix.target }}/release/abap-cloud${{ matrix.ext }}" --version
           "target/${{ matrix.target }}/release/abap-cloud${{ matrix.ext }}" schemas /DMO/TRAVEL >/dev/null
