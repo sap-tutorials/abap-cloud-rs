@@ -718,17 +718,12 @@ impl<'a, 's> ExprParser<'a, 's> {
         if matches!(tok.kind(), K::Ident | K::Keyword | K::Word)
             && let Some(lit_tok) = self.peek_n(1)
             && lit_tok.text_range().start() == tok.text_range().end()
-            && matches!(lit_tok.kind(), K::StringLiteral | K::CharLiteral)
+            && lit_tok.kind() == K::StringLiteral
         {
             let prefix = tok.text();
-            let qchar = if lit_tok.kind() == K::CharLiteral {
-                '\''
-            } else {
-                '`'
-            };
-            let raw_content = unquote(lit_tok.text(), qchar);
+            let raw_content = unquote(lit_tok.text(), '`');
             self.pos += 2;
-            let val = parse_typed_literal_value(prefix, &raw_content, qchar)?;
+            let val = parse_typed_literal_value(prefix, &raw_content, '`')?;
             return Ok(HirExpr::Literal(val));
         }
 

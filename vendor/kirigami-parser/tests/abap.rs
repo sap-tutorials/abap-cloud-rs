@@ -463,3 +463,65 @@ fn nested_brackets_do_not_backtrack_exponentially() {
         start.elapsed()
     );
 }
+
+#[test]
+fn structured_comparison_in_predicate_call() {
+    let src = "\
+IF xsdbool( ls-f = a ) = abap_true.
+ENDIF.
+DATA(lv_ok) = xsdbool( sy-subrc = 0 ).
+DATA(lv_flag) = boolc( <fs>-status = 'A' ).
+";
+    assert_clean(src);
+    let parsed = parse(src);
+    let kinds: Vec<K> = parsed.syntax().descendants().map(|n| n.kind()).collect();
+    assert!(
+        !kinds.contains(&K::NamedArg),
+        "structured fields are not named arguments"
+    );
+    assert_eq!(kinds.iter().filter(|&&k| k == K::ComparisonExpr).count(), 4);
+}
+
+#[test]
+fn eml_by_association_with_shorthand() {
+    assert_clean(
+        "\
+READ ENTITIES OF zi_travel IN LOCAL MODE
+  ENTITY Travel BY \\_Booking
+  WITH VALUE #( ( TravelId = lv_id ) )
+  RESULT DATA(lt_bookings).
+",
+    );
+}
+
+#[test]
+fn abap_921_and_2611_syntax() {
+    assert_clean(
+        "\
+DATA(lv_s) = string`hello`.
+DATA(lv_d) = d`20271231`.
+DATA(lv_t) = t`1253`.
+DATA(lv_n) = int8`9000000000`.
+TYPES ty_poly TYPE ANY STRUCTURE CONTAINING id TYPE i price TYPE p LENGTH 8 DECIMALS 2.
+IF ls_row IS COMPATIBLE WITH ty_poly AND ls_row IS NOT COMPATIBLE WITH TYPE OF lv_s.
+ENDIF.
+IF ls_row IS COMPATIBLE WITH ANY STRUCTURE CONTAINING id TYPE i AND lv_s IS NOT INITIAL.
+ENDIF.
+CASE DATA TYPE OF ls_row.
+  WHEN COMPATIBLE WITH i.
+  WHEN COMPATIBLE WITH TYPE OF lv_s ASSIGNING FIELD-SYMBOL(<fs_s>).
+  WHEN COMPATIBLE WITH ANY STRUCTURE CONTAINING id TYPE i ASSIGNING FIELD-SYMBOL(<fs_row>).
+  WHEN OTHERS.
+ENDCASE.
+DELETE DUPLICATES FROM lt_items COMPARING id.
+DATA lt_changes TYPE TABLE FOR READ CHANGES zi_travel.
+READ ENTITIES OF zi_travel IN LOCAL MODE
+  ENTITY Travel WITH CHANGES
+  ALL FIELDS WITH lt_keys
+  RESULT DATA(lt_res)
+  FAILED DATA(lt_failed).
+",
+    );
+    // Single-quoted char literals glued to an identifier remain a syntax error.
+    assert!(!parse("IF a = foo'bar'.\nENDIF.\n").errors().is_empty());
+}
