@@ -16,9 +16,9 @@ use std::fmt::Write as _;
 use std::rc::Rc;
 
 use abap_cloud_hir::{
-    BinOp, CdsAssociation, DclCompareOp, DclRule, DclValue, EmlModifyOp, HirEmlCommit,
-    HirEmlModify, HirExpr, HirPlace, QueryPlan, RapBdef, RapEntityBehavior, SelectItem,
-    ServiceDefinition, SourceLoc, SqlCond, SqlExpr, SqlSource, SqlSourceKind,
+    BinOp, CdsAssociation, DclCompareOp, DclRule, DclValue, EmlModifyOp, EntityUiMetadata,
+    HirEmlCommit, HirEmlModify, HirExpr, HirPlace, QueryPlan, RapBdef, RapEntityBehavior,
+    SelectItem, ServiceDefinition, SourceLoc, SqlCond, SqlExpr, SqlSource, SqlSourceKind,
 };
 use abap_cloud_value::{
     AbapType, AbapValue, ItabData, StructType, StructValue, TableKind, TableType,
@@ -31,6 +31,34 @@ use crate::script::JsonKeyMode;
 use crate::stdlib_classes::{abap_to_json_value, format_json_key, json_to_abap_value};
 use crate::vm::{Vm, VmSignal};
 
+/// Metadata about a single property of an OData V4 entity or action parameter.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServiceFieldInfo {
+    /// Uppercase canonical ABAP field name (`TRAVELID`).
+    pub name: String,
+    /// Original CDS display name (`TravelID`) or formatted name.
+    pub display_name: String,
+    /// OData JSON property name in camelCase (`travelID`).
+    pub json_name: String,
+    /// EDM type (`Edm.String`, `Edm.Decimal`, `Edm.Date`, `Edm.Int32`, `Edm.Binary`, ...).
+    pub edm_type: String,
+    pub is_key: bool,
+    pub is_readonly: bool,
+    pub is_mandatory: bool,
+}
+
+/// Metadata about a bound or factory RAP action exposed on an OData V4 entity set.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServiceActionInfo {
+    pub name: String,
+    pub is_factory: bool,
+    pub has_instance_features: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub params: Vec<ServiceFieldInfo>,
+}
+
 /// Metadata about an entity set exposed by a CDS Service Definition (`SRVD`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -41,6 +69,24 @@ pub struct ServiceEntityInfo {
     pub actions: Vec<String>,
     pub has_bdef: bool,
     pub has_dcl: bool,
+    #[serde(default)]
+    pub with_draft: bool,
+    #[serde(default)]
+    pub has_create: bool,
+    #[serde(default)]
+    pub has_update: bool,
+    #[serde(default)]
+    pub has_delete: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub readonly_fields: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mandatory_fields: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fields: Vec<ServiceFieldInfo>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub action_defs: Vec<ServiceActionInfo>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ui_metadata: Option<EntityUiMetadata>,
 }
 
 /// Metadata about a CDS Service Definition (`SRVD`) exposed as OData V4.
@@ -68,14 +114,111 @@ impl CompiledProgram {
                     .iter()
                     .map(|ex| {
                         let keys = self.resolve_entity_keys(&ex.entity_name);
+                        let disp = self.resolve_field_display_names(&ex.entity_name);
                         let bdef_ent = self.find_bdef_entity(&ex.entity_name);
+                        let with_draft = bdef_ent.is_some_and(|(b, _)| b.with_draft);
+                        let has_create = bdef_ent.is_some_and(|(_, eb)| eb.has_create);
+                        let has_update = bdef_ent.is_some_and(|(_, eb)| eb.has_update);
+                        let has_delete = bdef_ent.is_some_and(|(_, eb)| eb.has_delete);
+                        let readonly_fields = bdef_ent
+                            .map(|(_, eb)| eb.readonly_fields.clone())
+                            .unwrap_or_default();
+                        let mandatory_fields = bdef_ent
+                            .map(|(_, eb)| eb.mandatory_fields.clone())
+                            .unwrap_or_default();
                         let actions = bdef_ent
-                            .map(|(_, eb)| eb.actions.iter().map(|a| a.name.clone()).collect())
+                            .map(|(_, eb)| {
+                                eb.actions
+                                    .iter()
+                                    .filter(|a| {
+                                        !matches!(
+                                            a.name.as_str(),
+                                            "EDIT" | "ACTIVATE" | "DISCARD" | "RESUME" | "PREPARE"
+                                        )
+                                    })
+                                    .map(|a| a.name.clone())
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        let action_defs = bdef_ent
+                            .map(|(_, eb)| {
+                                eb.actions
+                                    .iter()
+                                    .filter(|a| {
+                                        !matches!(
+                                            a.name.as_str(),
+                                            "EDIT" | "ACTIVATE" | "DISCARD" | "RESUME" | "PREPARE"
+                                        )
+                                    })
+                                    .map(|a| {
+                                        let params = a
+                                            .param_entity
+                                            .as_deref()
+                                            .and_then(|pe| self.global_types.get(pe))
+                                            .and_then(|t| match t {
+                                                AbapType::Struct(st) => Some(
+                                                    st.fields
+                                                        .iter()
+                                                        .map(|f| ServiceFieldInfo {
+                                                            name: f.name.clone(),
+                                                            display_name: f.name.clone(),
+                                                            json_name: format_json_key(
+                                                                &f.name, "L",
+                                                            ),
+                                                            edm_type: abap_type_to_edm(&f.ty)
+                                                                .to_string(),
+                                                            is_key: false,
+                                                            is_readonly: false,
+                                                            is_mandatory: true,
+                                                        })
+                                                        .collect(),
+                                                ),
+                                                _ => None,
+                                            })
+                                            .unwrap_or_default();
+                                        ServiceActionInfo {
+                                            name: a.name.clone(),
+                                            is_factory: a.is_factory,
+                                            has_instance_features: a.has_instance_features,
+                                            params,
+                                        }
+                                    })
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        let fields = self
+                            .resolve_entity_struct(&ex.entity_name)
+                            .map(|st| {
+                                st.fields
+                                    .iter()
+                                    .map(|f| {
+                                        let orig = disp
+                                            .get(&f.name)
+                                            .cloned()
+                                            .unwrap_or_else(|| f.name.clone());
+                                        let json_name = format_odata_prop_name(&f.name, &disp, "X");
+                                        ServiceFieldInfo {
+                                            name: f.name.clone(),
+                                            display_name: orig,
+                                            json_name,
+                                            edm_type: abap_type_to_edm(&f.ty).to_string(),
+                                            is_key: keys.iter().any(|k| k == &f.name),
+                                            is_readonly: readonly_fields
+                                                .iter()
+                                                .any(|r| r == &f.name),
+                                            is_mandatory: mandatory_fields
+                                                .iter()
+                                                .any(|m| m == &f.name),
+                                        }
+                                    })
+                                    .collect()
+                            })
                             .unwrap_or_default();
                         let has_dcl = self
                             .dcl_roles
                             .iter()
                             .any(|r| r.target_entity == ex.entity_name);
+                        let ui_metadata = self.ui_metadata.get(&ex.entity_name).cloned();
                         ServiceEntityInfo {
                             alias: ex.alias.clone(),
                             entity_name: ex.entity_name.clone(),
@@ -83,6 +226,15 @@ impl CompiledProgram {
                             actions,
                             has_bdef: bdef_ent.is_some(),
                             has_dcl,
+                            with_draft,
+                            has_create,
+                            has_update,
+                            has_delete,
+                            readonly_fields,
+                            mandatory_fields,
+                            fields,
+                            action_defs,
+                            ui_metadata,
                         }
                     })
                     .collect();
@@ -510,9 +662,13 @@ impl Vm<'_> {
                         &req.query,
                         key_mode,
                     ),
-                    ("POST", true, None) => {
-                        self.odata_create_entity(&entity_upper, &alias, &req.body, key_mode)
-                    }
+                    ("POST", true, None) => self.odata_create_entity(
+                        &entity_upper,
+                        &alias,
+                        &req.query,
+                        &req.body,
+                        key_mode,
+                    ),
                     ("PATCH" | "PUT", false, None) => self.odata_update_entity(
                         &entity_upper,
                         &alias,
@@ -650,17 +806,23 @@ impl Vm<'_> {
         );
 
         let mut actions_xml = String::new();
+        let mut annotations_xml = String::new();
 
         for ex in &srv.exposures {
             let type_name = format!("{}Type", ex.alias);
             let keys = self.program.resolve_entity_keys(&ex.entity_name);
             let disp = self.program.resolve_field_display_names(&ex.entity_name);
+            let bdef_ent = self.program.find_bdef_entity(&ex.entity_name);
+            let with_draft = bdef_ent.is_some_and(|(b, _)| b.with_draft);
             let _ = writeln!(xml, r#"      <EntityType Name="{type_name}">"#);
             if !keys.is_empty() {
                 let _ = writeln!(xml, r#"        <Key>"#);
                 for k in &keys {
                     let prop = format_odata_prop_name(k, &disp, "X");
                     let _ = writeln!(xml, r#"          <PropertyRef Name="{prop}"/>"#);
+                }
+                if with_draft {
+                    let _ = writeln!(xml, r#"          <PropertyRef Name="IsActiveEntity"/>"#);
                 }
                 let _ = writeln!(xml, r#"        </Key>"#);
             }
@@ -670,6 +832,20 @@ impl Vm<'_> {
                     let edm = abap_type_to_edm(&f.ty);
                     let _ = writeln!(xml, r#"        <Property Name="{prop}" Type="{edm}"/>"#);
                 }
+            }
+            if with_draft {
+                let _ = writeln!(
+                    xml,
+                    r#"        <Property Name="IsActiveEntity" Type="Edm.Boolean" Nullable="false"/>"#
+                );
+                let _ = writeln!(
+                    xml,
+                    r#"        <Property Name="HasActiveEntity" Type="Edm.Boolean" Nullable="false"/>"#
+                );
+                let _ = writeln!(
+                    xml,
+                    r#"        <Property Name="HasDraftEntity" Type="Edm.Boolean" Nullable="false"/>"#
+                );
             }
             if let Some(view) = self.program.cds_views.get(&ex.entity_name) {
                 for assoc in &view.query.associations {
@@ -693,8 +869,14 @@ impl Vm<'_> {
             }
             let _ = writeln!(xml, r#"      </EntityType>"#);
 
-            if let Some((_, eb)) = self.program.find_bdef_entity(&ex.entity_name) {
+            if let Some((_, eb)) = bdef_ent {
                 for act in &eb.actions {
+                    if matches!(
+                        act.name.as_str(),
+                        "EDIT" | "ACTIVATE" | "DISCARD" | "RESUME" | "PREPARE"
+                    ) {
+                        continue;
+                    }
                     let _ = writeln!(
                         actions_xml,
                         r#"      <Action Name="{}" IsBound="true">"#,
@@ -704,12 +886,57 @@ impl Vm<'_> {
                         actions_xml,
                         r#"        <Parameter Name="_it" Type="{ns}.{type_name}"/>"#
                     );
+                    if let Some(pe) = &act.param_entity
+                        && let Some(AbapType::Struct(pst)) = self.program.global_types.get(pe)
+                    {
+                        for pf in &pst.fields {
+                            let _ = writeln!(
+                                actions_xml,
+                                r#"        <Parameter Name="{}" Type="{}"/>"#,
+                                pf.name.to_ascii_lowercase(),
+                                abap_type_to_edm(&pf.ty)
+                            );
+                        }
+                    }
                     let _ = writeln!(
                         actions_xml,
                         r#"        <ReturnType Type="{ns}.{type_name}"/>"#
                     );
                     let _ = writeln!(actions_xml, r#"      </Action>"#);
                 }
+                if with_draft {
+                    for d_act in ["draftEdit", "draftPrepare", "draftActivate", "draftDiscard"] {
+                        let _ = writeln!(
+                            actions_xml,
+                            r#"      <Action Name="{d_act}" IsBound="true">"#
+                        );
+                        let _ = writeln!(
+                            actions_xml,
+                            r#"        <Parameter Name="_it" Type="{ns}.{type_name}"/>"#
+                        );
+                        if d_act != "draftDiscard" {
+                            let _ = writeln!(
+                                actions_xml,
+                                r#"        <ReturnType Type="{ns}.{type_name}"/>"#
+                            );
+                        }
+                        let _ = writeln!(actions_xml, r#"      </Action>"#);
+                    }
+                }
+            }
+
+            // Emit CSDL 4.0 `<Annotations>` from merged DDLS + DDLX `ui_metadata` & DraftRoot!
+            let ui_meta = self.program.ui_metadata.get(&ex.entity_name);
+            if with_draft || ui_meta.is_some() {
+                append_csdl_annotations(
+                    &mut annotations_xml,
+                    &ns,
+                    &ex.alias,
+                    &type_name,
+                    with_draft,
+                    ui_meta,
+                    &disp,
+                );
             }
         }
 
@@ -723,6 +950,7 @@ impl Vm<'_> {
             );
         }
         let _ = writeln!(xml, r#"      </EntityContainer>"#);
+        xml.push_str(&annotations_xml);
         let _ = writeln!(xml, r#"    </Schema>"#);
         let _ = writeln!(xml, r#"  </edmx:DataServices>"#);
         let _ = writeln!(xml, r#"</edmx:Edmx>"#);
@@ -793,6 +1021,173 @@ impl Vm<'_> {
         Ok((rel.row_type, authorized))
     }
 
+    /// Load active rows + (for `with draft` entities) persisted draft rows from `draft_table`,
+    /// returning `(row, is_active, has_active, has_draft)` entries.
+    fn load_odata_rows_with_drafts(
+        &mut self,
+        entity_upper: &str,
+    ) -> Result<Vec<(StructValue, bool, bool, bool)>, HttpResponseData> {
+        let (_row_ty, active_rows) = self.load_authorized_entity_rows(entity_upper)?;
+        let Some((bdef, eb)) = self
+            .program
+            .find_bdef_entity(entity_upper)
+            .map(|(b, e)| (b.clone(), e.clone()))
+        else {
+            return Ok(active_rows
+                .into_iter()
+                .map(|r| (r, true, false, false))
+                .collect());
+        };
+        if !bdef.with_draft {
+            return Ok(active_rows
+                .into_iter()
+                .map(|r| (r, true, false, false))
+                .collect());
+        }
+
+        self.hydrate_drafts_from_db(&eb);
+        let buf_key = eb
+            .base_entity_name
+            .clone()
+            .unwrap_or_else(|| eb.entity_name.clone());
+        let key_fields = self.program.resolve_entity_keys(entity_upper);
+        let draft_cds_rows: Vec<StructValue> = self
+            .rap_buffer
+            .entities
+            .get(&buf_key)
+            .map(|b| b.drafts.iter().map(|d| d.cds_row.clone()).collect())
+            .unwrap_or_default();
+
+        let extract_key_strings = |r: &StructValue| -> Vec<(String, String)> {
+            key_fields
+                .iter()
+                .filter_map(|k| {
+                    lookup_row_field_fuzzy(r, k).map(|v| (k.clone(), v.to_abap_string()))
+                })
+                .collect()
+        };
+
+        let mut out: Vec<(StructValue, bool, bool, bool)> = Vec::new();
+        // Draft rows first (so Fiori List Report shows user's own drafts prominently at top!)
+        for dr in &draft_cds_rows {
+            let dk = extract_key_strings(dr);
+            let has_active = active_rows.iter().any(|ar| row_matches_keys(ar, &dk));
+            let enriched = self.enrich_draft_row_for_entity(entity_upper, dr);
+            if self.is_row_authorized_by_dcl(entity_upper, &enriched) {
+                out.push((enriched, false, has_active, false));
+            }
+        }
+        // Active rows (marking `has_draft` when a draft sibling exists)
+        for ar in active_rows {
+            let ak = extract_key_strings(&ar);
+            let has_draft = draft_cds_rows.iter().any(|dr| row_matches_keys(dr, &ak));
+            out.push((ar, true, false, has_draft));
+        }
+        Ok(out)
+    }
+
+    /// Project a base-BO draft row into the exposed projection CDS entity schema (populating
+    /// joined display fields like `AgencyName`, `CustomerName`, `OverallStatusText` when available).
+    fn enrich_draft_row_for_entity(
+        &self,
+        entity_upper: &str,
+        draft_row: &StructValue,
+    ) -> StructValue {
+        let Some(target_st) = self.program.resolve_entity_struct(entity_upper) else {
+            return draft_row.clone();
+        };
+        let mut out = match AbapValue::initial_for(&AbapType::Struct(Rc::clone(&target_st))) {
+            AbapValue::Struct(s) => *s,
+            _ => unreachable!(),
+        };
+        for (sf, slot) in target_st.fields.iter().zip(&mut out.fields) {
+            if let Some(sv) = lookup_row_field_fuzzy(draft_row, &sf.name)
+                && let Ok(c) = sv.convert_to(&sf.ty)
+            {
+                *slot = c;
+            }
+        }
+        // Resolve well-known VH display texts on draft rows (`AgencyName`, `CustomerName`, `OverallStatusText`)
+        if let Some(aid) = lookup_row_field_fuzzy(&out, "AGENCYID")
+            .map(|v| v.to_abap_string().trim().to_string())
+            .filter(|s| !s.is_empty())
+            && let Some(slot) = out.get_mut("AGENCYNAME")
+            && let Some(ag_store) = self.db.get_table("/DMO/AGENCY")
+            && let Some(ag) = ag_store.rows.iter().find(|r| {
+                r.get("AGENCY_ID")
+                    .is_some_and(|v| v.to_abap_string().trim().eq_ignore_ascii_case(&aid))
+            })
+            && let Some(name_v) = ag.get("NAME")
+        {
+            *slot = name_v.clone();
+        }
+        if let Some(cid) = lookup_row_field_fuzzy(&out, "CUSTOMERID")
+            .map(|v| v.to_abap_string().trim().to_string())
+            .filter(|s| !s.is_empty())
+            && let Some(slot) = out.get_mut("CUSTOMERNAME")
+            && let Some(cu_store) = self.db.get_table("/DMO/CUSTOMER")
+            && let Some(cu) = cu_store.rows.iter().find(|r| {
+                r.get("CUSTOMER_ID")
+                    .is_some_and(|v| v.to_abap_string().trim().eq_ignore_ascii_case(&cid))
+            })
+            && let Some(name_v) = cu.get("LAST_NAME")
+        {
+            *slot = name_v.clone();
+        }
+        if let Some(st_code) = lookup_row_field_fuzzy(&out, "OVERALLSTATUS")
+            .map(|v| v.to_abap_string().trim().to_string())
+            .filter(|s| !s.is_empty())
+            && let Some(slot) = out.get_mut("OVERALLSTATUSTEXT")
+            && let Some(vh_store) = self.db.get_table("/DMO/I_OVERALL_STATUS_VH")
+            && let Some(vh) = vh_store.rows.iter().find(|r| {
+                r.get("OVERALLSTATUS")
+                    .is_some_and(|v| v.to_abap_string().trim().eq_ignore_ascii_case(&st_code))
+            })
+            && let Some(txt_v) = vh.get("TEXT")
+        {
+            *slot = txt_v.clone();
+        }
+        out
+    }
+
+    fn compute_odata_row_features(
+        &mut self,
+        entity_upper: &str,
+        entries: &[(StructValue, bool, bool, bool)],
+    ) -> Vec<Option<crate::rap_exec::InstanceFeatureFlags>> {
+        let Some((bdef, eb)) = self
+            .program
+            .find_bdef_entity(entity_upper)
+            .map(|(b, e)| (b.clone(), e.clone()))
+        else {
+            return vec![None; entries.len()];
+        };
+        if entries.is_empty() {
+            return Vec::new();
+        }
+        let instances: Vec<(Vec<(String, AbapValue)>, bool)> = entries
+            .iter()
+            .map(|(row, is_active, _, _)| {
+                let kps = eb
+                    .key_fields
+                    .iter()
+                    .map(|k| {
+                        let v = lookup_row_field_fuzzy(row, k)
+                            .cloned()
+                            .unwrap_or(AbapValue::Int4(0));
+                        (k.clone(), v)
+                    })
+                    .collect();
+                (kps, !*is_active)
+            })
+            .collect();
+        let loc = SourceLoc::synthetic(entity_upper);
+        match self.eval_instance_features(&bdef, &eb, &instances, &loc) {
+            Ok(flags) => flags.into_iter().map(Some).collect(),
+            Err(_) => vec![None; entries.len()],
+        }
+    }
+
     fn odata_get_collection(
         &mut self,
         entity_upper: &str,
@@ -800,12 +1195,16 @@ impl Vm<'_> {
         query: &HashMap<String, String>,
         key_mode: JsonKeyMode,
     ) -> HttpResponseData {
-        let (_row_ty, mut rows) = match self.load_authorized_entity_rows(entity_upper) {
+        let with_draft = self
+            .program
+            .find_bdef_entity(entity_upper)
+            .is_some_and(|(b, _)| b.with_draft);
+        let mut entries = match self.load_odata_rows_with_drafts(entity_upper) {
             Ok(r) => r,
             Err(resp) => return resp,
         };
 
-        // 1. `$filter`
+        // 1. `$filter` (also supports `IsActiveEntity eq true|false`)
         if let Some(filter_str) = get_query_ci(query, "$filter")
             && !filter_str.trim().is_empty()
         {
@@ -813,7 +1212,9 @@ impl Vm<'_> {
                 Ok(e) => e,
                 Err(msg) => return odata_error_response(400, "ODATA_INVALID_FILTER", &msg),
             };
-            rows.retain(|r| eval_odata_filter(&filter_expr, r));
+            entries.retain(|(r, is_active, _, _)| {
+                eval_odata_filter_with_draft(&filter_expr, r, *is_active)
+            });
         }
 
         // 2. `$orderby`
@@ -828,7 +1229,7 @@ impl Vm<'_> {
                 })
                 .collect();
             if !specs.is_empty() {
-                rows.sort_by(|a, b| {
+                entries.sort_by(|(a, _, _, _), (b, _, _, _)| {
                     for (field, desc) in &specs {
                         let va = lookup_row_field_fuzzy(a, field);
                         let vb = lookup_row_field_fuzzy(b, field);
@@ -847,14 +1248,14 @@ impl Vm<'_> {
             }
         }
 
-        let total_count = rows.len();
+        let total_count = entries.len();
 
         // 3. `$skip` & `$top`
         let skip = get_query_ci(query, "$skip")
             .and_then(|s| s.parse::<usize>().ok())
             .unwrap_or(0);
         let top = get_query_ci(query, "$top").and_then(|s| s.parse::<usize>().ok());
-        let paged: Vec<StructValue> = rows
+        let paged: Vec<(StructValue, bool, bool, bool)> = entries
             .into_iter()
             .skip(skip)
             .take(top.unwrap_or(usize::MAX))
@@ -874,12 +1275,22 @@ impl Vm<'_> {
             .map(|s| parse_odata_expand(s))
             .unwrap_or_default();
         let expanded_data = self.preload_expand_targets(entity_upper, &expand_specs);
+        let feat_flags = self.compute_odata_row_features(entity_upper, &paged);
 
         let value: Vec<serde_json::Value> = paged
             .iter()
-            .map(|r| {
+            .zip(feat_flags)
+            .map(|((r, is_active, has_active, has_draft), fopt)| {
                 let mut jv = serialize_odata_row(r, select_fields.as_deref(), &disp, ui2);
                 attach_expanded_fields(&mut jv, r, &expanded_data, ui2);
+                attach_draft_and_feature_fields(
+                    &mut jv,
+                    with_draft,
+                    *is_active,
+                    *has_active,
+                    *has_draft,
+                    fopt.as_ref(),
+                );
                 jv
             })
             .collect();
@@ -905,14 +1316,22 @@ impl Vm<'_> {
         query: &HashMap<String, String>,
         key_mode: JsonKeyMode,
     ) -> HttpResponseData {
-        let (_row_ty, rows) = match self.load_authorized_entity_rows(entity_upper) {
+        let with_draft = self
+            .program
+            .find_bdef_entity(entity_upper)
+            .is_some_and(|(b, _)| b.with_draft);
+        let entries = match self.load_odata_rows_with_drafts(entity_upper) {
             Ok(r) => r,
             Err(resp) => return resp,
         };
         let key_fields = self.program.resolve_entity_keys(entity_upper);
-        let key_pairs = bind_odata_keys(&key_fields, raw_keys);
+        let (key_pairs, req_is_active) = split_odata_keys_and_draft(&key_fields, raw_keys);
+        let want_active = req_is_active.unwrap_or(true);
 
-        let Some(found) = rows.iter().find(|r| row_matches_keys(r, &key_pairs)) else {
+        let Some(found_entry) = entries
+            .into_iter()
+            .find(|(r, is_act, _, _)| *is_act == want_active && row_matches_keys(r, &key_pairs))
+        else {
             return odata_error_response(
                 404,
                 "ODATA_NOT_FOUND",
@@ -932,9 +1351,20 @@ impl Vm<'_> {
             .map(|s| parse_odata_expand(s))
             .unwrap_or_default();
         let expanded_data = self.preload_expand_targets(entity_upper, &expand_specs);
+        let feat_flags =
+            self.compute_odata_row_features(entity_upper, std::slice::from_ref(&found_entry));
+        let (found, is_active, has_active, has_draft) = found_entry;
 
-        let mut row_json = serialize_odata_row(found, select_fields.as_deref(), &disp, ui2);
-        attach_expanded_fields(&mut row_json, found, &expanded_data, ui2);
+        let mut row_json = serialize_odata_row(&found, select_fields.as_deref(), &disp, ui2);
+        attach_expanded_fields(&mut row_json, &found, &expanded_data, ui2);
+        attach_draft_and_feature_fields(
+            &mut row_json,
+            with_draft,
+            is_active,
+            has_active,
+            has_draft,
+            feat_flags.first().and_then(|f| f.as_ref()),
+        );
         let mut obj = match row_json {
             serde_json::Value::Object(m) => m,
             _ => serde_json::Map::new(),
@@ -950,29 +1380,54 @@ impl Vm<'_> {
         &mut self,
         entity_upper: &str,
         alias: &str,
+        query: &HashMap<String, String>,
         body: &str,
         key_mode: JsonKeyMode,
     ) -> HttpResponseData {
-        let parsed_body: serde_json::Value = match serde_json::from_str::<serde_json::Value>(body) {
-            Ok(v) if v.is_object() => v,
-            Ok(_) => {
-                return odata_error_response(
-                    400,
-                    "ODATA_BAD_BODY",
-                    "POST entity body must be a JSON object",
-                );
-            }
-            Err(e) => {
-                return odata_error_response(
-                    400,
-                    "ODATA_INVALID_JSON",
-                    &format!("Invalid JSON body: {e}"),
-                );
+        let mut parsed_body: serde_json::Map<String, serde_json::Value> = if body.trim().is_empty()
+        {
+            serde_json::Map::new()
+        } else {
+            match serde_json::from_str::<serde_json::Value>(body) {
+                Ok(serde_json::Value::Object(m)) => m,
+                Ok(_) => {
+                    return odata_error_response(
+                        400,
+                        "ODATA_BAD_BODY",
+                        "POST entity body must be a JSON object",
+                    );
+                }
+                Err(e) => {
+                    return odata_error_response(
+                        400,
+                        "ODATA_INVALID_JSON",
+                        &format!("Invalid JSON body: {e}"),
+                    );
+                }
             }
         };
 
         // Route through Managed RAP when a BDEF exists for this entity!
-        if let Some((bdef, eb)) = self.program.find_bdef_entity(entity_upper) {
+        if let Some((bdef, eb)) = self
+            .program
+            .find_bdef_entity(entity_upper)
+            .map(|(b, e)| (b.clone(), e.clone()))
+        {
+            let is_draft_create = bdef.with_draft
+                && (parsed_body
+                    .get("IsActiveEntity")
+                    .or_else(|| parsed_body.get("isActiveEntity"))
+                    .and_then(serde_json::Value::as_bool)
+                    == Some(false)
+                    || get_query_ci(query, "draft")
+                        .is_some_and(|v| v.eq_ignore_ascii_case("true")));
+            if bdef.with_draft {
+                self.hydrate_drafts_from_db(&eb);
+            }
+            if is_draft_create {
+                parsed_body.insert("%IS_DRAFT".into(), serde_json::Value::String("01".into()));
+            }
+
             let root = bdef.root_entity.clone();
             let bdef_alias = eb.alias.clone();
             let create_row_ty = Rc::clone(&eb.derived.create_row);
@@ -981,8 +1436,10 @@ impl Vm<'_> {
             let reported_ty = Rc::clone(&bdef.reported_response_type);
             let loc = SourceLoc::synthetic(entity_upper);
 
-            let row_val =
-                json_to_abap_value(&parsed_body, &AbapType::Struct(Rc::clone(&create_row_ty)));
+            let row_val = json_to_abap_value(
+                &serde_json::Value::Object(parsed_body),
+                &AbapType::Struct(Rc::clone(&create_row_ty)),
+            );
             let tab_ty = Rc::new(TableType {
                 kind: TableKind::Standard,
                 row_type: AbapType::Struct(create_row_ty),
@@ -1017,6 +1474,8 @@ impl Vm<'_> {
                 reported_ty,
                 201,
                 None,
+                !is_draft_create,
+                is_draft_create,
                 key_mode,
                 &loc,
             );
@@ -1031,7 +1490,9 @@ impl Vm<'_> {
             );
         };
         let row_ty = AbapType::Struct(Rc::clone(&store.schema.row_type));
-        let AbapValue::Struct(sv) = json_to_abap_value(&parsed_body, &row_ty) else {
+        let AbapValue::Struct(sv) =
+            json_to_abap_value(&serde_json::Value::Object(parsed_body), &row_ty)
+        else {
             return odata_error_response(400, "ODATA_BAD_BODY", "Failed to coerce entity row");
         };
         if let Some(store_mut) = self.db.get_table_mut(entity_upper) {
@@ -1077,14 +1538,18 @@ impl Vm<'_> {
             };
 
         let key_fields = self.program.resolve_entity_keys(entity_upper);
-        let key_pairs = bind_odata_keys(&key_fields, raw_keys);
+        let (key_pairs, req_is_active) = split_odata_keys_and_draft(&key_fields, raw_keys);
+        let is_draft_update = req_is_active == Some(false);
 
         // Enforce DCL authorization on the target instance before mutating!
-        let (_, rows) = match self.load_authorized_entity_rows(entity_upper) {
+        let entries = match self.load_odata_rows_with_drafts(entity_upper) {
             Ok(r) => r,
             Err(resp) => return resp,
         };
-        if !rows.iter().any(|r| row_matches_keys(r, &key_pairs)) {
+        if !entries
+            .iter()
+            .any(|(r, is_act, _, _)| *is_act == !is_draft_update && row_matches_keys(r, &key_pairs))
+        {
             return odata_error_response(
                 404,
                 "ODATA_NOT_FOUND",
@@ -1093,13 +1558,26 @@ impl Vm<'_> {
         }
 
         // Collect explicitly patched field names BEFORE injecting key fields
-        let patch_field_names: Vec<String> =
-            parsed_body.keys().map(|k| normalize_ident(k)).collect();
+        let patch_field_names: Vec<String> = parsed_body
+            .keys()
+            .filter(|k| !k.eq_ignore_ascii_case("IsActiveEntity"))
+            .map(|k| normalize_ident(k))
+            .collect();
         for (kf, kv) in &key_pairs {
             parsed_body.insert(kf.clone(), serde_json::Value::String(kv.clone()));
         }
+        if is_draft_update {
+            parsed_body.insert("%IS_DRAFT".into(), serde_json::Value::String("01".into()));
+        }
 
-        if let Some((bdef, eb)) = self.program.find_bdef_entity(entity_upper) {
+        if let Some((bdef, eb)) = self
+            .program
+            .find_bdef_entity(entity_upper)
+            .map(|(b, e)| (b.clone(), e.clone()))
+        {
+            if bdef.with_draft {
+                self.hydrate_drafts_from_db(&eb);
+            }
             let root = bdef.root_entity.clone();
             let bdef_alias = eb.alias.clone();
             let update_row_ty = Rc::clone(&eb.derived.update_row);
@@ -1160,6 +1638,8 @@ impl Vm<'_> {
                 reported_ty,
                 200,
                 Some(&key_pairs),
+                !is_draft_update,
+                is_draft_update,
                 key_mode,
                 &loc,
             );
@@ -1196,13 +1676,17 @@ impl Vm<'_> {
         raw_keys: &[(Option<String>, String)],
     ) -> HttpResponseData {
         let key_fields = self.program.resolve_entity_keys(entity_upper);
-        let key_pairs = bind_odata_keys(&key_fields, raw_keys);
+        let (key_pairs, req_is_active) = split_odata_keys_and_draft(&key_fields, raw_keys);
+        let is_draft_delete = req_is_active == Some(false);
 
-        let (_, rows) = match self.load_authorized_entity_rows(entity_upper) {
+        let entries = match self.load_odata_rows_with_drafts(entity_upper) {
             Ok(r) => r,
             Err(resp) => return resp,
         };
-        if !rows.iter().any(|r| row_matches_keys(r, &key_pairs)) {
+        if !entries
+            .iter()
+            .any(|(r, is_act, _, _)| *is_act == !is_draft_delete && row_matches_keys(r, &key_pairs))
+        {
             return odata_error_response(
                 404,
                 "ODATA_NOT_FOUND",
@@ -1210,7 +1694,14 @@ impl Vm<'_> {
             );
         }
 
-        if let Some((bdef, eb)) = self.program.find_bdef_entity(entity_upper) {
+        if let Some((bdef, eb)) = self
+            .program
+            .find_bdef_entity(entity_upper)
+            .map(|(b, e)| (b.clone(), e.clone()))
+        {
+            if bdef.with_draft {
+                self.hydrate_drafts_from_db(&eb);
+            }
             let root = bdef.root_entity.clone();
             let bdef_alias = eb.alias.clone();
             let del_row_ty = Rc::clone(&eb.derived.key_row);
@@ -1219,10 +1710,13 @@ impl Vm<'_> {
             let reported_ty = Rc::clone(&bdef.reported_response_type);
             let loc = SourceLoc::synthetic(entity_upper);
 
-            let key_obj: serde_json::Map<String, serde_json::Value> = key_pairs
+            let mut key_obj: serde_json::Map<String, serde_json::Value> = key_pairs
                 .iter()
                 .map(|(k, v)| (k.clone(), serde_json::Value::String(v.clone())))
                 .collect();
+            if is_draft_delete {
+                key_obj.insert("%IS_DRAFT".into(), serde_json::Value::String("01".into()));
+            }
             let key_val = json_to_abap_value(
                 &serde_json::Value::Object(key_obj),
                 &AbapType::Struct(Rc::clone(&del_row_ty)),
@@ -1259,6 +1753,8 @@ impl Vm<'_> {
                 reported_ty,
                 204,
                 None,
+                !is_draft_delete,
+                is_draft_delete,
                 JsonKeyMode::CamelCase,
                 &loc,
             );
@@ -1289,14 +1785,53 @@ impl Vm<'_> {
         // Strip optional OData namespace prefix (`com.sap.gateway.srvd.ZUI_Travel.acceptTravel` -> `acceptTravel`)
         let action_short = raw_action.rsplit('.').next().unwrap_or(raw_action);
         let key_fields = self.program.resolve_entity_keys(entity_upper);
-        let key_pairs = bind_odata_keys(&key_fields, raw_keys);
+        let (key_pairs, req_is_active) = split_odata_keys_and_draft(&key_fields, raw_keys);
+
+        let Some((bdef, eb)) = self
+            .program
+            .find_bdef_entity(entity_upper)
+            .map(|(b, e)| (b.clone(), e.clone()))
+        else {
+            return odata_error_response(
+                404,
+                "ODATA_ACTION_NOT_FOUND",
+                &format!("No RAP behavior definition for `{alias}`"),
+            );
+        };
+
+        // Recognize standard OData V4 Managed Draft actions (`draftEdit`, `draftPrepare`, `draftActivate`, `draftDiscard`)
+        let draft_builtin: Option<&'static str> = if bdef.with_draft {
+            match action_short.to_ascii_lowercase().as_str() {
+                "draftedit" | "edit" => Some("EDIT"),
+                "draftprepare" | "prepare" => Some("PREPARE"),
+                "draftactivate" | "activate" => Some("ACTIVATE"),
+                "draftdiscard" | "discard" => Some("DISCARD"),
+                "draftresume" | "resume" => Some("RESUME"),
+                _ => None,
+            }
+        } else {
+            None
+        };
+
+        if bdef.with_draft {
+            self.hydrate_drafts_from_db(&eb);
+        }
+
+        let target_is_draft = match draft_builtin {
+            Some("EDIT") => false,
+            Some("PREPARE" | "ACTIVATE" | "DISCARD" | "RESUME") => true,
+            _ => req_is_active == Some(false),
+        };
 
         // Enforce DCL authorization on the target entity first!
-        let (_, rows) = match self.load_authorized_entity_rows(entity_upper) {
+        let entries = match self.load_odata_rows_with_drafts(entity_upper) {
             Ok(r) => r,
             Err(resp) => return resp,
         };
-        if !rows.iter().any(|r| row_matches_keys(r, &key_pairs)) {
+        if !entries
+            .iter()
+            .any(|(r, is_act, _, _)| *is_act == !target_is_draft && row_matches_keys(r, &key_pairs))
+        {
             return odata_error_response(
                 404,
                 "ODATA_NOT_FOUND",
@@ -1304,28 +1839,32 @@ impl Vm<'_> {
             );
         }
 
-        let Some((bdef, eb)) = self.program.find_bdef_entity(entity_upper) else {
-            return odata_error_response(
-                404,
-                "ODATA_ACTION_NOT_FOUND",
-                &format!("No RAP behavior definition for `{alias}`"),
-            );
-        };
-        let Some(act_def) = eb
-            .actions
-            .iter()
-            .find(|a| a.name.eq_ignore_ascii_case(action_short))
-        else {
-            return odata_error_response(
-                404,
-                "ODATA_ACTION_NOT_FOUND",
-                &format!("Bound action `{action_short}` not defined on `{alias}`"),
-            );
+        let act_def = if draft_builtin.is_some() {
+            None
+        } else {
+            match eb
+                .actions
+                .iter()
+                .find(|a| a.name.eq_ignore_ascii_case(action_short))
+            {
+                Some(a) => Some(a.clone()),
+                None => {
+                    return odata_error_response(
+                        404,
+                        "ODATA_ACTION_NOT_FOUND",
+                        &format!("Bound action `{action_short}` not defined on `{alias}`"),
+                    );
+                }
+            }
         };
 
         let root = bdef.root_entity.clone();
         let bdef_alias = eb.alias.clone();
-        let act_name = act_def.name.clone();
+        let act_name = draft_builtin
+            .map(str::to_string)
+            .unwrap_or_else(|| act_def.as_ref().unwrap().name.clone());
+        let is_factory = act_def.as_ref().is_some_and(|a| a.is_factory);
+
         let imp_row_ty = self
             .program
             .global_types
@@ -1356,6 +1895,15 @@ impl Vm<'_> {
             .iter()
             .map(|(k, v)| (k.clone(), serde_json::Value::String(v.clone())))
             .collect();
+        if target_is_draft {
+            key_obj.insert("%IS_DRAFT".into(), serde_json::Value::String("01".into()));
+        }
+        if is_factory {
+            key_obj.insert(
+                "%CID".into(),
+                serde_json::Value::String("__ODATA_FACTORY_1".into()),
+            );
+        }
         if !body.trim().is_empty()
             && let Ok(param_json) = serde_json::from_str::<serde_json::Value>(body)
         {
@@ -1388,6 +1936,21 @@ impl Vm<'_> {
             reported_target: Some(ident_place("__ODATA_REPORTED")),
         };
 
+        let (success_status, commit_active, read_back_draft, read_known_keys) = match draft_builtin
+        {
+            Some("EDIT") => (200, false, true, Some(key_pairs.as_slice())),
+            Some("PREPARE" | "RESUME") => (200, false, true, Some(key_pairs.as_slice())),
+            Some("ACTIVATE") => (200, true, false, Some(key_pairs.as_slice())),
+            Some("DISCARD") => (204, false, false, None),
+            _ if is_factory => (201, true, false, None),
+            _ => (
+                200,
+                !target_is_draft,
+                target_is_draft,
+                Some(key_pairs.as_slice()),
+            ),
+        };
+
         self.run_rap_write_and_commit(
             &root,
             entity_upper,
@@ -1397,8 +1960,10 @@ impl Vm<'_> {
             mapped_ty,
             failed_ty,
             reported_ty,
-            200,
-            Some(&key_pairs),
+            success_status,
+            read_known_keys,
+            commit_active,
+            read_back_draft,
             key_mode,
             &loc,
         )
@@ -1417,6 +1982,8 @@ impl Vm<'_> {
         reported_ty: Rc<StructType>,
         success_status: u16,
         known_keys: Option<&[(String, String)]>,
+        commit_active: bool,
+        read_back_draft: bool,
         key_mode: JsonKeyMode,
         loc: &SourceLoc,
     ) -> HttpResponseData {
@@ -1444,7 +2011,7 @@ impl Vm<'_> {
 
         self.push_host_frame("__ODATA_RAP", locals, loc.clone());
         let mod_res = self.exec_eml_modify(eml, loc);
-        let commit_res: Result<(), VmSignal> = if mod_res.is_ok() {
+        let commit_res: Result<(), VmSignal> = if mod_res.is_ok() && commit_active {
             let commit_eml = HirEmlCommit {
                 root_bdef: Some(root_bdef.to_string()),
                 simulation: false,
@@ -1463,6 +2030,9 @@ impl Vm<'_> {
             return odata_error_response(500, &err.exception_class, &err.message);
         }
 
+        let disp = self.program.resolve_field_display_names(entity_upper);
+        let ui2 = key_mode.as_ui2_mode();
+
         if let Some(frame) = &popped {
             let mod_failed = frame
                 .locals
@@ -1473,19 +2043,27 @@ impl Vm<'_> {
                 .get("__ODATA_COMMIT_FAILED")
                 .is_some_and(rap_response_non_empty);
             if mod_failed || cmt_failed {
-                self.exec_eml_rollback();
-                let mut msgs = Vec::new();
+                if commit_active {
+                    self.exec_eml_rollback();
+                }
+                let mut details = Vec::new();
                 if let Some(r) = frame.locals.get("__ODATA_REPORTED") {
-                    collect_rap_reported_messages(r, &mut msgs);
+                    collect_rap_reported_details(r, &disp, ui2, &mut details);
                 }
                 if let Some(r) = frame.locals.get("__ODATA_COMMIT_REPORTED") {
-                    collect_rap_reported_messages(r, &mut msgs);
+                    collect_rap_reported_details(r, &disp, ui2, &mut details);
                 }
-                let primary = msgs
+                let primary = details
                     .first()
-                    .cloned()
+                    .and_then(|d| d.get("message").and_then(serde_json::Value::as_str))
+                    .map(str::to_string)
                     .unwrap_or_else(|| "RAP validation or modification failed".into());
-                return odata_error_response(400, "RAP_VALIDATION_FAILED", &primary);
+                return odata_error_response_with_details(
+                    400,
+                    "RAP_VALIDATION_FAILED",
+                    &primary,
+                    details,
+                );
             }
         }
 
@@ -1513,12 +2091,29 @@ impl Vm<'_> {
             Vec::new()
         };
 
+        let with_draft = self
+            .program
+            .find_bdef_entity(entity_upper)
+            .is_some_and(|(b, _)| b.with_draft);
+
         if !target_keys.is_empty()
-            && let Ok((_, rows)) = self.load_authorized_entity_rows(entity_upper)
-            && let Some(row) = rows.iter().find(|r| row_matches_keys(r, &target_keys))
+            && let Ok(entries) = self.load_odata_rows_with_drafts(entity_upper)
+            && let Some(entry) = entries.into_iter().find(|(r, is_act, _, _)| {
+                *is_act == !read_back_draft && row_matches_keys(r, &target_keys)
+            })
         {
-            let disp = self.program.resolve_field_display_names(entity_upper);
-            let mut obj = match serialize_odata_row(row, None, &disp, key_mode.as_ui2_mode()) {
+            let feats = self.compute_odata_row_features(entity_upper, std::slice::from_ref(&entry));
+            let (row, is_active, has_active, has_draft) = entry;
+            let mut row_jv = serialize_odata_row(&row, None, &disp, ui2);
+            attach_draft_and_feature_fields(
+                &mut row_jv,
+                with_draft,
+                is_active,
+                has_active,
+                has_draft,
+                feats.first().and_then(|f| f.as_ref()),
+            );
+            let mut obj = match row_jv {
                 serde_json::Value::Object(m) => m,
                 _ => serde_json::Map::new(),
             };
@@ -1553,7 +2148,12 @@ fn rap_response_non_empty(val: &AbapValue) -> bool {
     false
 }
 
-fn collect_rap_reported_messages(val: &AbapValue, out: &mut Vec<String>) {
+fn collect_rap_reported_details(
+    val: &AbapValue,
+    disp: &HashMap<String, String>,
+    ui2_mode: &str,
+    out: &mut Vec<serde_json::Value>,
+) {
     if let AbapValue::Struct(sv) = val {
         for f in &sv.fields {
             if let AbapValue::Table(t) = f {
@@ -1562,14 +2162,257 @@ fn collect_rap_reported_messages(val: &AbapValue, out: &mut Vec<String>) {
                         && let Some(msg) = rsv.get("%MSG")
                     {
                         let txt = msg.to_abap_string();
-                        if !txt.trim().is_empty() {
-                            out.push(txt);
+                        if txt.trim().is_empty() {
+                            continue;
+                        }
+                        let state_area = rsv
+                            .get("%STATE_AREA")
+                            .map(|v| v.to_abap_string().trim().to_string())
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or_else(|| "RAP_VALIDATION".into());
+                        let mut targets: Vec<String> = Vec::new();
+                        if let Some(AbapValue::Struct(elem)) = rsv.get("%ELEMENT") {
+                            for (ef, ev) in elem.ty.fields.iter().zip(&elem.fields) {
+                                if matches!(ev.to_abap_string().trim(), "01" | "1" | "X" | "x") {
+                                    targets.push(format_odata_prop_name(&ef.name, disp, ui2_mode));
+                                }
+                            }
+                        }
+                        if targets.is_empty() {
+                            out.push(serde_json::json!({
+                                "code": state_area,
+                                "message": txt,
+                            }));
+                        } else {
+                            for tgt in targets {
+                                out.push(serde_json::json!({
+                                    "code": state_area,
+                                    "message": txt,
+                                    "target": tgt,
+                                }));
+                            }
                         }
                     }
                 }
             }
         }
     }
+}
+
+fn attach_draft_and_feature_fields(
+    row_jv: &mut serde_json::Value,
+    with_draft: bool,
+    is_active: bool,
+    has_active: bool,
+    has_draft: bool,
+    features: Option<&crate::rap_exec::InstanceFeatureFlags>,
+) {
+    let serde_json::Value::Object(map) = row_jv else {
+        return;
+    };
+    if with_draft {
+        map.insert("IsActiveEntity".into(), serde_json::Value::Bool(is_active));
+        map.insert(
+            "HasActiveEntity".into(),
+            serde_json::Value::Bool(has_active),
+        );
+        map.insert("HasDraftEntity".into(), serde_json::Value::Bool(has_draft));
+    }
+    if let Some(f) = features {
+        map.insert(
+            "@sap.features".into(),
+            serde_json::json!({
+                "update": f.update_enabled,
+                "delete": f.delete_enabled,
+                "actions": f.actions,
+            }),
+        );
+    }
+}
+
+fn split_odata_keys_and_draft(
+    key_fields: &[String],
+    raw_keys: &[(Option<String>, String)],
+) -> (Vec<(String, String)>, Option<bool>) {
+    let mut is_active: Option<bool> = None;
+    let mut filtered: Vec<(Option<String>, String)> = Vec::with_capacity(raw_keys.len());
+    for (opt_name, val) in raw_keys {
+        if opt_name
+            .as_deref()
+            .is_some_and(|n| n.eq_ignore_ascii_case("IsActiveEntity"))
+        {
+            is_active = Some(!val.eq_ignore_ascii_case("false") && val != "0");
+            continue;
+        }
+        filtered.push((opt_name.clone(), val.clone()));
+    }
+    let bound: Vec<(String, String)> = filtered
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, (opt_name, val))| {
+            let fname = opt_name.clone().or_else(|| key_fields.get(idx).cloned())?;
+            Some((fname, val.clone()))
+        })
+        .collect();
+    (bound, is_active)
+}
+
+fn xml_escape(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+}
+
+fn append_csdl_annotations(
+    out: &mut String,
+    ns: &str,
+    alias: &str,
+    type_name: &str,
+    with_draft: bool,
+    ui_meta: Option<&EntityUiMetadata>,
+    disp: &HashMap<String, String>,
+) {
+    if with_draft {
+        let _ = writeln!(
+            out,
+            r#"      <Annotations Target="{ns}.Container/{alias}">"#
+        );
+        let _ = writeln!(
+            out,
+            r#"        <Annotation Term="com.sap.vocabularies.Common.v1.DraftRoot">"#
+        );
+        let _ = writeln!(out, r#"          <Record>"#);
+        let _ = writeln!(
+            out,
+            r#"            <PropertyValue Property="ActivationAction" String="{ns}.draftActivate"/>"#
+        );
+        let _ = writeln!(
+            out,
+            r#"            <PropertyValue Property="EditAction" String="{ns}.draftEdit"/>"#
+        );
+        let _ = writeln!(
+            out,
+            r#"            <PropertyValue Property="PreparationAction" String="{ns}.draftPrepare"/>"#
+        );
+        let _ = writeln!(out, r#"          </Record>"#);
+        let _ = writeln!(out, r#"        </Annotation>"#);
+        let _ = writeln!(out, r#"      </Annotations>"#);
+    }
+
+    let Some(ui) = ui_meta else {
+        return;
+    };
+    let _ = writeln!(out, r#"      <Annotations Target="{ns}.{type_name}">"#);
+
+    if let Some(hi) = &ui.header_info {
+        let _ = writeln!(
+            out,
+            r#"        <Annotation Term="com.sap.vocabularies.UI.v1.HeaderInfo">"#
+        );
+        let _ = writeln!(out, r#"          <Record>"#);
+        if let Some(tn) = &hi.type_name {
+            let _ = writeln!(
+                out,
+                r#"            <PropertyValue Property="TypeName" String="{}"/>"#,
+                xml_escape(tn)
+            );
+        }
+        if let Some(tnp) = &hi.type_name_plural {
+            let _ = writeln!(
+                out,
+                r#"            <PropertyValue Property="TypeNamePlural" String="{}"/>"#,
+                xml_escape(tnp)
+            );
+        }
+        if let Some(desc) = &hi.description_value {
+            let prop = format_odata_prop_name(desc, disp, "X");
+            let _ = writeln!(
+                out,
+                r#"            <PropertyValue Property="Description"><Record Type="com.sap.vocabularies.UI.v1.DataField"><PropertyValue Property="Value" Path="{prop}"/></Record></PropertyValue>"#
+            );
+        }
+        let _ = writeln!(out, r#"          </Record>"#);
+        let _ = writeln!(out, r#"        </Annotation>"#);
+    }
+
+    let mut sel_fields: Vec<(i32, String)> = ui
+        .fields
+        .iter()
+        .filter_map(|f| {
+            f.selection_field_position
+                .map(|p| (p, format_odata_prop_name(&f.field_upper, disp, "X")))
+        })
+        .collect();
+    sel_fields.sort_by_key(|(p, _)| *p);
+    if !sel_fields.is_empty() {
+        let _ = writeln!(
+            out,
+            r#"        <Annotation Term="com.sap.vocabularies.UI.v1.SelectionFields"><Collection>"#
+        );
+        for (_, prop) in sel_fields {
+            let _ = writeln!(out, r#"          <PropertyPath>{prop}</PropertyPath>"#);
+        }
+        let _ = writeln!(out, r#"        </Collection></Annotation>"#);
+    }
+
+    let mut line_items: Vec<(i32, String)> = ui
+        .fields
+        .iter()
+        .filter_map(|f| {
+            f.line_item_position
+                .map(|p| (p, format_odata_prop_name(&f.field_upper, disp, "X")))
+        })
+        .collect();
+    line_items.sort_by_key(|(p, _)| *p);
+    if !line_items.is_empty() {
+        let _ = writeln!(
+            out,
+            r#"        <Annotation Term="com.sap.vocabularies.UI.v1.LineItem"><Collection>"#
+        );
+        for (_, prop) in line_items {
+            let _ = writeln!(
+                out,
+                r#"          <Record Type="com.sap.vocabularies.UI.v1.DataField"><PropertyValue Property="Value" Path="{prop}"/></Record>"#
+            );
+        }
+        for f in &ui.fields {
+            for act in &f.line_item_actions {
+                let _ = writeln!(
+                    out,
+                    r#"          <Record Type="com.sap.vocabularies.UI.v1.DataFieldForAction"><PropertyValue Property="Action" String="{ns}.{}"/><PropertyValue Property="Label" String="{}"/></Record>"#,
+                    xml_escape(&act.data_action),
+                    xml_escape(&act.label)
+                );
+            }
+        }
+        let _ = writeln!(out, r#"        </Collection></Annotation>"#);
+    }
+
+    let mut ident_items: Vec<(i32, String)> = ui
+        .fields
+        .iter()
+        .filter_map(|f| {
+            f.identification_position
+                .map(|p| (p, format_odata_prop_name(&f.field_upper, disp, "X")))
+        })
+        .collect();
+    ident_items.sort_by_key(|(p, _)| *p);
+    if !ident_items.is_empty() {
+        let _ = writeln!(
+            out,
+            r#"        <Annotation Term="com.sap.vocabularies.UI.v1.Identification"><Collection>"#
+        );
+        for (_, prop) in ident_items {
+            let _ = writeln!(
+                out,
+                r#"          <Record Type="com.sap.vocabularies.UI.v1.DataField"><PropertyValue Property="Value" Path="{prop}"/></Record>"#
+            );
+        }
+        let _ = writeln!(out, r#"        </Collection></Annotation>"#);
+    }
+
+    let _ = writeln!(out, r#"      </Annotations>"#);
 }
 
 fn extract_first_mapped_keys(
@@ -1638,20 +2481,6 @@ fn unquote_odata_key(raw: &str) -> String {
     } else {
         raw.to_string()
     }
-}
-
-fn bind_odata_keys(
-    key_fields: &[String],
-    raw_keys: &[(Option<String>, String)],
-) -> Vec<(String, String)> {
-    raw_keys
-        .iter()
-        .enumerate()
-        .filter_map(|(idx, (opt_name, val))| {
-            let fname = opt_name.clone().or_else(|| key_fields.get(idx).cloned())?;
-            Some((fname, val.clone()))
-        })
-        .collect()
 }
 
 fn row_matches_keys(row: &StructValue, keys: &[(String, String)]) -> bool {
@@ -1753,14 +2582,27 @@ fn odata_json_response(status: u16, body: serde_json::Value) -> HttpResponseData
 }
 
 fn odata_error_response(status: u16, code: &str, message: &str) -> HttpResponseData {
+    odata_error_response_with_details(status, code, message, Vec::new())
+}
+
+fn odata_error_response_with_details(
+    status: u16,
+    code: &str,
+    message: &str,
+    details: Vec<serde_json::Value>,
+) -> HttpResponseData {
+    let mut err = serde_json::Map::new();
+    err.insert("code".into(), serde_json::Value::String(code.to_string()));
+    err.insert(
+        "message".into(),
+        serde_json::Value::String(message.to_string()),
+    );
+    if !details.is_empty() {
+        err.insert("details".into(), serde_json::Value::Array(details));
+    }
     odata_json_response(
         status,
-        serde_json::json!({
-            "error": {
-                "code": code,
-                "message": message,
-            }
-        }),
+        serde_json::json!({ "error": serde_json::Value::Object(err) }),
     )
 }
 
@@ -1903,9 +2745,13 @@ fn parse_odata_literal(raw: &str) -> AbapValue {
     AbapValue::Str(Rc::from(raw))
 }
 
-fn eval_odata_filter(filter: &ODataFilter, row: &StructValue) -> bool {
+fn eval_odata_filter_with_draft(filter: &ODataFilter, row: &StructValue, is_active: bool) -> bool {
     match filter {
         ODataFilter::Compare { field, op, value } => {
+            if field.eq_ignore_ascii_case("IsActiveEntity") {
+                let lhs = AbapValue::Bool(is_active);
+                return compare_dcl_values(&lhs, *op, value);
+            }
             lookup_row_field_fuzzy(row, field).is_some_and(|rv| compare_dcl_values(rv, *op, value))
         }
         ODataFilter::StringFn {
@@ -1925,9 +2771,15 @@ fn eval_odata_filter(filter: &ODataFilter, row: &StructValue) -> bool {
                 _ => false,
             }
         }
-        ODataFilter::And(a, b) => eval_odata_filter(a, row) && eval_odata_filter(b, row),
-        ODataFilter::Or(a, b) => eval_odata_filter(a, row) || eval_odata_filter(b, row),
-        ODataFilter::Not(i) => !eval_odata_filter(i, row),
+        ODataFilter::And(a, b) => {
+            eval_odata_filter_with_draft(a, row, is_active)
+                && eval_odata_filter_with_draft(b, row, is_active)
+        }
+        ODataFilter::Or(a, b) => {
+            eval_odata_filter_with_draft(a, row, is_active)
+                || eval_odata_filter_with_draft(b, row, is_active)
+        }
+        ODataFilter::Not(i) => !eval_odata_filter_with_draft(i, row, is_active),
     }
 }
 

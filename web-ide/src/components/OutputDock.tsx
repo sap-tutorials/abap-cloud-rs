@@ -6,6 +6,7 @@ import { Tag } from '@ui5/webcomponents-react/Tag';
 import type { DebugValueView, OutputTabId } from '../types/playground';
 import { usePlaygroundStore } from '../store/usePlaygroundStore';
 import { ServicesPanel } from './ServicesPanel';
+import { FioriPreview } from './FioriPreview';
 
 function DebugValueRenderer({ view }: { view: DebugValueView }) {
   if (view.kind === 'scalar') {
@@ -97,6 +98,7 @@ export function OutputDock({ style }: { style?: React.CSSProperties }) {
   const runDataPreview = usePlaygroundStore((s) => s.runDataPreview);
   const runDisassembly = usePlaygroundStore((s) => s.runDisassembly);
   const publishServices = usePlaygroundStore((s) => s.publishServices);
+  const openFioriPreview = usePlaygroundStore((s) => s.openFioriPreview);
   const startDebug = usePlaygroundStore((s) => s.startDebug);
   const debugStepBack = usePlaygroundStore((s) => s.debugStepBack);
   const debugStepInto = usePlaygroundStore((s) => s.debugStepInto);
@@ -118,6 +120,7 @@ export function OutputDock({ style }: { style?: React.CSSProperties }) {
           ? `Services (${liveSvcCount} live)`
           : 'Services (OData/HTTP)',
     },
+    { id: 'fiori', label: 'Fiori Preview' },
     {
       id: 'debug',
       label: debugTrace
@@ -152,6 +155,20 @@ export function OutputDock({ style }: { style?: React.CSSProperties }) {
       if (hasPotentialService) {
         void publishServices();
       }
+      return;
+    }
+    if (id === 'fiori') {
+      if (publishedProgramId === null) {
+        const hasPotentialSrvd = files.some((f) => {
+          const l = f.name.toLowerCase();
+          return l.includes('.srvd') || l.endsWith('.srvdsrv');
+        });
+        if (hasPotentialSrvd) {
+          void openFioriPreview();
+          return;
+        }
+      }
+      setActiveOutputTab('fiori');
       return;
     }
     setActiveOutputTab(id);
@@ -208,6 +225,9 @@ export function OutputDock({ style }: { style?: React.CSSProperties }) {
       <div className="ide-output-body" data-testid="output-body">
         {/* 0. OData V4 & ICM HTTP Service Binding / Tester */}
         {activeOutputTab === 'services' && <ServicesPanel />}
+
+        {/* 0b. Annotation-Driven SAP Fiori Elements Previewer */}
+        {activeOutputTab === 'fiori' && <FioriPreview />}
 
         {/* 1. ADT Console */}
         {activeOutputTab === 'console' && (

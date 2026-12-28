@@ -99,6 +99,7 @@ export function ServicesPanel() {
   const resetSandboxDb = usePlaygroundStore((s) => s.resetSandboxDb);
   const setServiceRequestDraft = usePlaygroundStore((s) => s.setServiceRequestDraft);
   const runDataPreview = usePlaygroundStore((s) => s.runDataPreview);
+  const openFioriPreview = usePlaygroundStore((s) => s.openFioriPreview);
   const loadStarter = usePlaygroundStore((s) => s.loadStarter);
   const setToastMessage = usePlaygroundStore((s) => s.setToastMessage);
 
@@ -333,6 +334,13 @@ export function ServicesPanel() {
                         </td>
                         <td>
                           <div style={{ display: 'flex', gap: 4, flexWrap: 'wrap' }}>
+                            <Button
+                              design="Emphasized"
+                              onClick={() => void openFioriPreview(srv.name, ent.alias)}
+                              data-testid={`btn-fiori-preview-${ent.alias}`}
+                            >
+                              Preview Fiori App
+                            </Button>
                             <Button
                               design="Default"
                               onClick={() =>

@@ -496,6 +496,7 @@ impl Vm<'_> {
                                     Some(&non_key_filter),
                                 );
                                 d_slot.changed_fields.extend(non_key_filter.iter().cloned());
+                                self.sync_draft_table_in_db(&eb, &buf_key);
                                 touched_update
                                     .entry(eb.alias.clone())
                                     .or_default()
@@ -580,6 +581,7 @@ impl Vm<'_> {
                             {
                                 ent_buf.discarded_draft_keys.push(key_pairs);
                             }
+                            self.sync_draft_table_in_db(&eb, &buf_key);
                         } else {
                             ent_buf
                                 .created
@@ -755,7 +757,8 @@ impl Vm<'_> {
                 let key_pairs = extract_keys_from_input(&k_in, &eb);
 
                 if is_draft {
-                    let ent_buf = self.rap_buffer.entities.get(&eb.entity_name);
+                    let buf_key = eb.base_entity_name.as_deref().unwrap_or(&eb.entity_name);
+                    let ent_buf = self.rap_buffer.entities.get(buf_key);
                     // Per ABAP 2611 `WITH CHANGES` spec: discarded drafts return in `FAILED` (not `RESULT`)!
                     if ent_buf.is_some_and(|b| {
                         b.discarded_draft_keys
@@ -1374,6 +1377,11 @@ impl Vm<'_> {
             }
             _ => {}
         }
+
+        // Keep `draft_table` in `self.db` synced with `rap_buffer.drafts` for stateless OData requests!
+        let sync_eb = self.resolve_handler_eb(eb);
+        let sync_buf = sync_eb.entity_name.clone();
+        self.sync_draft_table_in_db(&sync_eb, &sync_buf);
 
         Ok(AbapValue::Table(Rc::new(out_res)))
     }
@@ -2143,7 +2151,48 @@ impl Vm<'_> {
         AbapValue::Table(Rc::new(itab))
     }
 
-    fn sync_draft_table_in_db(&mut self, eb: &RapEntityBehavior, buf_key: &str) {
+    pub(crate) fn hydrate_drafts_from_db(&mut self, eb: &RapEntityBehavior) {
+        let resolved = self.resolve_handler_eb(eb);
+        let Some(dtab_name) = &resolved.draft_table else {
+            return;
+        };
+        let buf_key = resolved.entity_name.clone();
+        let already_loaded = self
+            .rap_buffer
+            .entities
+            .get(&buf_key)
+            .is_some_and(|b| !b.drafts.is_empty());
+        if already_loaded {
+            return;
+        }
+        let Some(store) = self.db.get_table(dtab_name).cloned() else {
+            return;
+        };
+        if store.rows.is_empty() {
+            return;
+        }
+        let cds_ty = self.resolve_cds_struct(&resolved);
+        let ent_buf = self.rap_buffer.entities.entry(buf_key).or_default();
+        for db_row in &store.rows {
+            let mut cds_row = initial_struct_value(&cds_ty);
+            for (sf, slot) in cds_ty.fields.iter().zip(&mut cds_row.fields) {
+                if let Some(sv) = db_row.get(&sf.name)
+                    && let Ok(c) = sv.convert_to(&sf.ty)
+                {
+                    *slot = c;
+                }
+            }
+            let key_pairs = extract_keys_from_struct(&cds_row, &resolved);
+            ent_buf.drafts.push(BufferedEntityInstance {
+                cid: String::new(),
+                key_pairs,
+                cds_row,
+                changed_fields: HashSet::new(),
+            });
+        }
+    }
+
+    pub(crate) fn sync_draft_table_in_db(&mut self, eb: &RapEntityBehavior, buf_key: &str) {
         let Some(dtab_name) = &eb.draft_table else {
             return;
         };

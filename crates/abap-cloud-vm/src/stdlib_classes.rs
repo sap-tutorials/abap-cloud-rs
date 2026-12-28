@@ -1958,6 +1958,14 @@ pub(crate) fn abap_to_json_value(
                 .map(|r| abap_to_json_value(r, pretty_mode, compress))
                 .collect(),
         ),
+        AbapValue::XString(bytes) => {
+            if bytes.starts_with(b"data:")
+                && let Ok(s) = std::str::from_utf8(bytes)
+            {
+                return serde_json::Value::String(s.to_string());
+            }
+            serde_json::Value::String(val.to_abap_string())
+        }
         other => serde_json::Value::String(other.to_abap_string()),
     }
 }
@@ -2050,6 +2058,18 @@ pub(crate) fn json_to_abap_value(jv: &serde_json::Value, target_ty: &AbapType) -
                     .unwrap_or_else(|_| AbapValue::initial_for(&AbapType::Time))
             } else {
                 AbapValue::initial_for(&AbapType::Time)
+            }
+        }
+        AbapType::XString => {
+            if let serde_json::Value::String(s) = jv {
+                if s.starts_with("data:") {
+                    return AbapValue::XString(s.as_bytes().to_vec());
+                }
+                AbapValue::Str(Rc::from(s.as_str()))
+                    .convert_to(&AbapType::XString)
+                    .unwrap_or_else(|_| AbapValue::XString(Vec::new()))
+            } else {
+                AbapValue::XString(Vec::new())
             }
         }
         AbapType::Packed { len, decimals } => {

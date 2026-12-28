@@ -102,8 +102,12 @@ export function NewArtifactDialog() {
         return 'zcl_custom_http_api';
       case 'unit':
         return 'ltcl_custom_test';
+      case 'tabl':
+        return 'zcustom_atrav';
       case 'cds':
         return 'ZI_Custom_Travel';
+      case 'ddlx':
+        return 'ZC_Custom_Travel';
       case 'bdef':
         return 'ZI_Custom_Travel';
       case 'srvd':
@@ -157,8 +161,14 @@ export function NewArtifactDialog() {
             <Option data-kind="http" selected={kind === 'http'}>
               HTTP Service Handler (if_http_service_extension)
             </Option>
+            <Option data-kind="tabl" selected={kind === 'tabl'}>
+              DDIC Database Table (.tabl.abap)
+            </Option>
             <Option data-kind="cds" selected={kind === 'cds'}>
               CDS View Entity (.ddls.asddls)
+            </Option>
+            <Option data-kind="ddlx" selected={kind === 'ddlx'}>
+              CDS Metadata Extension (.ddlx.asddlxs)
             </Option>
             <Option data-kind="bdef" selected={kind === 'bdef'}>
               RAP Behavior Definition (.bdef.asbdef)
@@ -202,6 +212,7 @@ export function CommandPaletteDialog() {
     return [
       { id: 'run', label: 'Run ABAP Console (F9)', run: () => void st.runConsole() },
       { id: 'publish', label: 'Publish & Test OData V4 / HTTP Services', run: () => void st.publishServices() },
+      { id: 'fiori', label: 'Open SAP Fiori Elements Preview (List Report & Object Page)', run: () => void st.openFioriPreview() },
       { id: 'reset-db', label: 'Reset In-Memory /DMO/ Sandbox DB', run: () => void st.resetSandboxDb() },
       { id: 'debug', label: 'Start Interactive ABAP Debugger (/h)', run: () => void st.startDebug() },
       { id: 'preview', label: 'Open ADT Data Preview (F8)', run: () => void st.runDataPreview(null) },

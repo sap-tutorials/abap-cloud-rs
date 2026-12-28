@@ -40,6 +40,7 @@ function normalizeAbapGitFilename(name: string): string {
   if (
     lower.includes('.clas.') ||
     lower.includes('.intf.') ||
+    lower.includes('.tabl.') ||
     lower.includes('.ddls.') ||
     lower.includes('.bdef.') ||
     lower.includes('.dcls.') ||
