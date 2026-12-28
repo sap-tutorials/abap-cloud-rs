@@ -125,6 +125,10 @@ fn collect_chunk_access(
                 | DbDmlKind::Update { table, .. } => {
                     writes.insert(table.to_ascii_uppercase());
                 }
+                DbDmlKind::InsertSubquery { table, query } => {
+                    writes.insert(table.to_ascii_uppercase());
+                    collect_query_reads(prog, query, reads, visited_views);
+                }
                 DbDmlKind::UpdateSet {
                     table, where_cond, ..
                 }

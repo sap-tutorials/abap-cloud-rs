@@ -10,6 +10,7 @@ use kirigami_parser::abap::ast::{AstNode, Block, ChainStmt, Statement};
 
 use crate::bdef_lower::lower_bdef_files;
 use crate::cds_lower::lower_cds_files;
+use crate::ddlx_lower::{collect_projection_bases, lower_ui_metadata};
 use crate::diagnostics::{CloudDiagnostic, Severity, SourceLoc, Utf16Map};
 use crate::dmo_schema::{DdicTableSchema, register_dmo_types, register_table_schemas};
 use crate::eml_lower::{lower_commit_entities, lower_modify_entities, lower_read_entities};
@@ -23,6 +24,7 @@ use crate::model::{
 };
 use crate::sql_lower::{lower_abap_db_dml, lower_abap_select, lower_abap_with_select};
 use crate::srvd_dcl_lower::{lower_dcl_files, lower_srvd_files};
+use crate::table_lower::{is_ddic_table_file, lower_table_files};
 use crate::types_lower::{
     TypeScope, kw_at, parse_type_spec_tokens, read_component_ident, read_qualified_name,
     try_parse_begin_of_struct,
@@ -59,6 +61,7 @@ fn empty_error_workspace(diag: CloudDiagnostic) -> HirWorkspace {
         bdefs: Vec::new(),
         services: Vec::new(),
         dcl_roles: Vec::new(),
+        ui_metadata: HashMap::new(),
         extra_tables: Vec::new(),
         global_types: HashMap::new(),
         diagnostics: vec![diag],
@@ -105,7 +108,9 @@ pub fn lower_workspace_with_tables(
 
     let mut diagnostics = Vec::new();
     let mut units = Vec::new();
+    let mut table_sources: Vec<(String, SourceText)> = Vec::new();
     let mut cds_sources: Vec<(String, SourceText)> = Vec::new();
+    let mut ddlx_sources: Vec<(String, SourceText)> = Vec::new();
     let mut bdef_sources: Vec<(String, SourceText)> = Vec::new();
     let mut srvd_sources: Vec<(String, SourceText)> = Vec::new();
     let mut dcl_sources: Vec<(String, SourceText)> = Vec::new();
@@ -114,8 +119,14 @@ pub fn lower_workspace_with_tables(
         let src = SourceText::from_normalized(f.content.clone());
         let u16_map = Utf16Map::new(src.text());
 
-        // For CDS files (`.asddls`, `.ddls`, `.acds`, `.asbdef`, `.bdef`, `.asdcls`, `.asddlx`, `.assrvd`),
-        // run the CDS parser for syntax diagnostics and collect DDLS + BDEF sources.
+        // ADT DDL Database Tables (`define table z... { ... }`, `.tabl.abap`, `.astabl`, `.tabl`)
+        if is_ddic_table_file(&f.name, src.text()) {
+            table_sources.push((f.name.clone(), src));
+            continue;
+        }
+
+        // For CDS files (`.asddls`, `.ddls`, `.acds`, `.asbdef`, `.bdef`, `.asdcls`, `.asddlx`, `.asddlxs`, `.assrvd`, `.srvdsrv`),
+        // run the CDS parser for syntax diagnostics and collect DDLS + DDLX + BDEF + SRVD + DCL sources.
         if let Some(dialect) = detect_cds_dialect_with_content(&f.name, src.text()) {
             let cds_parse = kirigami_parser::cds::parse(&src, dialect);
             let li = LineIndex::new(src.text());
@@ -130,6 +141,8 @@ pub fn lower_workspace_with_tables(
             }
             if dialect == abap_syntax::cds::Dialect::Ddls {
                 cds_sources.push((f.name.clone(), src));
+            } else if dialect == abap_syntax::cds::Dialect::Ddlx {
+                ddlx_sources.push((f.name.clone(), src));
             } else if dialect == abap_syntax::cds::Dialect::Bdef {
                 bdef_sources.push((f.name.clone(), src));
             } else if dialect == abap_syntax::cds::Dialect::Srvd {
@@ -215,6 +228,13 @@ pub fn lower_workspace_with_tables(
         "CL_ABAP_CONV_CODEPAGE",
         "CL_ABAP_CHAR_UTILITIES",
         "CL_ABAP_TSTMP",
+        "/DMO/CM_FLIGHT_MESSAGES",
+        "CL_CDS_TEST_ENVIRONMENT",
+        "IF_CDS_TEST_ENVIRONMENT",
+        "CL_OSQL_TEST_ENVIRONMENT",
+        "IF_OSQL_TEST_ENVIRONMENT",
+        "CL_NUMBERRANGE_RUNTIME",
+        "CX_NUMBER_RANGES",
     ]
     .into_iter()
     .map(str::to_string)
@@ -230,9 +250,17 @@ pub fn lower_workspace_with_tables(
         }
     }
 
+    let mut all_extra_tables: Vec<DdicTableSchema> = extra_tables.to_vec();
+    let workspace_tables = lower_table_files(&table_sources, &mut diagnostics);
+    for wt in workspace_tables {
+        if !all_extra_tables.iter().any(|t| t.name == wt.name) {
+            all_extra_tables.push(wt);
+        }
+    }
+
     let mut global_types: HashMap<String, AbapType> = HashMap::new();
     register_dmo_types(&mut global_types);
-    register_table_schemas(&mut global_types, extra_tables);
+    register_table_schemas(&mut global_types, &all_extra_tables);
     let cds_views = lower_cds_files(&cds_sources, &mut global_types, &mut diagnostics);
     let bdefs = lower_bdef_files(
         &bdef_sources,
@@ -240,8 +268,55 @@ pub fn lower_workspace_with_tables(
         &mut global_types,
         &mut diagnostics,
     );
+
+    // Auto-register draft tables declared in BDEF `draft table <name>` if not already defined
+    for bdef in &bdefs {
+        for eb in &bdef.entities {
+            if let Some(dtab) = &eb.draft_table {
+                let dtab_up = dtab.to_ascii_uppercase();
+                if !all_extra_tables.iter().any(|t| t.name == dtab_up)
+                    && !crate::dmo_schema::builtin_dmo_schemas()
+                        .iter()
+                        .any(|t| t.name == dtab_up)
+                {
+                    let mut fields: Vec<abap_cloud_value::StructField> = eb
+                        .all_fields
+                        .iter()
+                        .map(|(n, ty)| abap_cloud_value::StructField {
+                            name: n.clone(),
+                            ty: ty.clone(),
+                        })
+                        .collect();
+                    fields.push(abap_cloud_value::StructField {
+                        name: "DRAFTUUID".into(),
+                        ty: AbapType::Char(36),
+                    });
+                    let schema = DdicTableSchema {
+                        name: dtab_up.clone(),
+                        external_name: None,
+                        key_fields: eb.key_fields.clone(),
+                        row_type: std::rc::Rc::new(abap_cloud_value::StructType {
+                            name: Some(dtab_up),
+                            fields,
+                        }),
+                        external_field_names: HashMap::new(),
+                    };
+                    register_table_schemas(&mut global_types, std::slice::from_ref(&schema));
+                    all_extra_tables.push(schema);
+                }
+            }
+        }
+    }
+
     let services = lower_srvd_files(&srvd_sources, &mut diagnostics);
     let dcl_roles = lower_dcl_files(&dcl_sources, &mut diagnostics);
+    let projection_bases = collect_projection_bases(&cds_sources);
+    let ui_metadata = lower_ui_metadata(
+        &cds_sources,
+        &ddlx_sources,
+        &projection_bases,
+        &mut diagnostics,
+    );
 
     let mut interfaces: Vec<HirInterface> = Vec::new();
     let mut class_defs: HashMap<String, HirClass> = HashMap::new();
@@ -424,7 +499,8 @@ pub fn lower_workspace_with_tables(
         bdefs,
         services,
         dcl_roles,
-        extra_tables: extra_tables.to_vec(),
+        ui_metadata,
+        extra_tables: all_extra_tables,
         global_types,
         diagnostics,
     }
@@ -685,12 +761,52 @@ fn lower_class_def_block(
         if let Some((dname, dty, next_i)) =
             try_parse_begin_of_struct(&all_stmts, i, "CONSTANTS", &scope)
         {
+            let init_expr = extract_begin_of_struct_init(
+                &all_stmts[i + 1..next_i.saturating_sub(1)],
+                &dty,
+                &scope,
+            );
             attributes.push(HirAttrDecl {
                 name: dname,
                 ty: dty,
                 is_static: true,
                 is_constant: true,
-                initial_expr: None,
+                initial_expr: init_expr,
+            });
+            i = next_i;
+            continue;
+        }
+        if let Some((dname, dty, next_i)) =
+            try_parse_begin_of_struct(&all_stmts, i, "CLASS-DATA", &scope)
+        {
+            let init_expr = extract_begin_of_struct_init(
+                &all_stmts[i + 1..next_i.saturating_sub(1)],
+                &dty,
+                &scope,
+            );
+            attributes.push(HirAttrDecl {
+                name: dname,
+                ty: dty,
+                is_static: true,
+                is_constant: false,
+                initial_expr: init_expr,
+            });
+            i = next_i;
+            continue;
+        }
+        if let Some((dname, dty, next_i)) = try_parse_begin_of_struct(&all_stmts, i, "DATA", &scope)
+        {
+            let init_expr = extract_begin_of_struct_init(
+                &all_stmts[i + 1..next_i.saturating_sub(1)],
+                &dty,
+                &scope,
+            );
+            attributes.push(HirAttrDecl {
+                name: dname,
+                ty: dty,
+                is_static: false,
+                is_constant: false,
+                initial_expr: init_expr,
             });
             i = next_i;
             continue;
@@ -992,6 +1108,46 @@ fn default_known_interface_sig(mname: &str) -> HirMethodSig {
     }
 }
 
+fn extract_begin_of_struct_init(
+    field_stmts: &[Statement],
+    struct_ty: &AbapType,
+    scope: &TypeScope<'_>,
+) -> Option<HirExpr> {
+    let mut init_fields: Vec<(String, HirExpr)> = Vec::new();
+    for s in field_stmts {
+        let toks = s.tokens();
+        if toks.len() < 3 {
+            continue;
+        }
+        let (fname, _) = read_component_ident(&toks, 1);
+        if fname.is_empty() {
+            continue;
+        }
+        if let Some(vpos) = toks
+            .iter()
+            .position(|t| t.text().eq_ignore_ascii_case("VALUE"))
+            && vpos + 1 < toks.len()
+        {
+            let mut ep = ExprParser::new(&toks[vpos + 1..], scope);
+            if let Ok(expr) = ep.parse_expr() {
+                init_fields.push((fname, expr));
+            }
+        }
+    }
+    if init_fields.is_empty() {
+        None
+    } else {
+        Some(HirExpr::ConstructorValue {
+            type_spec: Some(struct_ty.clone()),
+            type_name: None,
+            base: None,
+            fields: init_fields,
+            rows: Vec::new(),
+            for_clauses: Vec::new(),
+        })
+    }
+}
+
 fn parse_single_types_stmt(s: &Statement, scope: &TypeScope<'_>) -> Option<(String, AbapType)> {
     let toks = s.tokens();
     if toks.len() < 3 {
@@ -1241,10 +1397,15 @@ fn parse_rap_handler_method_sig(
     // 1. `FOR MODIFY [IMPORTING] keys FOR ACTION Travel~acceptTravel [RESULT result]`
     // 2. `FOR DETERMINE ON MODIFY [IMPORTING] keys FOR Travel~setInitialStatus`
     // 3. `FOR VALIDATE ON SAVE [IMPORTING] keys FOR Travel~validateDates`
+    // 4. `FOR NUMBERING IMPORTING entities FOR CREATE Travel`
+    // 5. `FOR INSTANCE FEATURES IMPORTING keys REQUEST requested_features FOR Travel RESULT result`
+    // 6. `FOR GLOBAL AUTHORIZATION IMPORTING REQUEST requested_authorizations FOR Travel RESULT result`
     let kind_word = toks.get(1).map_or("", |t| t.text()).to_ascii_uppercase();
+    let sub_kind_word = toks.get(2).map_or("", |t| t.text()).to_ascii_uppercase();
     let on_save = toks.iter().any(|t| t.text().eq_ignore_ascii_case("SAVE"));
 
-    let mut keys_param_name = "KEYS".to_string();
+    let mut keys_param_name: Option<String> = None;
+    let mut request_param_name: Option<String> = None;
     let mut result_param_name: Option<String> = None;
     let mut target_entity = String::new();
     let mut target_item = String::new();
@@ -1255,12 +1416,21 @@ fn parse_rap_handler_method_sig(
             i += 2;
             continue;
         }
+        if kw_at(toks, i, "FEATURES") || kw_at(toks, i, "AUTHORIZATION") {
+            i += 1;
+            continue;
+        }
         if kw_at(toks, i, "IMPORTING") {
             i += 1;
-            if i < toks.len() && !kw_at(toks, i, "FOR") {
-                keys_param_name = toks[i].text().to_ascii_uppercase();
+            if i < toks.len() && !kw_at(toks, i, "FOR") && !kw_at(toks, i, "REQUEST") {
+                keys_param_name = Some(toks[i].text().to_ascii_uppercase());
                 i += 1;
             }
+            continue;
+        }
+        if kw_at(toks, i, "REQUEST") && i + 1 < toks.len() {
+            request_param_name = Some(toks[i + 1].text().to_ascii_uppercase());
+            i += 2;
             continue;
         }
         if kw_at(toks, i, "FOR") {
@@ -1289,32 +1459,55 @@ fn parse_rap_handler_method_sig(
             continue;
         }
         // Implicit `keys` parameter without `IMPORTING` keyword (`FOR MODIFY keys FOR ACTION ...`)
-        if keys_param_name == "KEYS" && i + 1 < toks.len() && kw_at(toks, i + 1, "FOR") {
-            keys_param_name = toks[i].text().to_ascii_uppercase();
+        if keys_param_name.is_none()
+            && i + 1 < toks.len()
+            && (kw_at(toks, i + 1, "FOR") || kw_at(toks, i + 1, "REQUEST"))
+        {
+            keys_param_name = Some(toks[i].text().to_ascii_uppercase());
         }
         i += 1;
     }
 
-    let rap_handler = match kind_word.as_str() {
-        "MODIFY" if !target_item.is_empty() => Some(RapHandlerKind::Action {
+    let rap_handler = match (kind_word.as_str(), sub_kind_word.as_str()) {
+        ("MODIFY", _) if !target_item.is_empty() => Some(RapHandlerKind::Action {
             entity: target_entity.clone(),
-            action: target_item,
+            action: target_item.clone(),
         }),
-        "DETERMINE" => Some(RapHandlerKind::Determination {
+        ("DETERMINE", _) => Some(RapHandlerKind::Determination {
             entity: target_entity.clone(),
-            name: target_item,
+            name: target_item.clone(),
             on_save,
         }),
-        "VALIDATE" => Some(RapHandlerKind::Validation {
+        ("VALIDATE", _) => Some(RapHandlerKind::Validation {
             entity: target_entity.clone(),
-            name: target_item,
+            name: target_item.clone(),
+        }),
+        ("NUMBERING", _) => Some(RapHandlerKind::Numbering {
+            entity: target_entity.clone(),
+        }),
+        ("INSTANCE", "FEATURES") => Some(RapHandlerKind::InstanceFeatures {
+            entity: target_entity.clone(),
+        }),
+        ("GLOBAL", "AUTHORIZATION") => Some(RapHandlerKind::GlobalAuthorization {
+            entity: target_entity.clone(),
         }),
         _ => None,
     };
 
-    let keys_ty = scope
-        .resolve_named(&format!("RAP::TABLE_FOR_KEY::{target_entity}"))
-        .unwrap_or(AbapType::Any);
+    let keys_ty = match &rap_handler {
+        Some(RapHandlerKind::Numbering { .. }) => scope
+            .resolve_named(&format!("RAP::TABLE_FOR_CREATE::{target_entity}"))
+            .unwrap_or(AbapType::Any),
+        Some(RapHandlerKind::Action { action, .. }) => scope
+            .resolve_named(&format!(
+                "RAP::TABLE_FOR_ACTION_IMPORT::{target_entity}~{action}"
+            ))
+            .or_else(|| scope.resolve_named(&format!("RAP::TABLE_FOR_KEY::{target_entity}")))
+            .unwrap_or(AbapType::Any),
+        _ => scope
+            .resolve_named(&format!("RAP::TABLE_FOR_KEY::{target_entity}"))
+            .unwrap_or(AbapType::Any),
+    };
     let mapped_ty = scope
         .resolve_named(&format!("RAP::RESPONSE_MAPPED::{target_entity}"))
         .unwrap_or(AbapType::Any);
@@ -1325,18 +1518,54 @@ fn parse_rap_handler_method_sig(
         .resolve_named(&format!("RAP::RESPONSE_REPORTED::{target_entity}"))
         .unwrap_or(AbapType::Any);
 
-    let mut params = vec![HirParam {
-        name: keys_param_name,
-        ty: keys_ty,
-        kind: ParamKind::Importing,
-        is_optional: false,
-        default_expr: None,
-    }];
+    let mut params = Vec::new();
+    if let Some(kp) = keys_param_name.or_else(|| {
+        (!matches!(
+            rap_handler,
+            Some(RapHandlerKind::GlobalAuthorization { .. })
+        ))
+        .then(|| "KEYS".to_string())
+    }) {
+        params.push(HirParam {
+            name: kp,
+            ty: keys_ty,
+            kind: ParamKind::Importing,
+            is_optional: false,
+            default_expr: None,
+        });
+    }
+
+    if let Some(req_p) = request_param_name {
+        let req_ty = scope
+            .resolve_named(&format!(
+                "RAP::STRUCT_FOR_REQUESTED_FEATURES::{target_entity}"
+            ))
+            .unwrap_or(AbapType::Any);
+        params.push(HirParam {
+            name: req_p,
+            ty: req_ty,
+            kind: ParamKind::Importing,
+            is_optional: true,
+            default_expr: None,
+        });
+    }
 
     if let Some(res_p) = result_param_name {
-        let res_ty = scope
-            .resolve_named(&format!("RAP::TABLE_FOR_ACTION_RESULT::{target_entity}"))
-            .unwrap_or(AbapType::Any);
+        let res_ty = match &rap_handler {
+            Some(RapHandlerKind::InstanceFeatures { .. }) => scope
+                .resolve_named(&format!(
+                    "RAP::TABLE_FOR_INSTANCE_FEATURES::{target_entity}"
+                ))
+                .unwrap_or(AbapType::Any),
+            Some(RapHandlerKind::GlobalAuthorization { .. }) => scope
+                .resolve_named(&format!(
+                    "RAP::STRUCT_FOR_REQUESTED_FEATURES::{target_entity}"
+                ))
+                .unwrap_or(AbapType::Any),
+            _ => scope
+                .resolve_named(&format!("RAP::TABLE_FOR_ACTION_RESULT::{target_entity}"))
+                .unwrap_or(AbapType::Any),
+        };
         params.push(HirParam {
             name: res_p,
             ty: res_ty,

@@ -205,6 +205,8 @@ pub struct Vm<'p> {
     pub(crate) pending_http_request: Option<crate::http_client::OutboundHttpRequest>,
     pub(crate) db: InMemoryDb,
     pub(crate) rap_buffer: RapTransactionalBuffer,
+    pub(crate) test_double_backups: HashMap<HeapId, HashMap<String, Vec<StructValue>>>,
+    pub(crate) number_range_counters: HashMap<String, i64>,
     heap: Vec<HeapObject>,
     static_attrs: HashMap<(String, String), AbapValue>,
     initialized_classes: HashSet<String>,
@@ -278,6 +280,8 @@ impl<'p> Vm<'p> {
             pending_http_request: None,
             db,
             rap_buffer: RapTransactionalBuffer::default(),
+            test_double_backups: HashMap::new(),
+            number_range_counters: HashMap::new(),
             heap,
             static_attrs: HashMap::new(),
             initialized_classes: HashSet::new(),
@@ -2800,6 +2804,88 @@ impl<'p> Vm<'p> {
 
     fn exec_db_dml(&mut self, dml: &DbDmlKind, loc: &SourceLoc) -> Result<(), VmSignal> {
         match dml {
+            DbDmlKind::InsertSubquery { table, query } => {
+                let rel = self.eval_query_plan(query, &HashMap::new(), loc, 0)?;
+                let Some(store) = self.db.get_table_mut(table) else {
+                    return Err(self.raise_system_exception(
+                        "CX_SY_DYNAMIC_OSQL_SEMANTICS",
+                        format!("Unknown database table `{table}`"),
+                        loc,
+                    ));
+                };
+                let target_st = Rc::clone(&store.schema.row_type);
+                let keys = store.schema.key_fields.clone();
+                let mut affected = 0i32;
+                let mut had_dup = false;
+                let mut hit_row_limit = false;
+
+                for src_row in rel.rows {
+                    let mut dst_row =
+                        match AbapValue::initial_for(&AbapType::Struct(Rc::clone(&target_st))) {
+                            AbapValue::Struct(s) => *s,
+                            _ => unreachable!(),
+                        };
+                    for (sf, slot) in target_st.fields.iter().zip(&mut dst_row.fields) {
+                        if let Some(val) = src_row.get(&sf.name) {
+                            *slot = val.convert_to(&sf.ty).unwrap_or_else(|_| val.clone());
+                        } else {
+                            let norm: String = sf
+                                .name
+                                .chars()
+                                .filter(|c| *c != '_')
+                                .map(|c| c.to_ascii_uppercase())
+                                .collect();
+                            if let Some((_, val)) = src_row
+                                .ty
+                                .fields
+                                .iter()
+                                .zip(&src_row.fields)
+                                .find(|(f, _)| {
+                                    f.name
+                                        .chars()
+                                        .filter(|c| *c != '_')
+                                        .map(|c| c.to_ascii_uppercase())
+                                        .collect::<String>()
+                                        == norm
+                                })
+                            {
+                                *slot = val.convert_to(&sf.ty).unwrap_or_else(|_| val.clone());
+                            }
+                        }
+                    }
+
+                    let dup_idx = store.rows.iter().position(|ex| {
+                        !keys.is_empty()
+                            && keys.iter().all(|k| match (ex.get(k), dst_row.get(k)) {
+                                (Some(a), Some(b)) => a.abap_eq(b),
+                                _ => false,
+                            })
+                    });
+                    if dup_idx.is_some() {
+                        had_dup = true;
+                    } else {
+                        if store.rows.len() >= MAX_DB_TABLE_ROWS {
+                            hit_row_limit = true;
+                            break;
+                        }
+                        store.rows.push(dst_row);
+                        affected += 1;
+                    }
+                }
+                if hit_row_limit {
+                    return Err(VmSignalKind::Fatal(RuntimeError {
+                        exception_class: "CX_ABAP_PLAYGROUND_DB_LIMIT".into(),
+                        message: format!(
+                            "In-memory table `{table}` reached the educational playground ceiling of {MAX_DB_TABLE_ROWS} rows."
+                        ),
+                        loc: loc.clone(),
+                        stack_trace: self.capture_stack_trace(),
+                    })
+                    .into());
+                }
+                self.sy.dbcnt = affected;
+                self.sy.subrc = if had_dup || affected == 0 { 4 } else { 0 };
+            }
             DbDmlKind::Insert { table, source } | DbDmlKind::Modify { table, source } => {
                 let is_modify = matches!(dml, DbDmlKind::Modify { .. });
                 let val = self.eval_expr(source, None, loc)?;
@@ -3253,6 +3339,14 @@ impl<'p> Vm<'p> {
             },
             HirExpr::BuiltinCall { name, args } => self.eval_builtin_call(name, args, loc),
             HirExpr::ConstructorNew { type_name, args } => {
+                // Built-in `/DMO/CM_FLIGHT_MESSAGES` RAP message class -> formatted text string for `%msg`!
+                if type_name
+                    .as_deref()
+                    .is_some_and(|t| t.eq_ignore_ascii_case("/DMO/CM_FLIGHT_MESSAGES"))
+                {
+                    return self.construct_dmo_flight_message(args, loc);
+                }
+
                 // Support BOTH OO `NEW zcl_foo( ... )` AND Data Reference `NEW ty_struc( data = 1 next = ... )` / `NEW #( ... )`!
                 let maybe_data_ty = if let Some(tname) = type_name {
                     if self.program.classes.contains_key(tname)
@@ -3422,6 +3516,9 @@ impl<'p> Vm<'p> {
                 base,
                 source,
                 mappings,
+                except_all,
+                except_fields,
+                discarding_duplicates,
             } => {
                 let src_v = self.eval_expr(source, None, loc)?;
                 let ty = self
@@ -3435,7 +3532,13 @@ impl<'p> Vm<'p> {
                     AbapValue::initial_for(&ty)
                 };
                 dst_v
-                    .move_corresponding_from(&src_v, mappings)
+                    .move_corresponding_with_options(
+                        &src_v,
+                        mappings,
+                        *except_all,
+                        except_fields,
+                        *discarding_duplicates,
+                    )
                     .map_err(|e| self.raise_value_error(e, loc))?;
                 Ok(dst_v)
             }
@@ -3701,14 +3804,10 @@ impl<'p> Vm<'p> {
             };
 
             for (fname, fexpr) in fields {
-                let fty = st.field_type(fname).cloned();
+                let fty = lookup_struct_field_path_type(&st, fname);
                 let fv = self.eval_expr(fexpr, fty.as_ref(), loc)?;
-                if let Some(slot) = sval.get_mut(fname) {
-                    let target_fty = fty.unwrap_or(AbapType::Any);
-                    *slot = fv
-                        .convert_to(&target_fty)
-                        .map_err(|e| self.raise_value_error(e, loc))?;
-                }
+                assign_struct_field_path(&mut sval, fname, fv)
+                    .map_err(|e| self.raise_value_error(e, loc))?;
             }
             return Ok(AbapValue::Struct(Box::new(sval)));
         }
@@ -3754,13 +3853,10 @@ impl<'p> Vm<'p> {
                     _ => unreachable!(),
                 };
                 for (fname, fe) in fassigns {
-                    let fty = st.field_type(fname).cloned();
+                    let fty = lookup_struct_field_path_type(&st, fname);
                     let fv = self.eval_expr(fe, fty.as_ref(), loc)?;
-                    if let Some(slot) = sval.get_mut(fname) {
-                        *slot = fv
-                            .convert_to(&fty.unwrap_or(AbapType::Any))
-                            .map_err(|e| self.raise_value_error(e, loc))?;
-                    }
+                    assign_struct_field_path(&mut sval, fname, fv)
+                        .map_err(|e| self.raise_value_error(e, loc))?;
                 }
                 Ok(AbapValue::Struct(Box::new(sval)))
             }
@@ -4602,6 +4698,9 @@ impl<'p> Vm<'p> {
                     *fslot = val
                         .convert_to(&fty)
                         .map_err(|e| self.raise_value_error(e, loc))?;
+                    if let AbapValue::Struct(sv) = &mut base_val {
+                        sync_rap_struct_groups(sv, field);
+                    }
                     self.write_place_direct(base, base_val, loc)
                 } else {
                     Err(self.raise_system_exception(
@@ -5010,5 +5109,136 @@ fn extract_dml_rows(val: &AbapValue, target_row_ty: &AbapType) -> Vec<StructValu
     match val {
         AbapValue::Table(rc_t) => rc_t.rows.iter().filter_map(to_sv).collect(),
         single => to_sv(single).into_iter().collect(),
+    }
+}
+
+/// Resolve the `AbapType` of a flat or dash-separated nested field path (`%PARAM-DISCOUNT_PERCENT`,
+/// `%FEATURES-%UPDATE`, `%OP-%ACTION-DEDUCTDISCOUNT`) inside a `StructType`.
+fn lookup_struct_field_path_type(st: &StructType, path: &str) -> Option<AbapType> {
+    if let Some(ty) = st.field_type(path) {
+        return Some(ty.clone());
+    }
+    let mut parts = path.split('-');
+    let first = parts.next()?;
+    let mut cur = st.field_type(first)?.clone();
+    for seg in parts {
+        match cur {
+            AbapType::Struct(sub) => {
+                cur = sub.field_type(seg)?.clone();
+            }
+            _ => return None,
+        }
+    }
+    Some(cur)
+}
+
+/// Assign a flat or dash-separated nested field path inside a `StructValue` and synchronize
+/// RAP grouped components (`%KEY`, `%TKY`, `%DATA`, `%IS_DRAFT`).
+fn assign_struct_field_path(
+    sval: &mut StructValue,
+    path: &str,
+    val: AbapValue,
+) -> Result<(), ValueError> {
+    if let Some(slot) = sval.get_mut(path) {
+        let fty = slot.abap_type();
+        *slot = val.convert_to(&fty)?;
+        sync_rap_struct_groups(sval, path);
+        return Ok(());
+    }
+    let segs: Vec<&str> = path.split('-').collect();
+    if segs.len() < 2 {
+        return Ok(());
+    }
+    if let Some(top_slot) = sval.get_mut(segs[0]) {
+        let mut cursor = top_slot;
+        for seg in &segs[1..segs.len() - 1] {
+            let Some(next) = cursor.field_mut(seg) else {
+                return Ok(());
+            };
+            cursor = next;
+        }
+        if let Some(leaf) = cursor.field_mut(segs[segs.len() - 1]) {
+            let fty = leaf.abap_type();
+            *leaf = val.convert_to(&fty)?;
+            sync_rap_struct_groups(sval, segs[0]);
+        }
+    }
+    Ok(())
+}
+
+/// Keep ABAP RAP grouped components (`%KEY`, `%TKY`, `%DATA`, `%IS_DRAFT`) synchronized
+/// with flat entity attributes (`TravelID`, `BeginDate`, ...) on derived RAP structures.
+fn sync_rap_struct_groups(sv: &mut StructValue, written_field: &str) {
+    let up = written_field.to_ascii_uppercase();
+    if up == "%KEY" || up == "%TKY" {
+        let pairs: Vec<(String, AbapValue)> = match sv.get(&up) {
+            Some(AbapValue::Struct(sub)) => sub
+                .ty
+                .fields
+                .iter()
+                .zip(&sub.fields)
+                .map(|(f, v)| (f.name.clone(), v.clone()))
+                .collect(),
+            _ => return,
+        };
+        let peer = if up == "%KEY" { "%TKY" } else { "%KEY" };
+        for (k, v) in pairs {
+            if let Some(slot) = sv.get_mut(&k)
+                && let Ok(c) = v.convert_to(&slot.abap_type())
+            {
+                *slot = c;
+            }
+            if let Some(AbapValue::Struct(peer_s)) = sv.get_mut(peer)
+                && let Some(pslot) = peer_s.get_mut(&k)
+                && let Ok(c) = v.convert_to(&pslot.abap_type())
+            {
+                *pslot = c;
+            }
+            if let Some(AbapValue::Struct(data_s)) = sv.get_mut("%DATA")
+                && let Some(dslot) = data_s.get_mut(&k)
+                && let Ok(c) = v.convert_to(&dslot.abap_type())
+            {
+                *dslot = c;
+            }
+        }
+    } else if up == "%DATA" {
+        let pairs: Vec<(String, AbapValue)> = match sv.get("%DATA") {
+            Some(AbapValue::Struct(sub)) => sub
+                .ty
+                .fields
+                .iter()
+                .zip(&sub.fields)
+                .map(|(f, v)| (f.name.clone(), v.clone()))
+                .collect(),
+            _ => return,
+        };
+        for (k, v) in pairs {
+            if let Some(slot) = sv.get_mut(&k)
+                && let Ok(c) = v.convert_to(&slot.abap_type())
+            {
+                *slot = c;
+            }
+            if let Some(AbapValue::Struct(key_s)) = sv.get_mut("%KEY")
+                && let Some(kslot) = key_s.get_mut(&k)
+                && let Ok(c) = v.convert_to(&kslot.abap_type())
+            {
+                *kslot = c;
+            }
+            if let Some(AbapValue::Struct(tky_s)) = sv.get_mut("%TKY")
+                && let Some(tslot) = tky_s.get_mut(&k)
+                && let Ok(c) = v.convert_to(&tslot.abap_type())
+            {
+                *tslot = c;
+            }
+        }
+    } else if let Some(val) = sv.get(&up).cloned() {
+        for group in ["%KEY", "%TKY", "%DATA"] {
+            if let Some(AbapValue::Struct(grp_s)) = sv.get_mut(group)
+                && let Some(gslot) = grp_s.get_mut(&up)
+                && let Ok(c) = val.convert_to(&gslot.abap_type())
+            {
+                *gslot = c;
+            }
+        }
     }
 }

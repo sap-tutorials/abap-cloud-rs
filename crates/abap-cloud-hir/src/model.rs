@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use abap_cloud_value::{AbapType, AbapValue};
 use serde::{Deserialize, Serialize};
 
+use crate::ddlx_lower::EntityUiMetadata;
 use crate::diagnostics::{CloudDiagnostic, SourceLoc};
 use crate::dmo_schema::DdicTableSchema;
 use crate::rap_ir::{HirEmlCommit, HirEmlModify, HirEmlRead, RapBdef};
@@ -36,6 +37,7 @@ pub struct HirWorkspace {
     pub bdefs: Vec<RapBdef>,
     pub services: Vec<ServiceDefinition>,
     pub dcl_roles: Vec<DclRoleDef>,
+    pub ui_metadata: HashMap<String, EntityUiMetadata>,
     pub extra_tables: Vec<DdicTableSchema>,
     pub global_types: HashMap<String, AbapType>,
     pub diagnostics: Vec<CloudDiagnostic>,
@@ -110,6 +112,15 @@ pub enum RapHandlerKind {
     Validation {
         entity: String,
         name: String,
+    },
+    Numbering {
+        entity: String,
+    },
+    InstanceFeatures {
+        entity: String,
+    },
+    GlobalAuthorization {
+        entity: String,
     },
 }
 
@@ -558,6 +569,9 @@ pub enum HirExpr {
         base: Option<Box<HirExpr>>,
         source: Box<HirExpr>,
         mappings: Vec<(String, String)>,
+        except_all: bool,
+        except_fields: Vec<String>,
+        discarding_duplicates: bool,
     },
     ConstructorCond {
         type_spec: Option<AbapType>,

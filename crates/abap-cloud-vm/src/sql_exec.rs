@@ -39,6 +39,26 @@ struct JoinedTuple {
     outer: Option<Rc<JoinedTuple>>,
 }
 
+fn fuzzy_struct_field_index(st: &StructType, col: &str) -> Option<usize> {
+    if let Some(i) = st.field_index(col) {
+        return Some(i);
+    }
+    let norm: String = col
+        .chars()
+        .filter(|c| *c != '_')
+        .map(|c| c.to_ascii_uppercase())
+        .collect();
+    st.fields.iter().position(|f| {
+        let fn_norm: String = f
+            .name
+            .chars()
+            .filter(|c| *c != '_')
+            .map(|c| c.to_ascii_uppercase())
+            .collect();
+        fn_norm == norm
+    })
+}
+
 impl JoinedTuple {
     fn empty() -> Self {
         Self {
@@ -56,7 +76,7 @@ impl JoinedTuple {
         if segments.len() == 1 {
             let col = &segments[0].name;
             if let Some((st, opt_row)) = self.sources.get(&self.primary_alias)
-                && let Some(fidx) = st.field_index(col)
+                && let Some(fidx) = fuzzy_struct_field_index(st, col)
             {
                 return match opt_row {
                     Some(r) => Some((r.fields[fidx].clone(), false)),
@@ -65,7 +85,7 @@ impl JoinedTuple {
             }
             for al in &self.alias_order {
                 if let Some((st, opt_row)) = self.sources.get(al)
-                    && let Some(fidx) = st.field_index(col)
+                    && let Some(fidx) = fuzzy_struct_field_index(st, col)
                 {
                     return match opt_row {
                         Some(r) => Some((r.fields[fidx].clone(), false)),
@@ -79,7 +99,17 @@ impl JoinedTuple {
         let qualifier = &segments[segments.len() - 2].name;
         let col = &segments[segments.len() - 1].name;
         if let Some((st, opt_row)) = self.sources.get(qualifier)
-            && let Some(fidx) = st.field_index(col)
+            && let Some(fidx) = fuzzy_struct_field_index(st, col)
+        {
+            return match opt_row {
+                Some(r) => Some((r.fields[fidx].clone(), false)),
+                None => Some((AbapValue::initial_for(&st.fields[fidx].ty), true)),
+            };
+        }
+        // Multi-hop association path (e.g. `_OverallStatus._Text.Text` -> `_OverallStatus.TEXT`)
+        if segments.len() >= 3
+            && let Some((st, opt_row)) = self.sources.get(&segments[0].name)
+            && let Some(fidx) = fuzzy_struct_field_index(st, col)
         {
             return match opt_row {
                 Some(r) => Some((r.fields[fidx].clone(), false)),

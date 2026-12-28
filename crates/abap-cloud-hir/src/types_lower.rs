@@ -66,20 +66,38 @@ pub fn builtin_type_by_name(up: &str) -> Option<AbapType> {
         "N" => Some(AbapType::Numc(1)),
         "D" | "DATS" | "SYDATUM" | "SYST_DATUM" => Some(AbapType::Date),
         "T" | "TIMS" | "SYUZEIT" | "SYST_UZEIT" => Some(AbapType::Time),
-        "UTCLONG" | "TIMESTAMPL" | "TIMESTAMP" => Some(AbapType::String),
+        "UTCLONG"
+        | "TIMESTAMPL"
+        | "TIMESTAMP"
+        | "ABP_CREATION_TSTMPL"
+        | "ABP_LOCINST_LASTCHANGE_TSTMPL"
+        | "ABP_LASTCHANGE_TSTMPL" => Some(AbapType::String),
+        "SYUNAME" | "ABP_CREATION_USER" | "ABP_LOCINST_LASTCHANGE_USER" | "ABP_LASTCHANGE_USER" => {
+            Some(AbapType::Char(12))
+        }
         "B" | "BOOL" | "BOOLEAN" | "ABAP_BOOL" | "ABAP_BOOLEAN" | "XSDBOOL" => Some(AbapType::Bool),
-        "XSTRING" | "X" | "SYSUUID_X16" => Some(AbapType::XString),
+        "XSTRING" | "X" | "SYSUUID_X16" | "/DMO/ATTACHMENT" => Some(AbapType::XString),
         "SYSUUID_C32" => Some(AbapType::Char(32)),
         "SYSUUID_C36" => Some(AbapType::Char(36)),
         "/DMO/CARRIER_ID" => Some(AbapType::Char(3)),
         "/DMO/CONNECTION_ID" => Some(AbapType::Numc(4)),
         "/DMO/TRAVEL_ID" => Some(AbapType::Numc(8)),
         "/DMO/CUSTOMER_ID" | "/DMO/AGENCY_ID" => Some(AbapType::Numc(6)),
-        "/DMO/TOTAL_PRICE" | "/DMO/PRICE" => Some(AbapType::Packed {
-            len: 8,
-            decimals: 2,
-        }),
+        "/DMO/BEGIN_DATE" | "/DMO/END_DATE" | "/DMO/FLIGHT_DATE" | "/DMO/BOOKING_DATE" => {
+            Some(AbapType::Date)
+        }
+        "/DMO/TOTAL_PRICE" | "/DMO/PRICE" | "/DMO/BOOKING_FEE" | "/DMO/FLIGHT_PRICE" => {
+            Some(AbapType::Packed {
+                len: 8,
+                decimals: 2,
+            })
+        }
         "/DMO/CURRENCY_CODE" => Some(AbapType::Char(5)),
+        "/DMO/DESCRIPTION" | "/DMO/MIME_TYPE" | "/DMO/FILENAME" => Some(AbapType::String),
+        "/DMO/OVERALL_STATUS" | "/DMO/TRAVEL_STATUS" | "/DMO/BOOKING_STATUS" => {
+            Some(AbapType::Char(1))
+        }
+        "IF_ABAP_BEHV=>T_XFLAG" | "ABP_BEHV_FLAG" => Some(AbapType::Numc(2)),
         "STRING_TABLE" => Some(AbapType::Table(Rc::new(TableType {
             kind: TableKind::Standard,
             row_type: AbapType::String,
@@ -224,13 +242,16 @@ pub fn parse_type_spec_tokens(
         };
 
         let (raw_ent, next_c) = read_qualified_name(toks, cur);
-        // Strip optional `~actionName` suffix when looking up entity key/action-result row
-        let ent_up = raw_ent.to_ascii_uppercase();
+        // Normalize `root\\alias` -> `root\alias` and strip optional `~actionName` suffix
+        let ent_up = raw_ent.replace("\\\\", "\\").to_ascii_uppercase();
         let base_ent = ent_up
             .split_once('~')
             .map_or(ent_up.as_str(), |(lhs, _)| lhs);
         let lookup = format!("RAP::{op_key}::{base_ent}");
-        let resolved = scope.resolve_named(&lookup).unwrap_or(AbapType::Any);
+        let resolved = scope
+            .resolve_named(&format!("RAP::{op_key}::{ent_up}"))
+            .or_else(|| scope.resolve_named(&lookup))
+            .unwrap_or(AbapType::Any);
         return (resolved, next_c);
     }
 
@@ -578,8 +599,16 @@ pub fn read_component_ident(toks: &[SyntaxToken], mut idx: usize) -> (String, us
 pub fn read_qualified_name(toks: &[SyntaxToken], mut idx: usize) -> (String, usize) {
     let (mut name, next_i) = read_component_ident(toks, idx);
     idx = next_i;
-    while idx + 1 < toks.len() && toks[idx].kind() == K::Selector {
+    while idx + 1 < toks.len()
+        && (toks[idx].kind() == K::Selector
+            || toks[idx].text() == "\\"
+            || toks[idx].text() == "\\\\")
+    {
         name.push_str(toks[idx].text());
+        if toks[idx].text() == "\\" && toks.get(idx + 1).is_some_and(|t| t.text() == "\\") {
+            idx += 1;
+            name.push('\\');
+        }
         let (rhs, after) = read_component_ident(toks, idx + 1);
         name.push_str(&rhs);
         idx = after;

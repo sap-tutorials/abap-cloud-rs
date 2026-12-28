@@ -1141,6 +1141,7 @@ impl Vm<'_> {
                     } else {
                         Some(abap_fields)
                     },
+                    set_fields: false,
                     rows: HirExpr::Literal(AbapValue::Table(Rc::new(itab))),
                 }],
                 mapped_target: Some(ident_place("__ODATA_MAPPED")),
@@ -1325,7 +1326,27 @@ impl Vm<'_> {
         let root = bdef.root_entity.clone();
         let bdef_alias = eb.alias.clone();
         let act_name = act_def.name.clone();
-        let imp_row_ty = Rc::clone(&eb.derived.key_row);
+        let imp_row_ty = self
+            .program
+            .global_types
+            .get(&format!(
+                "RAP::TABLE_FOR_ACTION_IMPORT::{}~{act_name}",
+                eb.entity_name
+            ))
+            .or_else(|| {
+                self.program.global_types.get(&format!(
+                    "RAP::TABLE_FOR_ACTION_IMPORT::{}~{act_name}",
+                    eb.alias
+                ))
+            })
+            .and_then(|t| match t {
+                AbapType::Table(tt) => match &tt.row_type {
+                    AbapType::Struct(st) => Some(Rc::clone(st)),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .unwrap_or_else(|| Rc::clone(&eb.derived.key_row));
         let mapped_ty = Rc::clone(&bdef.mapped_response_type);
         let failed_ty = Rc::clone(&bdef.failed_response_type);
         let reported_ty = Rc::clone(&bdef.reported_response_type);

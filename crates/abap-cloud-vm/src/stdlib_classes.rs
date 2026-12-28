@@ -199,6 +199,139 @@ impl Vm<'_> {
                     ],
                 })))
             }
+            ("IF_ABAP_BEHV", "FC") => {
+                let op_st = Rc::new(StructType {
+                    name: Some("IF_ABAP_BEHV_FC_O".into()),
+                    fields: vec![
+                        StructField {
+                            name: "ENABLED".into(),
+                            ty: AbapType::Numc(2),
+                        },
+                        StructField {
+                            name: "DISABLED".into(),
+                            ty: AbapType::Numc(2),
+                        },
+                    ],
+                });
+                let fld_st = Rc::new(StructType {
+                    name: Some("IF_ABAP_BEHV_FC_F".into()),
+                    fields: vec![
+                        StructField {
+                            name: "UNRESTRICTED".into(),
+                            ty: AbapType::Numc(2),
+                        },
+                        StructField {
+                            name: "READ_ONLY".into(),
+                            ty: AbapType::Numc(2),
+                        },
+                        StructField {
+                            name: "MANDATORY".into(),
+                            ty: AbapType::Numc(2),
+                        },
+                    ],
+                });
+                let fc_st = Rc::new(StructType {
+                    name: Some("IF_ABAP_BEHV_FC".into()),
+                    fields: vec![
+                        StructField {
+                            name: "O".into(),
+                            ty: AbapType::Struct(Rc::clone(&op_st)),
+                        },
+                        StructField {
+                            name: "F".into(),
+                            ty: AbapType::Struct(Rc::clone(&fld_st)),
+                        },
+                    ],
+                });
+                Some(AbapValue::Struct(Box::new(StructValue {
+                    ty: fc_st,
+                    fields: vec![
+                        AbapValue::Struct(Box::new(StructValue {
+                            ty: op_st,
+                            fields: vec![
+                                AbapValue::Numc {
+                                    digits: "00".into(),
+                                    len: 2,
+                                },
+                                AbapValue::Numc {
+                                    digits: "01".into(),
+                                    len: 2,
+                                },
+                            ],
+                        })),
+                        AbapValue::Struct(Box::new(StructValue {
+                            ty: fld_st,
+                            fields: vec![
+                                AbapValue::Numc {
+                                    digits: "00".into(),
+                                    len: 2,
+                                },
+                                AbapValue::Numc {
+                                    digits: "01".into(),
+                                    len: 2,
+                                },
+                                AbapValue::Numc {
+                                    digits: "02".into(),
+                                    len: 2,
+                                },
+                            ],
+                        })),
+                    ],
+                })))
+            }
+            ("IF_ABAP_BEHV_MESSAGE", "SEVERITY") => {
+                let sev_st = Rc::new(StructType {
+                    name: Some("IF_ABAP_BEHV_MESSAGE_SEVERITY".into()),
+                    fields: vec![
+                        StructField {
+                            name: "ERROR".into(),
+                            ty: AbapType::Char(1),
+                        },
+                        StructField {
+                            name: "WARNING".into(),
+                            ty: AbapType::Char(1),
+                        },
+                        StructField {
+                            name: "INFORMATION".into(),
+                            ty: AbapType::Char(1),
+                        },
+                        StructField {
+                            name: "SUCCESS".into(),
+                            ty: AbapType::Char(1),
+                        },
+                        StructField {
+                            name: "NONE".into(),
+                            ty: AbapType::Char(1),
+                        },
+                    ],
+                });
+                Some(AbapValue::Struct(Box::new(StructValue {
+                    ty: sev_st,
+                    fields: vec![
+                        AbapValue::Char {
+                            value: "E".into(),
+                            len: 1,
+                        },
+                        AbapValue::Char {
+                            value: "W".into(),
+                            len: 1,
+                        },
+                        AbapValue::Char {
+                            value: "I".into(),
+                            len: 1,
+                        },
+                        AbapValue::Char {
+                            value: "S".into(),
+                            len: 1,
+                        },
+                        AbapValue::Char {
+                            value: " ".into(),
+                            len: 1,
+                        },
+                    ],
+                })))
+            }
+            ("/DMO/CM_FLIGHT_MESSAGES", textid) => Some(AbapValue::Str(Rc::from(textid))),
             ("IF_WEB_HTTP_CLIENT", mem_s) => Self::try_eval_http_client_static_member(mem_s),
             _ => None,
         }
@@ -247,6 +380,13 @@ impl Vm<'_> {
             }
             "CL_WEB_HTTP_CLIENT_MANAGER" => Some(self.invoke_http_client_manager(m_up, args, loc)),
             "IF_WEB_HTTP_CLIENT" => Some(self.invoke_http_client(me_id, m_up, args, loc)),
+            "CL_CDS_TEST_ENVIRONMENT" | "IF_CDS_TEST_ENVIRONMENT" => {
+                Some(self.invoke_cds_test_env(me_id, m_up, args, loc))
+            }
+            "CL_OSQL_TEST_ENVIRONMENT" | "IF_OSQL_TEST_ENVIRONMENT" => {
+                Some(self.invoke_osql_test_env(me_id, m_up, args, loc))
+            }
+            "CL_NUMBERRANGE_RUNTIME" => Some(self.invoke_number_range_runtime(m_up, args, loc)),
             _ => None,
         }
     }
@@ -1261,6 +1401,369 @@ impl Vm<'_> {
                 target: me_id,
             }),
         }
+    }
+
+    // ─── 9. RAP100 Flight Messages, Test Doubles & Number Ranges ──────────────
+
+    fn eval_named_arg(
+        &mut self,
+        args: &[HirCallArg],
+        names: &[&str],
+        loc: &SourceLoc,
+    ) -> Result<Option<AbapValue>, VmSignal> {
+        for a in args {
+            if let Some(n) = &a.name
+                && names.iter().any(|cand| n.eq_ignore_ascii_case(cand))
+            {
+                return Ok(Some(self.eval_expr(&a.expr, None, loc)?));
+            }
+        }
+        Ok(None)
+    }
+
+    fn eval_first_or_named(
+        &mut self,
+        args: &[HirCallArg],
+        names: &[&str],
+        loc: &SourceLoc,
+    ) -> Result<Option<AbapValue>, VmSignal> {
+        if let Some(v) = self.eval_named_arg(args, names, loc)? {
+            return Ok(Some(v));
+        }
+        if let Some(first) = args.first() {
+            return Ok(Some(self.eval_expr(&first.expr, None, loc)?));
+        }
+        Ok(None)
+    }
+
+    pub(crate) fn construct_dmo_flight_message(
+        &mut self,
+        args: &[HirCallArg],
+        loc: &SourceLoc,
+    ) -> Result<AbapValue, VmSignal> {
+        let textid = self
+            .eval_named_arg(args, &["TEXTID"], loc)?
+            .map_or_else(String::new, |v| v.to_abap_string().to_ascii_uppercase());
+        let customer_id = self
+            .eval_named_arg(args, &["CUSTOMER_ID"], loc)?
+            .map_or_else(String::new, |v| v.to_abap_string().trim().to_string());
+        let agency_id = self
+            .eval_named_arg(args, &["AGENCY_ID"], loc)?
+            .map_or_else(String::new, |v| v.to_abap_string().trim().to_string());
+        let begin_date = self
+            .eval_named_arg(args, &["BEGIN_DATE"], loc)?
+            .map_or_else(String::new, |v| v.to_abap_string().trim().to_string());
+        let end_date = self
+            .eval_named_arg(args, &["END_DATE"], loc)?
+            .map_or_else(String::new, |v| v.to_abap_string().trim().to_string());
+
+        let msg = match textid.as_str() {
+            "ENTER_CUSTOMER_ID" => "Enter a customer ID.".to_string(),
+            "CUSTOMER_UNKOWN" | "CUSTOMER_UNKNOWN" => format!("Customer {customer_id} unknown."),
+            "ENTER_AGENCY_ID" => "Enter an agency ID.".to_string(),
+            "AGENCY_UNKOWN" | "AGENCY_UNKNOWN" => format!("Agency {agency_id} unknown."),
+            "ENTER_BEGIN_DATE" => "Enter a begin date.".to_string(),
+            "ENTER_END_DATE" => "Enter an end date.".to_string(),
+            "BEGIN_DATE_ON_OR_BEF_SYSDATE" => {
+                format!("Begin date {begin_date} must be on or after system date.")
+            }
+            "BEGIN_DATE_BEF_END_DATE" => {
+                format!("Begin date {begin_date} must be before end date {end_date}.")
+            }
+            "DISCOUNT_INVALID" => "Discount percentage must be between 1 and 100.".to_string(),
+            "STATUS_INVALID" => "Overall status value is invalid.".to_string(),
+            "UNAUTHORIZED" => "Not authorized to perform this operation.".to_string(),
+            other if !other.is_empty() => format!("/DMO/CM_FLIGHT_MESSAGES: {other}"),
+            _ => "Flight validation error.".to_string(),
+        };
+        Ok(AbapValue::Str(Rc::from(msg)))
+    }
+
+    fn resolve_cds_entity_base_tables(&self, entity_raw: &str) -> Vec<String> {
+        let up = entity_raw.trim().to_ascii_uppercase();
+        let mut tables = Vec::new();
+        // Check BDEF persistent & draft tables
+        for bdef in self.program.bdefs.values() {
+            if let Some(eb) = bdef.find_entity(&up) {
+                if let Some(pt) = &eb.persistent_table {
+                    tables.push(pt.to_ascii_uppercase());
+                }
+                if let Some(dt) = &eb.draft_table {
+                    tables.push(dt.to_ascii_uppercase());
+                }
+            }
+        }
+        // Check CDS view FROM source (recursive through projection)
+        let mut cur = up.clone();
+        for _ in 0..4 {
+            if let Some(cv) = self.program.cds_views.get(&cur)
+                && let abap_cloud_hir::SqlSourceKind::NamedEntity { name, .. } = &cv.query.from.kind
+            {
+                let next = name.to_ascii_uppercase();
+                if self.db.get_table(&next).is_some() && !tables.contains(&next) {
+                    tables.push(next.clone());
+                }
+                cur = next;
+            } else {
+                break;
+            }
+        }
+        if tables.is_empty() && self.db.get_table(&up).is_some() {
+            tables.push(up);
+        }
+        tables
+    }
+
+    fn invoke_cds_test_env(
+        &mut self,
+        me_id: Option<HeapId>,
+        m_up: &str,
+        args: &[HirCallArg],
+        loc: &SourceLoc,
+    ) -> Result<AbapValue, VmSignal> {
+        match m_up {
+            "CREATE" | "CREATE_FOR_MULTIPLE_CDS" => {
+                let mut tracked_tables: Vec<String> = Vec::new();
+                if let Some(ent) = self.eval_named_arg(args, &["I_FOR_ENTITY"], loc)? {
+                    let s = ent.to_abap_string();
+                    tracked_tables.extend(self.resolve_cds_entity_base_tables(&s));
+                }
+                if let Some(AbapValue::Table(ents)) =
+                    self.eval_named_arg(args, &["I_FOR_ENTITIES"], loc)?
+                {
+                    for row in &ents.rows {
+                        let ename = row
+                            .field("I_FOR_ENTITY")
+                            .map(AbapValue::to_abap_string)
+                            .unwrap_or_else(|| row.to_abap_string());
+                        for t in self.resolve_cds_entity_base_tables(&ename) {
+                            if !tracked_tables.contains(&t) {
+                                tracked_tables.push(t);
+                            }
+                        }
+                    }
+                }
+                let mut backups = HashMap::new();
+                for tname in &tracked_tables {
+                    if let Some(store) = self.db.get_table(tname) {
+                        backups.insert(tname.clone(), store.rows.clone());
+                    }
+                }
+                let mut attrs = HashMap::new();
+                attrs.insert(
+                    "__TABLES".into(),
+                    AbapValue::Str(Rc::from(tracked_tables.join(","))),
+                );
+                let id = self.alloc_stdlib_object("IF_CDS_TEST_ENVIRONMENT", attrs);
+                self.test_double_backups.insert(id, backups);
+                Ok(AbapValue::ObjRef {
+                    class_name: "IF_CDS_TEST_ENVIRONMENT".into(),
+                    target: Some(id),
+                })
+            }
+            "CLEAR_DOUBLES" => {
+                if let Some(id) = me_id {
+                    self.clear_test_double_tables(id);
+                }
+                Ok(AbapValue::Int4(0))
+            }
+            "INSERT_TEST_DATA" => {
+                if let Some(val) = self.eval_first_or_named(args, &["I_DATA"], loc)? {
+                    self.insert_test_double_rows(&val, loc)?;
+                }
+                Ok(AbapValue::Int4(0))
+            }
+            "DESTROY" => {
+                if let Some(id) = me_id {
+                    self.restore_test_double_tables(id);
+                }
+                Ok(AbapValue::Int4(0))
+            }
+            _ => Ok(AbapValue::Int4(0)),
+        }
+    }
+
+    fn invoke_osql_test_env(
+        &mut self,
+        me_id: Option<HeapId>,
+        m_up: &str,
+        args: &[HirCallArg],
+        loc: &SourceLoc,
+    ) -> Result<AbapValue, VmSignal> {
+        match m_up {
+            "CREATE" => {
+                let mut tracked_tables: Vec<String> = Vec::new();
+                if let Some(AbapValue::Table(deps)) =
+                    self.eval_first_or_named(args, &["I_DEPENDENCY_LIST"], loc)?
+                {
+                    for row in &deps.rows {
+                        let tname = row.to_abap_string().trim().to_ascii_uppercase();
+                        if !tname.is_empty() && !tracked_tables.contains(&tname) {
+                            tracked_tables.push(tname);
+                        }
+                    }
+                }
+                let mut backups = HashMap::new();
+                for tname in &tracked_tables {
+                    if let Some(store) = self.db.get_table(tname) {
+                        backups.insert(tname.clone(), store.rows.clone());
+                    }
+                }
+                let mut attrs = HashMap::new();
+                attrs.insert(
+                    "__TABLES".into(),
+                    AbapValue::Str(Rc::from(tracked_tables.join(","))),
+                );
+                let id = self.alloc_stdlib_object("IF_OSQL_TEST_ENVIRONMENT", attrs);
+                self.test_double_backups.insert(id, backups);
+                Ok(AbapValue::ObjRef {
+                    class_name: "IF_OSQL_TEST_ENVIRONMENT".into(),
+                    target: Some(id),
+                })
+            }
+            "CLEAR_DOUBLES" => {
+                if let Some(id) = me_id {
+                    self.clear_test_double_tables(id);
+                }
+                Ok(AbapValue::Int4(0))
+            }
+            "INSERT_TEST_DATA" => {
+                if let Some(val) = self.eval_first_or_named(args, &["I_DATA"], loc)? {
+                    self.insert_test_double_rows(&val, loc)?;
+                }
+                Ok(AbapValue::Int4(0))
+            }
+            "DESTROY" => {
+                if let Some(id) = me_id {
+                    self.restore_test_double_tables(id);
+                }
+                Ok(AbapValue::Int4(0))
+            }
+            _ => Ok(AbapValue::Int4(0)),
+        }
+    }
+
+    fn clear_test_double_tables(&mut self, env_id: HeapId) {
+        let tables_csv = self
+            .get_stdlib_attr(env_id, "__TABLES")
+            .map_or_else(String::new, |v| v.to_abap_string());
+        for raw in tables_csv.split(',') {
+            let t = raw.trim().to_ascii_uppercase();
+            if !t.is_empty()
+                && let Some(store) = self.db.get_table_mut(&t)
+            {
+                store.rows.clear();
+            }
+        }
+    }
+
+    fn restore_test_double_tables(&mut self, env_id: HeapId) {
+        if let Some(backups) = self.test_double_backups.remove(&env_id) {
+            for (tname, saved_rows) in backups {
+                if let Some(store) = self.db.get_table_mut(&tname) {
+                    store.rows = saved_rows;
+                }
+            }
+        }
+    }
+
+    fn insert_test_double_rows(
+        &mut self,
+        data: &AbapValue,
+        _loc: &SourceLoc,
+    ) -> Result<(), VmSignal> {
+        let (table_name, rows) = match data {
+            AbapValue::Table(t) => {
+                let name = match &t.ty.row_type {
+                    AbapType::Struct(st) => st.name.clone().unwrap_or_default(),
+                    _ => String::new(),
+                };
+                (name.to_ascii_uppercase(), t.rows.clone())
+            }
+            AbapValue::Struct(s) => (
+                s.ty.name.clone().unwrap_or_default().to_ascii_uppercase(),
+                vec![AbapValue::Struct(s.clone())],
+            ),
+            _ => return Ok(()),
+        };
+        if table_name.is_empty() {
+            return Ok(());
+        }
+        if let Some(store) = self.db.get_table_mut(&table_name) {
+            let target_st = Rc::clone(&store.schema.row_type);
+            for r in rows {
+                if let AbapValue::Struct(src_s) = r {
+                    let mut dst =
+                        match AbapValue::initial_for(&AbapType::Struct(Rc::clone(&target_st))) {
+                            AbapValue::Struct(s) => *s,
+                            _ => unreachable!(),
+                        };
+                    for (sf, slot) in target_st.fields.iter().zip(&mut dst.fields) {
+                        if let Some(sv) = src_s.get(&sf.name)
+                            && let Ok(c) = sv.convert_to(&sf.ty)
+                        {
+                            *slot = c;
+                        }
+                    }
+                    store.rows.push(dst);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn invoke_number_range_runtime(
+        &mut self,
+        m_up: &str,
+        args: &[HirCallArg],
+        loc: &SourceLoc,
+    ) -> Result<AbapValue, VmSignal> {
+        if m_up == "NUMBER_GET" {
+            let obj = self
+                .eval_named_arg(args, &["OBJECT"], loc)?
+                .map_or_else(|| "DEFAULT".to_string(), |v| v.to_abap_string());
+            let qty = self
+                .eval_named_arg(args, &["QUANTITY"], loc)?
+                .and_then(|v| v.to_i64().ok())
+                .unwrap_or(1)
+                .max(1);
+            let counter = self.number_range_counters.entry(obj).or_insert(100);
+            *counter += qty;
+            let last_num = *counter;
+
+            for a in args {
+                if let (Some(aname), Some(place)) = (&a.name, &a.target_place) {
+                    match aname.as_str() {
+                        "NUMBER" => {
+                            self.write_place(
+                                place,
+                                abap_cloud_hir::AssignOp::Assign,
+                                AbapValue::Int8(last_num),
+                                loc,
+                            )?;
+                        }
+                        "RETURNCODE" => {
+                            self.write_place(
+                                place,
+                                abap_cloud_hir::AssignOp::Assign,
+                                AbapValue::Str(Rc::from("")),
+                                loc,
+                            )?;
+                        }
+                        "RETURNED_QUANTITY" => {
+                            self.write_place(
+                                place,
+                                abap_cloud_hir::AssignOp::Assign,
+                                AbapValue::Int8(qty),
+                                loc,
+                            )?;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        Ok(AbapValue::Int4(0))
     }
 
     // ─── 8. `CALL TRANSFORMATION id` with `OPTIONS name_handling` (2611/2027) ─

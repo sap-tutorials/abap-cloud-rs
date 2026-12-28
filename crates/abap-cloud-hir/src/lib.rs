@@ -2,6 +2,7 @@
 
 pub mod bdef_lower;
 pub mod cds_lower;
+pub mod ddlx_lower;
 pub mod diagnostics;
 pub mod dmo_schema;
 pub mod eml_lower;
@@ -16,8 +17,13 @@ pub mod rap_ir;
 pub mod sql_ir;
 pub mod sql_lower;
 pub mod srvd_dcl_lower;
+pub mod table_lower;
 pub mod types_lower;
 
+pub use ddlx_lower::{
+    EntityUiMetadata, LargeObjectDef, UiActionAnnotation, UiFacetDef, UiFieldAnnotation,
+    UiHeaderInfo, ValueHelpDef,
+};
 pub use diagnostics::{CloudDiagnostic, QuickFix, Severity, SourceLoc, Utf16Map};
 pub use dmo_schema::{
     DdicTableSchema, ExternalColumnDef, ExternalTableDef, builtin_dmo_schemas, register_dmo_types,
@@ -407,6 +413,49 @@ define role ZC_Travel_Role {
         }]);
         assert!(
             bad.diagnostics
+                .iter()
+                .any(|d| d.code == "CLOUD_SAP_NAMESPACE")
+        );
+    }
+
+    #[test]
+    fn ddic_table_and_abstract_entity_lowering_enforces_namespace_guard() {
+        let ws = lower_workspace(&[
+            SourceFileInput {
+                name: "zcustom_tbl.tabl.abap".into(),
+                content: r#"
+@EndUserText.label : 'Custom Table'
+define table zcustom_tbl {
+  key client : abap.clnt not null;
+  key id     : abap.numc(8) not null;
+  amount     : abap.curr(16,2);
+  note       : abap.char(40);
+}
+"#
+                .into(),
+            },
+            SourceFileInput {
+                name: "zcustom_param.ddls.asddls".into(),
+                content: r#"
+@EndUserText.label: 'Discount Param'
+define abstract entity ZCustom_Param {
+  discount_pct : abap.int4;
+}
+"#
+                .into(),
+            },
+        ]);
+        assert!(!ws.has_errors(), "{:?}", ws.diagnostics);
+        assert!(ws.extra_tables.iter().any(|t| t.name == "ZCUSTOM_TBL"));
+        assert!(ws.global_types.contains_key("ZCUSTOM_PARAM"));
+
+        let bad_tbl = lower_workspace(&[SourceFileInput {
+            name: "sflight.tabl.abap".into(),
+            content: "define table sflight { key carrid : abap.char(3); }".into(),
+        }]);
+        assert!(
+            bad_tbl
+                .diagnostics
                 .iter()
                 .any(|d| d.code == "CLOUD_SAP_NAMESPACE")
         );

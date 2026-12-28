@@ -282,6 +282,11 @@ impl InMemoryDb {
             ];
             let dst = &mut tables.get_mut("/DMO/TRAVEL").unwrap().rows;
             for (tid, aid, cid, bdate, edate, fee, tot, curr, desc, status) in rows {
+                let raw_status = match status {
+                    "A" => "B",
+                    "O" => "N",
+                    _ => "X",
+                };
                 dst.push(make_struct(
                     st,
                     &[
@@ -295,6 +300,11 @@ impl InMemoryDb {
                         c(curr, 5),
                         s(desc),
                         c(status, 1),
+                        c(raw_status, 1),
+                        c("DEVELOPER", 12),
+                        s("20261201120000"),
+                        c("DEVELOPER", 12),
+                        s("20261201120000"),
                     ],
                 ));
             }
@@ -361,6 +371,36 @@ impl InMemoryDb {
             }
         }
 
+        // 8. /DMO/I_OVERALL_STATUS_VH
+        {
+            let st = &schemas["/DMO/I_OVERALL_STATUS_VH"].row_type;
+            let dst = &mut tables.get_mut("/DMO/I_OVERALL_STATUS_VH").unwrap().rows;
+            for (code, text) in [("O", "Open"), ("A", "Accepted"), ("X", "Rejected")] {
+                dst.push(make_struct(st, &[c(code, 1), s(text)]));
+            }
+        }
+
+        // 9. I_CURRENCY
+        {
+            let st = &schemas["I_CURRENCY"].row_type;
+            let dst = &mut tables.get_mut("I_CURRENCY").unwrap().rows;
+            for (code, dec, iso, text) in [
+                ("EUR", 2, "EUR", "Euro"),
+                ("USD", 2, "USD", "US Dollar"),
+                ("GBP", 2, "GBP", "British Pound"),
+                ("JPY", 0, "JPY", "Japanese Yen"),
+                ("SGD", 2, "SGD", "Singapore Dollar"),
+                ("CHF", 2, "CHF", "Swiss Franc"),
+                ("CAD", 2, "CAD", "Canadian Dollar"),
+                ("AUD", 2, "AUD", "Australian Dollar"),
+            ] {
+                dst.push(make_struct(
+                    st,
+                    &[c(code, 5), AbapValue::Int4(dec), c(iso, 3), s(text)],
+                ));
+            }
+        }
+
         Self { tables }
     }
 
@@ -370,10 +410,12 @@ impl InMemoryDb {
             "/DMO/I_CARRIER" => "/DMO/CARRIER",
             "/DMO/I_CONNECTION" => "/DMO/CONNECTION",
             "/DMO/I_FLIGHT" => "/DMO/FLIGHT",
-            "/DMO/I_AGENCY" => "/DMO/AGENCY",
-            "/DMO/I_CUSTOMER" => "/DMO/CUSTOMER",
+            "/DMO/I_AGENCY" | "/DMO/I_AGENCY_STDVH" => "/DMO/AGENCY",
+            "/DMO/I_CUSTOMER" | "/DMO/I_CUSTOMER_STDVH" => "/DMO/CUSTOMER",
             "/DMO/I_TRAVEL_U" => "/DMO/TRAVEL",
             "/DMO/I_BOOKING_U" => "/DMO/BOOKING",
+            "/DMO/I_OVERALL_STATUS_VH" => "/DMO/I_OVERALL_STATUS_VH",
+            "I_CURRENCY" | "I_CURRENCYSTDVH" => "I_CURRENCY",
             other => other,
         }
     }

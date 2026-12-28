@@ -291,6 +291,10 @@ pub enum DbDmlKind {
         table: String,
         source: HirExpr,
     },
+    InsertSubquery {
+        table: String,
+        query: Box<QueryPlan>,
+    },
     Modify {
         table: String,
         source: HirExpr,
