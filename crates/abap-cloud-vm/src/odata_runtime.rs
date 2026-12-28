@@ -554,6 +554,7 @@ impl Vm<'_> {
             plain_console,
             sy: self.sy.clone(),
             fuel_used: self.config.max_fuel.saturating_sub(self.fuel_left),
+            pending_http_request: self.pending_http_request.clone(),
             runtime_error: None,
         }
     }

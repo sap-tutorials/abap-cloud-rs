@@ -164,4 +164,75 @@ mod tests {
             panic!("expected tables");
         }
     }
+
+    #[test]
+    fn hashed_table_o1_index_and_sorted_binary_search() {
+        let st = Rc::new(StructType {
+            name: Some("TY_KV".into()),
+            fields: vec![
+                StructField {
+                    name: "K".into(),
+                    ty: AbapType::Int4,
+                },
+                StructField {
+                    name: "V".into(),
+                    ty: AbapType::String,
+                },
+            ],
+        });
+        let hashed_ty = Rc::new(TableType {
+            kind: TableKind::Hashed,
+            row_type: AbapType::Struct(Rc::clone(&st)),
+            key_fields: vec!["K".into()],
+            unique: true,
+        });
+        let mut htab = ItabData::new(hashed_ty);
+        for i in 0..2_000i32 {
+            let row = AbapValue::Struct(Box::new(StructValue {
+                ty: Rc::clone(&st),
+                fields: vec![
+                    AbapValue::Int4(i),
+                    AbapValue::Str(Rc::from(format!("v{i}"))),
+                ],
+            }));
+            assert_eq!(htab.insert_by_key(row).unwrap(), Some((i + 1) as usize));
+        }
+        // Duplicate key rejected in O(1)
+        let dup = AbapValue::Struct(Box::new(StructValue {
+            ty: Rc::clone(&st),
+            fields: vec![AbapValue::Int4(1_500), AbapValue::Str(Rc::from("dup"))],
+        }));
+        assert_eq!(htab.insert_by_key(dup).unwrap(), None);
+
+        // O(1) lookup with Int8 probe matching Int4 key
+        let (tabix, found) = htab
+            .find_by_predicates(&[("K".into(), AbapValue::Int8(1_999))])
+            .expect("found 1999");
+        assert_eq!(tabix, 2_000);
+        assert_eq!(found.field("V").unwrap().to_abap_string(), "v1999");
+
+        // Sorted table O(log n) binary search
+        let sorted_ty = Rc::new(TableType {
+            kind: TableKind::Sorted,
+            row_type: AbapType::Struct(Rc::clone(&st)),
+            key_fields: vec!["K".into()],
+            unique: true,
+        });
+        let mut stab = ItabData::new(sorted_ty);
+        for i in (0..500i32).rev() {
+            let row = AbapValue::Struct(Box::new(StructValue {
+                ty: Rc::clone(&st),
+                fields: vec![
+                    AbapValue::Int4(i),
+                    AbapValue::Str(Rc::from(format!("s{i}"))),
+                ],
+            }));
+            stab.insert_by_key(row).unwrap();
+        }
+        let (sidx, sfound) = stab
+            .find_by_predicates(&[("K".into(), AbapValue::Int4(321))])
+            .expect("found 321");
+        assert_eq!(sidx, 322);
+        assert_eq!(sfound.field("V").unwrap().to_abap_string(), "s321");
+    }
 }

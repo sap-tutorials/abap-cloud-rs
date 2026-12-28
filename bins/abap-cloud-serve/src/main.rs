@@ -1,5 +1,6 @@
 //! `abap-cloud-serve` — Lightweight pure-Rust ABAP Cloud HTTP microservice runtime.
 
+mod outbound;
 mod server;
 mod storage;
 
@@ -59,6 +60,14 @@ struct Cli {
     /// Disable built-in `/DMO/*` reference flight tables.
     #[arg(long)]
     no_dmo: bool,
+
+    /// Allowlisted outbound HTTP hostnames (repeatable, e.g. `--allow-outbound 127.0.0.1`).
+    #[arg(long = "allow-outbound")]
+    allow_outbound: Vec<String>,
+
+    /// Named BTP/Cloud destination mapping `NAME=URL` (repeatable, e.g. `--destination FX_API=http://127.0.0.1:9000`).
+    #[arg(long = "destination")]
+    destinations: Vec<String>,
 }
 
 fn collect_source_files(paths: &[PathBuf]) -> Result<Vec<SourceFileInput>, String> {
@@ -160,6 +169,12 @@ fn main() -> ExitCode {
     };
 
     let persist_path = if cli.persist { cli.data.clone() } else { None };
+    let mut dest_map = HashMap::new();
+    for entry in &cli.destinations {
+        if let Some((k, v)) = entry.split_once('=') {
+            dest_map.insert(k.trim().to_string(), v.trim().to_string());
+        }
+    }
 
     match start_server(
         &cli.bind,
@@ -173,6 +188,8 @@ fn main() -> ExitCode {
             max_fuel: cli.max_fuel,
             seed_dmo: !cli.no_dmo,
             workers: cli.workers,
+            allow_outbound: cli.allow_outbound,
+            destinations: dest_map,
         },
     ) {
         Ok(srv) => {

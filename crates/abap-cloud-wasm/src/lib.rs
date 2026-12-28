@@ -19,8 +19,9 @@ use abap_cloud_hir::{
 use abap_cloud_vm::{
     CompiledProgram, DataPreviewResult, DebugSessionTrace, ExecutionResult, HARD_MAX_PREVIEW_ROWS,
     HARD_MAX_TRACE_STEPS, HttpInvokeResult, HttpRequestData, JsonKeyMode, ODataServiceInfo,
-    RuntimeContext, ScriptInvokeResult, SqlDialect, Vm, VmConfig, analyze_method_table_access,
-    compile_query_plan_with_string_params, compile_workspace, disassemble_program,
+    RuntimeContext, ScriptInvokeResult, SqlDialect, TableDelta, Vm, VmConfig,
+    analyze_method_table_access, compile_dml_delta_to_sql, compile_query_plan_with_string_params,
+    compile_workspace, disassemble_program,
 };
 use serde::{Deserialize, Serialize};
 
@@ -923,6 +924,66 @@ pub fn handle_odata_json(req_json: &str) -> String {
     }
     let prog = compile_workspace(&ws);
     run_with_prog(&prog, ws.diagnostics)
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CompileDeltaSqlRequest {
+    #[serde(default)]
+    pub program_id: Option<u64>,
+    #[serde(default)]
+    pub extra_tables: Vec<ExternalTableDef>,
+    pub deltas: Vec<TableDelta>,
+    #[serde(default)]
+    pub dialect: SqlDialect,
+}
+
+/// Compile `TableDelta` batches into dialect-native parameterized SQL (`sqlite`, `postgres`, `hana`).
+#[must_use]
+pub fn compile_delta_sql_json(req_json: &str) -> String {
+    let req: CompileDeltaSqlRequest = match serde_json::from_str(req_json) {
+        Ok(r) => r,
+        Err(e) => return err_json(format!("invalid compileDeltaSql request JSON: {e}")),
+    };
+
+    let schemas: Vec<abap_cloud_hir::DdicTableSchema> = if let Some(pid) = req.program_id {
+        let found = PROGRAM_CACHE.with(|cache| {
+            cache
+                .borrow()
+                .programs
+                .get(&pid)
+                .map(|p| p.extra_tables.clone())
+        });
+        match found {
+            Some(mut s) => {
+                s.extend(abap_cloud_hir::builtin_dmo_schemas());
+                s
+            }
+            None => return err_json(format!("Unknown or disposed programId `{pid}`")),
+        }
+    } else {
+        let mut s: Vec<_> = req
+            .extra_tables
+            .iter()
+            .map(ExternalTableDef::to_ddic_schema)
+            .collect();
+        s.extend(abap_cloud_hir::builtin_dmo_schemas());
+        s
+    };
+
+    let mut statements = Vec::new();
+    for delta in &req.deltas {
+        let up = delta.table.to_ascii_uppercase();
+        if let Some(schema) = schemas.iter().find(|s| s.name == up) {
+            statements.extend(compile_dml_delta_to_sql(schema, delta, req.dialect));
+        }
+    }
+    serde_json::json!({
+        "ok": true,
+        "dialect": req.dialect,
+        "statements": statements,
+    })
+    .to_string()
 }
 
 #[cfg(test)]

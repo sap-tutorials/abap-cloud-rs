@@ -138,7 +138,26 @@ function buildContext(userContext = {}, defaultSeedDmo = false) {
     uuidSeed: userContext.uuidSeed ?? randomUuidSeed(),
     seedDmo: userContext.seedDmo ?? defaultSeedDmo,
     roles: Array.isArray(userContext.roles) ? userContext.roles.map(String) : [],
+    destinations: userContext.destinations || {},
+    outboundResponses: userContext.outboundResponses || {},
+    allowAsyncHttpReplay: Boolean(userContext.allowAsyncHttpReplay),
   };
+}
+
+function isUrlHostAllowed(urlStr, allowOutbound) {
+  if (!Array.isArray(allowOutbound) || allowOutbound.length === 0) {
+    return false;
+  }
+  let hostname;
+  try {
+    hostname = new URL(urlStr).hostname.toLowerCase();
+  } catch {
+    return false;
+  }
+  return allowOutbound.some((entry) => {
+    const a = String(entry || '').trim().toLowerCase();
+    return a === '*' || a === hostname || hostname.endsWith(`.${a}`);
+  });
 }
 
 class CompiledAbapModule {
@@ -199,13 +218,151 @@ class CompiledAbapModule {
     }
 
     const res = raw.result;
-    if (!res.ok && opts.throwOnError !== false) {
+    if (!res.ok && !res.pendingHttpRequest && opts.throwOnError !== false) {
       throw new AbapRuntimeError(res.runtimeError, {
         fuelUsed: res.fuelUsed,
         plainConsole: res.plainConsole,
       });
     }
     return res;
+  }
+
+  /**
+   * Async invocation supporting live ABAP Cloud outbound HTTP calls
+   * (`CL_HTTP_DESTINATION_PROVIDER` + `CL_WEB_HTTP_CLIENT_MANAGER` + `IF_WEB_HTTP_CLIENT`)
+   * using Node.js native `fetch` (or a custom `opts.httpHandler` such as CAP `cds.connect.to`)
+   * via non-blocking deterministic effect replay!
+   */
+  async invokeAsync(classOrTarget, methodOrParams, paramsOrOpts, maybeOpts) {
+    this._assertAlive();
+
+    let className;
+    let methodName;
+    let params;
+    let opts;
+    if (typeof methodOrParams === 'string') {
+      ({ className, methodName } = parseTarget(classOrTarget, methodOrParams));
+      params = paramsOrOpts || {};
+      opts = maybeOpts || {};
+    } else {
+      ({ className, methodName } = parseTarget(classOrTarget));
+      params = methodOrParams || {};
+      opts = paramsOrOpts || {};
+    }
+
+    const maxCalls = opts.maxOutboundCalls ?? 8;
+    const outboundResponses = {
+      ...(opts.context?.outboundResponses || {}),
+      ...(opts.outboundResponses || {}),
+    };
+    const destinations = {
+      ...(opts.context?.destinations || {}),
+      ...(opts.destinations || {}),
+    };
+    const allowOutbound = opts.allowOutbound || [];
+    const fetchImpl = opts.fetch || globalThis.fetch;
+
+    // Pin deterministic timestamp & UUID seed across replay passes so replayed execution is identical.
+    const pinnedContext = buildContext(
+      {
+        ...(opts.context || {}),
+        destinations,
+        outboundResponses,
+        allowAsyncHttpReplay: true,
+      },
+      this._defaults.seedDmo,
+    );
+
+    for (let step = 0; step <= maxCalls; step++) {
+      const res = this.invoke(className, methodName, params, {
+        ...opts,
+        context: {
+          ...pinnedContext,
+          outboundResponses,
+        },
+        throwOnError: opts.throwOnError,
+      });
+
+      if (!res.pendingHttpRequest) {
+        return res;
+      }
+
+      if (step >= maxCalls) {
+        throw new AbapRuntimeError(
+          {
+            exceptionClass: 'CX_WEB_HTTP_CLIENT_ERROR',
+            message: `Exceeded maximum outbound HTTP call ceiling (${maxCalls}) in invokeAsync.`,
+          },
+          { fuelUsed: res.fuelUsed, plainConsole: res.plainConsole },
+        );
+      }
+
+      const pending = res.pendingHttpRequest;
+      let outResp;
+
+      if (typeof opts.httpHandler === 'function') {
+        outResp = await opts.httpHandler(pending);
+      } else {
+        if (!isUrlHostAllowed(pending.url, allowOutbound)) {
+          throw new AbapRuntimeError(
+            {
+              exceptionClass: 'CX_WEB_HTTP_CLIENT_ERROR',
+              message: `Outbound HTTP request to "${pending.url}" blocked: host is not in allowOutbound.`,
+            },
+            { fuelUsed: res.fuelUsed, plainConsole: res.plainConsole },
+          );
+        }
+        const fetchRes = await fetchImpl(pending.url, {
+          method: pending.method,
+          headers: pending.headers,
+          body:
+            pending.body && !['GET', 'HEAD'].includes(pending.method.toUpperCase())
+              ? pending.body
+              : undefined,
+        });
+        const respHeaders = {};
+        if (fetchRes.headers && typeof fetchRes.headers.forEach === 'function') {
+          fetchRes.headers.forEach((v, k) => {
+            respHeaders[k] = v;
+          });
+        }
+        outResp = {
+          status: fetchRes.status,
+          reason: fetchRes.statusText || 'OK',
+          headers: respHeaders,
+          body: await fetchRes.text(),
+        };
+      }
+
+      const cacheKey = `${String(pending.method).toUpperCase()} ${pending.url}`;
+      outboundResponses[cacheKey] = {
+        status: outResp.status ?? 200,
+        reason: outResp.reason || 'OK',
+        headers: outResp.headers || {},
+        body: outResp.body ?? '',
+      };
+    }
+  }
+
+  /**
+   * Compile `TableDelta` batches into dialect-native parameterized SQL
+   * (`sqlite` INSERT OR REPLACE, `postgres` ON CONFLICT DO UPDATE, `hana` UPSERT ... WITH PRIMARY KEY).
+   */
+  compileDeltaSql(deltas, opts = {}) {
+    this._assertAlive();
+    const resp = JSON.parse(
+      wasm.compileDeltaSqlJson(
+        JSON.stringify({
+          programId: this.programId,
+          deltas: Array.isArray(deltas) ? deltas : [deltas],
+          dialect: opts.dialect || 'sqlite',
+        }),
+      ),
+    );
+    if (!resp.ok) {
+      throw new Error(resp.error || 'Failed to compile TableDelta SQL');
+    }
+    return resp.statements || [];
   }
 
   /**
@@ -496,6 +653,9 @@ function watchAbapWorkspace(options = {}) {
     invoke(...args) {
       return current.invoke(...args);
     },
+    invokeAsync(...args) {
+      return current.invokeAsync(...args);
+    },
     handleHttp(...args) {
       return current.handleHttp(...args);
     },
@@ -507,6 +667,9 @@ function watchAbapWorkspace(options = {}) {
     },
     compileSql(...args) {
       return current.compileSql(...args);
+    },
+    compileDeltaSql(...args) {
+      return current.compileDeltaSql(...args);
     },
     expressMiddleware(opts) {
       return (req, res, next) => current.expressMiddleware(opts)(req, res, next);

@@ -125,6 +125,7 @@ pub fn std_exception_superclass(cls_upper: &str) -> Option<&'static str> {
     match cls_upper {
         "CX_ROOT" => None,
         "CX_STATIC_CHECK" | "CX_DYNAMIC_CHECK" | "CX_NO_CHECK" => Some("CX_ROOT"),
+        "CX_WEB_HTTP_CLIENT_ERROR" | "CX_HTTP_DEST_PROVIDER_ERROR" => Some("CX_STATIC_CHECK"),
         s if s.starts_with("CX_SY_") => Some("CX_DYNAMIC_CHECK"),
         s if s.starts_with("CX_") => Some("CX_ROOT"),
         _ => None,

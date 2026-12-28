@@ -11,6 +11,7 @@ use abap_cloud_value::{
 use serde::{Deserialize, Serialize};
 
 use crate::console::MemoryConsole;
+use crate::http_client::OutboundHttpRequest;
 use crate::script::{JsonKeyMode, TableDelta};
 use crate::stdlib::SyState;
 use crate::vm::{RuntimeError, Vm, VmSignal};
@@ -85,6 +86,8 @@ pub struct HttpInvokeResult {
     pub sy: SyState,
     pub fuel_used: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub pending_http_request: Option<OutboundHttpRequest>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub runtime_error: Option<RuntimeError>,
 }
 
@@ -122,7 +125,7 @@ fn name_value_table_value(map: &HashMap<String, String>) -> AbapValue {
             }))
         })
         .collect();
-    AbapValue::Table(Rc::new(ItabData { ty: tab_ty, rows }))
+    AbapValue::Table(Rc::new(ItabData::from_rows(tab_ty, rows)))
 }
 
 fn default_reason_phrase(code: u16) -> &'static str {
@@ -177,6 +180,7 @@ impl Vm<'_> {
                 plain_console: self.console.plain_text(),
                 sy: self.sy.clone(),
                 fuel_used: self.config.max_fuel.saturating_sub(self.fuel_left),
+                pending_http_request: None,
                 runtime_error: Some(err),
             };
         };
@@ -274,33 +278,50 @@ impl Vm<'_> {
                     plain_console,
                     sy: self.sy.clone(),
                     fuel_used: self.config.max_fuel.saturating_sub(self.fuel_left),
+                    pending_http_request: None,
                     runtime_error: None,
                 }
             }
             Err(sig) => {
-                let rerr = self.signal_to_runtime_error(sig);
+                let pending = self.pending_http_request.clone();
+                let rerr = if pending.is_some() {
+                    None
+                } else {
+                    Some(self.signal_to_runtime_error(sig))
+                };
                 let plain_console = self.console.plain_text();
+                let err_body = rerr.as_ref().map_or_else(
+                    || r#"{"pending":"outbound_http_replay"}"#.into(),
+                    |r| {
+                        serde_json::json!({
+                            "error": r.exception_class,
+                            "message": r.message,
+                        })
+                        .to_string()
+                    },
+                );
                 HttpInvokeResult {
                     ok: false,
                     response: HttpResponseData {
-                        status: 500,
-                        reason: "Internal Server Error".into(),
+                        status: if pending.is_some() { 202 } else { 500 },
+                        reason: if pending.is_some() {
+                            "Accepted".into()
+                        } else {
+                            "Internal Server Error".into()
+                        },
                         headers: HashMap::from([(
                             "Content-Type".into(),
                             "application/json".into(),
                         )]),
-                        body: serde_json::json!({
-                            "error": rerr.exception_class,
-                            "message": rerr.message,
-                        })
-                        .to_string(),
+                        body: err_body,
                     },
                     table_deltas: Vec::new(),
                     console: self.console.clone(),
                     plain_console,
                     sy: self.sy.clone(),
                     fuel_used: self.config.max_fuel.saturating_sub(self.fuel_left),
-                    runtime_error: Some(rerr),
+                    pending_http_request: pending,
+                    runtime_error: rerr,
                 }
             }
         }
@@ -386,6 +407,103 @@ impl Vm<'_> {
                     .and_then(|v| serde_json::from_str(&v.to_abap_string()).ok())
                     .unwrap_or_default();
                 Ok(name_value_table_value(&query))
+            }
+            "SET_URI_PATH" | "SET_PATH" => {
+                let mut p = String::new();
+                for a in args {
+                    if a.name
+                        .as_deref()
+                        .is_none_or(|n| matches!(n, "I_URI_PATH" | "URI_PATH" | "I_PATH" | "PATH"))
+                    {
+                        p = self.eval_expr(&a.expr, None, loc)?.to_abap_string();
+                    }
+                }
+                self.set_stdlib_attr(id, "__PATH", AbapValue::Str(Rc::from(p)));
+                Ok(AbapValue::ObjRef {
+                    class_name: "IF_WEB_HTTP_REQUEST".into(),
+                    target: Some(id),
+                })
+            }
+            "SET_QUERY" => {
+                let mut q = String::new();
+                for a in args {
+                    if a.name
+                        .as_deref()
+                        .is_none_or(|n| matches!(n, "I_QUERY" | "QUERY"))
+                    {
+                        q = self.eval_expr(&a.expr, None, loc)?.to_abap_string();
+                    }
+                }
+                self.set_stdlib_attr(id, "__QUERY_RAW", AbapValue::Str(Rc::from(q)));
+                Ok(AbapValue::ObjRef {
+                    class_name: "IF_WEB_HTTP_REQUEST".into(),
+                    target: Some(id),
+                })
+            }
+            "SET_TEXT" => {
+                let mut txt = String::new();
+                for a in args {
+                    if a.name
+                        .as_deref()
+                        .is_none_or(|n| matches!(n, "I_TEXT" | "TEXT"))
+                    {
+                        txt = self.eval_expr(&a.expr, None, loc)?.to_abap_string();
+                    }
+                }
+                self.set_stdlib_attr(id, "__BODY", AbapValue::Str(Rc::from(txt)));
+                Ok(AbapValue::ObjRef {
+                    class_name: "IF_WEB_HTTP_REQUEST".into(),
+                    target: Some(id),
+                })
+            }
+            "SET_HEADER_FIELD" => {
+                let mut name = String::new();
+                let mut value = String::new();
+                for a in args {
+                    let v = self.eval_expr(&a.expr, None, loc)?.to_abap_string();
+                    match a.name.as_deref() {
+                        Some("I_NAME" | "NAME") => name = v,
+                        Some("I_VALUE" | "VALUE") => value = v,
+                        _ => {}
+                    }
+                }
+                if !name.is_empty() {
+                    let mut headers: HashMap<String, String> = self
+                        .get_stdlib_attr(id, "__HEADERS")
+                        .and_then(|v| serde_json::from_str(&v.to_abap_string()).ok())
+                        .unwrap_or_default();
+                    headers.insert(name, value);
+                    let encoded = serde_json::to_string(&headers).unwrap_or_else(|_| "{}".into());
+                    self.set_stdlib_attr(id, "__HEADERS", AbapValue::Str(Rc::from(encoded)));
+                }
+                Ok(AbapValue::ObjRef {
+                    class_name: "IF_WEB_HTTP_REQUEST".into(),
+                    target: Some(id),
+                })
+            }
+            "SET_CONTENT_TYPE" => {
+                let mut ct = String::new();
+                for a in args {
+                    if a.name
+                        .as_deref()
+                        .is_none_or(|n| matches!(n, "I_CONTENT_TYPE" | "CONTENT_TYPE"))
+                    {
+                        ct = self.eval_expr(&a.expr, None, loc)?.to_abap_string();
+                    }
+                }
+                if !ct.is_empty() {
+                    let mut headers: HashMap<String, String> = self
+                        .get_stdlib_attr(id, "__HEADERS")
+                        .and_then(|v| serde_json::from_str(&v.to_abap_string()).ok())
+                        .unwrap_or_default();
+                    headers.insert("Content-Type".into(), ct);
+                    let encoded = serde_json::to_string(&headers).unwrap_or_else(|_| "{}".into());
+                    self.set_stdlib_attr(id, "__HEADERS", AbapValue::Str(Rc::from(encoded)));
+                }
+                Ok(AbapValue::ObjRef {
+                    class_name: "IF_WEB_HTTP_REQUEST".into(),
+                    target: Some(id),
+                })
             }
             _ => Ok(AbapValue::Str(Rc::from(""))),
         }

@@ -5,6 +5,7 @@ pub mod compiler;
 pub mod console;
 pub mod debug;
 pub mod dmo_seed;
+pub mod http_client;
 pub mod http_runtime;
 pub mod odata_runtime;
 pub mod rap_exec;
@@ -24,13 +25,16 @@ pub use compiler::compile_workspace;
 pub use console::{ConsoleEntry, MAX_CONSOLE_ENTRIES, MAX_CONSOLE_TEXT_BYTES, MemoryConsole};
 pub use debug::{DebugSessionTrace, DebugStepSnapshot, DebugValueView, RapBufferEntitySnapshot};
 pub use dmo_seed::{DbTableStore, InMemoryDb};
+pub use http_client::{
+    OutboundHttpRequest, OutboundHttpResponse, OutboundHttpTransport, outbound_cache_key,
+};
 pub use http_runtime::{HttpInvokeResult, HttpRequestData, HttpResponseData};
 pub use odata_runtime::{ODataServiceInfo, ServiceEntityInfo};
 pub use script::{JsonKeyMode, RuntimeContext, ScriptInvokeResult, TableDelta};
 pub use sql_compiler::{
     CompiledSql, MethodTableAccess, SqlDialect, SqlParam, analyze_method_table_access,
-    compile_create_table_ddl, compile_query_plan_to_sql, compile_query_plan_with_string_params,
-    quote_ident,
+    compile_create_table_ddl, compile_dml_delta_to_sql, compile_query_plan_to_sql,
+    compile_query_plan_with_string_params, quote_ident,
 };
 pub use stdlib::SyState;
 pub use vm::{
@@ -3070,5 +3074,141 @@ define role ZI_O4_Travel {
             JsonKeyMode::CamelCase,
         );
         assert_eq!(del_res.response.status, 204);
+    }
+
+    #[test]
+    fn p4_01_outbound_http_client_stubs_async_replay_and_multi_dialect_delta_sql() {
+        let abap = r#"
+CLASS zcl_fx_client DEFINITION PUBLIC FINAL CREATE PUBLIC.
+  PUBLIC SECTION.
+    TYPES: BEGIN OF ty_fx,
+             rate TYPE p LENGTH 8 DECIMALS 4,
+           END OF ty_fx.
+    CLASS-METHODS convert_eur
+      IMPORTING iv_amount TYPE i
+      RETURNING VALUE(rv_usd) TYPE p.
+ENDCLASS.
+
+CLASS zcl_fx_client IMPLEMENTATION.
+  METHOD convert_eur.
+    DATA(lo_dest) = cl_http_destination_provider=>create_by_cloud_destination( i_name = 'FX_API' ).
+    DATA(lo_client) = cl_web_http_client_manager=>create_by_http_destination( lo_dest ).
+    DATA(lo_req) = lo_client->get_http_request( ).
+    lo_req->set_uri_path( '/v1/latest' ).
+    lo_req->set_query( 'base=EUR&to=USD' ).
+    lo_req->set_header_field( i_name = 'Accept' i_value = 'application/json' ).
+    DATA(lo_resp) = lo_client->execute( i_method = if_web_http_client=>get ).
+    DATA(lv_body) = lo_resp->get_text( ).
+    lo_client->close( ).
+
+    DATA ls_fx TYPE ty_fx.
+    /ui2/cl_json=>deserialize( EXPORTING json = lv_body CHANGING data = ls_fx ).
+    rv_usd = iv_amount * ls_fx-rate.
+  ENDMETHOD.
+ENDCLASS.
+"#;
+        let ws = lower_workspace(&[SourceFileInput {
+            name: "zcl_fx_client.clas.abap".into(),
+            content: abap.into(),
+        }]);
+        assert!(!ws.has_errors(), "{:?}", ws.diagnostics);
+        let prog = compile_workspace(&ws);
+
+        let mut params = std::collections::HashMap::new();
+        params.insert("amount".into(), serde_json::json!(100));
+
+        // 1. Default sandbox mode blocks unconfigured outbound HTTP cleanly
+        let mut vm_blocked =
+            Vm::with_context(&prog, VmConfig::default(), &RuntimeContext::default());
+        let r_blocked = vm_blocked.invoke_script_method(
+            "zcl_fx_client",
+            "convert_eur",
+            &params,
+            JsonKeyMode::CamelCase,
+        );
+        assert!(!r_blocked.ok);
+        assert_eq!(
+            r_blocked.runtime_error.as_ref().unwrap().exception_class,
+            "CX_WEB_HTTP_CLIENT_ERROR"
+        );
+
+        // 2. Async effect replay mode yields `pending_http_request` cleanly
+        let mut ctx = RuntimeContext {
+            destinations: std::collections::HashMap::from([(
+                "FX_API".into(),
+                "https://api.example.test".into(),
+            )]),
+            allow_async_http_replay: true,
+            ..RuntimeContext::default()
+        };
+        let mut vm_p1 = Vm::with_context(&prog, VmConfig::default(), &ctx);
+        let r_p1 = vm_p1.invoke_script_method(
+            "zcl_fx_client",
+            "convert_eur",
+            &params,
+            JsonKeyMode::CamelCase,
+        );
+        assert!(!r_p1.ok);
+        assert!(r_p1.runtime_error.is_none());
+        let pending = r_p1
+            .pending_http_request
+            .expect("expected pending HTTP request");
+        assert_eq!(pending.method, "GET");
+        assert_eq!(
+            pending.url,
+            "https://api.example.test/v1/latest?base=EUR&to=USD"
+        );
+        assert_eq!(pending.destination.as_deref(), Some("FX_API"));
+
+        // 3. Host fulfills request & replays with cached response -> succeeds!
+        ctx.outbound_responses.insert(
+            outbound_cache_key(&pending.method, &pending.url),
+            OutboundHttpResponse {
+                status: 200,
+                reason: "OK".into(),
+                headers: std::collections::HashMap::new(),
+                body: r#"{"rate":1.10}"#.into(),
+            },
+        );
+        let mut vm_p2 = Vm::with_context(&prog, VmConfig::default(), &ctx);
+        let r_p2 = vm_p2.invoke_script_method(
+            "zcl_fx_client",
+            "convert_eur",
+            &params,
+            JsonKeyMode::CamelCase,
+        );
+        assert!(r_p2.ok, "{:?}", r_p2.runtime_error);
+        assert_eq!(r_p2.returning, Some(serde_json::json!(110.0)));
+
+        // 4. Multi-dialect DML delta SQL compiler (SQLite, Postgres ON CONFLICT, HANA UPSERT)
+        let schema = &abap_cloud_hir::builtin_dmo_schemas()[0]; // /DMO/CARRIER
+        let delta = TableDelta {
+            table: "/DMO/CARRIER".into(),
+            external_name: None,
+            inserted: vec![
+                serde_json::json!({ "CARRIER_ID": "ZZ", "NAME": "Zen Air", "CURRENCY_CODE": "EUR" }),
+            ],
+            updated: vec![
+                serde_json::json!({ "CARRIER_ID": "LH", "NAME": "Lufthansa Group", "CURRENCY_CODE": "EUR" }),
+            ],
+            deleted: vec![serde_json::json!({ "CARRIER_ID": "AA" })],
+        };
+        let pg_sql = compile_dml_delta_to_sql(schema, &delta, SqlDialect::Postgres);
+        assert_eq!(pg_sql.len(), 3);
+        assert!(
+            pg_sql[0]
+                .sql
+                .contains("DELETE FROM \"/DMO/CARRIER\" WHERE \"CARRIER_ID\" = $1")
+        );
+        assert!(pg_sql[1].sql.contains("UPDATE \"/DMO/CARRIER\" SET \"NAME\" = $1, \"CURRENCY_CODE\" = $2 WHERE \"CARRIER_ID\" = $3"));
+        assert!(
+            pg_sql[2]
+                .sql
+                .contains("ON CONFLICT (\"CARRIER_ID\") DO UPDATE SET")
+        );
+
+        let hana_sql = compile_dml_delta_to_sql(schema, &delta, SqlDialect::Hana);
+        assert!(hana_sql[2].sql.contains("UPSERT \"/DMO/CARRIER\""));
+        assert!(hana_sql[2].sql.contains("WITH PRIMARY KEY"));
     }
 }

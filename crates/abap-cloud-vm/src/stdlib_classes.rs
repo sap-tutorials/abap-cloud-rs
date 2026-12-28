@@ -199,6 +199,7 @@ impl Vm<'_> {
                     ],
                 })))
             }
+            ("IF_WEB_HTTP_CLIENT", mem_s) => Self::try_eval_http_client_static_member(mem_s),
             _ => None,
         }
     }
@@ -241,6 +242,11 @@ impl Vm<'_> {
             "CL_ABAP_TSTMP" => Some(self.invoke_tstmp(m_up, args, loc)),
             "IF_WEB_HTTP_REQUEST" => Some(self.invoke_http_request(me_id, m_up, args, loc)),
             "IF_WEB_HTTP_RESPONSE" => Some(self.invoke_http_response(me_id, m_up, args, loc)),
+            "CL_HTTP_DESTINATION_PROVIDER" => {
+                Some(self.invoke_http_destination_provider(m_up, args, loc))
+            }
+            "CL_WEB_HTTP_CLIENT_MANAGER" => Some(self.invoke_http_client_manager(m_up, args, loc)),
+            "IF_WEB_HTTP_CLIENT" => Some(self.invoke_http_client(me_id, m_up, args, loc)),
             _ => None,
         }
     }

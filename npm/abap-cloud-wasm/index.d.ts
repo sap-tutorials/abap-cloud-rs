@@ -1,4 +1,5 @@
 export function checkWorkspaceJson(req_json: string): string;
+export function compileDeltaSqlJson(req_json: string): string;
 export function compileScriptWorkspaceJson(req_json: string): string;
 export function compileSqlJson(req_json: string): string;
 export function completeAtJson(req_json: string): string;

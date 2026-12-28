@@ -3,6 +3,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
+const http = require('node:http');
 const os = require('node:os');
 const path = require('node:path');
 
@@ -750,5 +751,108 @@ define role ZI_Tickets_Role {
     assert.equal(JSON.parse(body)['@odata.count'], 3);
   } finally {
     mod.dispose();
+  }
+});
+
+test('Phase 4: Outbound HTTP (invokeAsync with native fetch + SSRF allowlist) and multi-dialect compileDeltaSql', async () => {
+  // Spin up a real local HTTP server that ABAP Cloud calls via `CL_WEB_HTTP_CLIENT_MANAGER`!
+  const srv = http.createServer((req, res) => {
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ rate: 1.2, source: req.url }));
+  });
+  await new Promise((resolve) => srv.listen(0, '127.0.0.1', resolve));
+  const { port } = srv.address();
+  const baseUrl = `http://127.0.0.1:${port}`;
+
+  const mod = compileAbapWorkspace({
+    files: [
+      {
+        name: 'zcl_outbound_demo.clas.abap',
+        content: `
+CLASS zcl_outbound_demo DEFINITION PUBLIC FINAL CREATE PUBLIC.
+  PUBLIC SECTION.
+    TYPES: BEGIN OF ty_fx,
+             rate   TYPE p LENGTH 8 DECIMALS 2,
+             source TYPE string,
+           END OF ty_fx.
+    TYPES: BEGIN OF ty_quote,
+             usd_amount TYPE p LENGTH 8 DECIMALS 2,
+             source     TYPE string,
+           END OF ty_quote.
+    CLASS-METHODS quote_usd
+      IMPORTING iv_eur TYPE i
+      RETURNING VALUE(rs_out) TYPE ty_quote.
+ENDCLASS.
+
+CLASS zcl_outbound_demo IMPLEMENTATION.
+  METHOD quote_usd.
+    DATA(lo_dest)   = cl_http_destination_provider=>create_by_cloud_destination( i_name = 'FX_API' ).
+    DATA(lo_client) = cl_web_http_client_manager=>create_by_http_destination( lo_dest ).
+    DATA(lo_req)    = lo_client->get_http_request( ).
+    lo_req->set_uri_path( '/rates' ).
+    lo_req->set_query( 'base=EUR' ).
+    DATA(lo_resp)   = lo_client->execute( i_method = if_web_http_client=>get ).
+    DATA ls_fx TYPE ty_fx.
+    /ui2/cl_json=>deserialize( EXPORTING json = lo_resp->get_text( ) CHANGING data = ls_fx ).
+    lo_client->close( ).
+    rs_out = VALUE ty_quote( usd_amount = iv_eur * ls_fx-rate source = ls_fx-source ).
+  ENDMETHOD.
+ENDCLASS.
+`,
+      },
+    ],
+    tables: [
+      {
+        name: 'QUOTES',
+        keyFields: ['ID'],
+        columns: [
+          { name: 'ID', externalName: 'id', type: 'string', key: true },
+          { name: 'AMOUNT', externalName: 'amount', type: 'packed', length: 8, decimals: 2 },
+        ],
+      },
+    ],
+  });
+
+  try {
+    // 1. SSRF protection blocks non-allowlisted host
+    await assert.rejects(
+      () =>
+        mod.invokeAsync('zcl_outbound_demo=>quote_usd', { eur: 50 }, {
+          destinations: { FX_API: baseUrl },
+          allowOutbound: ['example.com'],
+        }),
+      (err) => {
+        assert.ok(err instanceof AbapRuntimeError);
+        assert.equal(err.exceptionClass, 'CX_WEB_HTTP_CLIENT_ERROR');
+        return true;
+      },
+    );
+
+    // 2. Allowlisted host executes real Node.js native fetch via deterministic effect replay!
+    const res = await mod.invokeAsync('zcl_outbound_demo=>quote_usd', { eur: 50 }, {
+      destinations: { FX_API: baseUrl },
+      allowOutbound: ['127.0.0.1'],
+    });
+    assert.equal(res.ok, true);
+    assert.equal(res.returning.usdAmount, 60);
+    assert.equal(res.returning.source, '/rates?base=EUR');
+
+    // 3. Multi-dialect compileDeltaSql generates Postgres ON CONFLICT & HANA UPSERT!
+    const delta = {
+      table: 'QUOTES',
+      inserted: [{ id: 'Q1', amount: 60.0 }],
+      updated: [],
+      deleted: [],
+    };
+    const pgStmts = mod.compileDeltaSql(delta, { dialect: 'postgres' });
+    assert.equal(pgStmts.length, 1);
+    assert.match(pgStmts[0].sql, /ON CONFLICT \("ID"\) DO UPDATE SET "AMOUNT" = EXCLUDED\."AMOUNT"/);
+
+    const hanaStmts = mod.compileDeltaSql(delta, { dialect: 'hana' });
+    assert.equal(hanaStmts.length, 1);
+    assert.match(hanaStmts[0].sql, /UPSERT "QUOTES".*WITH PRIMARY KEY/);
+  } finally {
+    mod.dispose();
+    srv.close();
   }
 });
