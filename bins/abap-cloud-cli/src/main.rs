@@ -1,308 +1,136 @@
-//! `abap-cloud` CLI (`run`, `check`, `test`, `expand`, `disasm`).
+//! `abap-cloud` — ABAP Cloud Playground & Clean Core Lint CLI.
 
-use std::fs;
-use std::path::PathBuf;
+mod cli;
+mod commands;
+mod discovery;
+mod output;
+mod remote;
+
 use std::process::ExitCode;
 
-use abap_cloud_hir::{SourceFileInput, expand_scratchpad_to_adt_class, lower_workspace};
-use abap_cloud_vm::{
-    HARD_MAX_FUEL, HARD_MAX_PREVIEW_ROWS, Vm, VmConfig, compile_workspace, disassemble_program,
-};
-use clap::{Parser, Subcommand};
+use clap::Parser;
 
-#[derive(Parser)]
-#[command(
-    name = "abap-cloud",
-    version,
-    about = "Internal educational ABAP Cloud sandbox CLI (SAP Developer License 3.2; /DMO/ sample data only; not a production ABAP runtime)"
-)]
-struct Cli {
-    #[command(subcommand)]
-    command: Command,
-}
-
-#[derive(Subcommand)]
-enum Command {
-    /// Compile and execute ABAP Cloud file(s) (`if_oo_adt_classrun` or Scratchpad mode).
-    Run {
-        #[arg(required = true)]
-        files: Vec<PathBuf>,
-        #[arg(long, default_value_t = 250_000)]
-        max_fuel: u64,
-        #[arg(long)]
-        json: bool,
-    },
-    /// Run syntax & ABAP Cloud (`abap_for_cloud_development`) Gatekeeper checks.
-    Check {
-        #[arg(required = true)]
-        files: Vec<PathBuf>,
-        #[arg(long)]
-        json: bool,
-    },
-    /// Execute `FOR TESTING` ABAP Unit test classes.
-    Test {
-        #[arg(required = true)]
-        files: Vec<PathBuf>,
-        #[arg(long, default_value_t = 250_000)]
-        max_fuel: u64,
-    },
-    /// Expand a Scratchpad snippet into a full `if_oo_adt_classrun` global class.
-    Expand {
-        file: PathBuf,
-        #[arg(long, default_value = "zcl_playground_demo")]
-        class_name: String,
-    },
-    /// Print compiled VM bytecode disassembly.
-    Disasm {
-        #[arg(required = true)]
-        files: Vec<PathBuf>,
-    },
-    /// Run ADT-style Data Preview (`F8`) on a `/DMO/*` table or CDS View Entity.
-    Preview {
-        entity: String,
-        files: Vec<PathBuf>,
-        #[arg(long, default_value_t = 50)]
-        max_rows: usize,
-    },
-}
-
-fn load_inputs(paths: &[PathBuf]) -> Result<Vec<SourceFileInput>, String> {
-    let mut out = Vec::with_capacity(paths.len());
-    for p in paths {
-        let content =
-            fs::read_to_string(p).map_err(|e| format!("failed to read `{}`: {e}", p.display()))?;
-        let name = p.file_name().map_or_else(
-            || p.display().to_string(),
-            |s| s.to_string_lossy().into_owned(),
-        );
-        out.push(SourceFileInput { name, content });
-    }
-    Ok(out)
-}
-
-fn print_diagnostics(diags: &[abap_cloud_hir::CloudDiagnostic]) {
-    for d in diags {
-        eprintln!(
-            "{}:{}:{}: [{:?}] {}: {}",
-            d.loc.file, d.loc.line, d.loc.column, d.severity, d.code, d.message
-        );
-        if let Some(fix) = &d.quick_fix {
-            eprintln!("  help: {}", fix.title);
-        }
-    }
-}
+use crate::cli::{CheckFormat, Cli, Command, EXIT_ERR, TestFormat};
+use crate::remote::RemoteClient;
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
+    let quiet = cli.quiet;
 
-    match cli.command {
-        Command::Check { files, json } => {
-            let inputs = match load_inputs(&files) {
-                Ok(i) => i,
-                Err(e) => {
-                    eprintln!("error: {e}");
-                    return ExitCode::FAILURE;
-                }
-            };
-            let ws = lower_workspace(&inputs);
-            if json {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&ws.diagnostics).unwrap_or_default()
-                );
-            } else {
-                print_diagnostics(&ws.diagnostics);
-                if !ws.has_errors() {
-                    println!("OK ({:?} mode, 0 errors)", ws.mode);
-                }
+    if let Some(remote_url) = cli.remote {
+        let client = RemoteClient::new(remote_url, cli.token, cli.timeout);
+        let code = remote::dispatch(&client, cli.command, quiet);
+        return ExitCode::from(code);
+    }
+
+    if let Command::Mcp(mcp_args) = cli.command {
+        let rt = match tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+        {
+            Ok(r) => r,
+            Err(e) => {
+                eprintln!("error: failed to start async runtime for MCP server: {e}");
+                return ExitCode::from(EXIT_ERR);
             }
-            if ws.has_errors() {
-                ExitCode::FAILURE
-            } else {
-                ExitCode::SUCCESS
-            }
+        };
+        return rt.block_on(abap_cloud_mcp::run_mcp_server(mcp_args));
+    }
+
+    let code = match cli.command {
+        Command::Check {
+            paths,
+            fix,
+            dry_run,
+            codes,
+            static_only,
+            format,
+            json,
+            strict,
+        } => {
+            let eff_format = if json { CheckFormat::Json } else { format };
+            commands::check::run(
+                paths,
+                fix,
+                dry_run,
+                codes,
+                static_only,
+                eff_format,
+                strict,
+                quiet,
+            )
         }
+        Command::Fmt {
+            paths,
+            check,
+            write,
+        } => commands::fmt::run(paths, check, write, quiet),
         Command::Run {
-            files,
+            paths,
             max_fuel,
             json,
+        } => commands::run::run(paths, max_fuel, json, quiet),
+        Command::Test {
+            paths,
+            max_fuel,
+            format,
+            json,
         } => {
-            let inputs = match load_inputs(&files) {
-                Ok(i) => i,
-                Err(e) => {
-                    eprintln!("error: {e}");
-                    return ExitCode::FAILURE;
-                }
-            };
-            let ws = lower_workspace(&inputs);
-            if ws.has_errors() {
-                print_diagnostics(&ws.diagnostics);
-                return ExitCode::FAILURE;
-            }
-            if max_fuel > HARD_MAX_FUEL {
-                eprintln!(
-                    "note: --max-fuel {max_fuel} clamped to educational sandbox ceiling ({HARD_MAX_FUEL})"
-                );
-            }
-            let prog = compile_workspace(&ws);
-            let mut vm = Vm::new(
-                &prog,
-                VmConfig {
-                    max_fuel,
-                    ..VmConfig::default()
-                }
-                .clamped(),
-            );
-            let res = vm.execute(false);
-            if json {
-                println!("{}", serde_json::to_string_pretty(&res).unwrap_or_default());
-            } else {
-                let text = res.console.plain_text();
-                if !text.is_empty() {
-                    println!("{text}");
-                }
-                if let Some(err) = &res.runtime_error {
-                    eprintln!(
-                        "Runtime error {} at {}:{}:{}: {}",
-                        err.exception_class,
-                        err.loc.file,
-                        err.loc.line,
-                        err.loc.column,
-                        err.message
-                    );
-                    return ExitCode::FAILURE;
-                }
-            }
-            if res.runtime_error.is_some() {
-                ExitCode::FAILURE
-            } else {
-                ExitCode::SUCCESS
-            }
-        }
-        Command::Test { files, max_fuel } => {
-            let inputs = match load_inputs(&files) {
-                Ok(i) => i,
-                Err(e) => {
-                    eprintln!("error: {e}");
-                    return ExitCode::FAILURE;
-                }
-            };
-            let ws = lower_workspace(&inputs);
-            if ws.has_errors() {
-                print_diagnostics(&ws.diagnostics);
-                return ExitCode::FAILURE;
-            }
-            if max_fuel > HARD_MAX_FUEL {
-                eprintln!(
-                    "note: --max-fuel {max_fuel} clamped to educational sandbox ceiling ({HARD_MAX_FUEL})"
-                );
-            }
-            let prog = compile_workspace(&ws);
-            let mut vm = Vm::new(
-                &prog,
-                VmConfig {
-                    max_fuel,
-                    ..VmConfig::default()
-                }
-                .clamped(),
-            );
-            let res = vm.execute(true);
-            let mut failed = 0usize;
-            for u in &res.unit_tests {
-                if u.passed {
-                    println!("  PASS  {}->{}", u.class_name, u.method_name);
-                } else {
-                    failed += 1;
-                    println!(
-                        "  FAIL  {}->{}: {}",
-                        u.class_name,
-                        u.method_name,
-                        u.failure_message.as_deref().unwrap_or("assertion failed")
-                    );
-                }
-            }
-            println!(
-                "\n{} passed, {} failed (fuel used: {})",
-                res.unit_tests.len().saturating_sub(failed),
-                failed,
-                res.fuel_used
-            );
-            if failed > 0 || res.runtime_error.is_some() {
-                ExitCode::FAILURE
-            } else {
-                ExitCode::SUCCESS
-            }
-        }
-        Command::Expand { file, class_name } => match fs::read_to_string(&file) {
-            Ok(snippet) => {
-                print!("{}", expand_scratchpad_to_adt_class(&snippet, &class_name));
-                ExitCode::SUCCESS
-            }
-            Err(e) => {
-                eprintln!("error reading `{}`: {e}", file.display());
-                ExitCode::FAILURE
-            }
-        },
-        Command::Disasm { files } => {
-            let inputs = match load_inputs(&files) {
-                Ok(i) => i,
-                Err(e) => {
-                    eprintln!("error: {e}");
-                    return ExitCode::FAILURE;
-                }
-            };
-            let ws = lower_workspace(&inputs);
-            if ws.has_errors() {
-                print_diagnostics(&ws.diagnostics);
-                return ExitCode::FAILURE;
-            }
-            let prog = compile_workspace(&ws);
-            print!("{}", disassemble_program(&prog));
-            ExitCode::SUCCESS
+            let eff_format = if json { TestFormat::Json } else { format };
+            commands::test::run(paths, max_fuel, eff_format, quiet)
         }
         Command::Preview {
             entity,
-            files,
+            paths,
             max_rows,
-        } => {
-            let inputs = match load_inputs(&files) {
-                Ok(i) => i,
-                Err(e) => {
-                    eprintln!("error: {e}");
-                    return ExitCode::FAILURE;
-                }
-            };
-            let ws = lower_workspace(&inputs);
-            if ws.has_errors() {
-                print_diagnostics(&ws.diagnostics);
-                return ExitCode::FAILURE;
-            }
-            if max_rows > HARD_MAX_PREVIEW_ROWS {
-                eprintln!(
-                    "note: --max-rows {max_rows} clamped to educational sandbox ceiling ({HARD_MAX_PREVIEW_ROWS})"
-                );
-            }
-            let prog = compile_workspace(&ws);
-            let mut vm = Vm::new(&prog, VmConfig::default());
-            match vm.preview_entity(
-                &entity,
-                &std::collections::HashMap::new(),
-                max_rows.clamp(1, HARD_MAX_PREVIEW_ROWS),
-            ) {
-                Ok(prev) => {
-                    let cols: Vec<&str> = prev.columns.iter().map(|(c, _)| c.as_str()).collect();
-                    println!("{}", cols.join(" | "));
-                    for r in &prev.rows {
-                        println!("{}", r.join(" | "));
-                    }
-                    println!("\n({} rows, {} ops)", prev.row_count, prev.fuel_used);
-                    ExitCode::SUCCESS
-                }
-                Err(e) => {
-                    eprintln!("{}: {}", e.exception_class, e.message);
-                    ExitCode::FAILURE
-                }
-            }
-        }
-    }
+            params,
+            format,
+        } => commands::preview::run(entity, paths, max_rows, params, format, quiet),
+        Command::Debug {
+            paths,
+            max_fuel,
+            max_steps,
+            breakpoints_only,
+            unit_tests,
+            json,
+        } => commands::debug::run(
+            paths,
+            max_fuel,
+            max_steps,
+            breakpoints_only,
+            unit_tests,
+            json,
+            quiet,
+        ),
+        Command::Sql {
+            entity,
+            paths,
+            dialect,
+            params,
+            json,
+        } => commands::sql::run(entity, paths, dialect, params, json),
+        Command::New {
+            object_type,
+            name,
+            dir,
+            acds,
+            with_tests,
+            description,
+            force,
+        } => commands::new::run(object_type, name, dir, acds, with_tests, description, force),
+        Command::Symbols { paths, json } => commands::inspect::run_symbols(paths, json),
+        Command::Search {
+            query,
+            paths,
+            object_type,
+            max_results,
+            json,
+        } => commands::inspect::run_search(query, paths, object_type, max_results, json),
+        Command::Schemas { entity, json } => commands::inspect::run_schemas(entity, json),
+        Command::Expand { file, class_name } => commands::inspect::run_expand(file, class_name),
+        Command::Disasm { paths } => commands::inspect::run_disasm(paths),
+        Command::Mcp(_) => unreachable!("handled above"),
+    };
+
+    ExitCode::from(code)
 }

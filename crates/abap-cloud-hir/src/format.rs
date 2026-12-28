@@ -152,8 +152,8 @@ fn format_abap_source(src: &SourceText) -> String {
         }
     }
 
-    // Trim single trailing extra newline added by split loop if original didn't end with double newline
-    if !src.text().ends_with('\n') && out.ends_with('\n') {
+    // `split('\n')` appends one `\n` per element, which always adds one extra trailing `\n`.
+    if out.ends_with('\n') {
         out.pop();
     }
     out
@@ -215,7 +215,7 @@ fn format_cds_source(src: &SourceText, dialect: abap_syntax::cds::Dialect) -> St
         brace_depth = (brace_depth + delta).max(0);
     }
 
-    if !src.text().ends_with('\n') && out.ends_with('\n') {
+    if out.ends_with('\n') {
         out.pop();
     }
     out

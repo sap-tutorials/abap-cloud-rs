@@ -11,6 +11,7 @@ repository.workspace = true
 
 [dependencies]
 abap-cloud-adt = { path = "../../crates/abap-cloud-adt", version = "0.1.0" }
+abap-cloud-aff = { path = "../../crates/abap-cloud-aff", version = "0.1.0" }
 abap-cloud-hir = { path = "../../crates/abap-cloud-hir", version = "0.1.0" }
 abap-cloud-vm = { path = "../../crates/abap-cloud-vm", version = "0.1.0" }
 abap-cloud-value = { path = "../../crates/abap-cloud-value", version = "0.1.0" }

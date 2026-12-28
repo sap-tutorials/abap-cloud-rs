@@ -1,0 +1,18 @@
+[package]
+name = "abap-cloud-aff"
+description = "Shared ABAP File Format (AFF) classification, validation, scaffolding, and built-in catalog helpers for abap-cloud-cli and abap-cloud-mcp"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license-file.workspace = true
+publish = false
+authors.workspace = true
+repository.workspace = true
+
+[dependencies]
+abap-cloud-hir = { path = "../abap-cloud-hir", version = "0.1.0" }
+serde.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

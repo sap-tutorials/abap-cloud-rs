@@ -19,13 +19,29 @@ dependencies = [
 ]
 
 [[package]]
-name = "abap-cloud-cli"
+name = "abap-cloud-aff"
 version = "0.1.0"
 dependencies = [
  "abap-cloud-hir",
- "abap-cloud-vm",
- "clap",
+ "serde",
  "serde_json",
+]
+
+[[package]]
+name = "abap-cloud-cli"
+version = "0.1.0"
+dependencies = [
+ "abap-cloud-aff",
+ "abap-cloud-hir",
+ "abap-cloud-mcp",
+ "abap-cloud-vm",
+ "axum",
+ "clap",
+ "rustls",
+ "serde",
+ "serde_json",
+ "tokio",
+ "ureq",
 ]
 
 [[package]]
@@ -44,6 +60,7 @@ name = "abap-cloud-mcp"
 version = "0.1.0"
 dependencies = [
  "abap-cloud-adt",
+ "abap-cloud-aff",
  "abap-cloud-hir",
  "abap-cloud-value",
  "abap-cloud-vm",
@@ -1583,6 +1600,7 @@ dependencies = [
  "aws-lc-rs",
  "log",
  "once_cell",
+ "ring",
  "rustls-pki-types",
  "rustls-webpki",
  "subtle",

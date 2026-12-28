@@ -56,6 +56,20 @@ Endpoints served:
 - `POST /mcp/abap` — Public approuter target (`https://developers.sap.com/mcp/abap`)
 - `POST /mcp` — Local/standard MCP endpoint
 
+### 4. Unified `abap-cloud` CLI (`abap-cloud mcp` & `--remote`)
+
+The `abap-cloud` CLI (`bins/abap-cloud-cli`, see [`docs/CLI_DESIGN.md`](CLI_DESIGN.md)) embeds both the local engine and the MCP server in a single binary, and can also act as a Streamable HTTP client against `/mcp/abap` or a local `http://localhost:2236/mcp` endpoint:
+
+```bash
+# Start the exact same MCP server from the unified CLI
+abap-cloud mcp --stdio --workspace ./my-abap-src --enable-edit-file
+abap-cloud mcp --workspace ./my-abap-src --port 2236
+
+# Target the hosted developers.sap.com MCP endpoint or a local MCP server from the CLI
+abap-cloud --remote check ./src --format sarif
+abap-cloud --remote http://localhost:2236/mcp --token <secret> test ./src --format junit
+```
+
 ---
 
 ## Surface Compatibility Matrix (`SAPSE.adt-vscode`)

@@ -73,6 +73,102 @@ pub fn lower_workspace(files: &[SourceFileInput]) -> HirWorkspace {
     lower_workspace_with_tables(files, &[])
 }
 
+/// Per-file static syntax & ABAP Cloud (`abap_for_cloud_development`, Language Version 5)
+/// Gatekeeper check without cross-file HIR lowering or VM sandbox file-count/size ceilings.
+///
+/// Intended for repo-scale Clean Core linting (`abap-cloud check`) while keeping all execution
+/// paths (`lower_workspace`, `compile_workspace`, `Vm`) strictly bounded by compile-time caps.
+#[must_use]
+pub fn lint_file(file_name: &str, content: &str) -> Vec<CloudDiagnostic> {
+    let mut diagnostics = Vec::new();
+    let src = SourceText::from_normalized(content);
+    let u16_map = Utf16Map::new(src.text());
+
+    if is_ddic_table_file(file_name, src.text()) {
+        let _ = lower_table_files(&[(file_name.to_owned(), src)], &mut diagnostics);
+        return diagnostics;
+    }
+
+    if let Some(dialect) = detect_cds_dialect_with_content(file_name, src.text()) {
+        let cds_parse = kirigami_parser::cds::parse(&src, dialect);
+        let li = LineIndex::new(src.text());
+        for err in cds_parse.errors() {
+            diagnostics.push(CloudDiagnostic {
+                code: "CDS_SYNTAX_ERROR".into(),
+                severity: Severity::Error,
+                message: err.message.clone(),
+                loc: SourceLoc::from_span_utf16(file_name, &li, &u16_map, err.span),
+                quick_fix: None,
+            });
+        }
+        match dialect {
+            abap_syntax::cds::Dialect::Ddls => {
+                use kirigami_parser::cds::SyntaxKind as CK;
+                use kirigami_parser::cds::ast::AstNode as CdsAstNode;
+                if let Some(sf) = kirigami_parser::cds::ast::SourceFile::cast(cds_parse.syntax()) {
+                    for def in sf.definitions() {
+                        let kind_label = match def.kind() {
+                            CK::AbstractEntityDef => Some("CDS abstract entity"),
+                            CK::ViewEntityDef | CK::ViewDef => Some("CDS view entity"),
+                            _ => None,
+                        };
+                        if let (Some(label), Some(raw_name)) = (kind_label, def.name()) {
+                            let name = raw_name.trim().to_ascii_uppercase();
+                            if !crate::gatekeeper::is_allowed_playground_object_name(&name) {
+                                let r = def.syntax().text_range();
+                                let loc = SourceLoc::from_span_utf16(
+                                    file_name,
+                                    &li,
+                                    &u16_map,
+                                    Span::new(r.start().into(), r.end().into()),
+                                );
+                                diagnostics.push(CloudDiagnostic {
+                                    code: "CLOUD_SAP_NAMESPACE".into(),
+                                    severity: Severity::Error,
+                                    message: format!(
+                                        "Declaring {label} `{name}` in an SAP-reserved namespace is forbidden in the ABAP Cloud Playground. Use a customer (`Z*` / `Y*`) or `/DMO/*` name."
+                                    ),
+                                    loc,
+                                    quick_fix: None,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+            abap_syntax::cds::Dialect::Srvd => {
+                let _ = lower_srvd_files(&[(file_name.to_owned(), src)], &mut diagnostics);
+            }
+            abap_syntax::cds::Dialect::Dcl => {
+                let _ = lower_dcl_files(&[(file_name.to_owned(), src)], &mut diagnostics);
+            }
+            abap_syntax::cds::Dialect::Bdef | abap_syntax::cds::Dialect::Ddlx => {}
+        }
+        return diagnostics;
+    }
+
+    let parse = kirigami_parser::abap::parse(&src);
+    let li = LineIndex::new(src.text());
+    for err in parse.errors() {
+        diagnostics.push(CloudDiagnostic {
+            code: "SYNTAX_ERROR".into(),
+            severity: Severity::Error,
+            message: err.message.clone(),
+            loc: SourceLoc::from_span_utf16(file_name, &li, &u16_map, err.span),
+            quick_fix: None,
+        });
+    }
+    let sf = parse.source_file();
+    diagnostics.extend(check_abap_cloud_rules(
+        file_name,
+        src.text(),
+        &li,
+        &u16_map,
+        &sf,
+    ));
+    diagnostics
+}
+
 #[must_use]
 pub fn lower_workspace_with_tables(
     files: &[SourceFileInput],
