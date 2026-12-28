@@ -1,0 +1,602 @@
+//! Typed High-Level Intermediate Representation (HIR) for ABAP Cloud.
+
+use std::collections::HashMap;
+
+use abap_cloud_value::{AbapType, AbapValue};
+use serde::{Deserialize, Serialize};
+
+use crate::diagnostics::{CloudDiagnostic, SourceLoc};
+use crate::rap_ir::{HirEmlCommit, HirEmlModify, HirEmlRead, RapBdef};
+use crate::sql_ir::{CdsViewDef, DbDmlKind, HirSelect};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ExecutionMode {
+    AdtClass,
+    Scratchpad,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SourceFileInput {
+    pub name: String,
+    pub content: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct HirWorkspace {
+    pub mode: ExecutionMode,
+    pub entrypoint_class: Option<String>,
+    pub test_classes: Vec<String>,
+    pub interfaces: Vec<HirInterface>,
+    pub classes: Vec<HirClass>,
+    pub cds_views: Vec<CdsViewDef>,
+    pub bdefs: Vec<RapBdef>,
+    pub global_types: HashMap<String, AbapType>,
+    pub diagnostics: Vec<CloudDiagnostic>,
+}
+
+impl HirWorkspace {
+    #[must_use]
+    pub fn has_errors(&self) -> bool {
+        self.diagnostics
+            .iter()
+            .any(|d| d.severity == crate::diagnostics::Severity::Error)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct HirInterface {
+    pub name: String,
+    pub methods: Vec<HirMethodSig>,
+    pub constants: Vec<HirAttrDecl>,
+    pub types: HashMap<String, AbapType>,
+}
+
+#[derive(Debug, Clone)]
+pub struct HirClass {
+    pub name: String,
+    pub superclass: Option<String>,
+    pub interfaces: Vec<String>,
+    pub is_for_testing: bool,
+    pub is_abstract: bool,
+    pub attributes: Vec<HirAttrDecl>,
+    pub methods: Vec<HirMethod>,
+    pub types: HashMap<String, AbapType>,
+}
+
+#[derive(Debug, Clone)]
+pub struct HirAttrDecl {
+    pub name: String,
+    pub ty: AbapType,
+    pub is_static: bool,
+    pub is_constant: bool,
+    pub initial_expr: Option<HirExpr>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ParamKind {
+    Importing,
+    Exporting,
+    Changing,
+    Returning,
+}
+
+#[derive(Debug, Clone)]
+pub struct HirParam {
+    pub name: String,
+    pub ty: AbapType,
+    pub kind: ParamKind,
+    pub is_optional: bool,
+    pub default_expr: Option<HirExpr>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RapHandlerKind {
+    Action {
+        entity: String,
+        action: String,
+    },
+    Determination {
+        entity: String,
+        name: String,
+        on_save: bool,
+    },
+    Validation {
+        entity: String,
+        name: String,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub struct HirMethodSig {
+    /// Uppercase method name (`MAIN` or `IF_OO_ADT_CLASSRUN~MAIN`).
+    pub name: String,
+    pub is_static: bool,
+    pub is_for_testing: bool,
+    pub params: Vec<HirParam>,
+    pub raising: Vec<String>,
+    pub rap_handler: Option<RapHandlerKind>,
+}
+
+#[derive(Debug, Clone)]
+pub struct HirLocalDecl {
+    pub name: String,
+    pub ty: AbapType,
+}
+
+#[derive(Debug, Clone)]
+pub struct HirMethod {
+    pub sig: HirMethodSig,
+    pub locals: Vec<HirLocalDecl>,
+    pub body: Vec<HirStmt>,
+    pub loc: SourceLoc,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AssignOp {
+    Assign,
+    AddAssign,
+    SubAssign,
+    MulAssign,
+    DivAssign,
+    ConcatAssign,
+}
+
+#[derive(Debug, Clone)]
+pub struct HirStmt {
+    pub kind: HirStmtKind,
+    pub loc: SourceLoc,
+}
+
+#[derive(Debug, Clone)]
+pub enum HirStmtKind {
+    Declare {
+        name: String,
+        ty: AbapType,
+        init: Option<HirExpr>,
+        is_readonly: bool,
+    },
+    DeclareFieldSymbol {
+        name: String,
+        ty: AbapType,
+    },
+    Assign {
+        target: HirPlace,
+        op: AssignOp,
+        value: HirExpr,
+    },
+    AssignFieldSymbol {
+        fs_name: String,
+        target: HirPlace,
+    },
+    UnassignFieldSymbol {
+        fs_name: String,
+    },
+    Expr(HirExpr),
+    Clear(HirPlace),
+    If {
+        branches: Vec<(HirExpr, Vec<HirStmt>)>,
+        else_body: Vec<HirStmt>,
+    },
+    Case {
+        operand: HirExpr,
+        arms: Vec<(Vec<HirExpr>, Vec<HirStmt>)>,
+        others_body: Vec<HirStmt>,
+    },
+    CaseDataTypeOf {
+        operand: HirExpr,
+        arms: Vec<(CompatibleTarget, Option<String>, Vec<HirStmt>)>,
+        others_body: Vec<HirStmt>,
+    },
+    CreateData {
+        target: HirPlace,
+        type_spec: Option<AbapType>,
+    },
+    CallTransformation {
+        name: String,
+        options: Vec<(String, HirExpr)>,
+        source_raw: Option<HirExpr>,
+        sources: Vec<(String, HirExpr)>,
+        result_is_json: bool,
+        result_raw: Option<HirPlace>,
+        results: Vec<(String, HirPlace)>,
+    },
+    Do {
+        times: Option<HirExpr>,
+        body: Vec<HirStmt>,
+    },
+    While {
+        cond: HirExpr,
+        body: Vec<HirStmt>,
+    },
+    LoopAt(Box<HirLoopAt>),
+    Exit,
+    Continue,
+    Check(HirExpr),
+    Return(Option<HirExpr>),
+    Try {
+        body: Vec<HirStmt>,
+        catches: Vec<HirCatch>,
+        cleanup: Vec<HirStmt>,
+    },
+    RaiseException {
+        class_name: Option<String>,
+        args: Vec<HirCallArg>,
+        instance: Option<HirExpr>,
+    },
+    Append {
+        value: Option<HirExpr>,
+        table: HirPlace,
+        assigning_fs: Option<String>,
+    },
+    InsertTable {
+        value: HirExpr,
+        table: HirPlace,
+        index: Option<HirExpr>,
+    },
+    ReadTable {
+        table: HirExpr,
+        lookup: TableLookup,
+        target: ReadTarget,
+    },
+    ModifyTable {
+        table: HirPlace,
+        index: Option<HirExpr>,
+        value: HirExpr,
+    },
+    DeleteTable {
+        table: HirPlace,
+        selector: DeleteSelector,
+    },
+    SortTable {
+        table: HirPlace,
+        specs: Vec<(Option<String>, bool)>,
+        default_descending: bool,
+    },
+    Split {
+        source: HirExpr,
+        sep: HirExpr,
+        into_table: Option<HirPlace>,
+        into_vars: Vec<HirPlace>,
+    },
+    Concatenate {
+        parts: Vec<HirExpr>,
+        target: HirPlace,
+        sep: Option<HirExpr>,
+    },
+    Condense {
+        target: HirPlace,
+        no_gaps: bool,
+    },
+    ReplaceIn {
+        pattern: HirExpr,
+        with: HirExpr,
+        target: HirPlace,
+        all: bool,
+    },
+    Assert(HirExpr),
+    Select(Box<HirSelect>),
+    DbDml(Box<DbDmlKind>),
+    EmlModify(Box<HirEmlModify>),
+    EmlRead(Box<HirEmlRead>),
+    EmlCommit(Box<HirEmlCommit>),
+    EmlRollback,
+    BreakPoint,
+}
+
+#[derive(Debug, Clone)]
+pub struct LoopGroupBySpec {
+    /// Either multi-field `( k1 = expr1 k2 = expr2 )` OR single scalar `ls-carrid` (`("", expr)`).
+    pub key_fields: Vec<(String, HirExpr)>,
+    pub into_group: Option<HirPlace>,
+    pub assigning_group_fs: Option<String>,
+    pub without_members: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct HirLoopAt {
+    /// `true` for `LOOP AT GROUP <grp> INTO ...`
+    pub is_group_member_loop: bool,
+    pub table: HirExpr,
+    pub target: LoopTarget,
+    pub where_cond: Option<HirExpr>,
+    pub from_idx: Option<HirExpr>,
+    pub to_idx: Option<HirExpr>,
+    pub group_by: Option<LoopGroupBySpec>,
+    pub body: Vec<HirStmt>,
+}
+
+#[derive(Debug, Clone)]
+pub struct HirCatch {
+    pub exception_classes: Vec<String>,
+    pub into_var: Option<(String, bool)>, // (var_name, is_inline_decl)
+    pub body: Vec<HirStmt>,
+}
+
+#[derive(Debug, Clone)]
+pub enum LoopTarget {
+    Into { place: HirPlace, inline_decl: bool },
+    Assigning { fs_name: String },
+    TransportingNoFields,
+}
+
+#[derive(Debug, Clone)]
+pub enum ReadTarget {
+    Into { place: HirPlace, inline_decl: bool },
+    Assigning { fs_name: String },
+    TransportingNoFields,
+}
+
+#[derive(Debug, Clone)]
+pub enum TableLookup {
+    Index(Box<HirExpr>),
+    Keys(Vec<(String, HirExpr)>),
+}
+
+#[derive(Debug, Clone)]
+pub enum CompatibleTarget {
+    Type(AbapType),
+    Named(String),
+    TypeOf(Box<HirExpr>),
+    LineTypeOf(Box<HirExpr>),
+    RefTypeOf(Box<HirExpr>),
+    LineOf(String),
+}
+
+#[derive(Debug, Clone)]
+pub enum DeleteSelector {
+    Index(HirExpr),
+    Where(HirExpr),
+    AdjacentDuplicates(Vec<String>),
+    Duplicates {
+        fields: Vec<String>,
+        all_fields: bool,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub enum HirPlace {
+    Ident {
+        name: String,
+        inline_decl: bool,
+        is_final: bool,
+    },
+    Field {
+        base: Box<HirPlace>,
+        field: String,
+    },
+    Attr {
+        receiver: Box<HirExpr>,
+        attr: String,
+    },
+    StaticAttr {
+        class_name: String,
+        attr: String,
+    },
+    TableRow {
+        table: Box<HirPlace>,
+        lookup: TableLookup,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BinOp {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    IntDiv,
+    Mod,
+    Pow,
+    Concat,
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    Cs,
+    Cp,
+    InRange,
+    NotInRange,
+    And,
+    Or,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnaryOp {
+    Neg,
+    Not,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TemplateAlign {
+    Left,
+    Right,
+    Center,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TemplateCase {
+    Upper,
+    Lower,
+}
+
+#[derive(Debug, Clone)]
+pub enum HirTemplatePart {
+    Text(String),
+    Embed {
+        expr: HirExpr,
+        width: Option<usize>,
+        align: TemplateAlign,
+        pad: char,
+        case: Option<TemplateCase>,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub struct HirCallArg {
+    /// `None` for positional single-importing-parameter shorthand (`out->write( lv_x )`).
+    pub name: Option<String>,
+    pub expr: HirExpr,
+    /// Set when passed inside `IMPORTING` / `CHANGING` on caller side (`meth( IMPORTING res = DATA(lv) )`).
+    pub target_place: Option<HirPlace>,
+}
+
+#[derive(Debug, Clone)]
+pub enum CallReceiver {
+    ImplicitMe,
+    Expr(Box<HirExpr>),
+    Static(String),
+    Super,
+}
+
+#[derive(Debug, Clone)]
+pub enum HirValueRow {
+    Expr(HirExpr),
+    Fields(Vec<(String, HirExpr)>),
+}
+
+#[derive(Debug, Clone)]
+pub enum HirForClause {
+    InTable {
+        var_name: String,
+        index_into: Option<String>,
+        table_expr: HirExpr,
+        where_cond: Option<HirExpr>,
+    },
+    IterCond {
+        var_name: String,
+        init_expr: HirExpr,
+        step_expr: Option<HirExpr>,
+        until: bool, // true = UNTIL cond, false = WHILE cond
+        cond_expr: HirExpr,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub enum HirExpr {
+    Literal(AbapValue),
+    Template(Vec<HirTemplatePart>),
+    Var(String),
+    Field {
+        base: Box<HirExpr>,
+        field: String,
+    },
+    StaticMember {
+        class_name: String,
+        member: String,
+    },
+    Binary {
+        op: BinOp,
+        lhs: Box<HirExpr>,
+        rhs: Box<HirExpr>,
+    },
+    Unary {
+        op: UnaryOp,
+        expr: Box<HirExpr>,
+    },
+    IsInitial {
+        expr: Box<HirExpr>,
+        negated: bool,
+    },
+    IsBound {
+        expr: Box<HirExpr>,
+        negated: bool,
+    },
+    IsAssigned {
+        fs_name: String,
+        negated: bool,
+    },
+    Between {
+        expr: Box<HirExpr>,
+        low: Box<HirExpr>,
+        high: Box<HirExpr>,
+        negated: bool,
+    },
+    TableExpr {
+        table: Box<HirExpr>,
+        lookup: TableLookup,
+        optional: bool,
+        default: Option<Box<HirExpr>>,
+    },
+    MethodCall {
+        receiver: CallReceiver,
+        method: String,
+        args: Vec<HirCallArg>,
+    },
+    BuiltinCall {
+        name: String,
+        args: Vec<HirCallArg>,
+    },
+    ConstructorNew {
+        type_name: Option<String>,
+        args: Vec<HirCallArg>,
+    },
+    ConstructorConv {
+        type_spec: Option<AbapType>,
+        type_name: Option<String>,
+        expr: Box<HirExpr>,
+    },
+    ConstructorValue {
+        type_spec: Option<AbapType>,
+        type_name: Option<String>,
+        base: Option<Box<HirExpr>>,
+        fields: Vec<(String, HirExpr)>,
+        rows: Vec<HirValueRow>,
+        for_clauses: Vec<HirForClause>,
+    },
+    ConstructorCorresponding {
+        type_spec: Option<AbapType>,
+        type_name: Option<String>,
+        base: Option<Box<HirExpr>>,
+        source: Box<HirExpr>,
+        mappings: Vec<(String, String)>,
+    },
+    ConstructorCond {
+        type_spec: Option<AbapType>,
+        type_name: Option<String>,
+        branches: Vec<(HirExpr, HirExpr)>,
+        else_expr: Option<Box<HirExpr>>,
+    },
+    ConstructorSwitch {
+        type_spec: Option<AbapType>,
+        type_name: Option<String>,
+        operand: Box<HirExpr>,
+        branches: Vec<(HirExpr, HirExpr)>,
+        else_expr: Option<Box<HirExpr>>,
+    },
+    ConstructorReduce {
+        type_spec: Option<AbapType>,
+        type_name: Option<String>,
+        inits: Vec<(String, Option<AbapType>, HirExpr)>,
+        for_clauses: Vec<HirForClause>,
+        nexts: Vec<(String, HirExpr)>,
+    },
+    ConstructorFilter {
+        type_spec: Option<AbapType>,
+        type_name: Option<String>,
+        table: Box<HirExpr>,
+        except: bool,
+        where_cond: Box<HirExpr>,
+    },
+    Cast {
+        type_name: String,
+        expr: Box<HirExpr>,
+    },
+    ConstructorRef {
+        type_spec: Option<AbapType>,
+        type_name: Option<String>,
+        expr: Box<HirExpr>,
+    },
+    IsCompatibleWith {
+        expr: Box<HirExpr>,
+        target: CompatibleTarget,
+        negated: bool,
+    },
+    Let {
+        bindings: Vec<(String, HirExpr)>,
+        body: Box<HirExpr>,
+    },
+}

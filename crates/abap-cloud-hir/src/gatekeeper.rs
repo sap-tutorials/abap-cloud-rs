@@ -1,0 +1,340 @@
+//! ABAP Cloud (`abap_for_cloud_development`, Language Version 5) Gatekeeper.
+//!
+//! Inspects the lossless `kirigami-parser` CST and rejects classic R/3 statements
+//! with educational Cloud-migration explanations and 1-click Quick Fixes.
+
+use abap_syntax::{LineIndex, Span};
+use kirigami_parser::abap::SyntaxKind as K;
+use kirigami_parser::abap::ast::{AstNode, SourceFile, Statement};
+
+use crate::diagnostics::{CloudDiagnostic, QuickFix, Severity, SourceLoc, Utf16Map};
+
+#[must_use]
+pub fn check_abap_cloud_rules(
+    file_name: &str,
+    text: &str,
+    line_index: &LineIndex<'_>,
+    u16_map: &Utf16Map,
+    sf: &SourceFile,
+) -> Vec<CloudDiagnostic> {
+    let mut out = Vec::new();
+
+    for stmt in sf.statements() {
+        let range = stmt.trimmed_range();
+        let start_b: u32 = range.start().into();
+        let end_b: u32 = stmt
+            .period()
+            .map_or_else(|| range.end().into(), |p| p.text_range().end().into());
+        let span = Span::new(start_b, end_b);
+        let loc = SourceLoc::from_span_utf16(file_name, line_index, u16_map, span);
+        let start_u16 = loc.start_utf16;
+        let end_u16 = loc.end_utf16;
+
+        match stmt.kind() {
+            K::WriteStmt => {
+                // Allow open-abap style `@KERNEL`? No — in ABAP Cloud Playground, reject `@KERNEL` too!
+                let quick_fix =
+                    build_write_quick_fix(text, &stmt, start_b, end_b, start_u16, end_u16);
+                out.push(CloudDiagnostic {
+                    code: "CLOUD_NO_WRITE".into(),
+                    severity: Severity::Error,
+                    message: "Classic list output (`WRITE`) is forbidden in ABAP Cloud (`abap_for_cloud_development`). Use `out->write( ... )` via `if_oo_adt_classrun`.".into(),
+                    loc,
+                    quick_fix,
+                });
+            }
+            K::UlineStmt | K::SkipStmt | K::FormatStmt | K::NewLineStmt | K::NewPageStmt => {
+                out.push(CloudDiagnostic {
+                    code: "CLOUD_NO_CLASSIC_LIST".into(),
+                    severity: Severity::Error,
+                    message: format!(
+                        "Classic list statement `{}` is forbidden in ABAP Cloud. Format console output with string templates or pass structures/tables to `out->write( ... )`.",
+                        stmt.keywords()
+                    ),
+                    loc,
+                    quick_fix: None,
+                });
+            }
+            K::ReportStmt | K::ProgramStmt => {
+                out.push(CloudDiagnostic {
+                    code: "CLOUD_NO_REPORT".into(),
+                    severity: Severity::Error,
+                    message: format!(
+                        "`{}` programs are not permitted in ABAP Cloud. Implement `if_oo_adt_classrun` in a global class, or omit `{}` to run directly in Scratchpad Mode.",
+                        stmt.keywords(),
+                        stmt.keywords()
+                    ),
+                    loc,
+                    quick_fix: Some(QuickFix {
+                        title: format!("Remove `{}` header", stmt.keywords()),
+                        start_byte: start_b,
+                        end_byte: end_b,
+                        start_utf16: start_u16,
+                        end_utf16: end_u16,
+                        replacement: String::new(),
+                    }),
+                });
+            }
+            K::FormStmt | K::FormDefinitionStmt | K::PerformStmt => {
+                out.push(CloudDiagnostic {
+                    code: "CLOUD_NO_SUBROUTINES".into(),
+                    severity: Severity::Error,
+                    message: "Subroutines (`FORM` / `PERFORM`) are obsolete and forbidden in ABAP Cloud. Use private helper methods on a local or global class.".into(),
+                    loc,
+                    quick_fix: None,
+                });
+            }
+            K::TablesStmt | K::NodesStmt => {
+                out.push(CloudDiagnostic {
+                    code: "CLOUD_NO_TABLES".into(),
+                    severity: Severity::Error,
+                    message: "`TABLES` work areas are forbidden in ABAP Cloud. Declare explicit typed variables or inline `DATA(...)` / `FINAL(...)` targets.".into(),
+                    loc,
+                    quick_fix: None,
+                });
+            }
+            K::ParametersStmt
+            | K::SelectOptionsStmt
+            | K::SelectionScreenStmt
+            | K::CallScreenStmt
+            | K::CallSelectionScreenStmt
+            | K::CallTransactionStmt
+            | K::SetScreenStmt
+            | K::SetPfStatusStmt
+            | K::SetTitlebarStmt => {
+                out.push(CloudDiagnostic {
+                    code: "CLOUD_NO_CLASSIC_UI".into(),
+                    severity: Severity::Error,
+                    message: format!(
+                        "Classic SAP GUI screen statement `{}` is not supported in ABAP Cloud. Build UIs with SAP Fiori Elements & RAP Service Bindings, or use `if_oo_adt_classrun` for console execution.",
+                        stmt.keywords()
+                    ),
+                    loc,
+                    quick_fix: None,
+                });
+            }
+            K::MoveStmt => {
+                let quick_fix =
+                    build_move_quick_fix(text, &stmt, start_b, end_b, start_u16, end_u16);
+                out.push(CloudDiagnostic {
+                    code: "CLOUD_OBSOLETE_MOVE".into(),
+                    severity: Severity::Error,
+                    message: "Obsolete `MOVE src TO dst.` statement is forbidden in ABAP Cloud. Use `dst = src.`.".into(),
+                    loc,
+                    quick_fix,
+                });
+            }
+            K::MoveCorrespondingStmt => {
+                out.push(CloudDiagnostic {
+                    code: "CLOUD_OBSOLETE_MOVE_CORRESPONDING".into(),
+                    severity: Severity::Error,
+                    message: "Prefer the constructor expression `dst = CORRESPONDING #( src ).` in ABAP Cloud instead of `MOVE-CORRESPONDING`.".into(),
+                    loc,
+                    quick_fix: None,
+                });
+            }
+            K::ComputeStmt => {
+                let quick_fix =
+                    build_compute_quick_fix(text, &stmt, start_b, end_b, start_u16, end_u16);
+                out.push(CloudDiagnostic {
+                    code: "CLOUD_OBSOLETE_COMPUTE".into(),
+                    severity: Severity::Error,
+                    message: "Obsolete `COMPUTE` keyword is forbidden in ABAP Cloud. Write the assignment expression directly.".into(),
+                    loc,
+                    quick_fix,
+                });
+            }
+            K::AddStmt | K::SubtractStmt | K::MultiplyStmt | K::DivideStmt => {
+                let quick_fix =
+                    build_arith_quick_fix(text, &stmt, start_b, end_b, start_u16, end_u16);
+                out.push(CloudDiagnostic {
+                    code: "CLOUD_OBSOLETE_ARITHMETIC".into(),
+                    severity: Severity::Error,
+                    message: format!(
+                        "Keyword arithmetic (`{}`) is obsolete in ABAP Cloud. Use calculation assignment operators (`+=`, `-=`, `*=`, `/=`).",
+                        stmt.keywords()
+                    ),
+                    loc,
+                    quick_fix,
+                });
+            }
+            K::DefineStmt | K::MacroCallStmt => {
+                out.push(CloudDiagnostic {
+                    code: "CLOUD_NO_MACROS".into(),
+                    severity: Severity::Error,
+                    message: "ABAP macros (`DEFINE`) are forbidden in ABAP Cloud. Use methods with clear typed signatures.".into(),
+                    loc,
+                    quick_fix: None,
+                });
+            }
+            K::ExecSqlStmt => {
+                out.push(CloudDiagnostic {
+                    code: "CLOUD_NO_EXEC_SQL".into(),
+                    severity: Severity::Error,
+                    message: "Native `EXEC SQL` is forbidden in ABAP Cloud. Use ABAP SQL (`SELECT`) over CDS View Entities.".into(),
+                    loc,
+                    quick_fix: None,
+                });
+            }
+            K::DataStmt | K::TypesStmt | K::ClassDataStmt | K::StaticsStmt => {
+                let toks = stmt.tokens();
+                let has_occurs = toks.iter().any(|t| t.text().eq_ignore_ascii_case("OCCURS"));
+                let has_header_line = toks.windows(2).any(|w| {
+                    w[0].text().eq_ignore_ascii_case("HEADER")
+                        && w[1].text().eq_ignore_ascii_case("LINE")
+                });
+                if has_occurs || has_header_line {
+                    out.push(CloudDiagnostic {
+                        code: "CLOUD_NO_HEADER_LINE".into(),
+                        severity: Severity::Error,
+                        message: "Internal tables with header lines (`OCCURS` / `WITH HEADER LINE`) are forbidden in ABAP Cloud. Declare `TYPE STANDARD TABLE OF ... WITH EMPTY KEY`.".into(),
+                        loc,
+                        quick_fix: None,
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+
+    out
+}
+
+fn build_write_quick_fix(
+    text: &str,
+    stmt: &Statement,
+    start_b: u32,
+    end_b: u32,
+    start_utf16: u32,
+    end_utf16: u32,
+) -> Option<QuickFix> {
+    if stmt.chain().is_some() {
+        return None;
+    }
+    let toks = stmt.tokens();
+    if toks.len() < 2 {
+        return None;
+    }
+    // Strip optional leading `/` or `/10` classic line-feed specifier after `WRITE`
+    let mut arg_idx = 1;
+    if toks[arg_idx].text().starts_with('/') {
+        arg_idx += 1;
+    }
+    let first_arg = toks.get(arg_idx)?;
+    let last_arg = toks.last()?;
+    let arg_start: usize = first_arg.text_range().start().into();
+    let arg_end: usize = last_arg.text_range().end().into();
+    let expr_src = text.get(arg_start..arg_end)?.trim();
+    Some(QuickFix {
+        title: format!("Replace with `out->write( {expr_src} ).`"),
+        start_byte: start_b,
+        end_byte: end_b,
+        start_utf16,
+        end_utf16,
+        replacement: format!("out->write( {expr_src} )."),
+    })
+}
+
+fn build_move_quick_fix(
+    text: &str,
+    stmt: &Statement,
+    start_b: u32,
+    end_b: u32,
+    start_utf16: u32,
+    end_utf16: u32,
+) -> Option<QuickFix> {
+    if stmt.chain().is_some() {
+        return None;
+    }
+    let toks = stmt.tokens();
+    let to_pos = toks
+        .iter()
+        .position(|t| t.kind() == K::Keyword && t.text().eq_ignore_ascii_case("TO"))?;
+    if to_pos < 2 || to_pos + 1 >= toks.len() {
+        return None;
+    }
+    let src_s: usize = toks[1].text_range().start().into();
+    let src_e: usize = toks[to_pos - 1].text_range().end().into();
+    let dst_s: usize = toks[to_pos + 1].text_range().start().into();
+    let dst_e: usize = toks.last()?.text_range().end().into();
+    let src = text.get(src_s..src_e)?.trim();
+    let dst = text.get(dst_s..dst_e)?.trim();
+    Some(QuickFix {
+        title: format!("Replace with `{dst} = {src}.`"),
+        start_byte: start_b,
+        end_byte: end_b,
+        start_utf16,
+        end_utf16,
+        replacement: format!("{dst} = {src}."),
+    })
+}
+
+fn build_compute_quick_fix(
+    text: &str,
+    stmt: &Statement,
+    start_b: u32,
+    end_b: u32,
+    start_utf16: u32,
+    end_utf16: u32,
+) -> Option<QuickFix> {
+    if stmt.chain().is_some() {
+        return None;
+    }
+    let toks = stmt.tokens();
+    if toks.len() < 4 {
+        return None;
+    }
+    let body_s: usize = toks[1].text_range().start().into();
+    let body_e: usize = toks.last()?.text_range().end().into();
+    let body = text.get(body_s..body_e)?.trim();
+    Some(QuickFix {
+        title: format!("Replace with `{body}.`"),
+        start_byte: start_b,
+        end_byte: end_b,
+        start_utf16,
+        end_utf16,
+        replacement: format!("{body}."),
+    })
+}
+
+fn build_arith_quick_fix(
+    text: &str,
+    stmt: &Statement,
+    start_b: u32,
+    end_b: u32,
+    start_utf16: u32,
+    end_utf16: u32,
+) -> Option<QuickFix> {
+    if stmt.chain().is_some() {
+        return None;
+    }
+    let toks = stmt.tokens();
+    let (sep_kw, op, lhs_is_target) = match stmt.kind() {
+        K::AddStmt => ("TO", "+=", false),
+        K::SubtractStmt => ("FROM", "-=", false),
+        K::MultiplyStmt => ("BY", "*=", true),
+        K::DivideStmt => ("BY", "/=", true),
+        _ => return None,
+    };
+    let sep_pos = toks
+        .iter()
+        .position(|t| t.kind() == K::Keyword && t.text().eq_ignore_ascii_case(sep_kw))?;
+    if sep_pos < 2 || sep_pos + 1 >= toks.len() {
+        return None;
+    }
+    let a_s: usize = toks[1].text_range().start().into();
+    let a_e: usize = toks[sep_pos - 1].text_range().end().into();
+    let b_s: usize = toks[sep_pos + 1].text_range().start().into();
+    let b_e: usize = toks.last()?.text_range().end().into();
+    let a = text.get(a_s..a_e)?.trim();
+    let b = text.get(b_s..b_e)?.trim();
+    let (target, rhs) = if lhs_is_target { (a, b) } else { (b, a) };
+    Some(QuickFix {
+        title: format!("Replace with `{target} {op} {rhs}.`"),
+        start_byte: start_b,
+        end_byte: end_b,
+        start_utf16,
+        end_utf16,
+        replacement: format!("{target} {op} {rhs}."),
+    })
+}

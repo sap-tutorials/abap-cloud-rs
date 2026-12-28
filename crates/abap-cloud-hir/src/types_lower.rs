@@ -1,0 +1,597 @@
+//! ABAP type specification parser (`TYPE ...`, `TYPES BEGIN OF ... END OF ...`).
+
+use std::collections::HashMap;
+use std::rc::Rc;
+
+use abap_cloud_value::{AbapType, StructField, StructType, TableKind, TableType};
+use kirigami_parser::abap::SyntaxKind as K;
+use kirigami_parser::abap::SyntaxToken;
+use kirigami_parser::abap::ast::Statement;
+
+pub struct TypeScope<'a> {
+    pub local_types: &'a HashMap<String, AbapType>,
+    pub class_types: &'a HashMap<String, AbapType>,
+    pub global_types: &'a HashMap<String, AbapType>,
+    pub known_classes_and_intfs: &'a std::collections::HashSet<String>,
+}
+
+impl TypeScope<'_> {
+    #[must_use]
+    pub fn resolve_named(&self, raw_name: &str) -> Option<AbapType> {
+        let up = raw_name.to_ascii_uppercase();
+        if let Some(ty) = builtin_type_by_name(&up) {
+            return Some(ty);
+        }
+        if let Some(ty) = self.local_types.get(&up) {
+            return Some(ty.clone());
+        }
+        if let Some(ty) = self.class_types.get(&up) {
+            return Some(ty.clone());
+        }
+        if let Some(ty) = self.global_types.get(&up) {
+            return Some(ty.clone());
+        }
+        // `cls=>ty` or `intf~ty` qualified type lookup
+        for sep in ["=>", "~"] {
+            if let Some((prefix, member)) = up.split_once(sep) {
+                let qual = format!("{prefix}=>{member}");
+                if let Some(ty) = self.global_types.get(&qual) {
+                    return Some(ty.clone());
+                }
+            }
+        }
+        if self.known_classes_and_intfs.contains(&up)
+            || up.starts_with("CX_")
+            || up.starts_with("IF_")
+            || up.starts_with("CL_")
+        {
+            return Some(AbapType::ObjRef(up));
+        }
+        None
+    }
+}
+
+#[must_use]
+pub fn builtin_type_by_name(up: &str) -> Option<AbapType> {
+    match up {
+        "I" | "INT4" | "INT2" | "INT1" => Some(AbapType::Int4),
+        "INT8" => Some(AbapType::Int8),
+        "F" | "DECFLOAT16" | "DECFLOAT34" => Some(AbapType::Float),
+        "P" => Some(AbapType::Packed {
+            len: 8,
+            decimals: 0,
+        }),
+        "STRING" | "CLIKE" | "CSEQUENCE" => Some(AbapType::String),
+        "C" => Some(AbapType::Char(1)),
+        "N" => Some(AbapType::Numc(1)),
+        "D" | "DATS" | "SYDATUM" | "SYST_DATUM" => Some(AbapType::Date),
+        "T" | "TIMS" | "SYUZEIT" | "SYST_UZEIT" => Some(AbapType::Time),
+        "UTCLONG" | "TIMESTAMPL" | "TIMESTAMP" => Some(AbapType::String),
+        "B" | "BOOL" | "BOOLEAN" | "ABAP_BOOL" | "ABAP_BOOLEAN" | "XSDBOOL" => Some(AbapType::Bool),
+        "XSTRING" | "X" | "SYSUUID_X16" => Some(AbapType::XString),
+        "SYSUUID_C32" => Some(AbapType::Char(32)),
+        "SYSUUID_C36" => Some(AbapType::Char(36)),
+        "/DMO/CARRIER_ID" => Some(AbapType::Char(3)),
+        "/DMO/CONNECTION_ID" => Some(AbapType::Numc(4)),
+        "/DMO/TRAVEL_ID" => Some(AbapType::Numc(8)),
+        "/DMO/CUSTOMER_ID" | "/DMO/AGENCY_ID" => Some(AbapType::Numc(6)),
+        "/DMO/TOTAL_PRICE" | "/DMO/PRICE" => Some(AbapType::Packed {
+            len: 8,
+            decimals: 2,
+        }),
+        "/DMO/CURRENCY_CODE" => Some(AbapType::Char(5)),
+        "STRING_TABLE" => Some(AbapType::Table(Rc::new(TableType {
+            kind: TableKind::Standard,
+            row_type: AbapType::String,
+            key_fields: Vec::new(),
+            unique: false,
+        }))),
+        "ANY" | "DATA" | "NUMERIC" | "SIMPLE" | "INDEX TABLE" | "ANY TABLE" | "STANDARD TABLE" => {
+            Some(AbapType::Any)
+        }
+        _ => None,
+    }
+}
+
+/// Parses a `TYPE ...` clause starting *after* the `TYPE` keyword from `toks`.
+/// Returns `(AbapType, next_token_index)`.
+#[must_use]
+pub fn parse_type_spec_tokens(
+    toks: &[SyntaxToken],
+    mut idx: usize,
+    scope: &TypeScope<'_>,
+) -> (AbapType, usize) {
+    if idx >= toks.len() {
+        return (AbapType::Any, idx);
+    }
+
+    // ABAP 2611+ Polymorphic Structure: `ANY STRUCTURE [CONTAINING col1 TYPE t1 col2 TYPE t2 ...]`
+    if kw_at(toks, idx, "ANY") && kw_at(toks, idx + 1, "STRUCTURE") {
+        let mut cur = idx + 2;
+        let mut fields = Vec::new();
+        if kw_at(toks, cur, "CONTAINING") {
+            cur += 1;
+            while cur < toks.len() && !is_decl_terminator(toks, cur) {
+                let (fname, mut next_c) = read_component_ident(toks, cur);
+                if fname.is_empty() {
+                    break;
+                }
+                if kw_at(toks, next_c, "TYPE") || kw_at(toks, next_c, "LIKE") {
+                    next_c += 1;
+                } else {
+                    break;
+                }
+                let (mut fty, after_ty) = parse_type_spec_tokens(toks, next_c, scope);
+                // Generic `c` (without explicit `(len)` or `LENGTH`) inside `ANY STRUCTURE CONTAINING`
+                // matches any `c(n)`!
+                if toks
+                    .get(next_c)
+                    .is_some_and(|t| t.text().eq_ignore_ascii_case("C"))
+                    && after_ty == next_c + 1
+                {
+                    fty = AbapType::Char(0);
+                }
+                fields.push(StructField {
+                    name: fname.to_ascii_uppercase(),
+                    ty: fty,
+                });
+                cur = after_ty;
+            }
+        }
+        return (
+            AbapType::PolymorphicStruct(Rc::new(StructType { name: None, fields })),
+            cur,
+        );
+    }
+
+    // `REF TO <type_or_class>` (including recursive & circular structure references!)
+    if kw_at(toks, idx, "REF") && kw_at(toks, idx + 1, "TO") {
+        idx += 2;
+        let (name, next_i) = read_qualified_name(toks, idx);
+        let up = name.to_ascii_uppercase();
+        if up == "DATA" {
+            return (AbapType::DataRef(Box::new(AbapType::Any)), next_i);
+        }
+        if up == "OBJECT" {
+            return (AbapType::ObjRef("OBJECT".into()), next_i);
+        }
+        if let Some(elem) = builtin_type_by_name(&up) {
+            return (AbapType::DataRef(Box::new(elem)), next_i);
+        }
+        let is_class_or_intf = scope.known_classes_and_intfs.contains(&up)
+            || up.starts_with("CX_")
+            || up.starts_with("IF_")
+            || up.starts_with("CL_")
+            || up.starts_with("ZCL_")
+            || up.starts_with("LCL_")
+            || up.starts_with("ZIF_")
+            || up.starts_with("LIF_")
+            || up.starts_with("ZCX_")
+            || up.starts_with("LCX_")
+            || up.starts_with("/UI2/CL_")
+            || up.starts_with("XCO_");
+        if is_class_or_intf {
+            return (AbapType::ObjRef(up), next_i);
+        }
+        // Symbolic `NamedDataType(up)` breaks any cycles for self-recursive (`next TYPE REF TO ty_struc`),
+        // superordinate-recursive (`s_ty_1-s_ty_2`), and circular (`ty_a` <-> `ty_b`) structure references!
+        return (
+            AbapType::DataRef(Box::new(AbapType::NamedDataType(up))),
+            next_i,
+        );
+    }
+
+    // RAP Derived Types:
+    // - `TABLE FOR (CREATE | UPDATE | DELETE | READ IMPORT | READ RESULT | READ CHANGES | ACTION IMPORT | ACTION RESULT | KEY OF) <Entity>[~<Action>]`
+    // - `STRUCTURE FOR (CREATE | UPDATE | READ RESULT | READ CHANGES | ...) <Entity>`
+    // - `RESPONSE FOR (MAPPED | FAILED | REPORTED) [EARLY | LATE] <RootEntity>`
+    if (kw_at(toks, idx, "TABLE") || kw_at(toks, idx, "STRUCTURE")) && kw_at(toks, idx + 1, "FOR") {
+        let is_table = kw_at(toks, idx, "TABLE");
+        let mut cur = idx + 2;
+        let prefix = if is_table { "TABLE_FOR" } else { "STRUCT_FOR" };
+        let op_key = if kw_at(toks, cur, "CREATE") {
+            cur += 1;
+            format!("{prefix}_CREATE")
+        } else if kw_at(toks, cur, "UPDATE") {
+            cur += 1;
+            format!("{prefix}_UPDATE")
+        } else if kw_at(toks, cur, "DELETE") {
+            cur += 1;
+            "TABLE_FOR_DELETE".into()
+        } else if kw_at(toks, cur, "READ") && kw_at(toks, cur + 1, "IMPORT") {
+            cur += 2;
+            "TABLE_FOR_READ_IMPORT".into()
+        } else if kw_at(toks, cur, "READ") && kw_at(toks, cur + 1, "CHANGES") {
+            cur += 2;
+            format!("{prefix}_READ_CHANGES")
+        } else if kw_at(toks, cur, "READ") && kw_at(toks, cur + 1, "RESULT") {
+            cur += 2;
+            format!("{prefix}_READ_RESULT")
+        } else if kw_at(toks, cur, "ACTION") && kw_at(toks, cur + 1, "IMPORT") {
+            cur += 2;
+            "TABLE_FOR_KEY".into()
+        } else if kw_at(toks, cur, "ACTION") && kw_at(toks, cur + 1, "RESULT") {
+            cur += 2;
+            "TABLE_FOR_ACTION_RESULT".into()
+        } else if kw_at(toks, cur, "KEY") && kw_at(toks, cur + 1, "OF") {
+            cur += 2;
+            "TABLE_FOR_KEY".into()
+        } else {
+            "TABLE_FOR_READ_RESULT".into()
+        };
+
+        let (raw_ent, next_c) = read_qualified_name(toks, cur);
+        // Strip optional `~actionName` suffix when looking up entity key/action-result row
+        let ent_up = raw_ent.to_ascii_uppercase();
+        let base_ent = ent_up
+            .split_once('~')
+            .map_or(ent_up.as_str(), |(lhs, _)| lhs);
+        let lookup = format!("RAP::{op_key}::{base_ent}");
+        let resolved = scope.resolve_named(&lookup).unwrap_or(AbapType::Any);
+        return (resolved, next_c);
+    }
+
+    if kw_at(toks, idx, "RESPONSE") && kw_at(toks, idx + 1, "FOR") {
+        let mut cur = idx + 2;
+        let kind_key = if kw_at(toks, cur, "MAPPED") {
+            cur += 1;
+            "RESPONSE_MAPPED"
+        } else if kw_at(toks, cur, "FAILED") {
+            cur += 1;
+            "RESPONSE_FAILED"
+        } else if kw_at(toks, cur, "REPORTED") {
+            cur += 1;
+            "RESPONSE_REPORTED"
+        } else {
+            "RESPONSE_FAILED"
+        };
+        if kw_at(toks, cur, "EARLY") || kw_at(toks, cur, "LATE") {
+            cur += 1;
+        }
+        let (raw_root, next_c) = read_qualified_name(toks, cur);
+        let lookup = format!("RAP::{kind_key}::{}", raw_root.to_ascii_uppercase());
+        let resolved = scope.resolve_named(&lookup).unwrap_or(AbapType::Any);
+        return (resolved, next_c);
+    }
+
+    // `RANGE OF <elem_type>` -> `STANDARD TABLE OF [SIGN c(1), OPTION c(2), LOW <elem>, HIGH <elem>]`
+    if kw_at(toks, idx, "RANGE") && kw_at(toks, idx + 1, "OF") {
+        let (val_ty, next_c) = parse_type_spec_tokens(toks, idx + 2, scope);
+        let range_line = Rc::new(StructType {
+            name: Some(format!("RANGE_OF_{}", val_ty.label())),
+            fields: vec![
+                StructField {
+                    name: "SIGN".into(),
+                    ty: AbapType::Char(1),
+                },
+                StructField {
+                    name: "OPTION".into(),
+                    ty: AbapType::Char(2),
+                },
+                StructField {
+                    name: "LOW".into(),
+                    ty: val_ty.clone(),
+                },
+                StructField {
+                    name: "HIGH".into(),
+                    ty: val_ty,
+                },
+            ],
+        });
+        return (
+            AbapType::Table(Rc::new(TableType {
+                kind: TableKind::Standard,
+                row_type: AbapType::Struct(range_line),
+                key_fields: Vec::new(),
+                unique: false,
+            })),
+            next_c,
+        );
+    }
+
+    // `[STANDARD | SORTED | HASHED] TABLE OF <row_type> [WITH [UNIQUE|NON-UNIQUE] ... KEY ...]`
+    let table_kind = if kw_at(toks, idx, "STANDARD") && kw_at(toks, idx + 1, "TABLE") {
+        idx += 2;
+        Some(TableKind::Standard)
+    } else if kw_at(toks, idx, "SORTED") && kw_at(toks, idx + 1, "TABLE") {
+        idx += 2;
+        Some(TableKind::Sorted)
+    } else if kw_at(toks, idx, "HASHED") && kw_at(toks, idx + 1, "TABLE") {
+        idx += 2;
+        Some(TableKind::Hashed)
+    } else if kw_at(toks, idx, "TABLE") && kw_at(toks, idx + 1, "OF") {
+        idx += 1;
+        Some(TableKind::Standard)
+    } else {
+        None
+    };
+
+    if let Some(kind) = table_kind {
+        if kw_at(toks, idx, "OF") {
+            idx += 1;
+        }
+        let (row_type, mut cur) = parse_type_spec_tokens(toks, idx, scope);
+        let mut unique = matches!(kind, TableKind::Hashed);
+        let mut key_fields = Vec::new();
+
+        while cur < toks.len() {
+            if kw_at(toks, cur, "WITH") {
+                cur += 1;
+                if kw_at(toks, cur, "UNIQUE") {
+                    unique = true;
+                    cur += 1;
+                } else if kw_at(toks, cur, "NON-UNIQUE")
+                    || (toks[cur].text().eq_ignore_ascii_case("NON")
+                        && toks.get(cur + 1).is_some_and(|t| t.text() == "-")
+                        && kw_at(toks, cur + 2, "UNIQUE"))
+                {
+                    unique = false;
+                    cur += if toks[cur].text().eq_ignore_ascii_case("NON") {
+                        3
+                    } else {
+                        1
+                    };
+                }
+                if kw_at(toks, cur, "DEFAULT")
+                    || kw_at(toks, cur, "EMPTY")
+                    || kw_at(toks, cur, "PRIMARY")
+                {
+                    cur += 1;
+                    if kw_at(toks, cur, "KEY") {
+                        cur += 1;
+                    }
+                } else if kw_at(toks, cur, "SORTED") || kw_at(toks, cur, "HASHED") {
+                    // Secondary key declaration — skip key name & COMPONENTS for Phase 0
+                    cur += 1;
+                    if kw_at(toks, cur, "KEY") {
+                        cur += 1;
+                    }
+                    if cur < toks.len() {
+                        cur += 1; // secondary key alias
+                    }
+                    if kw_at(toks, cur, "COMPONENTS") {
+                        cur += 1;
+                        while cur < toks.len()
+                            && !is_decl_terminator(toks, cur)
+                            && !kw_at(toks, cur, "WITH")
+                        {
+                            cur += 1;
+                        }
+                    }
+                    continue;
+                } else if kw_at(toks, cur, "KEY") {
+                    cur += 1;
+                }
+                while cur < toks.len()
+                    && !is_decl_terminator(toks, cur)
+                    && !kw_at(toks, cur, "WITH")
+                    && !toks.get(cur + 1).is_some_and(|t| {
+                        t.text().eq_ignore_ascii_case("TYPE")
+                            || t.text().eq_ignore_ascii_case("LIKE")
+                    })
+                {
+                    let (field_name, next_c) = read_component_ident(toks, cur);
+                    if field_name.is_empty() {
+                        break;
+                    }
+                    key_fields.push(field_name.to_ascii_uppercase());
+                    cur = next_c;
+                }
+            } else if kw_at(toks, cur, "INITIAL") && kw_at(toks, cur + 1, "SIZE") {
+                cur += 3;
+            } else {
+                break;
+            }
+        }
+
+        return (
+            AbapType::Table(Rc::new(TableType {
+                kind,
+                row_type,
+                key_fields,
+                unique,
+            })),
+            cur,
+        );
+    }
+
+    // Named / elementary type with optional `(len)` or `LENGTH len` and `DECIMALS dec`
+    let (type_name, mut cur) = read_qualified_name(toks, idx);
+    let up = type_name.to_ascii_uppercase();
+
+    // Inline length `c(10)` or `n(4)` or `p(8)`
+    let mut explicit_len: Option<usize> = None;
+    let mut explicit_dec: Option<u8> = None;
+    if cur + 2 < toks.len()
+        && toks[cur].kind() == K::LParen
+        && toks[cur + 2].kind() == K::RParen
+        && let Ok(n) = toks[cur + 1].text().parse::<usize>()
+    {
+        explicit_len = Some(n);
+        cur += 3;
+    }
+
+    while cur < toks.len() {
+        if kw_at(toks, cur, "LENGTH") && cur + 1 < toks.len() {
+            if let Ok(n) = toks[cur + 1].text().parse::<usize>() {
+                explicit_len = Some(n);
+            }
+            cur += 2;
+        } else if kw_at(toks, cur, "DECIMALS") && cur + 1 < toks.len() {
+            if let Ok(d) = toks[cur + 1].text().parse::<u8>() {
+                explicit_dec = Some(d);
+            }
+            cur += 2;
+        } else {
+            break;
+        }
+    }
+
+    let resolved = match up.as_str() {
+        "C" => AbapType::Char(explicit_len.unwrap_or(1)),
+        "N" => AbapType::Numc(explicit_len.unwrap_or(1)),
+        "P" => AbapType::Packed {
+            len: explicit_len.unwrap_or(8).clamp(1, 16) as u8,
+            decimals: explicit_dec.unwrap_or(0).min(14),
+        },
+        _ => scope.resolve_named(&up).unwrap_or(AbapType::Any),
+    };
+    (resolved, cur)
+}
+
+/// Consumes a `TYPES BEGIN OF <name> ... TYPES END OF <name>` sequence from `stmts[start..]`.
+/// Returns `Some((struct_name_upper, AbapType::Struct, next_stmt_idx))` if `stmts[start]` is `BEGIN OF`.
+pub fn try_parse_begin_of_struct(
+    stmts: &[Statement],
+    start: usize,
+    head_kw: &str,
+    scope: &TypeScope<'_>,
+) -> Option<(String, AbapType, usize)> {
+    let stmt = stmts.get(start)?;
+    let toks = stmt.tokens();
+    if toks.len() < 4
+        || !toks[0].text().eq_ignore_ascii_case(head_kw)
+        || !toks[1].text().eq_ignore_ascii_case("BEGIN")
+        || !toks[2].text().eq_ignore_ascii_case("OF")
+    {
+        return None;
+    }
+    let struct_name = toks[3].text().to_ascii_uppercase();
+    let mut fields = Vec::new();
+    let mut i = start + 1;
+
+    while i < stmts.len() {
+        let s = &stmts[i];
+        let st = s.tokens();
+        if st.len() >= 4
+            && st[0].text().eq_ignore_ascii_case(head_kw)
+            && st[1].text().eq_ignore_ascii_case("END")
+            && st[2].text().eq_ignore_ascii_case("OF")
+        {
+            i += 1;
+            break;
+        }
+        // Nested `BEGIN OF`
+        if let Some((nested_name, nested_ty, next_i)) =
+            try_parse_begin_of_struct(stmts, i, head_kw, scope)
+        {
+            fields.push(StructField {
+                name: nested_name,
+                ty: nested_ty,
+            });
+            i = next_i;
+            continue;
+        }
+        // `INCLUDE TYPE <struct_ty>`
+        if st.len() >= 3
+            && st[0].text().eq_ignore_ascii_case("INCLUDE")
+            && st[1].text().eq_ignore_ascii_case("TYPE")
+        {
+            let (inc_ty, _) = parse_type_spec_tokens(&st, 2, scope);
+            if let AbapType::Struct(inc_s) = inc_ty {
+                fields.extend(inc_s.fields.iter().cloned());
+            }
+            i += 1;
+            continue;
+        }
+        // Normal field `<head_kw> <field_name> TYPE <spec>`
+        if st.len() >= 2 && st[0].text().eq_ignore_ascii_case(head_kw) {
+            let (fname, mut cur) = read_component_ident(&st, 1);
+            // Inline `field(len) TYPE c`
+            let mut inline_len: Option<usize> = None;
+            if cur + 2 < st.len()
+                && st[cur].kind() == K::LParen
+                && st[cur + 2].kind() == K::RParen
+                && let Ok(n) = st[cur + 1].text().parse::<usize>()
+            {
+                inline_len = Some(n);
+                cur += 3;
+            }
+            let fty = if kw_at(&st, cur, "TYPE") {
+                let (mut ty, _) = parse_type_spec_tokens(&st, cur + 1, scope);
+                if let Some(n) = inline_len {
+                    match &mut ty {
+                        AbapType::Char(l) | AbapType::Numc(l) => *l = n,
+                        _ => {}
+                    }
+                }
+                ty
+            } else if let Some(n) = inline_len {
+                AbapType::Char(n)
+            } else {
+                AbapType::Char(1)
+            };
+            if !fname.is_empty() {
+                fields.push(StructField {
+                    name: fname.to_ascii_uppercase(),
+                    ty: fty,
+                });
+            }
+        }
+        i += 1;
+    }
+
+    let st_ty = AbapType::Struct(Rc::new(StructType {
+        name: Some(struct_name.clone()),
+        fields,
+    }));
+    Some((struct_name, st_ty, i))
+}
+
+#[must_use]
+pub fn kw_at(toks: &[SyntaxToken], idx: usize, kw: &str) -> bool {
+    toks.get(idx)
+        .is_some_and(|t| t.text().eq_ignore_ascii_case(kw))
+}
+
+#[must_use]
+pub fn read_component_ident(toks: &[SyntaxToken], mut idx: usize) -> (String, usize) {
+    let mut out = String::new();
+    while idx < toks.len() {
+        let t = &toks[idx];
+        if matches!(t.kind(), K::Ident | K::Keyword | K::Word) {
+            out.push_str(t.text());
+            idx += 1;
+            // Hyphenated identifier (`non_unique` vs `carrier-id`: only join `-` if glued!)
+            if idx + 1 < toks.len()
+                && toks[idx].kind() == K::Dash
+                && toks[idx].text_range().start() == t.text_range().end()
+                && toks[idx + 1].text_range().start() == toks[idx].text_range().end()
+            {
+                out.push('_'); // Wait: in declarations `ls-comp` doesn't appear, `END-OF-PAGE` etc.; keep `-`!
+                let _ = out.pop();
+                out.push('-');
+                idx += 1;
+                continue;
+            }
+            break;
+        }
+        break;
+    }
+    (out, idx)
+}
+
+#[must_use]
+pub fn read_qualified_name(toks: &[SyntaxToken], mut idx: usize) -> (String, usize) {
+    let (mut name, next_i) = read_component_ident(toks, idx);
+    idx = next_i;
+    while idx + 1 < toks.len() && toks[idx].kind() == K::Selector {
+        name.push_str(toks[idx].text());
+        let (rhs, after) = read_component_ident(toks, idx + 1);
+        name.push_str(&rhs);
+        idx = after;
+    }
+    (name, idx)
+}
+
+fn is_decl_terminator(toks: &[SyntaxToken], idx: usize) -> bool {
+    kw_at(toks, idx, "VALUE")
+        || kw_at(toks, idx, "READ-ONLY")
+        || kw_at(toks, idx, "OPTIONAL")
+        || kw_at(toks, idx, "DEFAULT")
+        || kw_at(toks, idx, "RAISING")
+        || kw_at(toks, idx, "IMPORTING")
+        || kw_at(toks, idx, "EXPORTING")
+        || kw_at(toks, idx, "CHANGING")
+        || kw_at(toks, idx, "RETURNING")
+}

@@ -1,0 +1,19 @@
+[package]
+name = "abap-cloud-vm"
+description = "Deterministic, fuel-capped ABAP Cloud bytecode compiler, VM, ADT console, and ABAP Unit runner"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[dependencies]
+abap-cloud-hir = { path = "../abap-cloud-hir", version = "0.1.0" }
+abap-cloud-value = { path = "../abap-cloud-value", version = "0.1.0" }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

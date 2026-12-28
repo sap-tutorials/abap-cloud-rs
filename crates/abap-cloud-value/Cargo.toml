@@ -1,0 +1,16 @@
+[package]
+name = "abap-cloud-value"
+description = "ABAP Cloud runtime types, exact packed decimals, date/time arithmetic, structures, and copy-on-write internal tables"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[dependencies]
+serde.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

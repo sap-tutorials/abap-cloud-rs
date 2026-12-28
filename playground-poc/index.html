@@ -1,0 +1,61 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>ABAP Cloud &amp; CDS Playground (Rust + WASM)</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%230070f2'/%3E%3Ctext x='16' y='22' font-family='monospace' font-size='16' font-weight='bold' fill='white' text-anchor='middle'%3EAB%3C/text%3E%3C/svg%3E" />
+  <link rel="stylesheet" href="./style.css" />
+</head>
+<body>
+  <header>
+    <div class="brand">
+      <span>ABAP Cloud &amp; CDS Playground</span>
+      <span class="badge">Rust + WASM + /DMO/ Flight DB</span>
+      <span class="badge" id="mode-badge">Mode: Scratchpad</span>
+      <span class="badge" id="perf-badge">Ready</span>
+    </div>
+    <div class="toolbar">
+      <select id="sample-select" aria-label="Select ABAP Cloud &amp; CDS example"></select>
+      <button id="btn-expand" title="Wrap Scratchpad snippet in a full if_oo_adt_classrun class">Expand to ADT Class</button>
+      <button id="btn-unit" title="Execute FOR TESTING ABAP Unit methods">Run ABAP Unit</button>
+      <button id="btn-preview" title="ADT Data Preview on CDS View Entity or /DMO/ Table (F8)">🔍 Data Preview (F8)</button>
+      <button id="btn-debug" class="debug-launch-btn" title="Start Interactive Time-Travel ABAP Debugger (/h) — click line gutter to set breakpoints!">🐞 Debug (/h)</button>
+      <button id="btn-run" class="primary" title="Compile &amp; Run in WebAssembly (F9)">▶ Run (F9)</button>
+    </div>
+  </header>
+
+  <main>
+    <section class="pane">
+      <div class="pane-header file-tab-bar">
+        <div class="tabs" id="file-tabs" role="tablist" aria-label="Workspace files"></div>
+        <div style="display:flex;align-items:center;gap:8px;">
+          <button id="btn-add-cds" class="mini-btn" title="Add a new .ddls.asddls CDS View Entity tab">+ CDS View</button>
+          <button id="btn-add-bdef" class="mini-btn" title="Add a new .bdef.asbdef RAP Behavior Definition tab">+ BDEF</button>
+          <button id="btn-add-abap" class="mini-btn" title="Add a new .abap source tab">+ ABAP File</button>
+        </div>
+      </div>
+      <div id="editor-host" aria-label="ABAP Cloud &amp; CDS source editor"></div>
+      <div id="diagnostics-bar"></div>
+    </section>
+
+    <section class="pane">
+      <div class="pane-header">
+        <div class="tabs">
+          <button id="tab-console" class="tab active">ADT Console &amp; Unit</button>
+          <button id="tab-debug" class="tab">🐞 Debugger (/h)</button>
+          <button id="tab-preview" class="tab">Data Preview (F8)</button>
+          <button id="tab-disasm" class="tab">Bytecode</button>
+        </div>
+        <div id="preview-picker-wrap" style="display:none;align-items:center;gap:6px;">
+          <span>Entity:</span>
+          <select id="entity-select" aria-label="Select table or CDS view for Data Preview" style="padding:3px 8px;font-size:12px;"></select>
+        </div>
+      </div>
+      <div id="output-container"></div>
+    </section>
+  </main>
+
+  <script type="module" src="./dist/app.bundle.js"></script>
+</body>
+</html>

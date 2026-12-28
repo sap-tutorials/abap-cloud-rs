@@ -1,0 +1,880 @@
+//! Runtime `AbapValue`, copy-on-write `Itab`, ABAP assignment conversions, and comparisons.
+
+use std::cmp::Ordering;
+use std::rc::Rc;
+
+use serde::{Deserialize, Serialize};
+
+use crate::ValueError;
+use crate::datetime::{abap_int_to_dats, dats_to_abap_int, seconds_to_tims, tims_to_seconds};
+use crate::decimal::PackedDecimal;
+use crate::types::{AbapType, StructType, TableKind, TableType};
+
+/// Heap arena index for object instances (`CLASS`) or boxed `REF TO data`.
+pub type HeapId = usize;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StructValue {
+    pub ty: Rc<StructType>,
+    pub fields: Vec<AbapValue>,
+}
+
+impl StructValue {
+    #[must_use]
+    pub fn get(&self, name: &str) -> Option<&AbapValue> {
+        self.ty.field_index(name).map(|idx| &self.fields[idx])
+    }
+
+    pub fn get_mut(&mut self, name: &str) -> Option<&mut AbapValue> {
+        self.ty.field_index(name).map(|idx| &mut self.fields[idx])
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SortSpec {
+    pub field: Option<String>,
+    pub descending: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ItabData {
+    pub ty: Rc<TableType>,
+    pub rows: Vec<AbapValue>,
+}
+
+impl ItabData {
+    #[must_use]
+    pub fn new(ty: Rc<TableType>) -> Self {
+        Self {
+            ty,
+            rows: Vec::new(),
+        }
+    }
+
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.rows.len()
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.rows.is_empty()
+    }
+
+    /// `APPEND row TO itab` (1-based `sy-tabix` returned).
+    pub fn append(&mut self, row: AbapValue) -> Result<usize, ValueError> {
+        let coerced = row.convert_to(&self.ty.row_type)?;
+        if matches!(self.ty.kind, TableKind::Sorted | TableKind::Hashed) {
+            return self.insert_by_key(coerced).map(|opt| opt.unwrap_or(0));
+        }
+        self.rows.push(coerced);
+        Ok(self.rows.len())
+    }
+
+    /// `INSERT row INTO TABLE itab`. Returns `Ok(Some(tabix_1based))` on success,
+    /// `Ok(None)` when `UNIQUE` key rejected a duplicate (`sy-subrc = 4`).
+    pub fn insert_by_key(&mut self, row: AbapValue) -> Result<Option<usize>, ValueError> {
+        let coerced = row.convert_to(&self.ty.row_type)?;
+        match self.ty.kind {
+            TableKind::Standard => {
+                self.rows.push(coerced);
+                Ok(Some(self.rows.len()))
+            }
+            TableKind::Sorted => {
+                let pos = self.rows.partition_point(|existing| {
+                    compare_row_keys(existing, &coerced, &self.ty.key_fields).is_lt()
+                });
+                if self.ty.unique
+                    && pos < self.rows.len()
+                    && compare_row_keys(&self.rows[pos], &coerced, &self.ty.key_fields).is_eq()
+                {
+                    return Ok(None);
+                }
+                // For non-unique sorted tables, insert after equal-key peers
+                let insert_at = if !self.ty.unique {
+                    self.rows.partition_point(|existing| {
+                        compare_row_keys(existing, &coerced, &self.ty.key_fields).is_le()
+                    })
+                } else {
+                    pos
+                };
+                self.rows.insert(insert_at, coerced);
+                Ok(Some(insert_at + 1))
+            }
+            TableKind::Hashed => {
+                let dup = self.rows.iter().any(|existing| {
+                    compare_row_keys(existing, &coerced, &self.ty.key_fields).is_eq()
+                });
+                if dup {
+                    return Ok(None);
+                }
+                self.rows.push(coerced);
+                Ok(Some(self.rows.len()))
+            }
+        }
+    }
+
+    /// 1-based index lookup (`lt_tab[ idx ]` or `READ TABLE lt_tab INDEX idx`).
+    #[must_use]
+    pub fn get_1based(&self, idx: i64) -> Option<&AbapValue> {
+        if idx <= 0 {
+            return None;
+        }
+        self.rows.get((idx - 1) as usize)
+    }
+
+    pub fn get_1based_mut(&mut self, idx: i64) -> Option<&mut AbapValue> {
+        if idx <= 0 {
+            return None;
+        }
+        self.rows.get_mut((idx - 1) as usize)
+    }
+
+    /// Key lookup (`READ TABLE ... WITH KEY k1 = v1 ...` or `lt_tab[ k1 = v1 ]`).
+    /// Returns `(1-based tabix, &AbapValue)`.
+    #[must_use]
+    pub fn find_by_predicates(
+        &self,
+        predicates: &[(String, AbapValue)],
+    ) -> Option<(usize, &AbapValue)> {
+        for (i, row) in self.rows.iter().enumerate() {
+            let matched = predicates.iter().all(|(field, expected)| {
+                if field.eq_ignore_ascii_case("table_line") || field.is_empty() {
+                    row.abap_eq(expected)
+                } else if let Some(val) = row.field(field) {
+                    val.abap_eq(expected)
+                } else {
+                    false
+                }
+            });
+            if matched {
+                return Some((i + 1, row));
+            }
+        }
+        None
+    }
+
+    pub fn sort(&mut self, specs: &[SortSpec], default_descending: bool) {
+        if matches!(self.ty.kind, TableKind::Sorted) {
+            return;
+        }
+        if specs.is_empty() {
+            let keys = self.ty.key_fields.clone();
+            self.rows.sort_by(|a, b| {
+                let ord = if keys.is_empty() {
+                    a.abap_cmp(b)
+                } else {
+                    compare_row_keys(a, b, &keys)
+                };
+                if default_descending {
+                    ord.reverse()
+                } else {
+                    ord
+                }
+            });
+            return;
+        }
+        self.rows.sort_by(|a, b| {
+            for spec in specs {
+                let ord = match &spec.field {
+                    Some(f) if !f.eq_ignore_ascii_case("table_line") => {
+                        match (a.field(f), b.field(f)) {
+                            (Some(va), Some(vb)) => va.abap_cmp(vb),
+                            _ => Ordering::Equal,
+                        }
+                    }
+                    _ => a.abap_cmp(b),
+                };
+                if ord != Ordering::Equal {
+                    return if spec.descending { ord.reverse() } else { ord };
+                }
+            }
+            Ordering::Equal
+        });
+    }
+}
+
+fn compare_row_keys(a: &AbapValue, b: &AbapValue, key_fields: &[String]) -> Ordering {
+    if key_fields.is_empty() {
+        return a.abap_cmp(b);
+    }
+    for k in key_fields {
+        if k.eq_ignore_ascii_case("table_line") {
+            let ord = a.abap_cmp(b);
+            if ord != Ordering::Equal {
+                return ord;
+            }
+            continue;
+        }
+        if let (Some(va), Some(vb)) = (a.field(k), b.field(k)) {
+            let ord = va.abap_cmp(vb);
+            if ord != Ordering::Equal {
+                return ord;
+            }
+        }
+    }
+    Ordering::Equal
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum AbapValue {
+    Int4(i32),
+    Int8(i64),
+    Float(f64),
+    Packed(PackedDecimal),
+    Str(Rc<str>),
+    Char {
+        /// Stored without trailing spaces beyond `len`, padded logically on read/length.
+        value: String,
+        len: usize,
+    },
+    Numc {
+        /// Always exact `len` ASCII `'0'..'9'` characters.
+        digits: String,
+        len: usize,
+    },
+    Date([u8; 8]),
+    Time([u8; 6]),
+    Bool(bool),
+    XString(Vec<u8>),
+    Struct(Box<StructValue>),
+    /// Copy-on-write internal table (`Rc::make_mut` provides value-copy isolation!).
+    Table(Rc<ItabData>),
+    ObjRef {
+        class_name: String,
+        target: Option<HeapId>,
+    },
+    DataRef {
+        target_type: AbapType,
+        target: Option<HeapId>,
+    },
+}
+
+impl AbapValue {
+    #[must_use]
+    pub fn initial_for(ty: &AbapType) -> Self {
+        match ty {
+            AbapType::Int4 => Self::Int4(0),
+            AbapType::Int8 => Self::Int8(0),
+            AbapType::Float => Self::Float(0.0),
+            AbapType::Packed { len, decimals } => {
+                Self::Packed(PackedDecimal::zero(*len, *decimals))
+            }
+            AbapType::String | AbapType::Any => Self::Str(Rc::from("")),
+            AbapType::Char(len) => Self::Char {
+                value: String::new(),
+                len: (*len).max(1),
+            },
+            AbapType::Numc(len) => {
+                let n = (*len).max(1);
+                Self::Numc {
+                    digits: "0".repeat(n),
+                    len: n,
+                }
+            }
+            AbapType::Date => Self::Date(*b"00000000"),
+            AbapType::Time => Self::Time(*b"000000"),
+            AbapType::Bool => Self::Bool(false),
+            AbapType::XString => Self::XString(Vec::new()),
+            AbapType::Struct(st) | AbapType::PolymorphicStruct(st) => {
+                let fields = st.fields.iter().map(|f| Self::initial_for(&f.ty)).collect();
+                Self::Struct(Box::new(StructValue {
+                    ty: Rc::clone(st),
+                    fields,
+                }))
+            }
+            AbapType::NamedDataType(_) => Self::Str(Rc::from("")),
+            AbapType::Table(tt) => Self::Table(Rc::new(ItabData::new(Rc::clone(tt)))),
+            AbapType::ObjRef(cls) => Self::ObjRef {
+                class_name: cls.clone(),
+                target: None,
+            },
+            AbapType::DataRef(inner) => Self::DataRef {
+                target_type: (**inner).clone(),
+                target: None,
+            },
+        }
+    }
+
+    #[must_use]
+    pub fn abap_type(&self) -> AbapType {
+        match self {
+            Self::Int4(_) => AbapType::Int4,
+            Self::Int8(_) => AbapType::Int8,
+            Self::Float(_) => AbapType::Float,
+            Self::Packed(p) => AbapType::Packed {
+                len: p.len,
+                decimals: p.decimals,
+            },
+            Self::Str(_) => AbapType::String,
+            Self::Char { len, .. } => AbapType::Char(*len),
+            Self::Numc { len, .. } => AbapType::Numc(*len),
+            Self::Date(_) => AbapType::Date,
+            Self::Time(_) => AbapType::Time,
+            Self::Bool(_) => AbapType::Bool,
+            Self::XString(_) => AbapType::XString,
+            Self::Struct(s) => AbapType::Struct(Rc::clone(&s.ty)),
+            Self::Table(t) => AbapType::Table(Rc::clone(&t.ty)),
+            Self::ObjRef { class_name, .. } => AbapType::ObjRef(class_name.clone()),
+            Self::DataRef { target_type, .. } => AbapType::DataRef(Box::new(target_type.clone())),
+        }
+    }
+
+    #[must_use]
+    pub fn is_initial(&self) -> bool {
+        match self {
+            Self::Int4(v) => *v == 0,
+            Self::Int8(v) => *v == 0,
+            Self::Float(v) => *v == 0.0,
+            Self::Packed(p) => p.raw == 0,
+            Self::Str(s) => s.is_empty(),
+            Self::Char { value, .. } => value.trim_end_matches(' ').is_empty(),
+            Self::Numc { digits, .. } => digits.bytes().all(|b| b == b'0'),
+            Self::Date(d) => d == b"00000000",
+            Self::Time(t) => t == b"000000",
+            Self::Bool(b) => !*b,
+            Self::XString(b) => b.is_empty(),
+            Self::Struct(s) => s.fields.iter().all(Self::is_initial),
+            Self::Table(t) => t.is_empty(),
+            Self::ObjRef { target, .. } | Self::DataRef { target, .. } => target.is_none(),
+        }
+    }
+
+    #[must_use]
+    pub fn is_bound(&self) -> bool {
+        matches!(
+            self,
+            Self::ObjRef {
+                target: Some(_),
+                ..
+            } | Self::DataRef {
+                target: Some(_),
+                ..
+            }
+        )
+    }
+
+    /// Clear value in-place to its type's ABAP `INITIAL` state.
+    pub fn clear(&mut self) {
+        let ty = self.abap_type();
+        *self = Self::initial_for(&ty);
+    }
+
+    #[must_use]
+    pub fn field(&self, name: &str) -> Option<&AbapValue> {
+        match self {
+            Self::Struct(s) => s.get(name),
+            _ => None,
+        }
+    }
+
+    pub fn field_mut(&mut self, name: &str) -> Option<&mut AbapValue> {
+        match self {
+            Self::Struct(s) => s.get_mut(name),
+            _ => None,
+        }
+    }
+
+    /// Display representation for string templates `|...{ val }...|` and `out->write`.
+    #[must_use]
+    pub fn to_abap_string(&self) -> String {
+        match self {
+            Self::Int4(v) => v.to_string(),
+            Self::Int8(v) => v.to_string(),
+            Self::Float(v) => {
+                if v.fract() == 0.0 && v.abs() < 1e15 {
+                    format!("{v:.1}")
+                } else {
+                    v.to_string()
+                }
+            }
+            Self::Packed(p) => p.to_string(),
+            Self::Str(s) => s.to_string(),
+            Self::Char { value, .. } => value.trim_end_matches(' ').to_string(),
+            Self::Numc { digits, .. } => digits.clone(),
+            Self::Date(d) => String::from_utf8_lossy(d).into_owned(),
+            Self::Time(t) => String::from_utf8_lossy(t).into_owned(),
+            Self::Bool(b) => {
+                if *b {
+                    "X".into()
+                } else {
+                    String::new()
+                }
+            }
+            Self::XString(bytes) => {
+                let mut hex = String::with_capacity(bytes.len() * 2);
+                for b in bytes {
+                    use std::fmt::Write as _;
+                    let _ = write!(&mut hex, "{b:02X}");
+                }
+                hex
+            }
+            Self::Struct(s) => {
+                let parts: Vec<String> =
+                    s.ty.fields
+                        .iter()
+                        .zip(&s.fields)
+                        .map(|(f, v)| {
+                            format!("{}: {}", f.name.to_ascii_lowercase(), v.to_abap_string())
+                        })
+                        .collect();
+                format!("{{ {} }}", parts.join(", "))
+            }
+            Self::Table(t) => format!("[table: {} rows]", t.len()),
+            Self::ObjRef {
+                class_name,
+                target: Some(id),
+            } => format!("<ref {class_name}#{id}>"),
+            Self::ObjRef { target: None, .. } | Self::DataRef { target: None, .. } => {
+                "<initial ref>".into()
+            }
+            Self::DataRef {
+                target: Some(id), ..
+            } => format!("<dref#{id}>"),
+        }
+    }
+
+    pub fn to_i64(&self) -> Result<i64, ValueError> {
+        match self {
+            Self::Int4(v) => Ok(i64::from(*v)),
+            Self::Int8(v) => Ok(*v),
+            Self::Float(v) => Ok(v.round() as i64),
+            Self::Packed(p) => Ok(p.to_i64_rounded()),
+            Self::Date(d) => Ok(dats_to_abap_int(d)),
+            Self::Time(t) => Ok(tims_to_seconds(t)),
+            Self::Bool(b) => Ok(i64::from(*b)),
+            Self::Numc { digits, .. } => digits
+                .trim()
+                .parse::<i64>()
+                .map_err(|_| ValueError::ConversionNoNumber(digits.clone())),
+            Self::Str(s) => parse_str_to_i64(s),
+            Self::Char { value, .. } => parse_str_to_i64(value),
+            other => Err(ValueError::IncompatibleTypes {
+                from: other.abap_type().label(),
+                to: "int8".into(),
+            }),
+        }
+    }
+
+    pub fn to_packed(&self, len: u8, decimals: u8) -> Result<PackedDecimal, ValueError> {
+        match self {
+            Self::Packed(p) => p.rescale(len, decimals),
+            Self::Int4(v) => PackedDecimal::from_i64(i64::from(*v), len, decimals),
+            Self::Int8(v) => PackedDecimal::from_i64(*v, len, decimals),
+            Self::Float(v) => PackedDecimal::from_f64(*v, len, decimals),
+            Self::Str(s) => PackedDecimal::parse_str(s, len, decimals),
+            Self::Char { value, .. } => PackedDecimal::parse_str(value, len, decimals),
+            Self::Numc { digits, .. } => PackedDecimal::parse_str(digits, len, decimals),
+            Self::Date(d) => PackedDecimal::from_i64(dats_to_abap_int(d), len, decimals),
+            Self::Time(t) => PackedDecimal::from_i64(tims_to_seconds(t), len, decimals),
+            other => Err(ValueError::IncompatibleTypes {
+                from: other.abap_type().label(),
+                to: format!("p({len}) DECIMALS {decimals}"),
+            }),
+        }
+    }
+
+    pub fn to_f64(&self) -> Result<f64, ValueError> {
+        match self {
+            Self::Float(v) => Ok(*v),
+            Self::Int4(v) => Ok(f64::from(*v)),
+            Self::Int8(v) => Ok(*v as f64),
+            Self::Packed(p) => Ok(p.to_f64()),
+            Self::Date(d) => Ok(dats_to_abap_int(d) as f64),
+            Self::Time(t) => Ok(tims_to_seconds(t) as f64),
+            Self::Str(s) => s
+                .trim()
+                .parse::<f64>()
+                .map_err(|_| ValueError::ConversionNoNumber(s.to_string())),
+            Self::Char { value, .. } => value
+                .trim()
+                .parse::<f64>()
+                .map_err(|_| ValueError::ConversionNoNumber(value.clone())),
+            Self::Numc { digits, .. } => digits
+                .parse::<f64>()
+                .map_err(|_| ValueError::ConversionNoNumber(digits.clone())),
+            other => Err(ValueError::IncompatibleTypes {
+                from: other.abap_type().label(),
+                to: "f".into(),
+            }),
+        }
+    }
+
+    /// Convert `self` to `target` following ABAP assignment / `CONV` conversion rules.
+    pub fn convert_to(&self, target: &AbapType) -> Result<Self, ValueError> {
+        match target {
+            AbapType::Any => Ok(self.clone()),
+            AbapType::Int4 => {
+                let n = self.to_i64()?;
+                let v = i32::try_from(n).map_err(|_| ValueError::ArithmeticOverflow)?;
+                Ok(Self::Int4(v))
+            }
+            AbapType::Int8 => Ok(Self::Int8(self.to_i64()?)),
+            AbapType::Float => Ok(Self::Float(self.to_f64()?)),
+            AbapType::Packed { len, decimals } => {
+                Ok(Self::Packed(self.to_packed(*len, *decimals)?))
+            }
+            AbapType::String => Ok(Self::Str(Rc::from(self.to_abap_string()))),
+            AbapType::Char(len) => {
+                let max_len = (*len).max(1);
+                let raw = match self {
+                    Self::Bool(b) => {
+                        if *b {
+                            "X".to_string()
+                        } else {
+                            String::new()
+                        }
+                    }
+                    _ => self.to_abap_string(),
+                };
+                let truncated: String = raw
+                    .chars()
+                    .take(max_len)
+                    .collect::<String>()
+                    .trim_end_matches(' ')
+                    .to_string();
+                Ok(Self::Char {
+                    value: truncated,
+                    len: max_len,
+                })
+            }
+            AbapType::Numc(len) => {
+                let n = (*len).max(1);
+                let digits_only: String = match self {
+                    Self::Int4(_) | Self::Int8(_) | Self::Packed(_) | Self::Float(_) => {
+                        let iv = self.to_i64()?.unsigned_abs();
+                        iv.to_string()
+                    }
+                    _ => self
+                        .to_abap_string()
+                        .chars()
+                        .filter(char::is_ascii_digit)
+                        .collect(),
+                };
+                let padded = if digits_only.len() >= n {
+                    digits_only[digits_only.len() - n..].to_string()
+                } else {
+                    format!("{digits_only:0>n$}")
+                };
+                Ok(Self::Numc {
+                    digits: padded,
+                    len: n,
+                })
+            }
+            AbapType::Date => match self {
+                Self::Date(d) => Ok(Self::Date(*d)),
+                Self::Int4(_) | Self::Int8(_) | Self::Packed(_) | Self::Float(_) => {
+                    Ok(Self::Date(abap_int_to_dats(self.to_i64()?)))
+                }
+                _ => {
+                    let s = self.to_abap_string();
+                    let mut out = *b"00000000";
+                    for (i, b) in s.bytes().take(8).enumerate() {
+                        out[i] = b;
+                    }
+                    Ok(Self::Date(out))
+                }
+            },
+            AbapType::Time => match self {
+                Self::Time(t) => Ok(Self::Time(*t)),
+                Self::Int4(_) | Self::Int8(_) | Self::Packed(_) | Self::Float(_) => {
+                    Ok(Self::Time(seconds_to_tims(self.to_i64()?)))
+                }
+                _ => {
+                    let s = self.to_abap_string();
+                    let mut out = *b"000000";
+                    for (i, b) in s.bytes().take(6).enumerate() {
+                        out[i] = b;
+                    }
+                    Ok(Self::Time(out))
+                }
+            },
+            AbapType::Bool => {
+                let b = match self {
+                    Self::Bool(v) => *v,
+                    Self::Str(s) => s.as_ref() == "X" || s.eq_ignore_ascii_case("true"),
+                    Self::Char { value, .. } => value == "X" || value.eq_ignore_ascii_case("true"),
+                    _ => !self.is_initial(),
+                };
+                Ok(Self::Bool(b))
+            }
+            AbapType::XString => match self {
+                Self::XString(b) => Ok(Self::XString(b.clone())),
+                _ => {
+                    let hex = self.to_abap_string();
+                    let clean = hex.trim();
+                    let mut bytes = Vec::with_capacity(clean.len() / 2);
+                    let raw = clean.as_bytes();
+                    let mut i = 0;
+                    while i + 1 < raw.len() {
+                        let pair = std::str::from_utf8(&raw[i..i + 2]).unwrap_or("00");
+                        let byte = u8::from_str_radix(pair, 16)
+                            .map_err(|_| ValueError::ConversionNoNumber(hex.clone()))?;
+                        bytes.push(byte);
+                        i += 2;
+                    }
+                    Ok(Self::XString(bytes))
+                }
+            },
+            AbapType::PolymorphicStruct(req_st) => match self {
+                Self::Struct(src_st) => {
+                    // Validate every required component in `ANY STRUCTURE CONTAINING ...` (order-independent)
+                    // and preserve ALL runtime fields (structural elasticity)!
+                    let out_st = (**src_st).clone();
+                    for rf in &req_st.fields {
+                        let Some(fidx) = out_st.ty.field_index(&rf.name) else {
+                            return Err(ValueError::IncompatibleTypes {
+                                from: self.abap_type().label(),
+                                to: target.label(),
+                            });
+                        };
+                        if !out_st.ty.fields[fidx].ty.is_compatible_with(&rf.ty) {
+                            return Err(ValueError::IncompatibleTypes {
+                                from: out_st.ty.fields[fidx].ty.label(),
+                                to: rf.ty.label(),
+                            });
+                        }
+                    }
+                    Ok(Self::Struct(Box::new(out_st)))
+                }
+                other => Err(ValueError::IncompatibleTypes {
+                    from: other.abap_type().label(),
+                    to: target.label(),
+                }),
+            },
+            AbapType::NamedDataType(_) => Ok(self.clone()),
+            AbapType::Struct(target_st) => match self {
+                Self::Struct(src_st) => {
+                    // Positional assignment if exact same layout, otherwise field-wise when compatible
+                    if src_st.ty.fields.len() == target_st.fields.len()
+                        && src_st
+                            .ty
+                            .fields
+                            .iter()
+                            .zip(&target_st.fields)
+                            .all(|(a, b)| a.name == b.name)
+                    {
+                        let mut fields = Vec::with_capacity(target_st.fields.len());
+                        for (val, tf) in src_st.fields.iter().zip(&target_st.fields) {
+                            fields.push(val.convert_to(&tf.ty)?);
+                        }
+                        Ok(Self::Struct(Box::new(StructValue {
+                            ty: Rc::clone(target_st),
+                            fields,
+                        })))
+                    } else {
+                        // Component-by-position fallback for flat/compatible structures
+                        let mut fields = Vec::with_capacity(target_st.fields.len());
+                        for (idx, tf) in target_st.fields.iter().enumerate() {
+                            if let Some(sv) = src_st.fields.get(idx) {
+                                fields.push(sv.convert_to(&tf.ty)?);
+                            } else {
+                                fields.push(Self::initial_for(&tf.ty));
+                            }
+                        }
+                        Ok(Self::Struct(Box::new(StructValue {
+                            ty: Rc::clone(target_st),
+                            fields,
+                        })))
+                    }
+                }
+                other => Err(ValueError::IncompatibleTypes {
+                    from: other.abap_type().label(),
+                    to: target.label(),
+                }),
+            },
+            AbapType::Table(target_tt) => match self {
+                Self::Table(src_tt) => {
+                    if src_tt.ty == *target_tt {
+                        // O(1) Copy-on-write share!
+                        return Ok(Self::Table(Rc::clone(src_tt)));
+                    }
+                    let mut new_itab = ItabData::new(Rc::clone(target_tt));
+                    for row in &src_tt.rows {
+                        new_itab.append(row.clone())?;
+                    }
+                    Ok(Self::Table(Rc::new(new_itab)))
+                }
+                other => Err(ValueError::IncompatibleTypes {
+                    from: other.abap_type().label(),
+                    to: target.label(),
+                }),
+            },
+            AbapType::ObjRef(target_cls) => match self {
+                Self::ObjRef { target, .. } => Ok(Self::ObjRef {
+                    class_name: target_cls.clone(),
+                    target: *target,
+                }),
+                other => Err(ValueError::IncompatibleTypes {
+                    from: other.abap_type().label(),
+                    to: target.label(),
+                }),
+            },
+            AbapType::DataRef(inner) => match self {
+                Self::DataRef { target, .. } => Ok(Self::DataRef {
+                    target_type: (**inner).clone(),
+                    target: *target,
+                }),
+                other => Err(ValueError::IncompatibleTypes {
+                    from: other.abap_type().label(),
+                    to: target.label(),
+                }),
+            },
+        }
+    }
+
+    /// `CORRESPONDING #( src [MAPPING dst = src ...] )` component-by-name copy!
+    pub fn move_corresponding_from(
+        &mut self,
+        src: &AbapValue,
+        mappings: &[(String, String)],
+    ) -> Result<(), ValueError> {
+        match (self, src) {
+            (Self::Struct(dst_s), Self::Struct(src_s)) => {
+                let dst_fields = dst_s.ty.fields.clone();
+                for (idx, df) in dst_fields.iter().enumerate() {
+                    let src_name = mappings
+                        .iter()
+                        .find(|(target_f, _)| target_f.eq_ignore_ascii_case(&df.name))
+                        .map_or(df.name.as_str(), |(_, src_f)| src_f.as_str());
+                    if let Some(sv) = src_s.get(src_name) {
+                        if matches!(df.ty, AbapType::Struct(_))
+                            && matches!(sv, AbapValue::Struct(_))
+                        {
+                            dst_s.fields[idx].move_corresponding_from(sv, &[])?;
+                        } else {
+                            dst_s.fields[idx] = sv.convert_to(&df.ty)?;
+                        }
+                    }
+                }
+                Ok(())
+            }
+            (Self::Table(dst_rc), Self::Table(src_rc)) => {
+                let dst_tab = Rc::make_mut(dst_rc);
+                dst_tab.rows.clear();
+                for srow in &src_rc.rows {
+                    let mut drow = AbapValue::initial_for(&dst_tab.ty.row_type);
+                    drow.move_corresponding_from(srow, mappings)?;
+                    let _ = dst_tab.append(drow)?;
+                }
+                Ok(())
+            }
+            (dst, other) => Err(ValueError::IncompatibleTypes {
+                from: other.abap_type().label(),
+                to: dst.abap_type().label(),
+            }),
+        }
+    }
+
+    #[must_use]
+    pub fn abap_eq(&self, other: &Self) -> bool {
+        self.abap_cmp(other) == Ordering::Equal
+    }
+
+    #[must_use]
+    pub fn abap_cmp(&self, other: &Self) -> Ordering {
+        // Numeric promotion if either operand is numeric (and the other can parse or is numeric)
+        if self.abap_type().is_numeric() || other.abap_type().is_numeric() {
+            if matches!(self, Self::Float(_)) || matches!(other, Self::Float(_)) {
+                if let (Ok(a), Ok(b)) = (self.to_f64(), other.to_f64()) {
+                    return a.total_cmp(&b);
+                }
+            } else if matches!(self, Self::Packed(_)) || matches!(other, Self::Packed(_)) {
+                if let (Ok(a), Ok(b)) = (self.to_packed(16, 14), other.to_packed(16, 14)) {
+                    return a.cmp(&b);
+                }
+            } else if let (Ok(a), Ok(b)) = (self.to_i64(), other.to_i64()) {
+                return a.cmp(&b);
+            }
+        }
+
+        // Date / Time integer promotion when compared against numbers handled above; same-type next:
+        match (self, other) {
+            (Self::Str(a), Self::Str(b)) => a.cmp(b),
+            // ABAP `c` comparison ignores trailing blanks; `string` vs `c` converts `c` trimmed!
+            (Self::Char { value: a, .. }, Self::Char { value: b, .. }) => {
+                a.trim_end_matches(' ').cmp(b.trim_end_matches(' '))
+            }
+            (Self::Bool(a), Self::Bool(b)) => a.cmp(b),
+            (Self::ObjRef { target: a, .. }, Self::ObjRef { target: b, .. }) => a.cmp(b),
+            (Self::Struct(a), Self::Struct(b)) => {
+                for (va, vb) in a.fields.iter().zip(&b.fields) {
+                    let ord = va.abap_cmp(vb);
+                    if ord != Ordering::Equal {
+                        return ord;
+                    }
+                }
+                a.fields.len().cmp(&b.fields.len())
+            }
+            (Self::Table(a), Self::Table(b)) => {
+                for (ra, rb) in a.rows.iter().zip(&b.rows) {
+                    let ord = ra.abap_cmp(rb);
+                    if ord != Ordering::Equal {
+                        return ord;
+                    }
+                }
+                a.len().cmp(&b.len())
+            }
+            _ => {
+                let sa = self.to_abap_string();
+                let sb = other.to_abap_string();
+                sa.trim_end_matches(' ').cmp(sb.trim_end_matches(' '))
+            }
+        }
+    }
+
+    /// ABAP `CS` (Contains String, case-insensitive).
+    #[must_use]
+    pub fn contains_string(&self, needle: &Self) -> bool {
+        let hay = self.to_abap_string().to_ascii_lowercase();
+        let sub = needle.to_abap_string().to_ascii_lowercase();
+        hay.contains(&sub)
+    }
+
+    /// ABAP `CP` (Covers Pattern: `*` any chars, `+` single char, `#` escape; case-insensitive unless escaped).
+    #[must_use]
+    pub fn covers_pattern(&self, pattern: &Self) -> bool {
+        let text: Vec<char> = self.to_abap_string().chars().collect();
+        let pat: Vec<char> = pattern.to_abap_string().chars().collect();
+        cp_match(&text, &pat)
+    }
+}
+
+fn parse_str_to_i64(s: &str) -> Result<i64, ValueError> {
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        return Ok(0);
+    }
+    if let Ok(v) = trimmed.parse::<i64>() {
+        return Ok(v);
+    }
+    let pd = PackedDecimal::parse_str(trimmed, 16, 6)?;
+    Ok(pd.to_i64_rounded())
+}
+
+fn cp_match(text: &[char], pat: &[char]) -> bool {
+    if pat.is_empty() {
+        return text.is_empty();
+    }
+    if pat[0] == '*' {
+        for skip in 0..=text.len() {
+            if cp_match(&text[skip..], &pat[1..]) {
+                return true;
+            }
+        }
+        return false;
+    }
+    if pat[0] == '#' {
+        if pat.len() < 2 || text.is_empty() {
+            return false;
+        }
+        return text[0] == pat[1] && cp_match(&text[1..], &pat[2..]);
+    }
+    if text.is_empty() {
+        return false;
+    }
+    if pat[0] == '+' || text[0].eq_ignore_ascii_case(&pat[0]) {
+        return cp_match(&text[1..], &pat[1..]);
+    }
+    false
+}

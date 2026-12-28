@@ -1,0 +1,1903 @@
+//! Recursive-descent ABAP Cloud expression, constructor-expression, string-template,
+//! and place-expression parser over `kirigami-parser` token slices.
+
+use std::rc::Rc;
+
+use abap_cloud_value::{AbapType, AbapValue, PackedDecimal, TableKind, TableType};
+use kirigami_parser::abap::SyntaxKind as K;
+use kirigami_parser::abap::SyntaxToken;
+
+use crate::model::{
+    BinOp, CallReceiver, CompatibleTarget, HirCallArg, HirExpr, HirForClause, HirPlace,
+    HirTemplatePart, HirValueRow, TableLookup, TemplateAlign, TemplateCase, UnaryOp,
+};
+use crate::types_lower::{TypeScope, kw_at, parse_type_spec_tokens, read_qualified_name};
+
+const BUILTIN_FUNCTIONS: &[&str] = &[
+    "LINES",
+    "STRLEN",
+    "NUMOFCHAR",
+    "TO_UPPER",
+    "TO_LOWER",
+    "CONDENSE",
+    "SUBSTRING",
+    "SUBSTRING_AFTER",
+    "SUBSTRING_BEFORE",
+    "REPLACE",
+    "REVERSE",
+    "REPEAT",
+    "CONCAT_LINES_OF",
+    "CONTAINS",
+    "FIND",
+    "COUNT",
+    "ABS",
+    "SIGN",
+    "CEIL",
+    "FLOOR",
+    "TRUNC",
+    "FRAC",
+    "ROUND",
+    "IPOW",
+    "SQRT",
+    "NMAX",
+    "NMIN",
+    "XSDBOOL",
+    "BOOLC",
+    "LINE_EXISTS",
+    "LINE_INDEX",
+    "MATCHES",
+    "MATCH",
+    "SEGMENT",
+    "SHIFT_LEFT",
+    "SHIFT_RIGHT",
+    "TO_MIXED",
+    "FROM_MIXED",
+    "DISTANCE",
+    "CONTAINS_ANY_OF",
+    "CONTAINS_ANY_NOT_OF",
+    "CMAX",
+    "CMIN",
+    "XSTRLEN",
+    "ESCAPE",
+    "UTCLONG_CURRENT",
+    "UTCLONG_ADD",
+    "UTCLONG_DIFF",
+];
+
+pub struct ExprParser<'a, 's> {
+    toks: &'a [SyntaxToken],
+    pos: usize,
+    scope: &'s TypeScope<'s>,
+}
+
+impl<'a, 's> ExprParser<'a, 's> {
+    #[must_use]
+    pub fn new(toks: &'a [SyntaxToken], scope: &'s TypeScope<'s>) -> Self {
+        Self {
+            toks,
+            pos: 0,
+            scope,
+        }
+    }
+
+    #[must_use]
+    pub fn pos(&self) -> usize {
+        self.pos
+    }
+
+    pub fn set_pos(&mut self, pos: usize) {
+        self.pos = pos;
+    }
+
+    #[must_use]
+    pub fn is_eof(&self) -> bool {
+        self.pos >= self.toks.len()
+    }
+
+    fn peek(&self) -> Option<&'a SyntaxToken> {
+        self.toks.get(self.pos)
+    }
+
+    fn peek_n(&self, offset: usize) -> Option<&'a SyntaxToken> {
+        self.toks.get(self.pos + offset)
+    }
+
+    fn bump(&mut self) -> Option<&'a SyntaxToken> {
+        let t = self.toks.get(self.pos)?;
+        self.pos += 1;
+        Some(t)
+    }
+
+    fn at_kw(&self, kw: &str) -> bool {
+        kw_at(self.toks, self.pos, kw)
+    }
+
+    fn eat_kw(&mut self, kw: &str) -> bool {
+        if self.at_kw(kw) {
+            self.pos += 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn at_kind(&self, k: K) -> bool {
+        self.peek().is_some_and(|t| t.kind() == k)
+    }
+
+    fn eat_kind(&mut self, k: K) -> bool {
+        if self.at_kind(k) {
+            self.pos += 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Logical `OR` (lowest precedence).
+    pub fn parse_cond(&mut self) -> Result<HirExpr, String> {
+        let mut lhs = self.parse_and()?;
+        while self.eat_kw("OR") {
+            let rhs = self.parse_and()?;
+            lhs = HirExpr::Binary {
+                op: BinOp::Or,
+                lhs: Box::new(lhs),
+                rhs: Box::new(rhs),
+            };
+        }
+        Ok(lhs)
+    }
+
+    fn parse_and(&mut self) -> Result<HirExpr, String> {
+        let mut lhs = self.parse_not()?;
+        while self.eat_kw("AND") {
+            let rhs = self.parse_not()?;
+            lhs = HirExpr::Binary {
+                op: BinOp::And,
+                lhs: Box::new(lhs),
+                rhs: Box::new(rhs),
+            };
+        }
+        Ok(lhs)
+    }
+
+    fn parse_not(&mut self) -> Result<HirExpr, String> {
+        if self.eat_kw("NOT") {
+            let inner = self.parse_not()?;
+            return Ok(HirExpr::Unary {
+                op: UnaryOp::Not,
+                expr: Box::new(inner),
+            });
+        }
+        self.parse_comparison()
+    }
+
+    fn parse_comparison(&mut self) -> Result<HirExpr, String> {
+        let lhs = self.parse_concat()?;
+
+        // `IS [NOT] INITIAL | BOUND | ASSIGNED | COMPATIBLE WITH <spec>`
+        if self.eat_kw("IS") {
+            let negated = self.eat_kw("NOT");
+            if self.eat_kw("INITIAL") {
+                return Ok(HirExpr::IsInitial {
+                    expr: Box::new(lhs),
+                    negated,
+                });
+            }
+            if self.eat_kw("BOUND") {
+                return Ok(HirExpr::IsBound {
+                    expr: Box::new(lhs),
+                    negated,
+                });
+            }
+            if self.eat_kw("ASSIGNED") {
+                let fs_name = match &lhs {
+                    HirExpr::Var(n) => n.clone(),
+                    _ => String::new(),
+                };
+                return Ok(HirExpr::IsAssigned { fs_name, negated });
+            }
+            if self.eat_kw("COMPATIBLE") && self.eat_kw("WITH") {
+                let target = self.parse_compatible_target()?;
+                return Ok(HirExpr::IsCompatibleWith {
+                    expr: Box::new(lhs),
+                    target,
+                    negated,
+                });
+            }
+            return Err("expected INITIAL, BOUND, ASSIGNED, or COMPATIBLE WITH after IS".into());
+        }
+
+        // `[NOT] BETWEEN low AND high`
+        let neg_between = if self.at_kw("NOT")
+            && self
+                .peek_n(1)
+                .is_some_and(|t| t.text().eq_ignore_ascii_case("BETWEEN"))
+        {
+            self.pos += 1;
+            true
+        } else {
+            false
+        };
+        if self.eat_kw("BETWEEN") {
+            let low = self.parse_concat()?;
+            if !self.eat_kw("AND") {
+                return Err("expected AND in BETWEEN condition".into());
+            }
+            let high = self.parse_concat()?;
+            return Ok(HirExpr::Between {
+                expr: Box::new(lhs),
+                low: Box::new(low),
+                high: Box::new(high),
+                negated: neg_between,
+            });
+        }
+
+        // `[NOT] IN lt_range`
+        let neg_in = if self.at_kw("NOT")
+            && self
+                .peek_n(1)
+                .is_some_and(|t| t.text().eq_ignore_ascii_case("IN"))
+        {
+            self.pos += 1;
+            true
+        } else {
+            false
+        };
+        if self.eat_kw("IN") {
+            let rhs = self.parse_concat()?;
+            return Ok(HirExpr::Binary {
+                op: if neg_in {
+                    BinOp::NotInRange
+                } else {
+                    BinOp::InRange
+                },
+                lhs: Box::new(lhs),
+                rhs: Box::new(rhs),
+            });
+        }
+
+        if let Some(op) = self.try_eat_cmp_op() {
+            let rhs = self.parse_concat()?;
+            return Ok(HirExpr::Binary {
+                op,
+                lhs: Box::new(lhs),
+                rhs: Box::new(rhs),
+            });
+        }
+
+        Ok(lhs)
+    }
+
+    pub fn parse_compatible_target(&mut self) -> Result<CompatibleTarget, String> {
+        if self.at_kw("TYPE")
+            && self
+                .peek_n(1)
+                .is_some_and(|t| t.text().eq_ignore_ascii_case("OF"))
+        {
+            self.pos += 2;
+            let e = self.parse_postfix()?;
+            return Ok(CompatibleTarget::TypeOf(Box::new(e)));
+        }
+        if self.at_kw("LINE")
+            && self
+                .peek_n(1)
+                .is_some_and(|t| t.text().eq_ignore_ascii_case("TYPE"))
+            && self
+                .peek_n(2)
+                .is_some_and(|t| t.text().eq_ignore_ascii_case("OF"))
+        {
+            self.pos += 3;
+            let e = self.parse_postfix()?;
+            return Ok(CompatibleTarget::LineTypeOf(Box::new(e)));
+        }
+        if self.at_kw("REF")
+            && self
+                .peek_n(1)
+                .is_some_and(|t| t.text().eq_ignore_ascii_case("TYPE"))
+            && self
+                .peek_n(2)
+                .is_some_and(|t| t.text().eq_ignore_ascii_case("OF"))
+        {
+            self.pos += 3;
+            let e = self.parse_postfix()?;
+            return Ok(CompatibleTarget::RefTypeOf(Box::new(e)));
+        }
+        if self.at_kw("LINE")
+            && self
+                .peek_n(1)
+                .is_some_and(|t| t.text().eq_ignore_ascii_case("OF"))
+        {
+            self.pos += 2;
+            let (tname, next_i) = read_qualified_name(self.toks, self.pos);
+            self.pos = next_i;
+            return Ok(CompatibleTarget::LineOf(tname.to_ascii_uppercase()));
+        }
+        if self.at_kw("ANY")
+            && self
+                .peek_n(1)
+                .is_some_and(|t| t.text().eq_ignore_ascii_case("TABLE"))
+        {
+            self.pos += 2;
+            return Ok(CompatibleTarget::Type(AbapType::Table(Rc::new(
+                TableType {
+                    kind: TableKind::Standard,
+                    row_type: AbapType::Any,
+                    key_fields: vec!["__ANY_TABLE".into()],
+                    unique: false,
+                },
+            ))));
+        }
+        if self.at_kw("INDEX")
+            && self
+                .peek_n(1)
+                .is_some_and(|t| t.text().eq_ignore_ascii_case("TABLE"))
+        {
+            self.pos += 2;
+            return Ok(CompatibleTarget::Type(AbapType::Table(Rc::new(
+                TableType {
+                    kind: TableKind::Standard,
+                    row_type: AbapType::Any,
+                    key_fields: vec!["__INDEX_TABLE".into()],
+                    unique: false,
+                },
+            ))));
+        }
+        if (self.at_kw("SORTED") || self.at_kw("HASHED") || self.at_kw("STANDARD"))
+            && self
+                .peek_n(1)
+                .is_some_and(|t| t.text().eq_ignore_ascii_case("TABLE"))
+            && !self
+                .peek_n(2)
+                .is_some_and(|t| t.text().eq_ignore_ascii_case("OF"))
+        {
+            let kind = if self.at_kw("SORTED") {
+                TableKind::Sorted
+            } else if self.at_kw("HASHED") {
+                TableKind::Hashed
+            } else {
+                TableKind::Standard
+            };
+            self.pos += 2;
+            return Ok(CompatibleTarget::Type(AbapType::Table(Rc::new(
+                TableType {
+                    kind,
+                    row_type: AbapType::Any,
+                    key_fields: Vec::new(),
+                    unique: false,
+                },
+            ))));
+        }
+        if self.at_kw("TABLE")
+            && !self
+                .peek_n(1)
+                .is_some_and(|t| t.text().eq_ignore_ascii_case("OF"))
+        {
+            self.pos += 1;
+            return Ok(CompatibleTarget::Type(AbapType::Table(Rc::new(
+                TableType {
+                    kind: TableKind::Standard,
+                    row_type: AbapType::Any,
+                    key_fields: Vec::new(),
+                    unique: false,
+                },
+            ))));
+        }
+
+        let start_pos = self.pos;
+        let (ty, next_i) = parse_type_spec_tokens(self.toks, self.pos, self.scope);
+        if ty == AbapType::Any
+            && next_i > start_pos
+            && !self.toks[start_pos].text().eq_ignore_ascii_case("ANY")
+            && !self.toks[start_pos].text().eq_ignore_ascii_case("DATA")
+        {
+            // Unresolved named local/global type -> resolve dynamically at VM runtime!
+            let (raw_n, after_n) = read_qualified_name(self.toks, start_pos);
+            self.pos = after_n;
+            return Ok(CompatibleTarget::Named(raw_n.to_ascii_uppercase()));
+        }
+        self.pos = next_i;
+        Ok(CompatibleTarget::Type(ty))
+    }
+
+    fn try_eat_cmp_op(&mut self) -> Option<BinOp> {
+        let t = self.peek()?;
+        let txt = t.text();
+        // `<` followed immediately by `>` (`<>`) or `=` (`<=` / `>=`) if split or combined
+        if txt == "<"
+            && let Some(n) = self.peek_n(1)
+            && n.text_range().start() == t.text_range().end()
+        {
+            if n.text() == ">" {
+                self.pos += 2;
+                return Some(BinOp::Ne);
+            }
+            if n.text() == "=" {
+                self.pos += 2;
+                return Some(BinOp::Le);
+            }
+        }
+        if txt == ">"
+            && let Some(n) = self.peek_n(1)
+            && n.text_range().start() == t.text_range().end()
+            && n.text() == "="
+        {
+            self.pos += 2;
+            return Some(BinOp::Ge);
+        }
+        let op = match txt.to_ascii_uppercase().as_str() {
+            "=" | "EQ" => BinOp::Eq,
+            "<>" | "NE" => BinOp::Ne,
+            "<" | "LT" => BinOp::Lt,
+            "<=" | "LE" => BinOp::Le,
+            ">" | "GT" => BinOp::Gt,
+            ">=" | "GE" => BinOp::Ge,
+            "CS" => BinOp::Cs,
+            "CP" => BinOp::Cp,
+            _ => return None,
+        };
+        self.pos += 1;
+        Some(op)
+    }
+
+    /// Parse general ABAP 2611/2702 value expression (supports `LET ... IN`, first-class Boolean
+    /// Value Expressions `OR` / `AND` / `NOT` / comparisons, `&&`, arithmetic, and postfix chains!).
+    pub fn parse_expr(&mut self) -> Result<HirExpr, String> {
+        if self.at_kw("LET") {
+            return self.parse_let_expr();
+        }
+        self.parse_cond()
+    }
+
+    fn parse_let_expr(&mut self) -> Result<HirExpr, String> {
+        let _ = self.eat_kw("LET");
+        let mut bindings = Vec::new();
+        while !self.is_eof() && !self.at_kw("IN") {
+            let vname = self
+                .bump()
+                .ok_or("expected variable name in LET")?
+                .text()
+                .to_ascii_uppercase();
+            if self.eat_kw("TYPE") {
+                let (_, next_i) = parse_type_spec_tokens(self.toks, self.pos, self.scope);
+                self.pos = next_i;
+            }
+            if !self.eat_eq() {
+                return Err(format!("expected `=` after `{vname}` in LET"));
+            }
+            let rhs = self.parse_concat()?;
+            bindings.push((vname, rhs));
+        }
+        if !self.eat_kw("IN") {
+            return Err("expected `IN` closing LET bindings".into());
+        }
+        let body = self.parse_expr()?;
+        Ok(HirExpr::Let {
+            bindings,
+            body: Box::new(body),
+        })
+    }
+
+    fn parse_concat(&mut self) -> Result<HirExpr, String> {
+        let mut lhs = self.parse_additive()?;
+        while self.peek().is_some_and(|t| t.text() == "&&") {
+            self.pos += 1;
+            let rhs = self.parse_additive()?;
+            lhs = HirExpr::Binary {
+                op: BinOp::Concat,
+                lhs: Box::new(lhs),
+                rhs: Box::new(rhs),
+            };
+        }
+        Ok(lhs)
+    }
+
+    fn parse_additive(&mut self) -> Result<HirExpr, String> {
+        let mut lhs = self.parse_multiplicative()?;
+        while let Some(t) = self.peek() {
+            // Only treat `-` as binary subtraction if NOT glued directly to previous identifier (`ls-comp` is handled in postfix!)
+            let op = if t.text() == "+" {
+                BinOp::Add
+            } else if t.text() == "-" {
+                BinOp::Sub
+            } else {
+                break;
+            };
+            self.pos += 1;
+            let rhs = self.parse_multiplicative()?;
+            lhs = HirExpr::Binary {
+                op,
+                lhs: Box::new(lhs),
+                rhs: Box::new(rhs),
+            };
+        }
+        Ok(lhs)
+    }
+
+    fn parse_multiplicative(&mut self) -> Result<HirExpr, String> {
+        let mut lhs = self.parse_power()?;
+        while let Some(t) = self.peek() {
+            let up = t.text().to_ascii_uppercase();
+            let op = match up.as_str() {
+                "*" => BinOp::Mul,
+                "/" => BinOp::Div,
+                "DIV" => BinOp::IntDiv,
+                "MOD" => BinOp::Mod,
+                _ => break,
+            };
+            self.pos += 1;
+            let rhs = self.parse_power()?;
+            lhs = HirExpr::Binary {
+                op,
+                lhs: Box::new(lhs),
+                rhs: Box::new(rhs),
+            };
+        }
+        Ok(lhs)
+    }
+
+    fn parse_power(&mut self) -> Result<HirExpr, String> {
+        let lhs = self.parse_unary()?;
+        if self.peek().is_some_and(|t| t.text() == "**") {
+            self.pos += 1;
+            let rhs = self.parse_power()?;
+            return Ok(HirExpr::Binary {
+                op: BinOp::Pow,
+                lhs: Box::new(lhs),
+                rhs: Box::new(rhs),
+            });
+        }
+        Ok(lhs)
+    }
+
+    fn parse_unary(&mut self) -> Result<HirExpr, String> {
+        if let Some(t) = self.peek() {
+            if t.text() == "-" {
+                self.pos += 1;
+                let inner = self.parse_unary()?;
+                return Ok(HirExpr::Unary {
+                    op: UnaryOp::Neg,
+                    expr: Box::new(inner),
+                });
+            }
+            if t.text() == "+" {
+                self.pos += 1;
+                return self.parse_unary();
+            }
+        }
+        self.parse_postfix()
+    }
+
+    fn parse_postfix(&mut self) -> Result<HirExpr, String> {
+        let mut expr = self.parse_primary()?;
+
+        loop {
+            // Glued component selector `-field`: in ABAP, `ls_row-price` or `lt_tab[ 1 ]-price`
+            // has `Dash` glued to the following field name (`dash.end == next.start`)!
+            if let Some(dash) = self.peek()
+                && dash.kind() == K::Dash
+                && let Some(next_tok) = self.peek_n(1)
+                && next_tok.text_range().start() == dash.text_range().end()
+                && matches!(next_tok.kind(), K::Ident | K::Keyword | K::Word)
+            {
+                let field = next_tok.text().to_ascii_uppercase();
+                self.pos += 2;
+                expr = HirExpr::Field {
+                    base: Box::new(expr),
+                    field,
+                };
+                continue;
+            }
+
+            // Instance selector `->` (`obj->attr` or `obj->meth( ... )`)
+            if let Some(sel) = self.peek()
+                && sel.kind() == K::Selector
+                && sel.text() == "->"
+                && let Some(member_tok) = self.peek_n(1)
+            {
+                let mut member = member_tok.text().to_ascii_uppercase();
+                self.pos += 2;
+                // Interface-qualified method `obj->if_oo_adt_classrun~main( ... )`
+                if let Some(tilde) = self.peek()
+                    && tilde.kind() == K::Selector
+                    && tilde.text() == "~"
+                    && let Some(rhs) = self.peek_n(1)
+                {
+                    member.push('~');
+                    member.push_str(&rhs.text().to_ascii_uppercase());
+                    self.pos += 2;
+                }
+                if self.at_kind(K::LParen) {
+                    let receiver = match &expr {
+                        HirExpr::Var(v) if v == "SUPER" => CallReceiver::Super,
+                        _ => CallReceiver::Expr(Box::new(expr)),
+                    };
+                    let args = self.parse_call_parens()?;
+                    expr = HirExpr::MethodCall {
+                        receiver,
+                        method: member,
+                        args,
+                    };
+                } else {
+                    expr = HirExpr::Field {
+                        base: Box::new(expr),
+                        field: member,
+                    };
+                }
+                continue;
+            }
+
+            // Table expression `itab[ ... ]` (must have `LBracket`)
+            if self.at_kind(K::LBracket) {
+                self.pos += 1;
+                let lookup = self.parse_table_bracket_lookup()?;
+                if !self.eat_kind(K::RBracket) {
+                    return Err("expected `]` closing table expression".into());
+                }
+                expr = HirExpr::TableExpr {
+                    table: Box::new(expr),
+                    lookup,
+                    optional: false,
+                    default: None,
+                };
+                continue;
+            }
+
+            break;
+        }
+
+        Ok(expr)
+    }
+
+    fn parse_primary(&mut self) -> Result<HirExpr, String> {
+        let Some(tok) = self.peek() else {
+            return Err("unexpected end of expression".into());
+        };
+
+        // Parenthesized expression or sub-condition `( ... )`
+        if tok.kind() == K::LParen {
+            self.pos += 1;
+            let inner = self.parse_cond()?;
+            if !self.eat_kind(K::RParen) {
+                return Err("expected `)`".into());
+            }
+            return Ok(inner);
+        }
+
+        // Host variable escape `@expr` (used in `INTO @DATA(...)` / `FROM @lt_tab`)
+        if tok.kind() == K::At {
+            self.pos += 1;
+            return self.parse_primary();
+        }
+
+        // Numeric literal
+        if tok.kind() == K::Number {
+            let txt = tok.text();
+            self.pos += 1;
+            if let Ok(v) = txt.parse::<i32>() {
+                return Ok(HirExpr::Literal(AbapValue::Int4(v)));
+            }
+            if let Ok(v) = txt.parse::<i64>() {
+                return Ok(HirExpr::Literal(AbapValue::Int8(v)));
+            }
+            if let Ok(v) = txt.parse::<f64>() {
+                return Ok(HirExpr::Literal(AbapValue::Float(v)));
+            }
+            return Err(format!("invalid numeric literal `{txt}`"));
+        }
+
+        // Single-quoted `'...'` CHAR literal
+        if tok.kind() == K::CharLiteral {
+            let raw = unquote(tok.text(), '\'');
+            let len = raw.chars().count().max(1);
+            self.pos += 1;
+            return Ok(HirExpr::Literal(AbapValue::Char {
+                value: raw.trim_end_matches(' ').to_string(),
+                len,
+            }));
+        }
+
+        // Backtick `` `...` `` STRING literal
+        if tok.kind() == K::StringLiteral {
+            let raw = unquote(tok.text(), '`');
+            self.pos += 1;
+            return Ok(HirExpr::Literal(AbapValue::Str(Rc::from(raw))));
+        }
+
+        // String template `|hello|` or `|hello { expr }!|`
+        if tok.kind() == K::TemplateFull {
+            let text = decode_template_text(tok.text(), '|', '|');
+            self.pos += 1;
+            return Ok(HirExpr::Template(vec![HirTemplatePart::Text(text)]));
+        }
+        if tok.kind() == K::TemplateHead {
+            return self.parse_string_template();
+        }
+
+        // ABAP 2611+ Typed Literal: `string`mystring``, `d`20271231``, `t`1253``, `b`true``, `i`42``, etc.
+        if matches!(tok.kind(), K::Ident | K::Keyword | K::Word)
+            && let Some(lit_tok) = self.peek_n(1)
+            && lit_tok.text_range().start() == tok.text_range().end()
+            && matches!(lit_tok.kind(), K::StringLiteral | K::CharLiteral)
+        {
+            let prefix = tok.text();
+            let qchar = if lit_tok.kind() == K::CharLiteral {
+                '\''
+            } else {
+                '`'
+            };
+            let raw_content = unquote(lit_tok.text(), qchar);
+            self.pos += 2;
+            let val = parse_typed_literal_value(prefix, &raw_content, qchar)?;
+            return Ok(HirExpr::Literal(val));
+        }
+
+        // Identifiers starting with `/` (`/ui2/cl_json=>serialize( ... )` or `/dmo/flight`)
+        // Note: `abap-syntax` lexes `/ui2/cl_json` as a single `K::Word` token!
+        let word_up = tok.text().to_ascii_uppercase();
+        if matches!(
+            word_up.as_str(),
+            "VALUE"
+                | "NEW"
+                | "CONV"
+                | "REF"
+                | "CORRESPONDING"
+                | "COND"
+                | "SWITCH"
+                | "REDUCE"
+                | "FILTER"
+                | "CAST"
+        ) && self.looks_like_constructor_expr()
+        {
+            return self.parse_constructor_expr(&word_up);
+        }
+
+        // Identifier / Builtin / Static `cls=>member` / Implicit `meth( ... )` / Field-Symbol `<fs>`
+        if matches!(tok.kind(), K::Ident | K::Keyword | K::Word | K::Operator) {
+            // Field symbol `<fs>` can be tokenized either as single `Word`/`Ident` `"<fs>"` OR `<` `fs` `>`!
+            if tok.text() == "<"
+                && let Some(mid) = self.peek_n(1)
+                && let Some(gt) = self.peek_n(2)
+                && gt.text() == ">"
+            {
+                let fs = format!("<{}>", mid.text().to_ascii_uppercase());
+                self.pos += 3;
+                return Ok(HirExpr::Var(fs));
+            }
+
+            let ident = tok.text().to_ascii_uppercase();
+            self.pos += 1;
+
+            // Built-in constants
+            match ident.as_str() {
+                "ABAP_TRUE" => return Ok(HirExpr::Literal(AbapValue::Bool(true))),
+                "ABAP_FALSE" => return Ok(HirExpr::Literal(AbapValue::Bool(false))),
+                "SPACE" => {
+                    return Ok(HirExpr::Literal(AbapValue::Char {
+                        value: String::new(),
+                        len: 1,
+                    }));
+                }
+                _ => {}
+            }
+
+            // Static selector `cls=>member` or `cls=>meth( ... )`
+            if let Some(sel) = self.peek()
+                && sel.kind() == K::Selector
+                && sel.text() == "=>"
+                && let Some(rhs) = self.peek_n(1)
+            {
+                let mut member = rhs.text().to_ascii_uppercase();
+                self.pos += 2;
+                if let Some(tilde) = self.peek()
+                    && tilde.kind() == K::Selector
+                    && tilde.text() == "~"
+                    && let Some(trhs) = self.peek_n(1)
+                {
+                    member.push('~');
+                    member.push_str(&trhs.text().to_ascii_uppercase());
+                    self.pos += 2;
+                }
+                if self.at_kind(K::LParen) {
+                    let args = self.parse_call_parens()?;
+                    return Ok(HirExpr::MethodCall {
+                        receiver: CallReceiver::Static(ident),
+                        method: member,
+                        args,
+                    });
+                }
+                return Ok(HirExpr::StaticMember {
+                    class_name: ident,
+                    member,
+                });
+            }
+
+            // Interface-qualified local call/attr `if_foo~bar`
+            let mut full_ident = ident;
+            if let Some(tilde) = self.peek()
+                && tilde.kind() == K::Selector
+                && tilde.text() == "~"
+                && let Some(rhs) = self.peek_n(1)
+            {
+                full_ident.push('~');
+                full_ident.push_str(&rhs.text().to_ascii_uppercase());
+                self.pos += 2;
+            }
+
+            // Call `func_or_method( ... )` — in ABAP, `(` is always glued directly to the
+            // identifier (`meth( ... )`), whereas `FOR k IN keys ( ... )` has whitespace before `(`!
+            let ident_end = self.toks[self.pos - 1].text_range().end();
+            if self
+                .peek()
+                .is_some_and(|lp| lp.kind() == K::LParen && lp.text_range().start() == ident_end)
+            {
+                // Special handling for `line_exists( itab[ ... ] )` and `line_index( itab[ ... ] )`
+                // and `xsdbool( cond )` / `boolc( cond )` which take logical conditions inside `( ... )`!
+                if matches!(full_ident.as_str(), "XSDBOOL" | "BOOLC") {
+                    self.pos += 1;
+                    let cond = self.parse_cond()?;
+                    if !self.eat_kind(K::RParen) {
+                        return Err(format!("expected `)` closing {full_ident}"));
+                    }
+                    return Ok(HirExpr::BuiltinCall {
+                        name: full_ident,
+                        args: vec![HirCallArg {
+                            name: None,
+                            expr: cond,
+                            target_place: None,
+                        }],
+                    });
+                }
+
+                let args = self.parse_call_parens()?;
+                if BUILTIN_FUNCTIONS.contains(&full_ident.as_str()) {
+                    return Ok(HirExpr::BuiltinCall {
+                        name: full_ident,
+                        args,
+                    });
+                }
+                return Ok(HirExpr::MethodCall {
+                    receiver: CallReceiver::ImplicitMe,
+                    method: full_ident,
+                    args,
+                });
+            }
+
+            return Ok(HirExpr::Var(full_ident));
+        }
+
+        Err(format!("unexpected token `{}` in expression", tok.text()))
+    }
+
+    fn looks_like_constructor_expr(&self) -> bool {
+        // `KEYWORD #( ... )` or `KEYWORD ty_name( ... )`
+        let Some(next) = self.peek_n(1) else {
+            return false;
+        };
+        if next.text() == "#" {
+            return self.peek_n(2).is_some_and(|t| t.kind() == K::LParen);
+        }
+        let (_, after_name) = read_qualified_name(self.toks, self.pos + 1);
+        after_name > self.pos + 1
+            && self
+                .toks
+                .get(after_name)
+                .is_some_and(|t| t.kind() == K::LParen)
+    }
+
+    fn parse_constructor_type_head(
+        &mut self,
+    ) -> Result<(Option<String>, Option<abap_cloud_value::AbapType>), String> {
+        self.pos += 1; // consume constructor keyword
+        if self.peek().is_some_and(|t| t.text() == "#") {
+            self.pos += 1;
+            return Ok((None, None));
+        }
+        let (name, next_i) = read_qualified_name(self.toks, self.pos);
+        self.pos = next_i;
+        let up = name.to_ascii_uppercase();
+        let resolved = self.scope.resolve_named(&up);
+        Ok((Some(up), resolved))
+    }
+
+    fn parse_constructor_expr(&mut self, kw: &str) -> Result<HirExpr, String> {
+        let (type_name, type_spec) = self.parse_constructor_type_head()?;
+        if !self.eat_kind(K::LParen) {
+            return Err(format!("expected `(` after `{kw}` type specifier"));
+        }
+
+        let res = match kw {
+            "NEW" => {
+                let args = self.parse_call_args_until_rparen()?;
+                HirExpr::ConstructorNew { type_name, args }
+            }
+            "CONV" => {
+                let inner = self.parse_expr()?;
+                HirExpr::ConstructorConv {
+                    type_spec,
+                    type_name,
+                    expr: Box::new(inner),
+                }
+            }
+            "REF" => {
+                let inner = self.parse_expr()?;
+                HirExpr::ConstructorRef {
+                    type_spec,
+                    type_name,
+                    expr: Box::new(inner),
+                }
+            }
+            "CAST" => {
+                let inner = self.parse_expr()?;
+                HirExpr::Cast {
+                    type_name: type_name.unwrap_or_else(|| "OBJECT".into()),
+                    expr: Box::new(inner),
+                }
+            }
+            "COND" => {
+                let opt_let = if self.at_kw("LET") {
+                    Some(self.parse_let_bindings_head()?)
+                } else {
+                    None
+                };
+                let mut branches = Vec::new();
+                while self.eat_kw("WHEN") {
+                    let cond = self.parse_cond()?;
+                    if !self.eat_kw("THEN") {
+                        return Err("expected THEN after WHEN in COND".into());
+                    }
+                    let val = self.parse_expr()?;
+                    branches.push((cond, val));
+                }
+                let else_expr = if self.eat_kw("ELSE") {
+                    Some(Box::new(self.parse_expr()?))
+                } else {
+                    None
+                };
+                let c = HirExpr::ConstructorCond {
+                    type_spec,
+                    type_name,
+                    branches,
+                    else_expr,
+                };
+                wrap_optional_let(opt_let, c)
+            }
+            "SWITCH" => {
+                let operand = self.parse_expr()?;
+                let mut branches = Vec::new();
+                while self.eat_kw("WHEN") {
+                    let val_match = self.parse_expr()?;
+                    if !self.eat_kw("THEN") {
+                        return Err("expected THEN after WHEN in SWITCH".into());
+                    }
+                    let res_expr = self.parse_expr()?;
+                    branches.push((val_match, res_expr));
+                }
+                let else_expr = if self.eat_kw("ELSE") {
+                    Some(Box::new(self.parse_expr()?))
+                } else {
+                    None
+                };
+                HirExpr::ConstructorSwitch {
+                    type_spec,
+                    type_name,
+                    operand: Box::new(operand),
+                    branches,
+                    else_expr,
+                }
+            }
+            "CORRESPONDING" => {
+                let base = if self.eat_kw("BASE") {
+                    if !self.eat_kind(K::LParen) {
+                        return Err("expected `(` after BASE".into());
+                    }
+                    let b = self.parse_expr()?;
+                    if !self.eat_kind(K::RParen) {
+                        return Err("expected `)` after BASE expression".into());
+                    }
+                    Some(Box::new(b))
+                } else {
+                    None
+                };
+                let source = self.parse_expr()?;
+                // Optional `DISCARDING DUPLICATES`
+                if self.eat_kw("DISCARDING") {
+                    let _ = self.eat_kw("DUPLICATES");
+                }
+                let mut mappings = Vec::new();
+                if self.eat_kw("MAPPING") {
+                    while !self.is_eof() && !self.at_kind(K::RParen) && !self.at_kw("EXCEPT") {
+                        let dst = self
+                            .bump()
+                            .ok_or("expected target field in MAPPING")?
+                            .text()
+                            .to_ascii_uppercase();
+                        if !self.peek().is_some_and(|t| t.text() == "=") {
+                            return Err("expected `=` in MAPPING".into());
+                        }
+                        self.pos += 1;
+                        let src_f = self
+                            .bump()
+                            .ok_or("expected source field in MAPPING")?
+                            .text()
+                            .to_ascii_uppercase();
+                        mappings.push((dst, src_f));
+                    }
+                }
+                if self.eat_kw("EXCEPT") {
+                    while !self.is_eof() && !self.at_kind(K::RParen) {
+                        self.pos += 1;
+                    }
+                }
+                HirExpr::ConstructorCorresponding {
+                    type_spec,
+                    type_name,
+                    base,
+                    source: Box::new(source),
+                    mappings,
+                }
+            }
+            "FILTER" => {
+                let table = self.parse_expr()?;
+                let except = self.eat_kw("EXCEPT");
+                if self.eat_kw("IN") {
+                    // Skip filter table variant for Phase 0 if encountered
+                }
+                if !self.eat_kw("WHERE") {
+                    return Err("expected WHERE in FILTER expression".into());
+                }
+                let where_cond = self.parse_cond()?;
+                HirExpr::ConstructorFilter {
+                    type_spec,
+                    type_name,
+                    table: Box::new(table),
+                    except,
+                    where_cond: Box::new(where_cond),
+                }
+            }
+            "REDUCE" => {
+                if !self.eat_kw("INIT") {
+                    return Err("expected INIT in REDUCE expression".into());
+                }
+                let mut inits = Vec::new();
+                while !self.is_eof() && !self.at_kw("FOR") {
+                    let var_name = self
+                        .bump()
+                        .ok_or("expected accumulator name in INIT")?
+                        .text()
+                        .to_ascii_uppercase();
+                    if self.eat_kw("TYPE") {
+                        let (explicit_ty, next_i) =
+                            parse_type_spec_tokens(self.toks, self.pos, self.scope);
+                        self.pos = next_i;
+                        let init_e = if self.peek().is_some_and(|t| t.text() == "=") {
+                            self.pos += 1;
+                            self.parse_expr()?
+                        } else {
+                            HirExpr::Literal(AbapValue::initial_for(&explicit_ty))
+                        };
+                        inits.push((var_name, Some(explicit_ty), init_e));
+                    } else if self.peek().is_some_and(|t| t.text() == "=") {
+                        self.pos += 1;
+                        let init_e = self.parse_expr()?;
+                        inits.push((var_name, None, init_e));
+                    } else {
+                        return Err("expected `=` or `TYPE` after INIT variable".into());
+                    }
+                }
+                let mut for_clauses = Vec::new();
+                while self.at_kw("FOR") {
+                    for_clauses.push(self.parse_for_clause()?);
+                }
+                if !self.eat_kw("NEXT") {
+                    return Err("expected NEXT in REDUCE expression".into());
+                }
+                let mut nexts = Vec::new();
+                while !self.is_eof() && !self.at_kind(K::RParen) {
+                    let acc = self
+                        .bump()
+                        .ok_or("expected accumulator in NEXT")?
+                        .text()
+                        .to_ascii_uppercase();
+                    let op_tok = self.bump().ok_or("expected assignment operator in NEXT")?;
+                    let rhs = self.parse_expr()?;
+                    let combined = match op_tok.text() {
+                        "=" => rhs,
+                        "+=" => HirExpr::Binary {
+                            op: BinOp::Add,
+                            lhs: Box::new(HirExpr::Var(acc.clone())),
+                            rhs: Box::new(rhs),
+                        },
+                        "-=" => HirExpr::Binary {
+                            op: BinOp::Sub,
+                            lhs: Box::new(HirExpr::Var(acc.clone())),
+                            rhs: Box::new(rhs),
+                        },
+                        "*=" => HirExpr::Binary {
+                            op: BinOp::Mul,
+                            lhs: Box::new(HirExpr::Var(acc.clone())),
+                            rhs: Box::new(rhs),
+                        },
+                        "&&=" => HirExpr::Binary {
+                            op: BinOp::Concat,
+                            lhs: Box::new(HirExpr::Var(acc.clone())),
+                            rhs: Box::new(rhs),
+                        },
+                        other => return Err(format!("unsupported operator `{other}` in NEXT")),
+                    };
+                    nexts.push((acc, combined));
+                }
+                HirExpr::ConstructorReduce {
+                    type_spec,
+                    type_name,
+                    inits,
+                    for_clauses,
+                    nexts,
+                }
+            }
+            "VALUE" => self.parse_value_body(type_name, type_spec)?,
+            _ => return Err(format!("unsupported constructor `{kw}`")),
+        };
+
+        if !self.eat_kind(K::RParen) {
+            return Err(format!("expected `)` closing `{kw}` expression"));
+        }
+        Ok(res)
+    }
+
+    fn parse_let_bindings_head(&mut self) -> Result<Vec<(String, HirExpr)>, String> {
+        let _ = self.eat_kw("LET");
+        let mut bindings = Vec::new();
+        while !self.is_eof() && !self.at_kw("IN") {
+            let vname = self
+                .bump()
+                .ok_or("expected variable name in LET")?
+                .text()
+                .to_ascii_uppercase();
+            if self.eat_kw("TYPE") {
+                let (_, next_i) = parse_type_spec_tokens(self.toks, self.pos, self.scope);
+                self.pos = next_i;
+            }
+            if !self.eat_eq() {
+                return Err(format!("expected `=` after `{vname}` in LET"));
+            }
+            let rhs = self.parse_concat()?;
+            bindings.push((vname, rhs));
+        }
+        if !self.eat_kw("IN") {
+            return Err("expected `IN` closing LET".into());
+        }
+        Ok(bindings)
+    }
+
+    fn parse_value_body(
+        &mut self,
+        type_name: Option<String>,
+        type_spec: Option<abap_cloud_value::AbapType>,
+    ) -> Result<HirExpr, String> {
+        // Optional leading `LET ... IN` inside `VALUE #( LET x = 1 IN ... )`
+        let opt_let = if self.at_kw("LET") {
+            Some(self.parse_let_bindings_head()?)
+        } else {
+            None
+        };
+
+        // Empty `VALUE #( )`
+        if self.at_kind(K::RParen) {
+            return Ok(wrap_optional_let(
+                opt_let,
+                HirExpr::ConstructorValue {
+                    type_spec,
+                    type_name,
+                    base: None,
+                    fields: Vec::new(),
+                    rows: Vec::new(),
+                    for_clauses: Vec::new(),
+                },
+            ));
+        }
+
+        // Optional `BASE itab_or_struct`
+        let base = if self.eat_kw("BASE") {
+            Some(Box::new(self.parse_expr()?))
+        } else {
+            None
+        };
+
+        // Optional `FOR ...` table comprehension clauses!
+        let mut for_clauses = Vec::new();
+        while self.at_kw("FOR") {
+            for_clauses.push(self.parse_for_clause()?);
+        }
+
+        // Check for `VALUE #( itab[ ... ] OPTIONAL | DEFAULT expr )`!
+        if base.is_none()
+            && for_clauses.is_empty()
+            && !self.at_kind(K::LParen)
+            && !self.looks_like_named_field_assign()
+        {
+            let inner = self.parse_expr()?;
+            if let HirExpr::TableExpr { table, lookup, .. } = inner {
+                let optional = self.eat_kw("OPTIONAL");
+                let default = if self.eat_kw("DEFAULT") {
+                    Some(Box::new(self.parse_expr()?))
+                } else {
+                    None
+                };
+                return Ok(HirExpr::TableExpr {
+                    table,
+                    lookup,
+                    optional,
+                    default,
+                });
+            }
+            return Ok(HirExpr::ConstructorConv {
+                type_spec,
+                type_name,
+                expr: Box::new(inner),
+            });
+        }
+
+        // Table rows `( ... ) ( ... )` vs flat structure `comp1 = v1 comp2 = v2`
+        let mut fields = Vec::new();
+        let mut rows = Vec::new();
+
+        // In `VALUE ty_tab( comp_shared = 'X' ( a = 1 ) ( a = 2 ) )`, shared field defaults can precede rows!
+        while !self.is_eof() && !self.at_kind(K::RParen) {
+            if self.eat_kind(K::LParen) {
+                if self.at_kind(K::RParen) {
+                    self.pos += 1;
+                    rows.push(HirValueRow::Fields(Vec::new()));
+                } else if self.looks_like_named_field_assign() {
+                    let mut rfields = fields.clone();
+                    while !self.is_eof() && !self.at_kind(K::RParen) {
+                        let fname = self.read_field_lhs()?;
+                        let fval = self.parse_expr()?;
+                        if let Some(existing) = rfields.iter_mut().find(|(k, _)| k == &fname) {
+                            existing.1 = fval;
+                        } else {
+                            rfields.push((fname, fval));
+                        }
+                    }
+                    if !self.eat_kind(K::RParen) {
+                        return Err("expected `)` closing table row in VALUE".into());
+                    }
+                    rows.push(HirValueRow::Fields(rfields));
+                } else {
+                    let line_expr = self.parse_expr()?;
+                    if !self.eat_kind(K::RParen) {
+                        return Err("expected `)` closing scalar row in VALUE".into());
+                    }
+                    rows.push(HirValueRow::Expr(line_expr));
+                }
+            } else if self.looks_like_named_field_assign() {
+                let fname = self.read_field_lhs()?;
+                let fval = self.parse_expr()?;
+                fields.push((fname, fval));
+            } else {
+                break;
+            }
+        }
+
+        // If `rows` were parsed, `fields` acted only as shared row defaults, so clear top-level `fields`
+        if !rows.is_empty() {
+            fields.clear();
+        }
+
+        Ok(wrap_optional_let(
+            opt_let,
+            HirExpr::ConstructorValue {
+                type_spec,
+                type_name,
+                base,
+                fields,
+                rows,
+                for_clauses,
+            },
+        ))
+    }
+
+    fn parse_for_clause(&mut self) -> Result<HirForClause, String> {
+        if !self.eat_kw("FOR") {
+            return Err("expected FOR".into());
+        }
+        let var_name = self
+            .bump()
+            .ok_or("expected loop variable after FOR")?
+            .text()
+            .to_ascii_uppercase();
+
+        // Variant 1: `FOR row IN [GROUP] itab_or_group [INDEX INTO lv_idx] [WHERE ( cond )]`
+        if self.eat_kw("IN") {
+            let is_in_group = self.eat_kw("GROUP");
+            let raw_table_expr = self.parse_expr()?;
+            let table_expr = if is_in_group {
+                match raw_table_expr {
+                    HirExpr::Var(g) => HirExpr::Var(format!("__GROUP_MEMBERS_{g}")),
+                    other => other,
+                }
+            } else {
+                raw_table_expr
+            };
+            let index_into = if self.eat_kw("INDEX") && self.eat_kw("INTO") {
+                Some(
+                    self.bump()
+                        .ok_or("expected variable after INDEX INTO")?
+                        .text()
+                        .to_ascii_uppercase(),
+                )
+            } else {
+                None
+            };
+            let where_cond = if self.eat_kw("WHERE") {
+                let has_paren = self.eat_kind(K::LParen);
+                let c = self.parse_cond()?;
+                if has_paren {
+                    let _ = self.eat_kind(K::RParen);
+                }
+                Some(c)
+            } else {
+                None
+            };
+            return Ok(HirForClause::InTable {
+                var_name,
+                index_into,
+                table_expr,
+                where_cond,
+            });
+        }
+
+        // Variant 2: `FOR i = init [THEN step] UNTIL|WHILE cond`
+        if !self.peek().is_some_and(|t| t.text() == "=") {
+            return Err("expected `IN` or `=` after FOR variable".into());
+        }
+        self.pos += 1;
+        let init_expr = self.parse_expr()?;
+        let step_expr = if self.eat_kw("THEN") {
+            Some(self.parse_expr()?)
+        } else {
+            None
+        };
+        let until = if self.eat_kw("UNTIL") {
+            true
+        } else if self.eat_kw("WHILE") {
+            false
+        } else {
+            return Err("expected UNTIL or WHILE in conditional FOR".into());
+        };
+        let cond_expr = self.parse_cond()?;
+        Ok(HirForClause::IterCond {
+            var_name,
+            init_expr,
+            step_expr,
+            until,
+            cond_expr,
+        })
+    }
+
+    fn looks_like_named_field_assign(&self) -> bool {
+        // `<ident> =` (where `=` is NOT `=>`)
+        let Some(t0) = self.peek() else {
+            return false;
+        };
+        if !matches!(t0.kind(), K::Ident | K::Keyword | K::Word) {
+            return false;
+        }
+        // Handle hyphenated field name `a-b =` as well
+        let mut k = self.pos + 1;
+        while k + 1 < self.toks.len() && self.toks[k].kind() == K::Dash {
+            k += 2;
+        }
+        self.toks.get(k).is_some_and(|t| t.text() == "=")
+    }
+
+    fn read_field_lhs(&mut self) -> Result<String, String> {
+        let first = self.bump().ok_or("expected field name")?;
+        let mut name = first.text().to_ascii_uppercase();
+        while self.at_kind(K::Dash) && self.peek_n(1).is_some() {
+            self.pos += 1;
+            name.push('-');
+            name.push_str(&self.bump().unwrap().text().to_ascii_uppercase());
+        }
+        if !self.peek().is_some_and(|t| t.text() == "=") {
+            return Err(format!("expected `=` after `{name}`"));
+        }
+        self.pos += 1;
+        Ok(name)
+    }
+
+    fn parse_string_template(&mut self) -> Result<HirExpr, String> {
+        let head = self.bump().ok_or("expected template head")?;
+        let mut parts = Vec::new();
+        let head_txt = decode_template_text(head.text(), '|', '{');
+        if !head_txt.is_empty() {
+            parts.push(HirTemplatePart::Text(head_txt));
+        }
+
+        loop {
+            let embed_expr = self.parse_expr()?;
+            let mut width = None;
+            let mut align = TemplateAlign::Left;
+            let mut pad = ' ';
+            let mut case = None;
+
+            // Optional embedded formatting options before closing segment (`WIDTH = 10 ALIGN = RIGHT PAD = '0' CASE = UPPER`)
+            while !self.is_eof()
+                && !matches!(
+                    self.peek().map(SyntaxToken::kind),
+                    Some(K::TemplateMiddle | K::TemplateTail)
+                )
+            {
+                if self.eat_kw("WIDTH") && self.eat_eq() {
+                    if let Some(t) = self.bump() {
+                        width = t.text().parse::<usize>().ok();
+                    }
+                } else if self.eat_kw("ALIGN") && self.eat_eq() {
+                    if let Some(t) = self.bump() {
+                        align = match t.text().to_ascii_uppercase().as_str() {
+                            "RIGHT" => TemplateAlign::Right,
+                            "CENTER" => TemplateAlign::Center,
+                            _ => TemplateAlign::Left,
+                        };
+                    }
+                } else if self.eat_kw("PAD") && self.eat_eq() {
+                    if let Some(t) = self.bump() {
+                        let u = unquote(t.text(), '\'');
+                        if let Some(ch) = u.chars().next() {
+                            pad = ch;
+                        }
+                    }
+                } else if self.eat_kw("CASE") && self.eat_eq() {
+                    if let Some(t) = self.bump() {
+                        case = match t.text().to_ascii_uppercase().as_str() {
+                            "UPPER" => Some(TemplateCase::Upper),
+                            "LOWER" => Some(TemplateCase::Lower),
+                            _ => None,
+                        };
+                    }
+                } else {
+                    // Skip unfamiliar formatting option token gracefully
+                    self.pos += 1;
+                }
+            }
+
+            parts.push(HirTemplatePart::Embed {
+                expr: embed_expr,
+                width,
+                align,
+                pad,
+                case,
+            });
+
+            let Some(seg) = self.bump() else {
+                break;
+            };
+            match seg.kind() {
+                K::TemplateMiddle => {
+                    let mid_txt = decode_template_text(seg.text(), '}', '{');
+                    if !mid_txt.is_empty() {
+                        parts.push(HirTemplatePart::Text(mid_txt));
+                    }
+                }
+                K::TemplateTail => {
+                    let tail_txt = decode_template_text(seg.text(), '}', '|');
+                    if !tail_txt.is_empty() {
+                        parts.push(HirTemplatePart::Text(tail_txt));
+                    }
+                    break;
+                }
+                _ => break,
+            }
+        }
+
+        Ok(HirExpr::Template(parts))
+    }
+
+    fn eat_eq(&mut self) -> bool {
+        if self.peek().is_some_and(|t| t.text() == "=") {
+            self.pos += 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn parse_call_parens(&mut self) -> Result<Vec<HirCallArg>, String> {
+        if !self.eat_kind(K::LParen) {
+            return Err("expected `(`".into());
+        }
+        let args = self.parse_call_args_until_rparen()?;
+        if !self.eat_kind(K::RParen) {
+            return Err("expected `)` closing argument list".into());
+        }
+        Ok(args)
+    }
+
+    pub fn parse_call_args_until_rparen(&mut self) -> Result<Vec<HirCallArg>, String> {
+        let mut args = Vec::new();
+        // Track current caller section (`EXPORTING` = pass into callee IMPORTING,
+        // `IMPORTING` / `CHANGING` / `RECEIVING` = write back to caller `target_place`!)
+        let mut writeback_section = false;
+
+        while !self.is_eof() && !self.at_kind(K::RParen) {
+            if self.eat_kw("EXPORTING") {
+                writeback_section = false;
+                continue;
+            }
+            if self.eat_kw("IMPORTING") || self.eat_kw("CHANGING") || self.eat_kw("RECEIVING") {
+                writeback_section = true;
+                continue;
+            }
+            if self.eat_kw("EXCEPTIONS") {
+                // Classic exceptions mapping `others = 1` — consume until `)`
+                while !self.is_eof() && !self.at_kind(K::RParen) {
+                    self.pos += 1;
+                }
+                break;
+            }
+
+            if self.looks_like_named_field_assign() {
+                let pname = self.read_field_lhs()?;
+                if writeback_section {
+                    let place = self.parse_place()?;
+                    args.push(HirCallArg {
+                        name: Some(pname),
+                        expr: HirExpr::Literal(AbapValue::Int4(0)),
+                        target_place: Some(place),
+                    });
+                } else {
+                    let val = self.parse_expr()?;
+                    args.push(HirCallArg {
+                        name: Some(pname),
+                        expr: val,
+                        target_place: None,
+                    });
+                }
+            } else {
+                let val = self.parse_expr()?;
+                args.push(HirCallArg {
+                    name: None,
+                    expr: val,
+                    target_place: None,
+                });
+            }
+        }
+        Ok(args)
+    }
+
+    pub fn parse_table_bracket_lookup(&mut self) -> Result<TableLookup, String> {
+        // Optional `KEY <sec_key_name> [COMPONENTS]`
+        if self.eat_kw("KEY") {
+            let _ = self.bump();
+            let _ = self.eat_kw("COMPONENTS");
+        }
+        if self.looks_like_named_field_assign() {
+            let mut keys = Vec::new();
+            while !self.is_eof() && !self.at_kind(K::RBracket) {
+                let kname = self.read_field_lhs()?;
+                let kval = self.parse_expr()?;
+                keys.push((kname, kval));
+            }
+            Ok(TableLookup::Keys(keys))
+        } else {
+            let idx_expr = self.parse_expr()?;
+            Ok(TableLookup::Index(Box::new(idx_expr)))
+        }
+    }
+
+    /// Parse an assignable LHS target (`DATA(lv)`, `FINAL(lv)`, `<fs>`, `ls-comp`, `me->attr`, `itab[ 1 ]-comp`).
+    pub fn parse_place(&mut self) -> Result<HirPlace, String> {
+        let _ = self.eat_kind(K::At);
+
+        // `DATA(lv_x)` or `FINAL(lv_x)` inline declaration!
+        if (self.at_kw("DATA") || self.at_kw("FINAL"))
+            && self.peek_n(1).is_some_and(|t| t.kind() == K::LParen)
+        {
+            let is_final = self.at_kw("FINAL");
+            self.pos += 2; // keyword + `(`
+            let var_tok = self
+                .bump()
+                .ok_or("expected variable name inside inline declaration")?;
+            let name = var_tok.text().to_ascii_uppercase();
+            if !self.eat_kind(K::RParen) {
+                return Err("expected `)` after inline declaration".into());
+            }
+            return Ok(HirPlace::Ident {
+                name,
+                inline_decl: true,
+                is_final,
+            });
+        }
+
+        // `FIELD-SYMBOL(<fs>)` inline field-symbol declaration!
+        if self.at_kw("FIELD-SYMBOL") && self.peek_n(1).is_some_and(|t| t.kind() == K::LParen) {
+            self.pos += 2;
+            let fs = self.read_fs_name()?;
+            if !self.eat_kind(K::RParen) {
+                return Err("expected `)` after FIELD-SYMBOL(...)".into());
+            }
+            return Ok(HirPlace::Ident {
+                name: fs,
+                inline_decl: true,
+                is_final: false,
+            });
+        }
+
+        // `<fs>`
+        if self.peek().is_some_and(|t| t.text().starts_with('<')) {
+            let fs = self.read_fs_name()?;
+            return self.parse_place_suffix(HirPlace::Ident {
+                name: fs,
+                inline_decl: false,
+                is_final: false,
+            });
+        }
+
+        let first = self
+            .bump()
+            .ok_or("expected target variable")?
+            .text()
+            .to_ascii_uppercase();
+
+        // `cls=>attr`
+        if let Some(sel) = self.peek()
+            && sel.kind() == K::Selector
+            && sel.text() == "=>"
+            && let Some(rhs) = self.peek_n(1)
+        {
+            let attr = rhs.text().to_ascii_uppercase();
+            self.pos += 2;
+            return self.parse_place_suffix(HirPlace::StaticAttr {
+                class_name: first,
+                attr,
+            });
+        }
+
+        // `obj->attr`
+        if let Some(sel) = self.peek()
+            && sel.kind() == K::Selector
+            && sel.text() == "->"
+            && let Some(rhs) = self.peek_n(1)
+        {
+            let attr = rhs.text().to_ascii_uppercase();
+            self.pos += 2;
+            return self.parse_place_suffix(HirPlace::Attr {
+                receiver: Box::new(HirExpr::Var(first)),
+                attr,
+            });
+        }
+
+        let base = HirPlace::Ident {
+            name: first,
+            inline_decl: false,
+            is_final: false,
+        };
+        self.parse_place_suffix(base)
+    }
+
+    fn parse_place_suffix(&mut self, mut place: HirPlace) -> Result<HirPlace, String> {
+        loop {
+            if let Some(dash) = self.peek()
+                && dash.kind() == K::Dash
+                && let Some(next_t) = self.peek_n(1)
+                && next_t.text_range().start() == dash.text_range().end()
+            {
+                let field = next_t.text().to_ascii_uppercase();
+                self.pos += 2;
+                place = HirPlace::Field {
+                    base: Box::new(place),
+                    field,
+                };
+                continue;
+            }
+            if let Some(sel) = self.peek()
+                && sel.kind() == K::Selector
+                && sel.text() == "->"
+                && let Some(rhs) = self.peek_n(1)
+            {
+                let attr = rhs.text().to_ascii_uppercase();
+                self.pos += 2;
+                let recv_expr = place_to_expr(&place);
+                place = HirPlace::Attr {
+                    receiver: Box::new(recv_expr),
+                    attr,
+                };
+                continue;
+            }
+            if self.at_kind(K::LBracket) {
+                self.pos += 1;
+                let lookup = self.parse_table_bracket_lookup()?;
+                if !self.eat_kind(K::RBracket) {
+                    return Err("expected `]` in target table expression".into());
+                }
+                place = HirPlace::TableRow {
+                    table: Box::new(place),
+                    lookup,
+                };
+                continue;
+            }
+            break;
+        }
+        Ok(place)
+    }
+
+    pub fn read_fs_name(&mut self) -> Result<String, String> {
+        let t = self.peek().ok_or("expected field-symbol `<...>`")?;
+        if t.text() == "<" {
+            self.pos += 1;
+            let inner = self
+                .bump()
+                .ok_or("expected field-symbol identifier")?
+                .text()
+                .to_ascii_uppercase();
+            if !self.peek().is_some_and(|gt| gt.text() == ">") {
+                return Err("expected `>` closing field-symbol".into());
+            }
+            self.pos += 1;
+            return Ok(format!("<{inner}>"));
+        }
+        if t.text().starts_with('<') && t.text().ends_with('>') {
+            let up = t.text().to_ascii_uppercase();
+            self.pos += 1;
+            return Ok(up);
+        }
+        Err(format!(
+            "expected field-symbol `<...>`, found `{}`",
+            t.text()
+        ))
+    }
+}
+
+fn wrap_optional_let(opt_let: Option<Vec<(String, HirExpr)>>, body: HirExpr) -> HirExpr {
+    match opt_let {
+        Some(bindings) if !bindings.is_empty() => HirExpr::Let {
+            bindings,
+            body: Box::new(body),
+        },
+        _ => body,
+    }
+}
+
+fn place_to_expr(place: &HirPlace) -> HirExpr {
+    match place {
+        HirPlace::Ident { name, .. } => HirExpr::Var(name.clone()),
+        HirPlace::Field { base, field } => HirExpr::Field {
+            base: Box::new(place_to_expr(base)),
+            field: field.clone(),
+        },
+        HirPlace::Attr { receiver, attr } => HirExpr::Field {
+            base: receiver.clone(),
+            field: attr.clone(),
+        },
+        HirPlace::StaticAttr { class_name, attr } => HirExpr::StaticMember {
+            class_name: class_name.clone(),
+            member: attr.clone(),
+        },
+        HirPlace::TableRow { table, lookup } => HirExpr::TableExpr {
+            table: Box::new(place_to_expr(table)),
+            lookup: lookup.clone(),
+            optional: false,
+            default: None,
+        },
+    }
+}
+
+/// Parses an ABAP 2611 / 2702 Typed Literal (`string`mystring``, `d`9991231``, `t`1253``,
+/// `b`true``, `i`42``, `int8`9000000000``, `p`19.95``, `f`3.14``, `xstring`4869``, `utclong`...``).
+pub fn parse_typed_literal_value(
+    prefix_raw: &str,
+    content_raw: &str,
+    _quote: char,
+) -> Result<AbapValue, String> {
+    let up = prefix_raw.to_ascii_uppercase();
+    match up.as_str() {
+        "STRING" | "SSTRING" | "UTCLONG" => Ok(AbapValue::Str(Rc::from(content_raw))),
+        "C" | "CHAR" | "CLNT" | "LANG" | "CUKY" | "UNIT" => {
+            let len = content_raw.chars().count().max(1);
+            Ok(AbapValue::Char {
+                value: content_raw.trim_end_matches(' ').to_string(),
+                len,
+            })
+        }
+        "N" | "NUMC" => {
+            let len = content_raw.chars().count().max(1);
+            AbapValue::Str(Rc::from(content_raw))
+                .convert_to(&AbapType::Numc(len))
+                .map_err(|e| e.to_string())
+        }
+        "D" | "DATS" | "DATN" => {
+            let digits: String = content_raw.chars().filter(char::is_ascii_digit).collect();
+            let padded = if digits.len() >= 8 {
+                digits[..8].to_string()
+            } else {
+                format!("{digits:0>8}")
+            };
+            let mut b = *b"00000000";
+            b.copy_from_slice(padded.as_bytes());
+            Ok(AbapValue::Date(b))
+        }
+        "T" | "TIMS" | "TIMN" => {
+            let digits: String = content_raw.chars().filter(char::is_ascii_digit).collect();
+            // e.g. `t`1253`` -> `125300` (HHMM -> HHMM00), `t`125345`` -> `125345`
+            let padded = if digits.len() >= 6 {
+                digits[..6].to_string()
+            } else {
+                format!("{digits:0<6}")
+            };
+            let mut b = *b"000000";
+            b.copy_from_slice(padded.as_bytes());
+            Ok(AbapValue::Time(b))
+        }
+        "I" | "INT4" | "INT2" | "INT1" => content_raw
+            .trim()
+            .parse::<i32>()
+            .map(AbapValue::Int4)
+            .map_err(|_| format!("invalid `{prefix_raw}` integer literal `{content_raw}`")),
+        "INT8" => content_raw
+            .trim()
+            .parse::<i64>()
+            .map(AbapValue::Int8)
+            .map_err(|_| format!("invalid `int8` literal `{content_raw}`")),
+        "F" | "FLTP" | "DECFLOAT16" | "DECFLOAT34" => content_raw
+            .trim()
+            .parse::<f64>()
+            .map(AbapValue::Float)
+            .map_err(|_| format!("invalid float typed literal `{content_raw}`")),
+        "P" | "DEC" | "CURR" | "QUAN" => {
+            let trimmed = content_raw.trim();
+            let dec = trimmed
+                .split_once('.')
+                .map_or(0, |(_, frac)| frac.len().min(14) as u8);
+            PackedDecimal::parse_str(trimmed, 16, dec)
+                .map(AbapValue::Packed)
+                .map_err(|e| e.to_string())
+        }
+        "B" | "BOOL" | "BOOLEAN" | "ABAP_BOOL" => {
+            let s = content_raw.trim();
+            let truthy = s.eq_ignore_ascii_case("true") || s == "1" || s.eq_ignore_ascii_case("X");
+            Ok(AbapValue::Bool(truthy))
+        }
+        "X" | "RAW" | "XSTRING" => AbapValue::Str(Rc::from(content_raw.trim()))
+            .convert_to(&AbapType::XString)
+            .map_err(|e| e.to_string()),
+        _ => Ok(AbapValue::Str(Rc::from(content_raw))),
+    }
+}
+
+fn unquote(raw: &str, quote: char) -> String {
+    let mut s = raw;
+    if let Some(rest) = s.strip_prefix(quote) {
+        s = rest;
+    }
+    if let Some(rest) = s.strip_suffix(quote) {
+        s = rest;
+    }
+    let doubled = format!("{quote}{quote}");
+    s.replace(&doubled, &quote.to_string())
+}
+
+fn decode_template_text(raw: &str, open: char, close: char) -> String {
+    let mut s = raw;
+    if let Some(r) = s.strip_prefix(open) {
+        s = r;
+    }
+    if let Some(r) = s.strip_suffix(close) {
+        s = r;
+    }
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            match chars.next() {
+                Some('n') => out.push('\n'),
+                Some('r') => out.push('\r'),
+                Some('t') => out.push('\t'),
+                Some(other) => out.push(other),
+                None => out.push('\\'),
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}

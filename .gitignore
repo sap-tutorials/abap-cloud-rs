@@ -1,0 +1,11 @@
+/target
+/playground-poc/dist
+/playground-poc/pkg
+/playground-poc/pkg-node
+/web-ide/src/wasm-pkg
+/web-ide/dist
+/npm/abap-cloud-wasm/pkg-web
+/npm/abap-cloud-wasm/pkg-node
+node_modules/
+*.tsbuildinfo
+.DS_Store

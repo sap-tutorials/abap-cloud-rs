@@ -1,0 +1,2539 @@
+//! Pure-Rust In-Memory Relational Algebra Engine executing ABAP SQL (`SELECT`, `WITH +cte`,
+//! Window Functions, Correlated Subqueries, `FOR ALL ENTRIES`, Range Tables, Set Ops, DML)
+//! and ABAP CDS View Entities (`DEFINE VIEW ENTITY`) directly over native `AbapValue`s.
+
+use std::cmp::Ordering;
+use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
+
+use abap_cloud_hir::cds_lower::infer_default_col_name;
+use abap_cloud_hir::sql_ir::{OrderByItem, SetOpKind, SqlWindowFn};
+use abap_cloud_hir::{
+    BinOp, CdsAssociation, CdsViewDef, HirExpr, JoinKind, PathSegment, QueryPlan, SelectItem,
+    SourceLoc, SqlAggFn, SqlCond, SqlExpr, SqlJoin, SqlSource, SqlSourceKind,
+};
+use abap_cloud_value::{
+    AbapType, AbapValue, PackedDecimal, StructField, StructType, StructValue, ValueError,
+    datetime::{abap_int_to_dats, dats_to_abap_int},
+};
+
+use crate::stdlib::eval_in_range_table;
+use crate::vm::{Vm, VmSignal};
+
+/// Evaluated relation returned by any `SELECT`, CTE, nested CDS View Entity, or `F8` Data Preview.
+#[derive(Debug, Clone)]
+pub struct RelationResult {
+    pub row_type: Rc<StructType>,
+    pub rows: Vec<StructValue>,
+    pub associations: Vec<CdsAssociation>,
+}
+
+/// Intermediate tuple across `FROM` + `JOIN`s (`None` = outer-joined unmatched `NULL` side),
+/// plus optional `outer` link for correlated subqueries (`EXISTS` / `IN ( SELECT ... )`).
+#[derive(Debug, Clone)]
+struct JoinedTuple {
+    primary_alias: String,
+    /// `(alias_upper -> (row_schema, Option<StructValue>))`
+    sources: HashMap<String, (Rc<StructType>, Option<StructValue>)>,
+    alias_order: Vec<String>,
+    outer: Option<Rc<JoinedTuple>>,
+}
+
+impl JoinedTuple {
+    fn empty() -> Self {
+        Self {
+            primary_alias: String::new(),
+            sources: HashMap::new(),
+            alias_order: Vec::new(),
+            outer: None,
+        }
+    }
+
+    fn resolve_column(&self, segments: &[PathSegment]) -> Option<(AbapValue, bool)> {
+        if segments.is_empty() {
+            return None;
+        }
+        if segments.len() == 1 {
+            let col = &segments[0].name;
+            if let Some((st, opt_row)) = self.sources.get(&self.primary_alias)
+                && let Some(fidx) = st.field_index(col)
+            {
+                return match opt_row {
+                    Some(r) => Some((r.fields[fidx].clone(), false)),
+                    None => Some((AbapValue::initial_for(&st.fields[fidx].ty), true)),
+                };
+            }
+            for al in &self.alias_order {
+                if let Some((st, opt_row)) = self.sources.get(al)
+                    && let Some(fidx) = st.field_index(col)
+                {
+                    return match opt_row {
+                        Some(r) => Some((r.fields[fidx].clone(), false)),
+                        None => Some((AbapValue::initial_for(&st.fields[fidx].ty), true)),
+                    };
+                }
+            }
+            return self.outer.as_ref().and_then(|o| o.resolve_column(segments));
+        }
+
+        let qualifier = &segments[segments.len() - 2].name;
+        let col = &segments[segments.len() - 1].name;
+        if let Some((st, opt_row)) = self.sources.get(qualifier)
+            && let Some(fidx) = st.field_index(col)
+        {
+            return match opt_row {
+                Some(r) => Some((r.fields[fidx].clone(), false)),
+                None => Some((AbapValue::initial_for(&st.fields[fidx].ty), true)),
+            };
+        }
+        self.outer.as_ref().and_then(|o| o.resolve_column(segments))
+    }
+}
+
+#[derive(Debug, Clone)]
+struct WindowSpec {
+    func: SqlWindowFn,
+    arg: Option<SqlExpr>,
+    partition_by: Vec<SqlExpr>,
+    order_by: Vec<OrderByItem>,
+}
+
+impl Vm<'_> {
+    pub(crate) fn eval_query_plan(
+        &mut self,
+        plan: &QueryPlan,
+        params: &HashMap<String, AbapValue>,
+        loc: &SourceLoc,
+        recursion_depth: usize,
+    ) -> Result<RelationResult, VmSignal> {
+        self.eval_query_plan_ctx(plan, params, &HashMap::new(), None, loc, recursion_depth)
+    }
+
+    /// Execute `UPDATE dbtab SET col1 = expr1, col2 = expr2 [WHERE cond]` in-place!
+    pub(crate) fn exec_update_set(
+        &mut self,
+        table: &str,
+        assignments: &[(String, SqlExpr)],
+        where_cond: Option<&SqlCond>,
+        loc: &SourceLoc,
+    ) -> Result<(), VmSignal> {
+        let Some(existing_store) = self.db.get_table(table).cloned() else {
+            return Err(self.raise_system_exception(
+                "CX_SY_DYNAMIC_OSQL_SEMANTICS",
+                format!("Unknown database table `{table}`"),
+                loc,
+            ));
+        };
+        let row_st = Rc::clone(&existing_store.schema.row_type);
+        let empty_params = HashMap::new();
+        let empty_ctes = HashMap::new();
+
+        let mut updated_rows = Vec::with_capacity(existing_store.rows.len());
+        let mut updated_cnt = 0i32;
+
+        for row in existing_store.rows {
+            let mut sources = HashMap::new();
+            sources.insert(table.to_string(), (Rc::clone(&row_st), Some(row.clone())));
+            let tuple = JoinedTuple {
+                primary_alias: table.to_string(),
+                sources,
+                alias_order: vec![table.to_string()],
+                outer: None,
+            };
+
+            let matches = if let Some(wc) = where_cond {
+                self.eval_sql_cond(wc, &tuple, &empty_params, &empty_ctes, loc)?
+            } else {
+                true
+            };
+
+            if matches {
+                let mut mutated = row;
+                for (col_name, val_expr) in assignments {
+                    let (new_v, _) = self.eval_sql_expr(
+                        val_expr,
+                        &tuple,
+                        &empty_params,
+                        &empty_ctes,
+                        None,
+                        loc,
+                    )?;
+                    if let Some(fidx) = row_st.field_index(col_name) {
+                        let coerced = new_v
+                            .convert_to(&row_st.fields[fidx].ty)
+                            .map_err(|e| self.raise_value_error(e, loc))?;
+                        mutated.fields[fidx] = coerced;
+                    }
+                }
+                updated_rows.push(mutated);
+                updated_cnt += 1;
+            } else {
+                updated_rows.push(row);
+            }
+        }
+
+        if let Some(store_mut) = self.db.get_table_mut(table) {
+            store_mut.rows = updated_rows;
+        }
+        self.sy.dbcnt = updated_cnt;
+        self.sy.subrc = if updated_cnt > 0 { 0 } else { 4 };
+        Ok(())
+    }
+
+    fn eval_query_plan_ctx(
+        &mut self,
+        plan: &QueryPlan,
+        params: &HashMap<String, AbapValue>,
+        inherited_ctes: &HashMap<String, RelationResult>,
+        outer_tuple: Option<&Rc<JoinedTuple>>,
+        loc: &SourceLoc,
+        recursion_depth: usize,
+    ) -> Result<RelationResult, VmSignal> {
+        if recursion_depth > 16 {
+            return Err(self.raise_system_exception(
+                "CX_SY_SQL_RECURSION_LIMIT",
+                "SQL / CDS view recursion depth exceeded 16 levels",
+                loc,
+            ));
+        }
+
+        // 0a. Materialize `WITH +cte AS ( SELECT ... )` definitions in declaration order!
+        let mut active_ctes = inherited_ctes.clone();
+        for (cte_name, cte_plan) in &plan.ctes {
+            let cte_rel = self.eval_query_plan_ctx(
+                cte_plan,
+                params,
+                &active_ctes,
+                outer_tuple,
+                loc,
+                recursion_depth + 1,
+            )?;
+            active_ctes.insert(cte_name.to_ascii_uppercase(), cte_rel);
+        }
+
+        // 0b. Handle `FOR ALL ENTRIES IN @lt_fae`!
+        if let Some(fae_expr) = &plan.for_all_entries {
+            return self.eval_for_all_entries(
+                plan,
+                fae_expr,
+                params,
+                &active_ctes,
+                outer_tuple,
+                loc,
+                recursion_depth,
+            );
+        }
+
+        // 1. Evaluate primary `FROM` source
+        let base_rel =
+            self.load_sql_source(&plan.from, params, &active_ctes, loc, recursion_depth)?;
+        let primary_alias = plan.from.alias.clone();
+
+        let mut associations = plan.associations.clone();
+        for ba in &base_rel.associations {
+            if !associations.iter().any(|a| a.name == ba.name) {
+                associations.push(ba.clone());
+            }
+        }
+
+        let mut projection_expr_map: HashMap<String, SqlExpr> = HashMap::new();
+        for item in &plan.projections {
+            if let SelectItem::Expr { expr, alias, .. } = item {
+                if let Some(al) = alias {
+                    projection_expr_map.insert(al.clone(), expr.clone());
+                } else if let Some(inferred) = infer_default_col_name(expr) {
+                    projection_expr_map.insert(inferred, expr.clone());
+                }
+            }
+        }
+
+        // 2. Auto-expand referenced `_Assoc` path expressions into on-demand `LEFT OUTER JOIN`s!
+        let mut effective_joins = plan.joins.clone();
+        let existing_aliases: HashSet<String> = std::iter::once(primary_alias.clone())
+            .chain(effective_joins.iter().map(|j| j.source.alias.clone()))
+            .collect();
+        let mut injected = HashSet::new();
+
+        let mut referenced_assocs: Vec<(String, Option<SqlCond>)> = Vec::new();
+        collect_plan_assoc_refs(plan, &associations, &mut referenced_assocs);
+
+        for (assoc_name, opt_filter) in referenced_assocs {
+            if existing_aliases.contains(&assoc_name) || !injected.insert(assoc_name.clone()) {
+                continue;
+            }
+            if let Some(assoc_def) = associations.iter().find(|a| a.name == assoc_name) {
+                let mut on_cond =
+                    rewrite_projection_refs_in_cond(&assoc_def.on, &projection_expr_map);
+                if let Some(extra_f) = opt_filter {
+                    let qual_f = qualify_unqualified_cols_in_cond(&extra_f, &assoc_name);
+                    on_cond = SqlCond::And(Box::new(on_cond), Box::new(qual_f));
+                }
+                effective_joins.push(SqlJoin {
+                    kind: JoinKind::LeftOuter,
+                    source: SqlSource {
+                        kind: SqlSourceKind::NamedEntity {
+                            name: assoc_def.target.clone(),
+                            args: Vec::new(),
+                        },
+                        alias: assoc_name,
+                    },
+                    on: on_cond,
+                });
+            }
+        }
+
+        let mut tuples: Vec<JoinedTuple> = base_rel
+            .rows
+            .into_iter()
+            .map(|r| {
+                let mut sources = HashMap::new();
+                sources.insert(
+                    primary_alias.clone(),
+                    (Rc::clone(&base_rel.row_type), Some(r)),
+                );
+                JoinedTuple {
+                    primary_alias: primary_alias.clone(),
+                    sources,
+                    alias_order: vec![primary_alias.clone()],
+                    outer: outer_tuple.cloned(),
+                }
+            })
+            .collect();
+
+        let mut schema_by_alias: HashMap<String, Rc<StructType>> = HashMap::new();
+        schema_by_alias.insert(primary_alias.clone(), Rc::clone(&base_rel.row_type));
+
+        // 3. Execute `JOIN`s
+        for join in &effective_joins {
+            let right_rel =
+                self.load_sql_source(&join.source, params, &active_ctes, loc, recursion_depth)?;
+            let r_alias = join.source.alias.clone();
+            schema_by_alias.insert(r_alias.clone(), Rc::clone(&right_rel.row_type));
+
+            let mut next_tuples = Vec::new();
+            match join.kind {
+                JoinKind::Inner | JoinKind::LeftOuter => {
+                    for ltuple in &tuples {
+                        let mut matched_any = false;
+                        for rrow in &right_rel.rows {
+                            self.consume_fuel(loc)?;
+                            let mut candidate = ltuple.clone();
+                            candidate.sources.insert(
+                                r_alias.clone(),
+                                (Rc::clone(&right_rel.row_type), Some(rrow.clone())),
+                            );
+                            candidate.alias_order.push(r_alias.clone());
+                            if self.eval_sql_cond(
+                                &join.on,
+                                &candidate,
+                                params,
+                                &active_ctes,
+                                loc,
+                            )? {
+                                matched_any = true;
+                                next_tuples.push(candidate);
+                            }
+                        }
+                        if !matched_any && join.kind == JoinKind::LeftOuter {
+                            let mut null_extended = ltuple.clone();
+                            null_extended
+                                .sources
+                                .insert(r_alias.clone(), (Rc::clone(&right_rel.row_type), None));
+                            null_extended.alias_order.push(r_alias.clone());
+                            next_tuples.push(null_extended);
+                        }
+                    }
+                }
+                JoinKind::RightOuter => {
+                    for rrow in &right_rel.rows {
+                        let mut matched_any = false;
+                        for ltuple in &tuples {
+                            self.consume_fuel(loc)?;
+                            let mut candidate = ltuple.clone();
+                            candidate.sources.insert(
+                                r_alias.clone(),
+                                (Rc::clone(&right_rel.row_type), Some(rrow.clone())),
+                            );
+                            candidate.alias_order.push(r_alias.clone());
+                            if self.eval_sql_cond(
+                                &join.on,
+                                &candidate,
+                                params,
+                                &active_ctes,
+                                loc,
+                            )? {
+                                matched_any = true;
+                                next_tuples.push(candidate);
+                            }
+                        }
+                        if !matched_any {
+                            let mut sources = HashMap::new();
+                            for (al, st) in &schema_by_alias {
+                                if al == &r_alias {
+                                    sources.insert(al.clone(), (Rc::clone(st), Some(rrow.clone())));
+                                } else {
+                                    sources.insert(al.clone(), (Rc::clone(st), None));
+                                }
+                            }
+                            next_tuples.push(JoinedTuple {
+                                primary_alias: primary_alias.clone(),
+                                sources,
+                                alias_order: schema_by_alias.keys().cloned().collect(),
+                                outer: outer_tuple.cloned(),
+                            });
+                        }
+                    }
+                }
+            }
+            tuples = next_tuples;
+        }
+
+        // 4. Filter `WHERE`
+        if let Some(wcond) = &plan.where_clause {
+            let mut filtered = Vec::with_capacity(tuples.len());
+            for t in tuples {
+                self.consume_fuel(loc)?;
+                if self.eval_sql_cond(wcond, &t, params, &active_ctes, loc)? {
+                    filtered.push(t);
+                }
+            }
+            tuples = filtered;
+        }
+
+        // 5. Build output `StructType` & exposed associations
+        let mut exposed_assocs = Vec::new();
+        for item in &plan.projections {
+            if let SelectItem::ExposeAssociation(aname) = item
+                && let Some(a) = associations.iter().find(|x| &x.name == aname)
+            {
+                exposed_assocs.push(a.clone());
+            }
+        }
+
+        let has_aggregates = !plan.group_by.is_empty()
+            || plan.projections.iter().any(select_item_has_agg)
+            || plan.having.as_ref().is_some_and(cond_has_agg);
+
+        let (out_struct_ty, mut out_rows) = if has_aggregates {
+            self.eval_grouped_projections(
+                plan,
+                &tuples,
+                &primary_alias,
+                &schema_by_alias,
+                params,
+                &active_ctes,
+                loc,
+            )?
+        } else {
+            self.eval_scalar_projections(
+                plan,
+                &tuples,
+                &primary_alias,
+                &schema_by_alias,
+                params,
+                &active_ctes,
+                loc,
+            )?
+        };
+
+        // 6. Set Operations (`UNION [ALL]`, `INTERSECT`, `EXCEPT`)
+        for ubranch in &plan.unions {
+            let sub_rel = self.eval_query_plan_ctx(
+                &ubranch.query,
+                params,
+                &active_ctes,
+                outer_tuple,
+                loc,
+                recursion_depth + 1,
+            )?;
+            let mut coerced_branch = Vec::with_capacity(sub_rel.rows.len());
+            for srow in sub_rel.rows {
+                let mut coerced_fields = Vec::with_capacity(out_struct_ty.fields.len());
+                for (idx, tf) in out_struct_ty.fields.iter().enumerate() {
+                    let v = srow
+                        .fields
+                        .get(idx)
+                        .cloned()
+                        .unwrap_or_else(|| AbapValue::initial_for(&tf.ty));
+                    coerced_fields.push(
+                        v.convert_to(&tf.ty)
+                            .unwrap_or_else(|_| AbapValue::initial_for(&tf.ty)),
+                    );
+                }
+                coerced_branch.push(StructValue {
+                    ty: Rc::clone(&out_struct_ty),
+                    fields: coerced_fields,
+                });
+            }
+
+            match ubranch.op {
+                SetOpKind::UnionAll => {
+                    out_rows.extend(coerced_branch);
+                }
+                SetOpKind::UnionDistinct => {
+                    out_rows = dedup_struct_rows(out_rows);
+                    for cand in coerced_branch {
+                        if !out_rows.iter().any(|ex| struct_rows_equal(ex, &cand)) {
+                            out_rows.push(cand);
+                        }
+                    }
+                }
+                SetOpKind::Intersect => {
+                    out_rows = dedup_struct_rows(out_rows);
+                    out_rows.retain(|ex| coerced_branch.iter().any(|b| struct_rows_equal(ex, b)));
+                }
+                SetOpKind::Except => {
+                    out_rows = dedup_struct_rows(out_rows);
+                    out_rows.retain(|ex| !coerced_branch.iter().any(|b| struct_rows_equal(ex, b)));
+                }
+            }
+        }
+
+        // 7. `DISTINCT`
+        if plan.distinct {
+            out_rows = dedup_struct_rows(out_rows);
+        }
+
+        // 8. `ORDER BY` + `UP TO n ROWS`
+        out_rows =
+            self.apply_order_and_limit(plan, &out_struct_ty, out_rows, params, &active_ctes, loc)?;
+
+        Ok(RelationResult {
+            row_type: out_struct_ty,
+            rows: out_rows,
+            associations: exposed_assocs,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn eval_for_all_entries(
+        &mut self,
+        plan: &QueryPlan,
+        fae_expr: &HirExpr,
+        params: &HashMap<String, AbapValue>,
+        active_ctes: &HashMap<String, RelationResult>,
+        outer_tuple: Option<&Rc<JoinedTuple>>,
+        loc: &SourceLoc,
+        recursion_depth: usize,
+    ) -> Result<RelationResult, VmSignal> {
+        let fae_val = self.eval_expr(fae_expr, None, loc)?;
+        let AbapValue::Table(fae_tab) = fae_val else {
+            return Err(self.raise_system_exception(
+                "CX_SY_OPEN_SQL_DB",
+                "FOR ALL ENTRIES IN requires an internal table",
+                loc,
+            ));
+        };
+
+        // Authentic ABAP OpenSQL behavior: if `@lt_fae` is empty, `WHERE` is ignored and all rows are selected!
+        if fae_tab.is_empty() {
+            let mut unrestricted = plan.clone();
+            unrestricted.ctes.clear();
+            unrestricted.for_all_entries = None;
+            unrestricted.where_clause = None;
+            return self.eval_query_plan_ctx(
+                &unrestricted,
+                params,
+                active_ctes,
+                outer_tuple,
+                loc,
+                recursion_depth + 1,
+            );
+        }
+
+        let fae_var_name = match fae_expr {
+            HirExpr::Var(v) => Some(v.to_ascii_uppercase()),
+            _ => None,
+        };
+
+        let mut single_entry_plan = plan.clone();
+        single_entry_plan.ctes.clear();
+        single_entry_plan.for_all_entries = None;
+        single_entry_plan.order_by.clear();
+        single_entry_plan.up_to_rows = None;
+
+        let saved_var = fae_var_name
+            .as_ref()
+            .and_then(|vn| self.frames.last().and_then(|f| f.locals.get(vn).cloned()));
+
+        let mut out_ty: Option<Rc<StructType>> = None;
+        let mut out_assocs = Vec::new();
+        let mut combined_rows: Vec<StructValue> = Vec::new();
+        let mut loop_err: Option<VmSignal> = None;
+
+        for entry_row in &fae_tab.rows {
+            if let Some(vn) = &fae_var_name
+                && let Some(frame) = self.frames.last_mut()
+            {
+                frame.locals.insert(vn.clone(), entry_row.clone());
+            }
+            match self.eval_query_plan_ctx(
+                &single_entry_plan,
+                params,
+                active_ctes,
+                outer_tuple,
+                loc,
+                recursion_depth + 1,
+            ) {
+                Ok(part_rel) => {
+                    if out_ty.is_none() {
+                        out_ty = Some(Rc::clone(&part_rel.row_type));
+                        out_assocs = part_rel.associations;
+                    }
+                    // `FOR ALL ENTRIES` implicitly deduplicates result rows!
+                    for r in part_rel.rows {
+                        if !combined_rows.iter().any(|ex| struct_rows_equal(ex, &r)) {
+                            combined_rows.push(r);
+                        }
+                    }
+                }
+                Err(sig) => {
+                    loop_err = Some(sig);
+                    break;
+                }
+            }
+        }
+
+        if let Some(vn) = fae_var_name
+            && let Some(frame) = self.frames.last_mut()
+        {
+            if let Some(prev) = saved_var {
+                frame.locals.insert(vn, prev);
+            } else {
+                frame.locals.remove(&vn);
+            }
+        }
+        if let Some(sig) = loop_err {
+            return Err(sig);
+        }
+
+        let final_ty = out_ty.unwrap_or_else(|| {
+            Rc::new(StructType {
+                name: None,
+                fields: Vec::new(),
+            })
+        });
+        let final_rows =
+            self.apply_order_and_limit(plan, &final_ty, combined_rows, params, active_ctes, loc)?;
+
+        Ok(RelationResult {
+            row_type: final_ty,
+            rows: final_rows,
+            associations: out_assocs,
+        })
+    }
+
+    fn apply_order_and_limit(
+        &mut self,
+        plan: &QueryPlan,
+        out_struct_ty: &Rc<StructType>,
+        mut out_rows: Vec<StructValue>,
+        params: &HashMap<String, AbapValue>,
+        active_ctes: &HashMap<String, RelationResult>,
+        loc: &SourceLoc,
+    ) -> Result<Vec<StructValue>, VmSignal> {
+        if !plan.order_by.is_empty() {
+            let mut keyed: Vec<(Vec<(AbapValue, bool)>, StructValue)> =
+                Vec::with_capacity(out_rows.len());
+            for r in out_rows {
+                let mut pt_sources = HashMap::new();
+                pt_sources.insert(
+                    "__OUT".to_string(),
+                    (Rc::clone(out_struct_ty), Some(r.clone())),
+                );
+                let ptuple = JoinedTuple {
+                    primary_alias: "__OUT".into(),
+                    sources: pt_sources,
+                    alias_order: vec!["__OUT".into()],
+                    outer: None,
+                };
+                let mut keys = Vec::with_capacity(plan.order_by.len());
+                for ob in &plan.order_by {
+                    let v = if let SqlExpr::ColumnPath { segments } = &ob.expr
+                        && let Some(last) = segments.last()
+                        && let Some(pv) = r.get(&last.name)
+                    {
+                        pv.clone()
+                    } else {
+                        self.eval_sql_expr(&ob.expr, &ptuple, params, active_ctes, None, loc)?
+                            .0
+                    };
+                    keys.push((v, ob.descending));
+                }
+                keyed.push((keys, r));
+            }
+
+            keyed.sort_by(|(ka, _), (kb, _)| {
+                for ((va, desc), (vb, _)) in ka.iter().zip(kb.iter()) {
+                    let ord = va.abap_cmp(vb);
+                    if ord != Ordering::Equal {
+                        return if *desc { ord.reverse() } else { ord };
+                    }
+                }
+                Ordering::Equal
+            });
+            out_rows = keyed.into_iter().map(|(_, r)| r).collect();
+        }
+
+        if let Some(limit_expr) = &plan.up_to_rows {
+            let empty_tuple = JoinedTuple::empty();
+            let (lim_val, _) =
+                self.eval_sql_expr(limit_expr, &empty_tuple, params, active_ctes, None, loc)?;
+            let lim = lim_val.to_i64().unwrap_or(0);
+            if lim > 0 && (lim as usize) < out_rows.len() {
+                out_rows.truncate(lim as usize);
+            }
+        }
+
+        Ok(out_rows)
+    }
+
+    fn load_sql_source(
+        &mut self,
+        src: &SqlSource,
+        outer_params: &HashMap<String, AbapValue>,
+        active_ctes: &HashMap<String, RelationResult>,
+        loc: &SourceLoc,
+        recursion_depth: usize,
+    ) -> Result<RelationResult, VmSignal> {
+        match &src.kind {
+            SqlSourceKind::HostTable(hir_expr) => {
+                let val = self.eval_expr(hir_expr, None, loc)?;
+                let AbapValue::Table(rc_tab) = val else {
+                    return Err(self.raise_system_exception(
+                        "CX_SY_OPEN_SQL_DB",
+                        "SELECT FROM @host requires an internal table",
+                        loc,
+                    ));
+                };
+                let row_st = match &rc_tab.ty.row_type {
+                    AbapType::Struct(st) => Rc::clone(st),
+                    other => Rc::new(StructType {
+                        name: None,
+                        fields: vec![StructField {
+                            name: "TABLE_LINE".into(),
+                            ty: other.clone(),
+                        }],
+                    }),
+                };
+                let mut rows = Vec::with_capacity(rc_tab.rows.len());
+                for r in &rc_tab.rows {
+                    match r {
+                        AbapValue::Struct(s) => rows.push((**s).clone()),
+                        scalar => rows.push(StructValue {
+                            ty: Rc::clone(&row_st),
+                            fields: vec![scalar.clone()],
+                        }),
+                    }
+                }
+                Ok(RelationResult {
+                    row_type: row_st,
+                    rows,
+                    associations: Vec::new(),
+                })
+            }
+            SqlSourceKind::NamedEntity { name, args } => {
+                // 0. Check materialized Common Table Expressions (`WITH +cte AS (...)`)!
+                if let Some(cte_rel) = active_ctes.get(name) {
+                    return Ok(cte_rel.clone());
+                }
+
+                // 1. Check workspace CDS View Entities (`DEFINE VIEW ENTITY`)
+                if let Some(cds_view) = self.program.cds_views.get(name).cloned() {
+                    let empty_tuple = JoinedTuple::empty();
+                    let mut bound_params: HashMap<String, AbapValue> = HashMap::new();
+                    for pdef in &cds_view.params {
+                        bound_params.insert(pdef.name.clone(), AbapValue::initial_for(&pdef.ty));
+                    }
+                    for (pname, pexpr) in args {
+                        let (v, _) = self.eval_sql_expr(
+                            pexpr,
+                            &empty_tuple,
+                            outer_params,
+                            active_ctes,
+                            None,
+                            loc,
+                        )?;
+                        if let Some(pdef) = cds_view.params.iter().find(|p| &p.name == pname) {
+                            let coerced = v
+                                .convert_to(&pdef.ty)
+                                .map_err(|e| self.raise_value_error(e, loc))?;
+                            bound_params.insert(pname.clone(), coerced);
+                        } else {
+                            bound_params.insert(pname.clone(), v);
+                        }
+                    }
+                    return self.eval_query_plan_ctx(
+                        &cds_view.query,
+                        &bound_params,
+                        active_ctes,
+                        None,
+                        loc,
+                        recursion_depth + 1,
+                    );
+                }
+
+                // 2. Check pre-seeded / in-memory DDIC database tables (`/DMO/*` + `/DMO/I_*`)!
+                if let Some(store) = self.db.get_table(name) {
+                    return Ok(RelationResult {
+                        row_type: Rc::clone(&store.schema.row_type),
+                        rows: store.rows.clone(),
+                        associations: Vec::new(),
+                    });
+                }
+
+                Err(self.raise_system_exception(
+                    "CX_SY_DYNAMIC_OSQL_SEMANTICS",
+                    format!("Unknown database table, CTE, or CDS view entity `{name}`"),
+                    loc,
+                ))
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn eval_scalar_projections(
+        &mut self,
+        plan: &QueryPlan,
+        tuples: &[JoinedTuple],
+        primary_alias: &str,
+        schema_by_alias: &HashMap<String, Rc<StructType>>,
+        params: &HashMap<String, AbapValue>,
+        active_ctes: &HashMap<String, RelationResult>,
+        loc: &SourceLoc,
+    ) -> Result<(Rc<StructType>, Vec<StructValue>), VmSignal> {
+        let out_ty = build_output_struct_type(plan, primary_alias, schema_by_alias);
+
+        // Pre-compute any Window Function columns (`ROW_NUMBER`, `RANK`, `DENSE_RANK`, `SUM(...) OVER(...)`, etc.)!
+        let mut win_specs = Vec::new();
+        for item in &plan.projections {
+            if let SelectItem::Expr { expr, .. } = item {
+                collect_window_specs(expr, &mut win_specs);
+            }
+        }
+        let win_columns = if win_specs.is_empty() || tuples.is_empty() {
+            Vec::new()
+        } else {
+            self.compute_window_columns(&win_specs, tuples, params, active_ctes, loc)?
+        };
+
+        let mut out_rows = Vec::with_capacity(tuples.len());
+
+        for (row_idx, tuple) in tuples.iter().enumerate() {
+            self.consume_fuel(loc)?;
+            let mut row_vals = Vec::with_capacity(out_ty.fields.len());
+            let mut col_idx = 0usize;
+            let mut win_cursor = 0usize;
+
+            for item in &plan.projections {
+                match item {
+                    SelectItem::AllColumns => {
+                        if let Some((_, Some(ps_val))) = tuple.sources.get(primary_alias) {
+                            row_vals.extend(ps_val.fields.iter().cloned());
+                            col_idx += ps_val.fields.len();
+                        } else if let Some(st) = schema_by_alias.get(primary_alias) {
+                            for f in &st.fields {
+                                row_vals.push(AbapValue::initial_for(&f.ty));
+                            }
+                            col_idx += st.fields.len();
+                        }
+                    }
+                    SelectItem::AllFromAlias(al) => {
+                        if let Some((_, Some(s_val))) = tuple.sources.get(al) {
+                            row_vals.extend(s_val.fields.iter().cloned());
+                            col_idx += s_val.fields.len();
+                        } else if let Some(st) = schema_by_alias.get(al) {
+                            for f in &st.fields {
+                                row_vals.push(AbapValue::initial_for(&f.ty));
+                            }
+                            col_idx += st.fields.len();
+                        }
+                    }
+                    SelectItem::ExposeAssociation(_) => {}
+                    SelectItem::Expr { expr, .. } => {
+                        let mut win_state = (&win_columns[..], row_idx, &mut win_cursor);
+                        let (val, _) = self.eval_sql_expr(
+                            expr,
+                            tuple,
+                            params,
+                            active_ctes,
+                            Some(&mut win_state),
+                            loc,
+                        )?;
+                        let coerced = if let Some(sf) = out_ty.fields.get(col_idx)
+                            && sf.ty != AbapType::Any
+                        {
+                            val.convert_to(&sf.ty).unwrap_or(val)
+                        } else {
+                            val
+                        };
+                        row_vals.push(coerced);
+                        col_idx += 1;
+                    }
+                }
+            }
+
+            out_rows.push(StructValue {
+                ty: Rc::clone(&out_ty),
+                fields: row_vals,
+            });
+        }
+
+        Ok((out_ty, out_rows))
+    }
+
+    fn compute_window_columns(
+        &mut self,
+        specs: &[WindowSpec],
+        tuples: &[JoinedTuple],
+        params: &HashMap<String, AbapValue>,
+        active_ctes: &HashMap<String, RelationResult>,
+        loc: &SourceLoc,
+    ) -> Result<Vec<Vec<AbapValue>>, VmSignal> {
+        let n = tuples.len();
+        let mut matrix = Vec::with_capacity(specs.len());
+
+        for spec in specs {
+            let mut col = vec![AbapValue::Int4(0); n];
+            let mut partitions: Vec<(Vec<AbapValue>, Vec<usize>)> = Vec::new();
+
+            for (idx, t) in tuples.iter().enumerate() {
+                let mut pkey = Vec::with_capacity(spec.partition_by.len());
+                for pe in &spec.partition_by {
+                    pkey.push(self.eval_sql_expr(pe, t, params, active_ctes, None, loc)?.0);
+                }
+                if let Some((_, bucket)) = partitions
+                    .iter_mut()
+                    .find(|(ek, _)| ek.iter().zip(&pkey).all(|(a, b)| a.abap_eq(b)))
+                {
+                    bucket.push(idx);
+                } else {
+                    partitions.push((pkey, vec![idx]));
+                }
+            }
+
+            for (_, mut indices) in partitions {
+                // Evaluate `ORDER BY` keys per row in this partition
+                let mut order_keys_by_pos: Vec<(usize, Vec<(AbapValue, bool)>)> =
+                    Vec::with_capacity(indices.len());
+                for &orig_i in &indices {
+                    let mut okeys = Vec::with_capacity(spec.order_by.len());
+                    for ob in &spec.order_by {
+                        let kv = self
+                            .eval_sql_expr(
+                                &ob.expr,
+                                &tuples[orig_i],
+                                params,
+                                active_ctes,
+                                None,
+                                loc,
+                            )?
+                            .0;
+                        okeys.push((kv, ob.descending));
+                    }
+                    order_keys_by_pos.push((orig_i, okeys));
+                }
+
+                if !spec.order_by.is_empty() {
+                    order_keys_by_pos.sort_by(|(_, ka), (_, kb)| {
+                        for ((va, desc), (vb, _)) in ka.iter().zip(kb.iter()) {
+                            let ord = va.abap_cmp(vb);
+                            if ord != Ordering::Equal {
+                                return if *desc { ord.reverse() } else { ord };
+                            }
+                        }
+                        Ordering::Equal
+                    });
+                    indices = order_keys_by_pos.iter().map(|(i, _)| *i).collect();
+                }
+
+                match spec.func {
+                    SqlWindowFn::RowNumber => {
+                        for (pos, &orig_i) in indices.iter().enumerate() {
+                            col[orig_i] = AbapValue::Int4((pos + 1) as i32);
+                        }
+                    }
+                    SqlWindowFn::Rank | SqlWindowFn::DenseRank => {
+                        let is_dense = spec.func == SqlWindowFn::DenseRank;
+                        let mut cur_rank = 1i32;
+                        for pos in 0..order_keys_by_pos.len() {
+                            if pos > 0 {
+                                let same_peer = order_keys_equal(
+                                    &order_keys_by_pos[pos - 1].1,
+                                    &order_keys_by_pos[pos].1,
+                                );
+                                if !same_peer {
+                                    cur_rank = if is_dense {
+                                        cur_rank + 1
+                                    } else {
+                                        (pos + 1) as i32
+                                    };
+                                }
+                            }
+                            col[order_keys_by_pos[pos].0] = AbapValue::Int4(cur_rank);
+                        }
+                    }
+                    SqlWindowFn::Agg(agg_fn) => {
+                        // Without `ORDER BY` -> whole partition; with `ORDER BY` -> running frame `0..=pos`!
+                        for (pos, &orig_i) in indices.iter().enumerate() {
+                            let frame_end = if spec.order_by.is_empty() {
+                                indices.len()
+                            } else {
+                                pos + 1
+                            };
+                            let frame_tuples: Vec<&JoinedTuple> =
+                                indices[..frame_end].iter().map(|&ti| &tuples[ti]).collect();
+                            let agg_expr = SqlExpr::Aggregate {
+                                func: agg_fn,
+                                arg: spec.arg.clone().map(Box::new),
+                            };
+                            col[orig_i] = self.eval_group_expr(
+                                &agg_expr,
+                                &frame_tuples,
+                                params,
+                                active_ctes,
+                                loc,
+                            )?;
+                        }
+                    }
+                }
+            }
+
+            matrix.push(col);
+        }
+
+        Ok(matrix)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn eval_grouped_projections(
+        &mut self,
+        plan: &QueryPlan,
+        tuples: &[JoinedTuple],
+        primary_alias: &str,
+        schema_by_alias: &HashMap<String, Rc<StructType>>,
+        params: &HashMap<String, AbapValue>,
+        active_ctes: &HashMap<String, RelationResult>,
+        loc: &SourceLoc,
+    ) -> Result<(Rc<StructType>, Vec<StructValue>), VmSignal> {
+        let out_ty = build_output_struct_type(plan, primary_alias, schema_by_alias);
+
+        let mut groups: Vec<(Vec<AbapValue>, Vec<&JoinedTuple>)> = Vec::new();
+        if plan.group_by.is_empty() {
+            groups.push((Vec::new(), tuples.iter().collect()));
+        } else {
+            for t in tuples {
+                let mut gkey = Vec::with_capacity(plan.group_by.len());
+                for ge in &plan.group_by {
+                    gkey.push(self.eval_sql_expr(ge, t, params, active_ctes, None, loc)?.0);
+                }
+                if let Some((_, bucket)) = groups
+                    .iter_mut()
+                    .find(|(existing_k, _)| existing_k.iter().zip(&gkey).all(|(a, b)| a.abap_eq(b)))
+                {
+                    bucket.push(t);
+                } else {
+                    groups.push((gkey, vec![t]));
+                }
+            }
+        }
+
+        let mut out_rows = Vec::with_capacity(groups.len());
+        for (_, group_tuples) in groups {
+            if let Some(hcond) = &plan.having
+                && !self.eval_group_cond(hcond, &group_tuples, params, active_ctes, loc)?
+            {
+                continue;
+            }
+
+            let mut row_vals = Vec::with_capacity(out_ty.fields.len());
+            let mut col_idx = 0usize;
+            for item in &plan.projections {
+                if let SelectItem::Expr { expr, .. } = item {
+                    let v = self.eval_group_expr(expr, &group_tuples, params, active_ctes, loc)?;
+                    let coerced = if let Some(sf) = out_ty.fields.get(col_idx)
+                        && sf.ty != AbapType::Any
+                    {
+                        v.convert_to(&sf.ty).unwrap_or(v)
+                    } else {
+                        v
+                    };
+                    row_vals.push(coerced);
+                    col_idx += 1;
+                }
+            }
+            out_rows.push(StructValue {
+                ty: Rc::clone(&out_ty),
+                fields: row_vals,
+            });
+        }
+
+        Ok((out_ty, out_rows))
+    }
+
+    fn eval_group_cond(
+        &mut self,
+        cond: &SqlCond,
+        group: &[&JoinedTuple],
+        params: &HashMap<String, AbapValue>,
+        active_ctes: &HashMap<String, RelationResult>,
+        loc: &SourceLoc,
+    ) -> Result<bool, VmSignal> {
+        match cond {
+            SqlCond::True => Ok(true),
+            SqlCond::And(a, b) => Ok(self.eval_group_cond(a, group, params, active_ctes, loc)?
+                && self.eval_group_cond(b, group, params, active_ctes, loc)?),
+            SqlCond::Or(a, b) => Ok(self.eval_group_cond(a, group, params, active_ctes, loc)?
+                || self.eval_group_cond(b, group, params, active_ctes, loc)?),
+            SqlCond::Not(inner) => {
+                Ok(!self.eval_group_cond(inner, group, params, active_ctes, loc)?)
+            }
+            SqlCond::Compare { op, lhs, rhs } => {
+                let lv = self.eval_group_expr(lhs, group, params, active_ctes, loc)?;
+                let rv = self.eval_group_expr(rhs, group, params, active_ctes, loc)?;
+                Ok(compare_values(*op, &lv, &rv))
+            }
+            other => {
+                if let Some(first) = group.first() {
+                    self.eval_sql_cond(other, first, params, active_ctes, loc)
+                } else {
+                    Ok(false)
+                }
+            }
+        }
+    }
+
+    fn eval_group_expr(
+        &mut self,
+        expr: &SqlExpr,
+        group: &[&JoinedTuple],
+        params: &HashMap<String, AbapValue>,
+        active_ctes: &HashMap<String, RelationResult>,
+        loc: &SourceLoc,
+    ) -> Result<AbapValue, VmSignal> {
+        match expr {
+            SqlExpr::Aggregate { func, arg } => match func {
+                SqlAggFn::CountAll => {
+                    if let Some(inner) = arg {
+                        let mut c = 0i32;
+                        for t in group {
+                            let (_, is_null) =
+                                self.eval_sql_expr(inner, t, params, active_ctes, None, loc)?;
+                            if !is_null {
+                                c += 1;
+                            }
+                        }
+                        Ok(AbapValue::Int4(c))
+                    } else {
+                        Ok(AbapValue::Int4(group.len() as i32))
+                    }
+                }
+                SqlAggFn::CountDistinct => {
+                    let Some(inner) = arg else {
+                        return Ok(AbapValue::Int4(group.len() as i32));
+                    };
+                    let mut distinct_vals: Vec<AbapValue> = Vec::new();
+                    for t in group {
+                        let (v, is_null) =
+                            self.eval_sql_expr(inner, t, params, active_ctes, None, loc)?;
+                        if !is_null && !distinct_vals.iter().any(|ex| ex.abap_eq(&v)) {
+                            distinct_vals.push(v);
+                        }
+                    }
+                    Ok(AbapValue::Int4(distinct_vals.len() as i32))
+                }
+                SqlAggFn::Sum => {
+                    let Some(inner) = arg else {
+                        return Ok(AbapValue::Int4(0));
+                    };
+                    let mut acc: Option<AbapValue> = None;
+                    for t in group {
+                        let (v, is_null) =
+                            self.eval_sql_expr(inner, t, params, active_ctes, None, loc)?;
+                        if is_null {
+                            continue;
+                        }
+                        acc = Some(match acc {
+                            None => v,
+                            Some(cur) => self.eval_sql_binary(BinOp::Add, &cur, &v, loc)?,
+                        });
+                    }
+                    Ok(acc.unwrap_or(AbapValue::Int4(0)))
+                }
+                SqlAggFn::Avg => {
+                    let Some(inner) = arg else {
+                        return Ok(AbapValue::Packed(PackedDecimal::zero(8, 2)));
+                    };
+                    let mut sum = PackedDecimal::zero(16, 4);
+                    let mut count = 0i64;
+                    for t in group {
+                        let (v, is_null) =
+                            self.eval_sql_expr(inner, t, params, active_ctes, None, loc)?;
+                        if !is_null && let Ok(pd) = v.to_packed(16, 4) {
+                            sum = sum
+                                .add_common(pd)
+                                .map_err(|e| self.raise_value_error(e, loc))?;
+                            count += 1;
+                        }
+                    }
+                    if count == 0 {
+                        Ok(AbapValue::Packed(PackedDecimal::zero(8, 2)))
+                    } else {
+                        let den = PackedDecimal::from_i64(count, 16, 0).unwrap();
+                        let avg = sum
+                            .div_to_scale(den, 2)
+                            .map_err(|e| self.raise_value_error(e, loc))?;
+                        Ok(AbapValue::Packed(avg))
+                    }
+                }
+                SqlAggFn::Min | SqlAggFn::Max => {
+                    let Some(inner) = arg else {
+                        return Ok(AbapValue::Int4(0));
+                    };
+                    let want_max = *func == SqlAggFn::Max;
+                    let mut best: Option<AbapValue> = None;
+                    for t in group {
+                        let (v, is_null) =
+                            self.eval_sql_expr(inner, t, params, active_ctes, None, loc)?;
+                        if is_null {
+                            continue;
+                        }
+                        best = Some(match best {
+                            None => v,
+                            Some(cur) => {
+                                let ord = v.abap_cmp(&cur);
+                                if (want_max && ord.is_gt()) || (!want_max && ord.is_lt()) {
+                                    v
+                                } else {
+                                    cur
+                                }
+                            }
+                        });
+                    }
+                    Ok(best.unwrap_or(AbapValue::Int4(0)))
+                }
+            },
+            SqlExpr::Binary { op, lhs, rhs } => {
+                let lv = self.eval_group_expr(lhs, group, params, active_ctes, loc)?;
+                let rv = self.eval_group_expr(rhs, group, params, active_ctes, loc)?;
+                self.eval_sql_binary(*op, &lv, &rv, loc)
+            }
+            SqlExpr::Cast {
+                expr: inner,
+                target_type,
+            } => {
+                let v = self.eval_group_expr(inner, group, params, active_ctes, loc)?;
+                v.convert_to(target_type)
+                    .map_err(|e| self.raise_value_error(e, loc))
+            }
+            other => {
+                if let Some(first) = group.first() {
+                    Ok(self
+                        .eval_sql_expr(other, first, params, active_ctes, None, loc)?
+                        .0)
+                } else {
+                    Ok(AbapValue::Int4(0))
+                }
+            }
+        }
+    }
+
+    fn eval_sql_cond(
+        &mut self,
+        cond: &SqlCond,
+        tuple: &JoinedTuple,
+        params: &HashMap<String, AbapValue>,
+        active_ctes: &HashMap<String, RelationResult>,
+        loc: &SourceLoc,
+    ) -> Result<bool, VmSignal> {
+        match cond {
+            SqlCond::True => Ok(true),
+            SqlCond::And(a, b) => Ok(self.eval_sql_cond(a, tuple, params, active_ctes, loc)?
+                && self.eval_sql_cond(b, tuple, params, active_ctes, loc)?),
+            SqlCond::Or(a, b) => Ok(self.eval_sql_cond(a, tuple, params, active_ctes, loc)?
+                || self.eval_sql_cond(b, tuple, params, active_ctes, loc)?),
+            SqlCond::Not(inner) => {
+                Ok(!self.eval_sql_cond(inner, tuple, params, active_ctes, loc)?)
+            }
+            SqlCond::IsNull { expr, negated } => {
+                let (_, is_null) =
+                    self.eval_sql_expr(expr, tuple, params, active_ctes, None, loc)?;
+                Ok(is_null ^ *negated)
+            }
+            SqlCond::IsInitial { expr, negated } => {
+                let (v, _) = self.eval_sql_expr(expr, tuple, params, active_ctes, None, loc)?;
+                Ok(v.is_initial() ^ *negated)
+            }
+            SqlCond::Between {
+                expr,
+                low,
+                high,
+                negated,
+            } => {
+                let (v, vn) = self.eval_sql_expr(expr, tuple, params, active_ctes, None, loc)?;
+                if vn {
+                    return Ok(false);
+                }
+                let (lv, _) = self.eval_sql_expr(low, tuple, params, active_ctes, None, loc)?;
+                let (hv, _) = self.eval_sql_expr(high, tuple, params, active_ctes, None, loc)?;
+                let inside = v.abap_cmp(&lv).is_ge() && v.abap_cmp(&hv).is_le();
+                Ok(inside ^ *negated)
+            }
+            SqlCond::Like {
+                expr,
+                pattern,
+                negated,
+            } => {
+                let (v, vn) = self.eval_sql_expr(expr, tuple, params, active_ctes, None, loc)?;
+                if vn {
+                    return Ok(false);
+                }
+                let (pat, _) =
+                    self.eval_sql_expr(pattern, tuple, params, active_ctes, None, loc)?;
+                let matched = sql_like_match(&v.to_abap_string(), &pat.to_abap_string());
+                Ok(matched ^ *negated)
+            }
+            SqlCond::InList {
+                expr,
+                values,
+                negated,
+            } => {
+                let (v, vn) = self.eval_sql_expr(expr, tuple, params, active_ctes, None, loc)?;
+                if vn {
+                    return Ok(false);
+                }
+                let mut hit = false;
+                for item in values {
+                    let (iv, _) =
+                        self.eval_sql_expr(item, tuple, params, active_ctes, None, loc)?;
+                    if v.abap_eq(&iv) {
+                        hit = true;
+                        break;
+                    }
+                }
+                Ok(hit ^ *negated)
+            }
+            SqlCond::InRangeTable {
+                expr,
+                host_table,
+                negated,
+            } => {
+                let (v, vn) = self.eval_sql_expr(expr, tuple, params, active_ctes, None, loc)?;
+                if vn {
+                    return Ok(false);
+                }
+                let tab_v = self.eval_expr(host_table, None, loc)?;
+                let AbapValue::Table(rc_tab) = tab_v else {
+                    return Err(self.raise_system_exception(
+                        "CX_SY_OPEN_SQL_DB",
+                        "`IN @range` requires a RANGE internal table",
+                        loc,
+                    ));
+                };
+                Ok(eval_in_range_table(&v, &rc_tab) ^ *negated)
+            }
+            SqlCond::InSubquery {
+                expr,
+                subquery,
+                negated,
+            } => {
+                let (v, vn) = self.eval_sql_expr(expr, tuple, params, active_ctes, None, loc)?;
+                if vn {
+                    return Ok(false);
+                }
+                let outer_rc = Rc::new(tuple.clone());
+                let sub_rel = self.eval_query_plan_ctx(
+                    subquery,
+                    params,
+                    active_ctes,
+                    Some(&outer_rc),
+                    loc,
+                    1,
+                )?;
+                let hit = sub_rel
+                    .rows
+                    .iter()
+                    .any(|r| r.fields.first().is_some_and(|fv| v.abap_eq(fv)));
+                Ok(hit ^ *negated)
+            }
+            SqlCond::Exists { subquery, negated } => {
+                let outer_rc = Rc::new(tuple.clone());
+                let sub_rel = self.eval_query_plan_ctx(
+                    subquery,
+                    params,
+                    active_ctes,
+                    Some(&outer_rc),
+                    loc,
+                    1,
+                )?;
+                let non_empty = !sub_rel.rows.is_empty();
+                Ok(non_empty ^ *negated)
+            }
+            SqlCond::Compare { op, lhs, rhs } => {
+                let (lv, ln) = self.eval_sql_expr(lhs, tuple, params, active_ctes, None, loc)?;
+                let (rv, rn) = self.eval_sql_expr(rhs, tuple, params, active_ctes, None, loc)?;
+                if ln || rn {
+                    return Ok(false);
+                }
+                Ok(compare_values(*op, &lv, &rv))
+            }
+        }
+    }
+
+    /// Returns `(AbapValue, is_sql_null)`.
+    #[allow(clippy::type_complexity)]
+    fn eval_sql_expr(
+        &mut self,
+        expr: &SqlExpr,
+        tuple: &JoinedTuple,
+        params: &HashMap<String, AbapValue>,
+        active_ctes: &HashMap<String, RelationResult>,
+        mut win_state: Option<&mut (&[Vec<AbapValue>], usize, &mut usize)>,
+        loc: &SourceLoc,
+    ) -> Result<(AbapValue, bool), VmSignal> {
+        match expr {
+            SqlExpr::Literal(v) => Ok((v.clone(), false)),
+            SqlExpr::ColumnPath { segments } => {
+                if let Some(found) = tuple.resolve_column(segments) {
+                    Ok(found)
+                } else {
+                    Ok((AbapValue::Str(Rc::from("")), false))
+                }
+            }
+            SqlExpr::ParameterRef(p) => Ok((
+                params
+                    .get(p)
+                    .cloned()
+                    .unwrap_or_else(|| AbapValue::Str(Rc::from(""))),
+                false,
+            )),
+            SqlExpr::ProjectionRef(f) => {
+                let seg = [PathSegment {
+                    name: f.clone(),
+                    filter: None,
+                }];
+                Ok(tuple
+                    .resolve_column(&seg)
+                    .unwrap_or_else(|| (AbapValue::Str(Rc::from("")), false)))
+            }
+            SqlExpr::SessionVar(sv) => {
+                let val = match sv.as_str() {
+                    "SYSTEM_DATE" => self.sy.get_field("DATUM"),
+                    "USER" => AbapValue::Str(Rc::from(self.sy.uname.as_str())),
+                    "CLIENT" => self.sy.get_field("MANDT"),
+                    "SYSTEM_LANGUAGE" => self.sy.get_field("LANGU"),
+                    _ => AbapValue::Str(Rc::from("")),
+                };
+                Ok((val, false))
+            }
+            SqlExpr::HostExpr(he) => Ok((self.eval_expr(he, None, loc)?, false)),
+            SqlExpr::Neg(inner) => {
+                let (v, n) =
+                    self.eval_sql_expr(inner, tuple, params, active_ctes, win_state, loc)?;
+                if n {
+                    return Ok((v, true));
+                }
+                let neg = self.eval_sql_binary(BinOp::Sub, &AbapValue::Int4(0), &v, loc)?;
+                Ok((neg, false))
+            }
+            SqlExpr::Binary { op, lhs, rhs } => {
+                let (lv, ln) = self.eval_sql_expr(
+                    lhs,
+                    tuple,
+                    params,
+                    active_ctes,
+                    win_state.as_deref_mut(),
+                    loc,
+                )?;
+                let (rv, rn) =
+                    self.eval_sql_expr(rhs, tuple, params, active_ctes, win_state, loc)?;
+                if ln || rn {
+                    return Ok((AbapValue::Int4(0), true));
+                }
+                Ok((self.eval_sql_binary(*op, &lv, &rv, loc)?, false))
+            }
+            SqlExpr::Cast {
+                expr: inner,
+                target_type,
+            } => {
+                let (v, n) =
+                    self.eval_sql_expr(inner, tuple, params, active_ctes, win_state, loc)?;
+                if n {
+                    return Ok((AbapValue::initial_for(target_type), true));
+                }
+                let coerced = v
+                    .convert_to(target_type)
+                    .map_err(|e| self.raise_value_error(e, loc))?;
+                Ok((coerced, false))
+            }
+            SqlExpr::CaseSearched {
+                branches,
+                else_expr,
+            } => {
+                for (c, ve) in branches {
+                    if self.eval_sql_cond(c, tuple, params, active_ctes, loc)? {
+                        return self.eval_sql_expr(ve, tuple, params, active_ctes, win_state, loc);
+                    }
+                }
+                if let Some(ee) = else_expr {
+                    self.eval_sql_expr(ee, tuple, params, active_ctes, win_state, loc)
+                } else {
+                    Ok((AbapValue::Str(Rc::from("")), true))
+                }
+            }
+            SqlExpr::CaseSimple {
+                operand,
+                branches,
+                else_expr,
+            } => {
+                let (opv, opn) = self.eval_sql_expr(
+                    operand,
+                    tuple,
+                    params,
+                    active_ctes,
+                    win_state.as_deref_mut(),
+                    loc,
+                )?;
+                if !opn {
+                    for (me, ve) in branches {
+                        let (mv, mn) = self.eval_sql_expr(
+                            me,
+                            tuple,
+                            params,
+                            active_ctes,
+                            win_state.as_deref_mut(),
+                            loc,
+                        )?;
+                        if !mn && opv.abap_eq(&mv) {
+                            return self.eval_sql_expr(
+                                ve,
+                                tuple,
+                                params,
+                                active_ctes,
+                                win_state,
+                                loc,
+                            );
+                        }
+                    }
+                }
+                if let Some(ee) = else_expr {
+                    self.eval_sql_expr(ee, tuple, params, active_ctes, win_state, loc)
+                } else {
+                    Ok((AbapValue::Str(Rc::from("")), true))
+                }
+            }
+            SqlExpr::Window { .. } => {
+                if let Some((cols, row_i, cursor)) = win_state {
+                    let cidx = **cursor;
+                    **cursor += 1;
+                    if let Some(col) = cols.get(cidx)
+                        && let Some(val) = col.get(*row_i)
+                    {
+                        return Ok((val.clone(), false));
+                    }
+                }
+                Ok((AbapValue::Int4(1), false))
+            }
+            SqlExpr::FuncCall { name, args } => {
+                self.eval_sql_func(name, args, tuple, params, active_ctes, win_state, loc)
+            }
+            SqlExpr::NamedFuncCall { name, named_args } => {
+                self.eval_sql_named_func(name, named_args, tuple, params, active_ctes, loc)
+            }
+            SqlExpr::Aggregate { .. } => Ok((AbapValue::Int4(0), false)),
+        }
+    }
+
+    #[allow(clippy::type_complexity, clippy::too_many_arguments)]
+    fn eval_sql_func(
+        &mut self,
+        name: &str,
+        args: &[SqlExpr],
+        tuple: &JoinedTuple,
+        params: &HashMap<String, AbapValue>,
+        active_ctes: &HashMap<String, RelationResult>,
+        mut win_state: Option<&mut (&[Vec<AbapValue>], usize, &mut usize)>,
+        loc: &SourceLoc,
+    ) -> Result<(AbapValue, bool), VmSignal> {
+        if name == "COALESCE" {
+            for a in args {
+                let (v, is_null) = self.eval_sql_expr(
+                    a,
+                    tuple,
+                    params,
+                    active_ctes,
+                    win_state.as_deref_mut(),
+                    loc,
+                )?;
+                if !is_null {
+                    return Ok((v, false));
+                }
+            }
+            return Ok((AbapValue::Str(Rc::from("")), true));
+        }
+
+        if name == "NULLIF" && args.len() >= 2 {
+            let (a, an) = self.eval_sql_expr(
+                &args[0],
+                tuple,
+                params,
+                active_ctes,
+                win_state.as_deref_mut(),
+                loc,
+            )?;
+            if an {
+                return Ok((a, true));
+            }
+            let (b, bn) =
+                self.eval_sql_expr(&args[1], tuple, params, active_ctes, win_state, loc)?;
+            if !bn && a.abap_eq(&b) {
+                return Ok((AbapValue::initial_for(&a.abap_type()), true));
+            }
+            return Ok((a, false));
+        }
+
+        let mut evaled = Vec::with_capacity(args.len());
+        for a in args {
+            let (v, is_null) =
+                self.eval_sql_expr(a, tuple, params, active_ctes, win_state.as_deref_mut(), loc)?;
+            if is_null {
+                return Ok((AbapValue::Str(Rc::from("")), true));
+            }
+            evaled.push(v);
+        }
+
+        let s0 = || {
+            evaled
+                .first()
+                .map_or_else(String::new, AbapValue::to_abap_string)
+        };
+        let s1 = || {
+            evaled
+                .get(1)
+                .map_or_else(String::new, AbapValue::to_abap_string)
+        };
+        let s2 = || {
+            evaled
+                .get(2)
+                .map_or_else(String::new, AbapValue::to_abap_string)
+        };
+
+        let val = match name {
+            "CONCAT" => AbapValue::Str(Rc::from(format!("{}{}", s0(), s1()))),
+            "CONCAT_WITH_SPACE" => {
+                let spaces = evaled
+                    .get(2)
+                    .and_then(|v| v.to_i64().ok())
+                    .unwrap_or(1)
+                    .clamp(0, 100) as usize;
+                let a = s0();
+                let b = s1();
+                let res = if a.is_empty() {
+                    b
+                } else if b.is_empty() {
+                    a
+                } else {
+                    format!("{a}{}{b}", " ".repeat(spaces))
+                };
+                AbapValue::Str(Rc::from(res))
+            }
+            "UPPER" => AbapValue::Str(Rc::from(s0().to_uppercase())),
+            "LOWER" => AbapValue::Str(Rc::from(s0().to_lowercase())),
+            "LENGTH" => AbapValue::Int4(s0().chars().count() as i32),
+            "TRIM" => AbapValue::Str(Rc::from(s0().trim())),
+            "LTRIM" => {
+                if evaled.len() >= 2 {
+                    let pat: Vec<char> = s1().chars().collect();
+                    AbapValue::Str(Rc::from(s0().trim_start_matches(pat.as_slice())))
+                } else {
+                    AbapValue::Str(Rc::from(s0().trim_start()))
+                }
+            }
+            "RTRIM" => {
+                if evaled.len() >= 2 {
+                    let pat: Vec<char> = s1().chars().collect();
+                    AbapValue::Str(Rc::from(s0().trim_end_matches(pat.as_slice())))
+                } else {
+                    AbapValue::Str(Rc::from(s0().trim_end()))
+                }
+            }
+            "LEFT" => {
+                let n = evaled
+                    .get(1)
+                    .and_then(|v| v.to_i64().ok())
+                    .unwrap_or(0)
+                    .max(0) as usize;
+                let out: String = s0().chars().take(n).collect();
+                AbapValue::Str(Rc::from(out))
+            }
+            "RIGHT" => {
+                let chars: Vec<char> = s0().chars().collect();
+                let n = evaled
+                    .get(1)
+                    .and_then(|v| v.to_i64().ok())
+                    .unwrap_or(0)
+                    .max(0) as usize;
+                let skip = chars.len().saturating_sub(n);
+                let out: String = chars[skip..].iter().collect();
+                AbapValue::Str(Rc::from(out))
+            }
+            "LPAD" | "RPAD" => {
+                let base: Vec<char> = s0().chars().collect();
+                let target_len = evaled
+                    .get(1)
+                    .and_then(|v| v.to_i64().ok())
+                    .unwrap_or(0)
+                    .clamp(0, 10_000) as usize;
+                let pad_chars: Vec<char> = {
+                    let p = s2();
+                    if p.is_empty() {
+                        vec![' ']
+                    } else {
+                        p.chars().collect()
+                    }
+                };
+                if base.len() >= target_len {
+                    let trunc: String = base[..target_len].iter().collect();
+                    AbapValue::Str(Rc::from(trunc))
+                } else {
+                    let needed = target_len - base.len();
+                    let filler: String = (0..needed)
+                        .map(|i| pad_chars[i % pad_chars.len()])
+                        .collect();
+                    let base_s: String = base.into_iter().collect();
+                    let combined = if name == "LPAD" {
+                        format!("{filler}{base_s}")
+                    } else {
+                        format!("{base_s}{filler}")
+                    };
+                    AbapValue::Str(Rc::from(combined))
+                }
+            }
+            "REPLACE" => AbapValue::Str(Rc::from(s0().replace(&s1(), &s2()))),
+            "INSTR" => {
+                let hay = s0();
+                let needle = s1();
+                // SQL `INSTR` is 1-based (0 if not found)!
+                let pos_1 = if needle.is_empty() {
+                    0
+                } else {
+                    hay.find(&needle)
+                        .map_or(0, |b| hay[..b].chars().count() as i32 + 1)
+                };
+                AbapValue::Int4(pos_1)
+            }
+            "SUBSTRING" => {
+                let chars: Vec<char> = s0().chars().collect();
+                let pos_1 = evaled
+                    .get(1)
+                    .and_then(|v| v.to_i64().ok())
+                    .unwrap_or(1)
+                    .max(1) as usize;
+                let len = evaled
+                    .get(2)
+                    .and_then(|v| v.to_i64().ok())
+                    .unwrap_or(chars.len() as i64)
+                    .max(0) as usize;
+                let start = (pos_1 - 1).min(chars.len());
+                let end = (start + len).min(chars.len());
+                let sub: String = chars[start..end].iter().collect();
+                AbapValue::Str(Rc::from(sub))
+            }
+            "ABS" => {
+                let v = evaled.first().cloned().unwrap_or(AbapValue::Int4(0));
+                match v {
+                    AbapValue::Packed(mut p) => {
+                        p.raw = p.raw.abs();
+                        AbapValue::Packed(p)
+                    }
+                    AbapValue::Int4(n) => AbapValue::Int4(n.abs()),
+                    AbapValue::Int8(n) => AbapValue::Int8(n.abs()),
+                    other => AbapValue::Float(other.to_f64().unwrap_or(0.0).abs()),
+                }
+            }
+            "SIGN" => {
+                let f = evaled.first().and_then(|v| v.to_f64().ok()).unwrap_or(0.0);
+                AbapValue::Int4(if f > 0.0 {
+                    1
+                } else if f < 0.0 {
+                    -1
+                } else {
+                    0
+                })
+            }
+            "CEIL" => AbapValue::Int8(
+                evaled
+                    .first()
+                    .and_then(|v| v.to_f64().ok())
+                    .unwrap_or(0.0)
+                    .ceil() as i64,
+            ),
+            "FLOOR" => AbapValue::Int8(
+                evaled
+                    .first()
+                    .and_then(|v| v.to_f64().ok())
+                    .unwrap_or(0.0)
+                    .floor() as i64,
+            ),
+            "ROUND" => {
+                let num = evaled.first().cloned().unwrap_or(AbapValue::Int4(0));
+                let dec = evaled
+                    .get(1)
+                    .and_then(|v| v.to_i64().ok())
+                    .unwrap_or(0)
+                    .clamp(0, 14) as u8;
+                let pd = num
+                    .to_packed(16, 14)
+                    .and_then(|p| p.rescale(16, dec))
+                    .map_err(|e| self.raise_value_error(e, loc))?;
+                AbapValue::Packed(pd)
+            }
+            "DIVISION" => {
+                let a = evaled
+                    .first()
+                    .cloned()
+                    .unwrap_or(AbapValue::Int4(0))
+                    .to_packed(16, 6)
+                    .map_err(|e| self.raise_value_error(e, loc))?;
+                let b = evaled
+                    .get(1)
+                    .cloned()
+                    .unwrap_or(AbapValue::Int4(1))
+                    .to_packed(16, 6)
+                    .map_err(|e| self.raise_value_error(e, loc))?;
+                let dec = evaled
+                    .get(2)
+                    .and_then(|v| v.to_i64().ok())
+                    .unwrap_or(2)
+                    .clamp(0, 14) as u8;
+                let q = a
+                    .div_to_scale(b, dec)
+                    .map_err(|e| self.raise_value_error(e, loc))?;
+                AbapValue::Packed(q)
+            }
+            "DIV" => {
+                let a = evaled.first().and_then(|v| v.to_i64().ok()).unwrap_or(0);
+                let b = evaled.get(1).and_then(|v| v.to_i64().ok()).unwrap_or(1);
+                if b == 0 {
+                    return Err(self.raise_value_error(ValueError::ZeroDivide, loc));
+                }
+                AbapValue::Int4((a / b) as i32)
+            }
+            "MOD" => {
+                let a = evaled.first().and_then(|v| v.to_i64().ok()).unwrap_or(0);
+                let b = evaled.get(1).and_then(|v| v.to_i64().ok()).unwrap_or(1);
+                if b == 0 {
+                    return Err(self.raise_value_error(ValueError::ZeroDivide, loc));
+                }
+                AbapValue::Int4((a % b) as i32)
+            }
+            "DATS_IS_VALID" => {
+                let raw = s0();
+                let valid = is_valid_dats(&raw);
+                AbapValue::Int4(i32::from(valid))
+            }
+            "TIMS_IS_VALID" => {
+                let raw = s0();
+                let valid = raw.len() == 6
+                    && raw.chars().all(|c| c.is_ascii_digit())
+                    && raw[0..2].parse::<u32>().is_ok_and(|h| h < 24)
+                    && raw[2..4].parse::<u32>().is_ok_and(|m| m < 60)
+                    && raw[4..6].parse::<u32>().is_ok_and(|s| s < 60);
+                AbapValue::Int4(i32::from(valid))
+            }
+            "DATS_DAYS_BETWEEN" => {
+                let d1 = evaled
+                    .first()
+                    .and_then(|v| v.convert_to(&AbapType::Date).ok())
+                    .unwrap_or(AbapValue::Date(*b"00000000"));
+                let d2 = evaled
+                    .get(1)
+                    .and_then(|v| v.convert_to(&AbapType::Date).ok())
+                    .unwrap_or(AbapValue::Date(*b"00000000"));
+                let diff = match (d1, d2) {
+                    (AbapValue::Date(a), AbapValue::Date(b)) => {
+                        dats_to_abap_int(&b) - dats_to_abap_int(&a)
+                    }
+                    _ => 0,
+                };
+                AbapValue::Int4(diff as i32)
+            }
+            "DATS_ADD_DAYS" => {
+                let d1 = evaled
+                    .first()
+                    .and_then(|v| v.convert_to(&AbapType::Date).ok())
+                    .unwrap_or(AbapValue::Date(*b"00000000"));
+                let add = evaled.get(1).and_then(|v| v.to_i64().ok()).unwrap_or(0);
+                let out = match d1 {
+                    AbapValue::Date(a) => abap_int_to_dats(dats_to_abap_int(&a) + add),
+                    _ => *b"00000000",
+                };
+                AbapValue::Date(out)
+            }
+            "DATS_ADD_MONTHS" => {
+                let raw = s0();
+                let months = evaled.get(1).and_then(|v| v.to_i64().ok()).unwrap_or(0);
+                AbapValue::Date(dats_add_months_bytes(&raw, months))
+            }
+            "TSTMP_CURRENT_UTCTIMESTAMP" => AbapValue::Str(Rc::from("20261227120000")),
+            "UTCLONG_CURRENT" => AbapValue::Str(Rc::from("2026-12-27T12:00:00.0000000")),
+            _ => AbapValue::Str(Rc::from(s0())),
+        };
+        Ok((val, false))
+    }
+
+    fn eval_sql_named_func(
+        &mut self,
+        name: &str,
+        named_args: &[(String, SqlExpr)],
+        tuple: &JoinedTuple,
+        params: &HashMap<String, AbapValue>,
+        active_ctes: &HashMap<String, RelationResult>,
+        loc: &SourceLoc,
+    ) -> Result<(AbapValue, bool), VmSignal> {
+        let mut map = HashMap::with_capacity(named_args.len());
+        for (k, expr) in named_args {
+            let (v, is_null) = self.eval_sql_expr(expr, tuple, params, active_ctes, None, loc)?;
+            if is_null {
+                return Ok((AbapValue::Int4(0), true));
+            }
+            map.insert(k.to_ascii_uppercase(), v);
+        }
+
+        match name {
+            "CURRENCY_CONVERSION" => {
+                let amount = map
+                    .get("AMOUNT")
+                    .and_then(|v| v.to_f64().ok())
+                    .unwrap_or(0.0);
+                let src_curr = map.get("SOURCE_CURRENCY").map_or_else(
+                    || "EUR".to_string(),
+                    |v| v.to_abap_string().trim().to_ascii_uppercase(),
+                );
+                let dst_curr = map.get("TARGET_CURRENCY").map_or_else(
+                    || "EUR".to_string(),
+                    |v| v.to_abap_string().trim().to_ascii_uppercase(),
+                );
+
+                let in_eur = amount * fx_rate_to_eur(&src_curr);
+                let converted = in_eur / fx_rate_to_eur(&dst_curr);
+                let pd = PackedDecimal::parse_str(&format!("{converted:.4}"), 16, 2)
+                    .unwrap_or_else(|_| PackedDecimal::zero(16, 2));
+                Ok((AbapValue::Packed(pd), false))
+            }
+            "UNIT_CONVERSION" => {
+                let qty = map
+                    .get("QUANTITY")
+                    .and_then(|v| v.to_f64().ok())
+                    .unwrap_or(0.0);
+                let src_u = map.get("SOURCE_UNIT").map_or_else(
+                    || "KM".to_string(),
+                    |v| v.to_abap_string().trim().to_ascii_uppercase(),
+                );
+                let dst_u = map.get("TARGET_UNIT").map_or_else(
+                    || "KM".to_string(),
+                    |v| v.to_abap_string().trim().to_ascii_uppercase(),
+                );
+                let converted = convert_unit_value(qty, &src_u, &dst_u);
+                let pd = PackedDecimal::parse_str(&format!("{converted:.4}"), 16, 2)
+                    .unwrap_or_else(|_| PackedDecimal::zero(16, 2));
+                Ok((AbapValue::Packed(pd), false))
+            }
+            "DATS_ADD_DAYS" => {
+                let d1 = map
+                    .get("DATE")
+                    .and_then(|v| v.convert_to(&AbapType::Date).ok())
+                    .unwrap_or(AbapValue::Date(*b"00000000"));
+                let add = map.get("DAYS").and_then(|v| v.to_i64().ok()).unwrap_or(0);
+                let out = match d1 {
+                    AbapValue::Date(a) => abap_int_to_dats(dats_to_abap_int(&a) + add),
+                    _ => *b"00000000",
+                };
+                Ok((AbapValue::Date(out), false))
+            }
+            "DATS_DAYS_BETWEEN" => {
+                let d1 = map
+                    .get("DATE1")
+                    .and_then(|v| v.convert_to(&AbapType::Date).ok())
+                    .unwrap_or(AbapValue::Date(*b"00000000"));
+                let d2 = map
+                    .get("DATE2")
+                    .and_then(|v| v.convert_to(&AbapType::Date).ok())
+                    .unwrap_or(AbapValue::Date(*b"00000000"));
+                let diff = match (d1, d2) {
+                    (AbapValue::Date(a), AbapValue::Date(b)) => {
+                        dats_to_abap_int(&b) - dats_to_abap_int(&a)
+                    }
+                    _ => 0,
+                };
+                Ok((AbapValue::Int4(diff as i32), false))
+            }
+            _ => Ok((AbapValue::Int4(0), false)),
+        }
+    }
+
+    fn eval_sql_binary(
+        &mut self,
+        op: BinOp,
+        lhs: &AbapValue,
+        rhs: &AbapValue,
+        loc: &SourceLoc,
+    ) -> Result<AbapValue, VmSignal> {
+        if op == BinOp::Concat {
+            return Ok(AbapValue::Str(Rc::from(format!(
+                "{}{}",
+                lhs.to_abap_string(),
+                rhs.to_abap_string()
+            ))));
+        }
+        if matches!(lhs, AbapValue::Packed(_))
+            || matches!(rhs, AbapValue::Packed(_))
+            || op == BinOp::Div
+        {
+            let da = match lhs {
+                AbapValue::Packed(p) => p.decimals,
+                _ => 0,
+            };
+            let db = match rhs {
+                AbapValue::Packed(p) => p.decimals,
+                _ => 0,
+            };
+            let pa = lhs
+                .to_packed(16, da)
+                .map_err(|e| self.raise_value_error(e, loc))?;
+            let pb = rhs
+                .to_packed(16, db)
+                .map_err(|e| self.raise_value_error(e, loc))?;
+            let r = match op {
+                BinOp::Add => pa.add_common(pb),
+                BinOp::Sub => pa.sub_common(pb),
+                BinOp::Mul => pa.mul_common(pb),
+                BinOp::Div => pa.div_to_scale(pb, da.max(db).max(2)),
+                _ => Ok(pa),
+            }
+            .map_err(|e| self.raise_value_error(e, loc))?;
+            return Ok(AbapValue::Packed(r));
+        }
+        let a = lhs.to_i64().unwrap_or(0);
+        let b = rhs.to_i64().unwrap_or(0);
+        let res = match op {
+            BinOp::Add => a.saturating_add(b),
+            BinOp::Sub => a.saturating_sub(b),
+            BinOp::Mul => a.saturating_mul(b),
+            _ => a,
+        };
+        if let Ok(v32) = i32::try_from(res) {
+            Ok(AbapValue::Int4(v32))
+        } else {
+            Ok(AbapValue::Int8(res))
+        }
+    }
+}
+
+fn fx_rate_to_eur(curr: &str) -> f64 {
+    match curr {
+        "EUR" => 1.00,
+        "USD" => 0.92,
+        "GBP" => 1.17,
+        "CHF" => 1.06,
+        "SGD" => 0.69,
+        "JPY" => 0.0062,
+        "CAD" => 0.67,
+        "AUD" => 0.60,
+        _ => 1.00,
+    }
+}
+
+fn convert_unit_value(qty: f64, src: &str, dst: &str) -> f64 {
+    if src == dst {
+        return qty;
+    }
+    let to_meters = |u: &str| -> Option<f64> {
+        match u {
+            "M" => Some(1.0),
+            "KM" => Some(1_000.0),
+            "MI" => Some(1_609.344),
+            _ => None,
+        }
+    };
+    if let (Some(sm), Some(dm)) = (to_meters(src), to_meters(dst)) {
+        return qty * sm / dm;
+    }
+    let to_grams = |u: &str| -> Option<f64> {
+        match u {
+            "G" => Some(1.0),
+            "KG" => Some(1_000.0),
+            "LB" => Some(453.59237),
+            _ => None,
+        }
+    };
+    if let (Some(sg), Some(dg)) = (to_grams(src), to_grams(dst)) {
+        return qty * sg / dg;
+    }
+    qty
+}
+
+fn is_valid_dats(raw: &str) -> bool {
+    if raw.len() != 8 || !raw.chars().all(|c| c.is_ascii_digit()) {
+        return false;
+    }
+    let y: i64 = raw[0..4].parse().unwrap_or(0);
+    let m: u32 = raw[4..6].parse().unwrap_or(0);
+    let d: u32 = raw[6..8].parse().unwrap_or(0);
+    if y < 1 || !(1..=12).contains(&m) || d < 1 {
+        return false;
+    }
+    d <= days_in_month(y, m)
+}
+
+fn days_in_month(year: i64, month: u32) -> u32 {
+    let leap = (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0);
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if leap => 29,
+        2 => 28,
+        _ => 30,
+    }
+}
+
+fn dats_add_months_bytes(raw: &str, months: i64) -> [u8; 8] {
+    if raw.len() < 8 {
+        return *b"00000000";
+    }
+    let y: i64 = raw[0..4].parse().unwrap_or(2026);
+    let m: i64 = raw[4..6].parse().unwrap_or(1);
+    let d: u32 = raw[6..8].parse().unwrap_or(1);
+    let total_m = y * 12 + (m - 1) + months;
+    let ny = total_m.div_euclid(12).clamp(1, 9999);
+    let nm = (total_m.rem_euclid(12) + 1) as u32;
+    let nd = d.min(days_in_month(ny, nm));
+    let s = format!("{ny:04}{nm:02}{nd:02}");
+    let mut out = *b"00000000";
+    out.copy_from_slice(&s.as_bytes()[0..8]);
+    out
+}
+
+fn order_keys_equal(a: &[(AbapValue, bool)], b: &[(AbapValue, bool)]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|((va, _), (vb, _))| va.abap_eq(vb))
+}
+
+fn dedup_struct_rows(rows: Vec<StructValue>) -> Vec<StructValue> {
+    let mut out: Vec<StructValue> = Vec::with_capacity(rows.len());
+    for r in rows {
+        if !out.iter().any(|ex| struct_rows_equal(ex, &r)) {
+            out.push(r);
+        }
+    }
+    out
+}
+
+fn collect_window_specs(expr: &SqlExpr, out: &mut Vec<WindowSpec>) {
+    match expr {
+        SqlExpr::Window {
+            func,
+            arg,
+            partition_by,
+            order_by,
+        } => {
+            out.push(WindowSpec {
+                func: *func,
+                arg: arg.as_deref().cloned(),
+                partition_by: partition_by.clone(),
+                order_by: order_by.clone(),
+            });
+        }
+        SqlExpr::Binary { lhs, rhs, .. } => {
+            collect_window_specs(lhs, out);
+            collect_window_specs(rhs, out);
+        }
+        SqlExpr::Neg(inner) | SqlExpr::Cast { expr: inner, .. } => {
+            collect_window_specs(inner, out);
+        }
+        SqlExpr::FuncCall { args, .. } => {
+            for a in args {
+                collect_window_specs(a, out);
+            }
+        }
+        SqlExpr::CaseSearched {
+            branches,
+            else_expr,
+        } => {
+            for (_, v) in branches {
+                collect_window_specs(v, out);
+            }
+            if let Some(e) = else_expr {
+                collect_window_specs(e, out);
+            }
+        }
+        SqlExpr::CaseSimple {
+            operand,
+            branches,
+            else_expr,
+        } => {
+            collect_window_specs(operand, out);
+            for (m, v) in branches {
+                collect_window_specs(m, out);
+                collect_window_specs(v, out);
+            }
+            if let Some(e) = else_expr {
+                collect_window_specs(e, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn build_output_struct_type(
+    plan: &QueryPlan,
+    primary_alias: &str,
+    schema_by_alias: &HashMap<String, Rc<StructType>>,
+) -> Rc<StructType> {
+    let primary_st = schema_by_alias.get(primary_alias).map(Rc::as_ref);
+    let mut fields = Vec::new();
+
+    for item in &plan.projections {
+        match item {
+            SelectItem::AllColumns => {
+                if let Some(ps) = primary_st {
+                    fields.extend(ps.fields.iter().cloned());
+                }
+            }
+            SelectItem::AllFromAlias(al) => {
+                if let Some(st) = schema_by_alias.get(al) {
+                    fields.extend(st.fields.iter().cloned());
+                }
+            }
+            SelectItem::ExposeAssociation(_) => {}
+            SelectItem::Expr { expr, alias, .. } => {
+                let col_name = alias
+                    .clone()
+                    .or_else(|| infer_default_col_name(expr))
+                    .unwrap_or_else(|| format!("COL_{}", fields.len() + 1));
+                let col_ty = abap_cloud_hir::cds_lower::infer_sql_expr_type(
+                    expr,
+                    primary_st,
+                    schema_by_alias,
+                    &HashMap::new(),
+                );
+                fields.push(StructField {
+                    name: col_name,
+                    ty: col_ty,
+                });
+            }
+        }
+    }
+
+    Rc::new(StructType { name: None, fields })
+}
+
+fn compare_values(op: BinOp, a: &AbapValue, b: &AbapValue) -> bool {
+    match op {
+        BinOp::Eq => a.abap_eq(b),
+        BinOp::Ne => !a.abap_eq(b),
+        BinOp::Lt => a.abap_cmp(b).is_lt(),
+        BinOp::Le => a.abap_cmp(b).is_le(),
+        BinOp::Gt => a.abap_cmp(b).is_gt(),
+        BinOp::Ge => a.abap_cmp(b).is_ge(),
+        _ => false,
+    }
+}
+
+fn struct_rows_equal(a: &StructValue, b: &StructValue) -> bool {
+    a.fields.len() == b.fields.len() && a.fields.iter().zip(&b.fields).all(|(x, y)| x.abap_eq(y))
+}
+
+fn sql_like_match(text: &str, pattern: &str) -> bool {
+    let t: Vec<char> = text.chars().collect();
+    let p: Vec<char> = pattern.chars().collect();
+    like_rec(&t, &p)
+}
+
+fn like_rec(t: &[char], p: &[char]) -> bool {
+    if p.is_empty() {
+        return t.is_empty();
+    }
+    if p[0] == '%' {
+        for skip in 0..=t.len() {
+            if like_rec(&t[skip..], &p[1..]) {
+                return true;
+            }
+        }
+        return false;
+    }
+    if t.is_empty() {
+        return false;
+    }
+    if p[0] == '_' || p[0] == t[0] {
+        return like_rec(&t[1..], &p[1..]);
+    }
+    false
+}
+
+fn select_item_has_agg(item: &SelectItem) -> bool {
+    match item {
+        SelectItem::Expr { expr, .. } => expr_has_agg(expr),
+        _ => false,
+    }
+}
+
+fn expr_has_agg(expr: &SqlExpr) -> bool {
+    match expr {
+        SqlExpr::Aggregate { .. } => true,
+        SqlExpr::Binary { lhs, rhs, .. } => expr_has_agg(lhs) || expr_has_agg(rhs),
+        SqlExpr::Neg(inner) | SqlExpr::Cast { expr: inner, .. } => expr_has_agg(inner),
+        SqlExpr::FuncCall { args, .. } => args.iter().any(expr_has_agg),
+        SqlExpr::NamedFuncCall { named_args, .. } => {
+            named_args.iter().any(|(_, e)| expr_has_agg(e))
+        }
+        SqlExpr::CaseSearched {
+            branches,
+            else_expr,
+        } => {
+            branches
+                .iter()
+                .any(|(c, v)| cond_has_agg(c) || expr_has_agg(v))
+                || else_expr.as_deref().is_some_and(expr_has_agg)
+        }
+        SqlExpr::CaseSimple {
+            operand,
+            branches,
+            else_expr,
+        } => {
+            expr_has_agg(operand)
+                || branches
+                    .iter()
+                    .any(|(m, v)| expr_has_agg(m) || expr_has_agg(v))
+                || else_expr.as_deref().is_some_and(expr_has_agg)
+        }
+        _ => false,
+    }
+}
+
+fn cond_has_agg(cond: &SqlCond) -> bool {
+    match cond {
+        SqlCond::Compare { lhs, rhs, .. } => expr_has_agg(lhs) || expr_has_agg(rhs),
+        SqlCond::And(a, b) | SqlCond::Or(a, b) => cond_has_agg(a) || cond_has_agg(b),
+        SqlCond::Not(c) => cond_has_agg(c),
+        _ => false,
+    }
+}
+
+fn collect_plan_assoc_refs(
+    plan: &QueryPlan,
+    assocs: &[CdsAssociation],
+    out: &mut Vec<(String, Option<SqlCond>)>,
+) {
+    let known: HashSet<&str> = assocs.iter().map(|a| a.name.as_str()).collect();
+    for item in &plan.projections {
+        if let SelectItem::Expr { expr, .. } = item {
+            collect_expr_assoc_refs(expr, &known, out);
+        }
+    }
+    if let Some(w) = &plan.where_clause {
+        collect_cond_assoc_refs(w, &known, out);
+    }
+    for g in &plan.group_by {
+        collect_expr_assoc_refs(g, &known, out);
+    }
+    if let Some(h) = &plan.having {
+        collect_cond_assoc_refs(h, &known, out);
+    }
+    for ob in &plan.order_by {
+        collect_expr_assoc_refs(&ob.expr, &known, out);
+    }
+}
+
+fn collect_expr_assoc_refs(
+    expr: &SqlExpr,
+    known: &HashSet<&str>,
+    out: &mut Vec<(String, Option<SqlCond>)>,
+) {
+    match expr {
+        SqlExpr::ColumnPath { segments } => {
+            for seg in segments.iter().take(segments.len().saturating_sub(1)) {
+                if known.contains(seg.name.as_str()) {
+                    out.push((seg.name.clone(), seg.filter.as_deref().cloned()));
+                }
+            }
+        }
+        SqlExpr::Binary { lhs, rhs, .. } => {
+            collect_expr_assoc_refs(lhs, known, out);
+            collect_expr_assoc_refs(rhs, known, out);
+        }
+        SqlExpr::Neg(inner) | SqlExpr::Cast { expr: inner, .. } => {
+            collect_expr_assoc_refs(inner, known, out);
+        }
+        SqlExpr::FuncCall { args, .. } => {
+            for a in args {
+                collect_expr_assoc_refs(a, known, out);
+            }
+        }
+        SqlExpr::NamedFuncCall { named_args, .. } => {
+            for (_, a) in named_args {
+                collect_expr_assoc_refs(a, known, out);
+            }
+        }
+        SqlExpr::Window {
+            arg,
+            partition_by,
+            order_by,
+            ..
+        } => {
+            if let Some(a) = arg {
+                collect_expr_assoc_refs(a, known, out);
+            }
+            for p in partition_by {
+                collect_expr_assoc_refs(p, known, out);
+            }
+            for ob in order_by {
+                collect_expr_assoc_refs(&ob.expr, known, out);
+            }
+        }
+        SqlExpr::Aggregate {
+            arg: Some(inner), ..
+        } => collect_expr_assoc_refs(inner, known, out),
+        SqlExpr::CaseSearched {
+            branches,
+            else_expr,
+        } => {
+            for (c, v) in branches {
+                collect_cond_assoc_refs(c, known, out);
+                collect_expr_assoc_refs(v, known, out);
+            }
+            if let Some(e) = else_expr {
+                collect_expr_assoc_refs(e, known, out);
+            }
+        }
+        SqlExpr::CaseSimple {
+            operand,
+            branches,
+            else_expr,
+        } => {
+            collect_expr_assoc_refs(operand, known, out);
+            for (m, v) in branches {
+                collect_expr_assoc_refs(m, known, out);
+                collect_expr_assoc_refs(v, known, out);
+            }
+            if let Some(e) = else_expr {
+                collect_expr_assoc_refs(e, known, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn collect_cond_assoc_refs(
+    cond: &SqlCond,
+    known: &HashSet<&str>,
+    out: &mut Vec<(String, Option<SqlCond>)>,
+) {
+    match cond {
+        SqlCond::Compare { lhs, rhs, .. } => {
+            collect_expr_assoc_refs(lhs, known, out);
+            collect_expr_assoc_refs(rhs, known, out);
+        }
+        SqlCond::Between {
+            expr, low, high, ..
+        } => {
+            collect_expr_assoc_refs(expr, known, out);
+            collect_expr_assoc_refs(low, known, out);
+            collect_expr_assoc_refs(high, known, out);
+        }
+        SqlCond::Like { expr, pattern, .. } => {
+            collect_expr_assoc_refs(expr, known, out);
+            collect_expr_assoc_refs(pattern, known, out);
+        }
+        SqlCond::InList { expr, values, .. } => {
+            collect_expr_assoc_refs(expr, known, out);
+            for v in values {
+                collect_expr_assoc_refs(v, known, out);
+            }
+        }
+        SqlCond::InRangeTable { expr, .. } | SqlCond::InSubquery { expr, .. } => {
+            collect_expr_assoc_refs(expr, known, out);
+        }
+        SqlCond::IsNull { expr, .. } | SqlCond::IsInitial { expr, .. } => {
+            collect_expr_assoc_refs(expr, known, out);
+        }
+        SqlCond::And(a, b) | SqlCond::Or(a, b) => {
+            collect_cond_assoc_refs(a, known, out);
+            collect_cond_assoc_refs(b, known, out);
+        }
+        SqlCond::Not(c) => collect_cond_assoc_refs(c, known, out),
+        SqlCond::Exists { .. } | SqlCond::True => {}
+    }
+}
+
+fn rewrite_projection_refs_in_cond(cond: &SqlCond, proj_map: &HashMap<String, SqlExpr>) -> SqlCond {
+    match cond {
+        SqlCond::Compare { op, lhs, rhs } => SqlCond::Compare {
+            op: *op,
+            lhs: rewrite_projection_refs_in_expr(lhs, proj_map),
+            rhs: rewrite_projection_refs_in_expr(rhs, proj_map),
+        },
+        SqlCond::And(a, b) => SqlCond::And(
+            Box::new(rewrite_projection_refs_in_cond(a, proj_map)),
+            Box::new(rewrite_projection_refs_in_cond(b, proj_map)),
+        ),
+        SqlCond::Or(a, b) => SqlCond::Or(
+            Box::new(rewrite_projection_refs_in_cond(a, proj_map)),
+            Box::new(rewrite_projection_refs_in_cond(b, proj_map)),
+        ),
+        SqlCond::Not(c) => SqlCond::Not(Box::new(rewrite_projection_refs_in_cond(c, proj_map))),
+        other => other.clone(),
+    }
+}
+
+fn rewrite_projection_refs_in_expr(expr: &SqlExpr, proj_map: &HashMap<String, SqlExpr>) -> SqlExpr {
+    match expr {
+        SqlExpr::ProjectionRef(fname) => {
+            proj_map
+                .get(fname)
+                .cloned()
+                .unwrap_or_else(|| SqlExpr::ColumnPath {
+                    segments: vec![PathSegment {
+                        name: fname.clone(),
+                        filter: None,
+                    }],
+                })
+        }
+        other => other.clone(),
+    }
+}
+
+fn qualify_unqualified_cols_in_cond(cond: &SqlCond, assoc_alias: &str) -> SqlCond {
+    match cond {
+        SqlCond::Compare { op, lhs, rhs } => SqlCond::Compare {
+            op: *op,
+            lhs: qualify_expr(lhs, assoc_alias),
+            rhs: qualify_expr(rhs, assoc_alias),
+        },
+        SqlCond::And(a, b) => SqlCond::And(
+            Box::new(qualify_unqualified_cols_in_cond(a, assoc_alias)),
+            Box::new(qualify_unqualified_cols_in_cond(b, assoc_alias)),
+        ),
+        SqlCond::Or(a, b) => SqlCond::Or(
+            Box::new(qualify_unqualified_cols_in_cond(a, assoc_alias)),
+            Box::new(qualify_unqualified_cols_in_cond(b, assoc_alias)),
+        ),
+        other => other.clone(),
+    }
+}
+
+fn qualify_expr(expr: &SqlExpr, assoc_alias: &str) -> SqlExpr {
+    match expr {
+        SqlExpr::ColumnPath { segments } if segments.len() == 1 => SqlExpr::ColumnPath {
+            segments: vec![
+                PathSegment {
+                    name: assoc_alias.to_string(),
+                    filter: None,
+                },
+                segments[0].clone(),
+            ],
+        },
+        other => other.clone(),
+    }
+}
+
+const _: Option<&CdsViewDef> = None;

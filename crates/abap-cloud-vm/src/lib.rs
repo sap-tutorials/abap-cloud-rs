@@ -1,0 +1,1759 @@
+//! ABAP Cloud Bytecode Compiler, Deterministic Fuel-Capped VM, and Unit Runner (`abap-cloud-vm`).
+
+pub mod bytecode;
+pub mod compiler;
+pub mod console;
+pub mod debug;
+pub mod dmo_seed;
+pub mod rap_exec;
+pub mod sql_exec;
+pub mod stdlib;
+pub mod stdlib_classes;
+pub mod vm;
+
+use abap_cloud_hir::{SourceFileInput, lower_workspace};
+
+pub use bytecode::{
+    Chunk, CompiledClass, CompiledMethod, CompiledProgram, Op, disassemble_program,
+};
+pub use compiler::compile_workspace;
+pub use console::{ConsoleEntry, MemoryConsole};
+pub use debug::{DebugSessionTrace, DebugStepSnapshot, DebugValueView, RapBufferEntitySnapshot};
+pub use dmo_seed::{DbTableStore, InMemoryDb};
+pub use stdlib::SyState;
+pub use vm::{
+    DataPreviewResult, ExecutionResult, RuntimeError, StackFrameInfo, UnitMethodResult, Vm,
+    VmConfig,
+};
+
+/// Convenience helper: parse + Gatekeeper check + HIR lower + bytecode compile + execute.
+#[must_use]
+pub fn run_sources(
+    files: &[SourceFileInput],
+    config: VmConfig,
+    run_unit_tests: bool,
+) -> (abap_cloud_hir::HirWorkspace, Option<ExecutionResult>) {
+    let ws = lower_workspace(files);
+    if ws.has_errors() {
+        return (ws, None);
+    }
+    let prog = compile_workspace(&ws);
+    let mut vm = Vm::new(&prog, config);
+    let res = vm.execute(run_unit_tests);
+    (ws, Some(res))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn eval_ok(abap: &str) -> ExecutionResult {
+        let (ws, res) = run_sources(
+            &[SourceFileInput {
+                name: "demo.abap".into(),
+                content: abap.into(),
+            }],
+            VmConfig::default(),
+            false,
+        );
+        assert!(
+            !ws.has_errors(),
+            "unexpected compile/cloud errors: {:?}",
+            ws.diagnostics
+        );
+        let exec = res.expect("expected execution result");
+        assert!(
+            exec.runtime_error.is_none(),
+            "unexpected runtime error: {:?}",
+            exec.runtime_error
+        );
+        exec
+    }
+
+    #[test]
+    fn g01_scratchpad_three_liner_and_templates() {
+        let res = eval_ok(
+            r#"
+FINAL(lv_answer) = 40 + 2.
+FINAL(lv_padded) = |Code:{ lv_answer WIDTH = 5 ALIGN = RIGHT PAD = '0' }|.
+out->write( |Hello ABAP Cloud! { lv_padded }| ).
+"#,
+        );
+        assert_eq!(res.console.plain_text(), "Hello ABAP Cloud! Code:00042");
+    }
+
+    #[test]
+    fn g02_strict_adt_classrun_and_chained_write() {
+        let res = eval_ok(
+            r#"
+CLASS zcl_hello_cloud DEFINITION PUBLIC FINAL CREATE PUBLIC.
+  PUBLIC SECTION.
+    INTERFACES if_oo_adt_classrun.
+ENDCLASS.
+
+CLASS zcl_hello_cloud IMPLEMENTATION.
+  METHOD if_oo_adt_classrun~main.
+    out->write( 'First' )->write( 'Second' ).
+  ENDMETHOD.
+ENDCLASS.
+"#,
+        );
+        assert_eq!(res.console.plain_text(), "First\nSecond");
+    }
+
+    #[test]
+    fn g03_oo_inheritance_interfaces_polymorphism_and_super() {
+        let res = eval_ok(
+            r#"
+INTERFACE zif_pricer.
+  METHODS calc
+    IMPORTING base TYPE i
+    RETURNING VALUE(rv_total) TYPE i.
+ENDINTERFACE.
+
+CLASS lcl_base DEFINITION.
+  PUBLIC SECTION.
+    INTERFACES zif_pricer.
+    METHODS constructor IMPORTING factor TYPE i.
+  PROTECTED SECTION.
+    DATA mv_factor TYPE i.
+ENDCLASS.
+
+CLASS lcl_base IMPLEMENTATION.
+  METHOD constructor.
+    mv_factor = factor.
+  ENDMETHOD.
+  METHOD zif_pricer~calc.
+    rv_total = base * mv_factor.
+  ENDMETHOD.
+ENDCLASS.
+
+CLASS lcl_vip DEFINITION INHERITING FROM lcl_base.
+  PUBLIC SECTION.
+    METHODS zif_pricer~calc REDEFINITION.
+ENDCLASS.
+
+CLASS lcl_vip IMPLEMENTATION.
+  METHOD zif_pricer~calc.
+    rv_total = super->zif_pricer~calc( base ) - 15.
+  ENDMETHOD.
+ENDCLASS.
+
+DATA lo_pricer TYPE REF TO zif_pricer.
+lo_pricer = NEW lcl_vip( 3 ).
+out->write( lo_pricer->calc( 100 ) ).
+"#,
+        );
+        assert_eq!(res.console.plain_text(), "285");
+    }
+
+    #[test]
+    fn g04_value_structures_tables_base_and_for_comprehensions() {
+        let res = eval_ok(
+            r#"
+TYPES: BEGIN OF ty_flight,
+         carrid TYPE c LENGTH 3,
+         seats  TYPE i,
+       END OF ty_flight.
+TYPES ty_flights TYPE STANDARD TABLE OF ty_flight WITH EMPTY KEY.
+
+DATA(lt_src) = VALUE ty_flights(
+  ( carrid = 'LH' seats = 180 )
+  ( carrid = 'AA' seats = 90 )
+  ( carrid = 'UA' seats = 220 )
+).
+
+DATA(lt_big) = VALUE ty_flights(
+  FOR ls IN lt_src WHERE ( seats >= 150 )
+  ( carrid = ls-carrid seats = ls-seats + 10 )
+).
+
+out->write( lt_big ).
+"#,
+        );
+        assert_eq!(
+            res.console.plain_text(),
+            "carrid | seats\nLH | 190\nUA | 230"
+        );
+    }
+
+    #[test]
+    fn g05_reduce_over_table_and_conditional_iteration() {
+        let res = eval_ok(
+            r#"
+TYPES: BEGIN OF ty_item,
+         price TYPE p LENGTH 8 DECIMALS 2,
+       END OF ty_item.
+TYPES ty_items TYPE STANDARD TABLE OF ty_item WITH EMPTY KEY.
+
+FINAL(lt_items) = VALUE ty_items(
+  ( price = '19.95' )
+  ( price = '30.05' )
+  ( price = '50.00' )
+).
+
+FINAL(lv_sum_tab) = REDUCE i(
+  INIT acc = 0
+  FOR wa IN lt_items
+  NEXT acc = acc + wa-price
+).
+
+FINAL(lv_gauss) = REDUCE i(
+  INIT s = 0
+  FOR n = 1 UNTIL n > 10
+  NEXT s = s + n
+).
+
+out->write( |{ lv_sum_tab } / { lv_gauss }| ).
+"#,
+        );
+        assert_eq!(res.console.plain_text(), "100 / 55");
+    }
+
+    #[test]
+    fn g06_cond_switch_and_conv_expressions() {
+        let res = eval_ok(
+            r#"
+FINAL(lv_score) = 85.
+FINAL(lv_grade) = COND string(
+  WHEN lv_score >= 90 THEN `A`
+  WHEN lv_score >= 80 THEN `B`
+  ELSE `C`
+).
+FINAL(lv_label) = SWITCH string( lv_grade
+  WHEN `A` THEN `Excellent`
+  WHEN `B` THEN `Good`
+  ELSE `Keep practicing`
+).
+FINAL(lv_numc) = CONV n( 7 ).
+out->write( |{ lv_grade }:{ lv_label }:{ lv_numc }| ).
+"#,
+        );
+        assert_eq!(res.console.plain_text(), "B:Good:7");
+    }
+
+    #[test]
+    fn g07_corresponding_mapping_and_filter() {
+        let res = eval_ok(
+            r#"
+TYPES: BEGIN OF ty_src,
+         airline_code TYPE c LENGTH 3,
+         fare         TYPE i,
+       END OF ty_src,
+       BEGIN OF ty_dst,
+         carrid TYPE c LENGTH 3,
+         price  TYPE i,
+       END OF ty_dst.
+TYPES ty_src_tab TYPE STANDARD TABLE OF ty_src WITH EMPTY KEY.
+TYPES ty_dst_tab TYPE STANDARD TABLE OF ty_dst WITH EMPTY KEY.
+
+FINAL(lt_src) = VALUE ty_src_tab(
+  ( airline_code = 'LH' fare = 400 )
+  ( airline_code = 'SQ' fare = 950 )
+  ( airline_code = 'BA' fare = 250 )
+).
+
+FINAL(lt_filtered) = FILTER ty_src_tab( lt_src WHERE fare >= 400 ).
+DATA lt_dst TYPE ty_dst_tab.
+lt_dst = CORRESPONDING #( lt_filtered MAPPING carrid = airline_code price = fare ).
+
+out->write( lt_dst ).
+"#,
+        );
+        assert_eq!(
+            res.console.plain_text(),
+            "carrid | price\nLH | 400\nSQ | 950"
+        );
+    }
+
+    #[test]
+    fn g08_packed_decimal_rounding_and_date_math() {
+        let res = eval_ok(
+            r#"
+DATA lv_net TYPE p LENGTH 8 DECIMALS 2 VALUE '100.00'.
+DATA lv_tax_rate TYPE p LENGTH 4 DECIMALS 3 VALUE '0.195'.
+DATA lv_gross TYPE p LENGTH 8 DECIMALS 2.
+lv_gross = lv_net * ( 1 + lv_tax_rate ) / 3.
+
+DATA lv_dep TYPE d VALUE '20261227'.
+DATA lv_ret TYPE d.
+lv_ret = lv_dep + 14.
+FINAL(lv_days) = lv_ret - lv_dep.
+
+out->write( |GrossShare={ lv_gross } Ret={ lv_ret } Days={ lv_days }| ).
+"#,
+        );
+        // 100.00 * 1.195 = 119.50; 119.50 / 3 = 39.833333 -> rounded to 2 dec = 39.83
+        assert_eq!(
+            res.console.plain_text(),
+            "GrossShare=39.83 Ret=20270110 Days=14"
+        );
+    }
+
+    #[test]
+    fn g09_internal_tables_read_table_expr_sort_delete_and_cow() {
+        let res = eval_ok(
+            r#"
+TYPES: BEGIN OF ty_conn,
+         carrid TYPE c LENGTH 3,
+         connid TYPE n LENGTH 4,
+         dist   TYPE i,
+       END OF ty_conn.
+TYPES ty_conns TYPE STANDARD TABLE OF ty_conn WITH DEFAULT KEY.
+
+DATA lt_conns TYPE ty_conns.
+APPEND VALUE #( carrid = 'LH' connid = 400 dist = 6200 ) TO lt_conns.
+APPEND VALUE #( carrid = 'AA' connid = 17  dist = 4100 ) TO lt_conns.
+APPEND VALUE #( carrid = 'UA' connid = 900 dist = 8900 ) TO lt_conns.
+
+DATA(lt_snapshot) = lt_conns.
+SORT lt_conns BY dist DESCENDING.
+DELETE lt_conns WHERE dist < 5000.
+
+FINAL(lv_top_carr) = lt_conns[ 1 ]-carrid.
+FINAL(ls_missing) = VALUE ty_conn( lt_conns[ carrid = 'ZZ' ] OPTIONAL ).
+
+out->write( |Top={ lv_top_carr } Now={ lines( lt_conns ) } Snap={ lines( lt_snapshot ) } MissInit={ xsdbool( ls_missing IS INITIAL ) }| ).
+"#,
+        );
+        assert_eq!(res.console.plain_text(), "Top=UA Now=2 Snap=3 MissInit=X");
+    }
+
+    #[test]
+    fn g10_field_symbols_mutate_table_rows_in_place() {
+        let res = eval_ok(
+            r#"
+TYPES: BEGIN OF ty_row,
+         code  TYPE string,
+         price TYPE i,
+       END OF ty_row.
+DATA lt_rows TYPE STANDARD TABLE OF ty_row WITH EMPTY KEY.
+
+APPEND INITIAL LINE TO lt_rows ASSIGNING FIELD-SYMBOL(<fs_new>).
+<fs_new>-code = `FL1`.
+<fs_new>-price = 100.
+
+APPEND VALUE #( code = `FL2` price = 250 ) TO lt_rows.
+
+LOOP AT lt_rows ASSIGNING FIELD-SYMBOL(<fs>) WHERE price >= 100.
+  <fs>-price *= 2.
+ENDLOOP.
+
+out->write( |{ lt_rows[ 1 ]-price }/{ lt_rows[ 2 ]-price }| ).
+"#,
+        );
+        assert_eq!(res.console.plain_text(), "200/500");
+    }
+
+    #[test]
+    fn g11_try_catch_custom_exception_and_cleanup_unwinding() {
+        let res = eval_ok(
+            r#"
+CLASS lcx_domain_err DEFINITION INHERITING FROM cx_static_check.
+  PUBLIC SECTION.
+    METHODS constructor IMPORTING msg TYPE string.
+    METHODS get_text REDEFINITION.
+  PRIVATE SECTION.
+    DATA mv_msg TYPE string.
+ENDCLASS.
+
+CLASS lcx_domain_err IMPLEMENTATION.
+  METHOD constructor.
+    mv_msg = msg.
+  ENDMETHOD.
+  METHOD get_text.
+    result = mv_msg.
+  ENDMETHOD.
+ENDCLASS.
+
+DATA lv_log TYPE string.
+
+TRY.
+    TRY.
+        RAISE EXCEPTION NEW lcx_domain_err( msg = `Invalid booking` ).
+      CATCH cx_sy_zerodivide.
+        lv_log &&= `wrong;`.
+      CLEANUP.
+        lv_log &&= `cleanup_ran;`.
+    ENDTRY.
+  CATCH lcx_domain_err INTO DATA(lx).
+    lv_log &&= lx->get_text( ).
+ENDTRY.
+
+out->write( lv_log ).
+"#,
+        );
+        // Wait: check `METHODS get_text REDEFINITION` parameter name if `cx_static_check` wasn't defined with `r_result`!
+        assert_eq!(res.console.plain_text(), "cleanup_ran;Invalid booking");
+    }
+
+    #[test]
+    fn g12_string_and_table_builtins() {
+        let res = eval_ok(
+            r#"
+DATA lv_raw TYPE string VALUE `   sap   abap   cloud   `.
+CONDENSE lv_raw.
+FINAL(lv_up) = to_upper( lv_raw ).
+FINAL(lv_sub) = substring( val = lv_up off = 4 len = 4 ).
+
+TYPES ty_strs TYPE STANDARD TABLE OF string WITH EMPTY KEY.
+FINAL(lt_tags) = VALUE ty_strs( ( `cds` ) ( `rap` ) ( `cloud` ) ).
+FINAL(lv_has_rap) = xsdbool( line_exists( lt_tags[ table_line = `rap` ] ) ).
+FINAL(lv_idx) = line_index( lt_tags[ table_line = `cloud` ] ).
+
+out->write( |{ lv_up }\|{ lv_sub }\|{ lv_has_rap }\|{ lv_idx }| ).
+"#,
+        );
+        assert_eq!(res.console.plain_text(), "SAP ABAP CLOUD|ABAP|X|3");
+    }
+
+    #[test]
+    fn g13_abap_unit_for_testing_runner_pass_and_fail() {
+        let code = r#"
+CLASS lcl_math DEFINITION.
+  PUBLIC SECTION.
+    CLASS-METHODS double IMPORTING x TYPE i RETURNING VALUE(rv) TYPE i.
+ENDCLASS.
+
+CLASS lcl_math IMPLEMENTATION.
+  METHOD double.
+    rv = x * 2.
+  ENDMETHOD.
+ENDCLASS.
+
+CLASS ltcl_math_test DEFINITION FOR TESTING RISK LEVEL HARMLESS DURATION SHORT.
+  PRIVATE SECTION.
+    METHODS test_double_ok FOR TESTING.
+    METHODS test_double_bad FOR TESTING.
+ENDCLASS.
+
+CLASS ltcl_math_test IMPLEMENTATION.
+  METHOD test_double_ok.
+    cl_abap_unit_assert=>assert_equals(
+      act = lcl_math=>double( 21 )
+      exp = 42 ).
+  ENDMETHOD.
+
+  METHOD test_double_bad.
+    cl_abap_unit_assert=>assert_equals(
+      act = lcl_math=>double( 5 )
+      exp = 99
+      msg = 'Intentional mismatch' ).
+  ENDMETHOD.
+ENDCLASS.
+"#;
+        let (ws, res) = run_sources(
+            &[SourceFileInput {
+                name: "math.clas.abap".into(),
+                content: code.into(),
+            }],
+            VmConfig::default(),
+            true,
+        );
+        assert!(!ws.has_errors());
+        let exec = res.unwrap();
+        assert_eq!(exec.unit_tests.len(), 2);
+        assert!(exec.unit_tests[0].passed);
+        assert!(!exec.unit_tests[1].passed);
+        assert_eq!(exec.unit_tests[1].expected.as_deref(), Some("99"));
+        assert_eq!(exec.unit_tests[1].actual.as_deref(), Some("10"));
+        assert_eq!(
+            exec.unit_tests[1].failure_message.as_deref(),
+            Some("Intentional mismatch")
+        );
+    }
+
+    #[test]
+    fn g14_cloud_gatekeeper_blocks_classic_statements_with_quick_fixes() {
+        let (ws, res) = run_sources(
+            &[SourceFileInput {
+                name: "legacy.abap".into(),
+                content: "DATA lv_a TYPE i.\nMOVE 10 TO lv_a.\nWRITE lv_a.\n".into(),
+            }],
+            VmConfig::default(),
+            false,
+        );
+        assert!(ws.has_errors());
+        assert!(res.is_none());
+        assert_eq!(ws.diagnostics.len(), 2);
+        assert_eq!(ws.diagnostics[0].code, "CLOUD_OBSOLETE_MOVE");
+        assert_eq!(
+            ws.diagnostics[0].quick_fix.as_ref().unwrap().replacement,
+            "lv_a = 10."
+        );
+        assert_eq!(ws.diagnostics[1].code, "CLOUD_NO_WRITE");
+        assert_eq!(
+            ws.diagnostics[1].quick_fix.as_ref().unwrap().replacement,
+            "out->write( lv_a )."
+        );
+    }
+
+    #[test]
+    fn g15_infinite_loop_halts_deterministically_on_fuel_exhaustion() {
+        let (ws, res) = run_sources(
+            &[SourceFileInput {
+                name: "infinite.abap".into(),
+                content: "DATA lv_n TYPE i.\nDO.\n  lv_n += 1.\nENDDO.\n".into(),
+            }],
+            VmConfig {
+                max_fuel: 1_000,
+                max_heap_objects: 1_000,
+            },
+            false,
+        );
+        assert!(!ws.has_errors());
+        let exec = res.unwrap();
+        let err = exec.runtime_error.expect("expected fuel limit error");
+        assert_eq!(err.exception_class, "CX_ABAP_PLAYGROUND_FUEL_LIMIT");
+        assert!(err.loc.line >= 2);
+        assert_eq!(exec.fuel_used, 1_000);
+    }
+
+    // ─── Milestone 2: ABAP SQL + CDS View Entities + /DMO/FLIGHT Conformance ─
+
+    #[test]
+    fn s01_select_from_dmo_flight_modern_fields_where_order_upto() {
+        let res = eval_ok(
+            r#"
+FINAL(lv_curr) = 'EUR'.
+SELECT FROM /dmo/flight
+  FIELDS carrier_id, connection_id, price
+  WHERE currency_code = @lv_curr
+  ORDER BY price DESCENDING
+  INTO TABLE @FINAL(lt_top)
+  UP TO 3 ROWS.
+
+out->write( lt_top ).
+out->write( |dbcnt={ sy-dbcnt } subrc={ sy-subrc }| ).
+"#,
+        );
+        assert_eq!(
+            res.console.plain_text(),
+            "carrier_id | connection_id | price\nSQ | 0026 | 1150.00\nJL | 0408 | 1120.00\nLH | 0400 | 920.00\ndbcnt=3 subrc=0"
+        );
+    }
+
+    #[test]
+    fn s02_select_inner_join_group_by_having_aggregates() {
+        let res = eval_ok(
+            r#"
+SELECT FROM /dmo/flight AS f
+  INNER JOIN /dmo/carrier AS c ON f~carrier_id = c~carrier_id
+  FIELDS c~name AS airline, COUNT( * ) AS flights, SUM( f~price ) AS total_fare
+  WHERE f~currency_code = 'EUR'
+  GROUP BY c~name
+  HAVING COUNT( * ) >= 2
+  INTO TABLE @FINAL(lt_stats).
+
+out->write( lt_stats ).
+"#,
+        );
+        assert_eq!(
+            res.console.plain_text(),
+            "airline | flights | total_fare\nLufthansa | 4 | 3204.50"
+        );
+    }
+
+    #[test]
+    fn s03_select_from_internal_table_and_hybrid_join_with_dmo_table() {
+        let res = eval_ok(
+            r#"
+TYPES: BEGIN OF ty_pref,
+         carr TYPE c LENGTH 3,
+         tier TYPE string,
+       END OF ty_pref.
+TYPES ty_prefs TYPE STANDARD TABLE OF ty_pref WITH EMPTY KEY.
+
+FINAL(lt_prefs) = VALUE ty_prefs(
+  ( carr = 'SQ' tier = `Star Alliance Gold` )
+  ( carr = 'BA' tier = `Oneworld Emerald` )
+).
+
+SELECT FROM @lt_prefs AS p
+  INNER JOIN /dmo/carrier AS c ON p~carr = c~carrier_id
+  FIELDS c~carrier_id, c~name, p~tier
+  ORDER BY c~carrier_id ASCENDING
+  INTO TABLE @FINAL(lt_joined).
+
+out->write( lt_joined ).
+"#,
+        );
+        assert_eq!(
+            res.console.plain_text(),
+            "carrier_id | name | tier\nBA | British Airways | Oneworld Emerald\nSQ | Singapore Airlines | Star Alliance Gold"
+        );
+    }
+
+    #[test]
+    fn s04_cds_view_entity_with_association_path_and_f8_data_preview() {
+        let cds = r#"
+@AccessControl.authorizationCheck: #NOT_REQUIRED
+@EndUserText.label: 'Accepted EUR Travels with Customer'
+define view entity ZI_Accepted_Travel
+  as select from /dmo/travel as Travel
+  association [0..1] to /dmo/customer as _Customer
+    on $projection.CustomerId = _Customer.customer_id
+{
+  key Travel.travel_id       as TravelId,
+      Travel.customer_id     as CustomerId,
+      _Customer.last_name    as CustomerLastName,
+      Travel.total_price     as TotalPrice,
+      Travel.currency_code   as CurrencyCode
+}
+where Travel.overall_status = 'A'
+  and Travel.currency_code = 'EUR'
+"#;
+        let abap = r#"
+SELECT FROM ZI_Accepted_Travel
+  FIELDS TravelId, CustomerLastName, TotalPrice
+  ORDER BY TotalPrice DESCENDING
+  INTO TABLE @FINAL(lt_accepted).
+
+out->write( lt_accepted ).
+"#;
+        let files = vec![
+            SourceFileInput {
+                name: "zi_accepted_travel.ddls.asddls".into(),
+                content: cds.into(),
+            },
+            SourceFileInput {
+                name: "zcl_run.abap".into(),
+                content: abap.into(),
+            },
+        ];
+        let (ws, res) = run_sources(&files, VmConfig::default(), false);
+        assert!(!ws.has_errors(), "errors: {:?}", ws.diagnostics);
+        let exec = res.unwrap();
+        assert!(exec.runtime_error.is_none(), "{:?}", exec.runtime_error);
+        assert_eq!(
+            exec.console.plain_text(),
+            "travelid | customerlastname | totalprice\n00000003 | Chen | 2360.00\n00000001 | Weber | 1689.50"
+        );
+
+        // Also test F8 Data Preview directly on `ZI_Accepted_Travel`!
+        let prog = compile_workspace(&ws);
+        let mut vm = Vm::new(&prog, VmConfig::default());
+        let preview = vm
+            .preview_entity("ZI_Accepted_Travel", &std::collections::HashMap::new(), 50)
+            .expect("preview ok");
+        assert_eq!(
+            preview.label.as_deref(),
+            Some("Accepted EUR Travels with Customer")
+        );
+        assert_eq!(preview.row_count, 2);
+        assert_eq!(preview.columns.len(), 5);
+    }
+
+    #[test]
+    fn s05_parameterized_cds_view_and_stacked_consumption_projection() {
+        let cds_i = r#"
+define view entity ZI_Flight_By_Curr
+  with parameters p_curr : abap.cuky(5)
+  as select from /dmo/flight
+{
+  key carrier_id     as CarrierId,
+  key connection_id  as ConnectionId,
+      price          as Price,
+      currency_code  as CurrencyCode,
+      dats_add_days( flight_date, 7 ) as CheckInCloseDate
+}
+where currency_code = $parameters.p_curr
+"#;
+        let abap = r#"
+SELECT FROM ZI_Flight_By_Curr( p_curr = 'USD' )
+  FIELDS CarrierId, Price, CheckInCloseDate
+  ORDER BY Price DESCENDING
+  INTO TABLE @FINAL(lt_usd).
+
+out->write( lt_usd ).
+"#;
+        let (ws, res) = run_sources(
+            &[
+                SourceFileInput {
+                    name: "zi_flight_by_curr.ddls.asddls".into(),
+                    content: cds_i.into(),
+                },
+                SourceFileInput {
+                    name: "run.abap".into(),
+                    content: abap.into(),
+                },
+            ],
+            VmConfig::default(),
+            false,
+        );
+        assert!(!ws.has_errors(), "{:?}", ws.diagnostics);
+        assert_eq!(
+            res.unwrap().console.plain_text(),
+            "carrierid | price | checkinclosedate\nUA | 980.00 | 20270208\nAA | 420.00 | 20270221"
+        );
+    }
+
+    #[test]
+    fn s06_abap_sql_dml_insert_modify_and_delete_in_session() {
+        let res = eval_ok(
+            r#"
+DATA ls_new TYPE /dmo/carrier.
+ls_new-carrier_id    = 'LX'.
+ls_new-name          = `Swiss International`.
+ls_new-currency_code = 'CHF'.
+
+INSERT /dmo/carrier FROM @ls_new.
+SELECT SINGLE name FROM /dmo/carrier WHERE carrier_id = 'LX' INTO @FINAL(lv_name).
+
+DELETE FROM /dmo/carrier WHERE carrier_id = 'LX'.
+SELECT SINGLE name FROM /dmo/carrier WHERE carrier_id = 'LX' INTO @FINAL(lv_after).
+
+out->write( |Inserted={ lv_name } AfterDelSubrc={ sy-subrc }| ).
+"#,
+        );
+        assert_eq!(
+            res.console.plain_text(),
+            "Inserted=Swiss International AfterDelSubrc=4"
+        );
+    }
+
+    // ─── Milestone 3: RAP (BDEF + Behavior Pools + EML + Save Sequence) ──────
+
+    fn rap_travel_fixtures() -> Vec<SourceFileInput> {
+        let cds = r#"
+@AccessControl.authorizationCheck: #NOT_REQUIRED
+define root view entity ZI_RAP_Travel
+  as select from /dmo/travel
+{
+  key travel_id      as TravelId,
+      agency_id      as AgencyId,
+      customer_id    as CustomerId,
+      begin_date     as BeginDate,
+      end_date       as EndDate,
+      total_price    as TotalPrice,
+      currency_code  as CurrencyCode,
+      description    as Description,
+      overall_status as OverallStatus
+}
+"#;
+        let bdef = r#"
+managed implementation in class zbp_i_rap_travel unique;
+strict ( 2 );
+
+define behavior for ZI_RAP_Travel alias Travel
+persistent table /dmo/travel
+lock master
+authorization master ( instance )
+{
+  create;
+  update;
+  delete;
+
+  field ( readonly, numbering : managed ) TravelId;
+
+  action acceptTravel result [1] $self;
+
+  determination setInitialStatus on modify { create; }
+  validation validateDates on save { create; update; field BeginDate, EndDate; }
+
+  mapping for /dmo/travel
+  {
+    TravelId      = travel_id;
+    AgencyId      = agency_id;
+    CustomerId    = customer_id;
+    BeginDate     = begin_date;
+    EndDate       = end_date;
+    TotalPrice    = total_price;
+    CurrencyCode  = currency_code;
+    Description   = description;
+    OverallStatus = overall_status;
+  }
+}
+"#;
+        let bhp = r#"
+CLASS lhc_travel DEFINITION INHERITING FROM cl_abap_behavior_handler.
+  PRIVATE SECTION.
+    METHODS acceptTravel FOR MODIFY
+      IMPORTING keys FOR ACTION Travel~acceptTravel
+      RESULT result.
+
+    METHODS setInitialStatus FOR DETERMINE ON MODIFY
+      IMPORTING keys FOR Travel~setInitialStatus.
+
+    METHODS validateDates FOR VALIDATE ON SAVE
+      IMPORTING keys FOR Travel~validateDates.
+ENDCLASS.
+
+CLASS lhc_travel IMPLEMENTATION.
+  METHOD setInitialStatus.
+    READ ENTITIES OF ZI_RAP_Travel IN LOCAL MODE
+      ENTITY Travel
+      FIELDS ( OverallStatus ) WITH CORRESPONDING #( keys )
+      RESULT FINAL(lt_travels).
+
+    MODIFY ENTITIES OF ZI_RAP_Travel IN LOCAL MODE
+      ENTITY Travel
+      UPDATE FIELDS ( OverallStatus )
+      WITH VALUE #( FOR t IN lt_travels WHERE ( OverallStatus IS INITIAL )
+                    ( %tky = t-%tky OverallStatus = 'O' ) ).
+  ENDMETHOD.
+
+  METHOD acceptTravel.
+    MODIFY ENTITIES OF ZI_RAP_Travel IN LOCAL MODE
+      ENTITY Travel
+      UPDATE FIELDS ( OverallStatus )
+      WITH VALUE #( FOR k IN keys ( %tky = k-%tky OverallStatus = 'A' ) ).
+
+    READ ENTITIES OF ZI_RAP_Travel IN LOCAL MODE
+      ENTITY Travel
+      ALL FIELDS WITH CORRESPONDING #( keys )
+      RESULT FINAL(lt_updated).
+
+    result = VALUE #( FOR t IN lt_updated ( %tky = t-%tky %param = t ) ).
+  ENDMETHOD.
+
+  METHOD validateDates.
+    READ ENTITIES OF ZI_RAP_Travel IN LOCAL MODE
+      ENTITY Travel
+      FIELDS ( BeginDate EndDate ) WITH CORRESPONDING #( keys )
+      RESULT FINAL(lt_travels).
+
+    LOOP AT lt_travels INTO FINAL(ls_travel).
+      IF ls_travel-EndDate < ls_travel-BeginDate.
+        APPEND VALUE #( %tky = ls_travel-%tky ) TO failed-travel.
+        APPEND VALUE #(
+          %tky = ls_travel-%tky
+          %msg = new_message_with_text( text = `EndDate must not precede BeginDate` )
+        ) TO reported-travel.
+      ENDIF.
+    ENDLOOP.
+  ENDMETHOD.
+ENDCLASS.
+"#;
+        vec![
+            SourceFileInput {
+                name: "zi_rap_travel.ddls.asddls".into(),
+                content: cds.into(),
+            },
+            SourceFileInput {
+                name: "zi_rap_travel.bdef.asbdef".into(),
+                content: bdef.into(),
+            },
+            SourceFileInput {
+                name: "zbp_i_rap_travel.clas.abap".into(),
+                content: bhp.into(),
+            },
+        ]
+    }
+
+    #[test]
+    fn r01_rap_managed_create_determination_action_and_commit_to_db() {
+        let mut files = rap_travel_fixtures();
+        files.push(SourceFileInput {
+            name: "zcl_eml_runner.abap".into(),
+            content: r#"
+MODIFY ENTITIES OF ZI_RAP_Travel
+  ENTITY Travel
+  CREATE FIELDS ( AgencyId CustomerId BeginDate EndDate TotalPrice CurrencyCode Description )
+  WITH VALUE #( (
+    %cid         = 'NEW1'
+    AgencyId     = '070001'
+    CustomerId   = '000001'
+    BeginDate    = '20270601'
+    EndDate      = '20270610'
+    TotalPrice   = '1500.00'
+    CurrencyCode = 'EUR'
+    Description  = `Devtoberfest Keynote`
+  ) )
+  MAPPED FINAL(ls_mapped)
+  FAILED FINAL(ls_failed).
+
+FINAL(lv_new_id) = ls_mapped-travel[ 1 ]-TravelId.
+
+* Before acceptTravel, setInitialStatus determination already set OverallStatus = 'O' in buffer!
+READ ENTITIES OF ZI_RAP_Travel
+  ENTITY Travel
+  FIELDS ( OverallStatus )
+  WITH VALUE #( ( TravelId = lv_new_id ) )
+  RESULT FINAL(lt_before_act).
+FINAL(lv_init_status) = lt_before_act[ 1 ]-OverallStatus.
+
+* Execute RAP action `acceptTravel` -> flips status to 'A'
+MODIFY ENTITIES OF ZI_RAP_Travel
+  ENTITY Travel
+  EXECUTE acceptTravel
+  FROM VALUE #( ( TravelId = lv_new_id ) )
+  RESULT FINAL(lt_act_res).
+
+COMMIT ENTITIES RESPONSE OF ZI_RAP_Travel FAILED FINAL(ls_commit_failed).
+
+* Verify persisted in /dmo/travel via ABAP SQL!
+SELECT SINGLE overall_status, description
+  FROM /dmo/travel
+  WHERE travel_id = @lv_new_id
+  INTO @FINAL(ls_db).
+
+out->write( |Id={ lv_new_id } Init={ lv_init_status } Act={ lt_act_res[ 1 ]-%param-OverallStatus } Db={ ls_db-overall_status }:{ ls_db-description }| ).
+"#
+            .into(),
+        });
+
+        let (ws, res) = run_sources(&files, VmConfig::default(), false);
+        assert!(!ws.has_errors(), "errors: {:?}", ws.diagnostics);
+        let exec = res.unwrap();
+        assert!(exec.runtime_error.is_none(), "{:?}", exec.runtime_error);
+        assert_eq!(
+            exec.console.plain_text(),
+            "Id=00000007 Init=O Act=A Db=A:Devtoberfest Keynote"
+        );
+    }
+
+    #[test]
+    fn r02_rap_on_save_validation_blocks_commit_and_populates_reported() {
+        let mut files = rap_travel_fixtures();
+        files.push(SourceFileInput {
+            name: "zcl_bad_dates.abap".into(),
+            content: r#"
+MODIFY ENTITIES OF ZI_RAP_Travel
+  ENTITY Travel
+  CREATE FIELDS ( AgencyId CustomerId BeginDate EndDate TotalPrice CurrencyCode )
+  WITH VALUE #( (
+    %cid         = 'BAD1'
+    AgencyId     = '070001'
+    CustomerId   = '000001'
+    BeginDate    = '20270820'
+    EndDate      = '20270805'
+    TotalPrice   = '500.00'
+    CurrencyCode = 'EUR'
+  ) )
+  MAPPED FINAL(ls_mapped).
+
+FINAL(lv_bad_id) = ls_mapped-travel[ 1 ]-TravelId.
+
+COMMIT ENTITIES
+  RESPONSE OF ZI_RAP_Travel
+  FAILED FINAL(ls_failed)
+  REPORTED FINAL(ls_reported).
+
+FINAL(lv_commit_subrc) = sy-subrc.
+SELECT SINGLE travel_id FROM /dmo/travel WHERE travel_id = @lv_bad_id INTO @FINAL(lv_in_db).
+
+out->write( |CommitSubrc={ lv_commit_subrc } FailedCnt={ lines( ls_failed-travel ) } Msg={ ls_reported-travel[ 1 ]-%msg } DbSubrc={ sy-subrc }| ).
+"#
+            .into(),
+        });
+
+        let (ws, res) = run_sources(&files, VmConfig::default(), false);
+        assert!(!ws.has_errors(), "{:?}", ws.diagnostics);
+        let exec = res.unwrap();
+        assert!(exec.runtime_error.is_none(), "{:?}", exec.runtime_error);
+        assert_eq!(
+            exec.console.plain_text(),
+            "CommitSubrc=4 FailedCnt=1 Msg=EndDate must not precede BeginDate DbSubrc=4"
+        );
+    }
+
+    #[test]
+    fn r03_rap_rollback_entities_discards_transactional_buffer() {
+        let mut files = rap_travel_fixtures();
+        files.push(SourceFileInput {
+            name: "zcl_rollback.abap".into(),
+            content: r#"
+MODIFY ENTITIES OF ZI_RAP_Travel
+  ENTITY Travel
+  UPDATE FIELDS ( Description )
+  WITH VALUE #( ( TravelId = '00000001' Description = `Uncommitted Edit` ) ).
+
+READ ENTITIES OF ZI_RAP_Travel
+  ENTITY Travel FIELDS ( Description )
+  WITH VALUE #( ( TravelId = '00000001' ) )
+  RESULT FINAL(lt_buf).
+
+ROLLBACK ENTITIES.
+
+READ ENTITIES OF ZI_RAP_Travel
+  ENTITY Travel FIELDS ( Description )
+  WITH VALUE #( ( TravelId = '00000001' ) )
+  RESULT FINAL(lt_after_rb).
+
+out->write( |InBuf={ lt_buf[ 1 ]-Description }\|AfterRollback={ lt_after_rb[ 1 ]-Description }| ).
+"#
+            .into(),
+        });
+
+        let (ws, res) = run_sources(&files, VmConfig::default(), false);
+        assert!(!ws.has_errors(), "{:?}", ws.diagnostics);
+        assert_eq!(
+            res.unwrap().console.plain_text(),
+            "InBuf=Uncommitted Edit|AfterRollback=SAP TechEd Speaker Trip NYC"
+        );
+    }
+
+    #[test]
+    fn r04_rap_derived_types_table_for_create_and_hover() {
+        let mut files = rap_travel_fixtures();
+        let abap = r#"DATA lt_create TYPE TABLE FOR CREATE ZI_RAP_Travel.
+APPEND VALUE #( %cid = 'C1' AgencyId = '070002' CustomerId = '000004' BeginDate = '20270501' EndDate = '20270505' ) TO lt_create.
+out->write( |Cid={ lt_create[ 1 ]-%cid } Agency={ lt_create[ 1 ]-AgencyId }| ).
+"#;
+        files.push(SourceFileInput {
+            name: "derived.abap".into(),
+            content: abap.into(),
+        });
+
+        let (ws, res) = run_sources(&files, VmConfig::default(), false);
+        assert!(!ws.has_errors(), "{:?}", ws.diagnostics);
+        assert_eq!(res.unwrap().console.plain_text(), "Cid=C1 Agency=070002");
+
+        // Verify hover on `lt_create` exposes RAP `%cid`, `travelid`, ..., `%control`!
+        let pos = abap.find("lt_create").unwrap() as u32 + 2;
+        let hov = abap_cloud_hir::hover_at(&files, "derived.abap", pos).expect("hover lt_create");
+        assert!(hov.fields.iter().any(|(f, _)| f == "%cid"));
+        assert!(hov.fields.iter().any(|(f, _)| f == "%control"));
+        assert!(hov.fields.iter().any(|(f, _)| f == "travelid"));
+    }
+
+    // ─── Milestone 4: Deterministic Time-Travel ABAP Debugger (`/h`) ─────────
+
+    #[test]
+    fn d01_debugger_records_cross_method_stack_locals_tables_and_break_points() {
+        let code = r#"CLASS lcl_calc DEFINITION.
+  PUBLIC SECTION.
+    CLASS-METHODS double IMPORTING x TYPE i RETURNING VALUE(rv) TYPE i.
+ENDCLASS.
+CLASS lcl_calc IMPLEMENTATION.
+  METHOD double.
+    BREAK-POINT.
+    rv = x * 2.
+  ENDMETHOD.
+ENDCLASS.
+
+FINAL(lv_in) = 21.
+FINAL(lv_out) = lcl_calc=>double( lv_in ).
+out->write( lv_out ).
+"#;
+        let ws = lower_workspace(&[SourceFileInput {
+            name: "debug_demo.abap".into(),
+            content: code.into(),
+        }]);
+        assert!(!ws.has_errors(), "{:?}", ws.diagnostics);
+        let prog = compile_workspace(&ws);
+        let mut vm = Vm::new(&prog, VmConfig::default());
+        let trace = vm.execute_with_trace(false, 500);
+
+        assert!(trace.execution.runtime_error.is_none());
+        assert_eq!(trace.execution.console.plain_text(), "42");
+        assert!(!trace.trace_truncated);
+
+        // Verify explicit `BREAK-POINT.` inside `LCL_CALC->DOUBLE` was captured at depth 2 with `x = 21`!
+        let bp_step = trace
+            .steps
+            .iter()
+            .find(|s| s.is_explicit_breakpoint)
+            .expect("expected BREAK-POINT step");
+        assert_eq!(bp_step.stack_depth, 2);
+        assert_eq!(bp_step.stack[0].class_name, "LCL_CALC");
+        assert_eq!(bp_step.stack[0].method_name, "DOUBLE");
+        assert!(bp_step.variables.iter().any(|(k, v)| {
+            k == "x" && matches!(v, DebugValueView::Scalar { value, .. } if value == "21")
+        }));
+
+        // Verify final post-execution snapshot has `lv_out = 42`!
+        let last = trace.steps.last().unwrap();
+        assert!(last.variables.iter().any(|(k, v)| {
+            k == "lv_out" && matches!(v, DebugValueView::Scalar { value, .. } if value == "42")
+        }));
+    }
+
+    #[test]
+    fn d02_debugger_traces_into_rap_behavior_pool_and_captures_tx_buffer() {
+        let mut files = rap_travel_fixtures();
+        files.push(SourceFileInput {
+            name: "eml_debug.abap".into(),
+            content: r#"
+MODIFY ENTITIES OF ZI_RAP_Travel
+  ENTITY Travel
+  CREATE FIELDS ( AgencyId CustomerId BeginDate EndDate TotalPrice CurrencyCode Description )
+  WITH VALUE #( ( %cid = 'DBG1' AgencyId = '070001' CustomerId = '000001' BeginDate = '20270601' EndDate = '20270605' TotalPrice = '400.00' CurrencyCode = 'EUR' Description = `Debug Trip` ) )
+  MAPPED FINAL(ls_mapped).
+COMMIT ENTITIES.
+"#
+            .into(),
+        });
+        let ws = lower_workspace(&files);
+        let prog = compile_workspace(&ws);
+        let mut vm = Vm::new(&prog, VmConfig::default());
+        let trace = vm.execute_with_trace(false, 500);
+
+        // Debugger stepped automatically into `zbp_i_rap_travel.clas.abap` (`SETINITIALSTATUS` & `VALIDATEDATES`)
+        // AND captured the live uncommitted `ZI_RAP_TRAVEL` transactional buffer!
+        assert!(
+            trace
+                .steps
+                .iter()
+                .any(|s| s.loc.file == "zbp_i_rap_travel.clas.abap")
+        );
+        assert!(trace.steps.iter().any(|s| {
+            s.rap_buffer
+                .iter()
+                .any(|b| b.entity_name == "ZI_RAP_TRAVEL" && b.created_count == 1)
+        }));
+    }
+
+    // ─── Milestone 5: Expanded ABAP Cloud Standard Library & Advanced SQL ────
+
+    #[test]
+    fn e01_json_serialize_deserialize_camel_case_and_xco_cp_json() {
+        let res = eval_ok(
+            r#"
+TYPES: BEGIN OF ty_booking_dto,
+         travel_id    TYPE n LENGTH 8,
+         carrier_code TYPE c LENGTH 3,
+         ticket_price TYPE p LENGTH 8 DECIMALS 2,
+         confirmed    TYPE abap_bool,
+       END OF ty_booking_dto.
+TYPES ty_dtos TYPE STANDARD TABLE OF ty_booking_dto WITH EMPTY KEY.
+
+FINAL(lt_src) = VALUE ty_dtos(
+  ( travel_id = '00000042' carrier_code = 'LH' ticket_price = '849.50' confirmed = abap_true )
+  ( travel_id = '00000099' carrier_code = 'SQ' ticket_price = '0.00'   confirmed = abap_false )
+).
+
+FINAL(lv_json) = /ui2/cl_json=>serialize(
+  data        = lt_src
+  pretty_name = /ui2/cl_json=>pretty_mode-camel_case
+  compress    = abap_true ).
+
+DATA lt_roundtrip TYPE ty_dtos.
+/ui2/cl_json=>deserialize(
+  EXPORTING json = lv_json
+  CHANGING  data = lt_roundtrip ).
+
+* Also verify XCO_CP_JSON fluent builder roundtrip!
+FINAL(lv_single_json) = xco_cp_json=>data->from_abap( lt_src[ 1 ] )->apply(
+  VALUE #( ( xco_cp_json=>name_transformations-underscore_to_camel_case ) ) )->to_string( ).
+
+DATA ls_xco_back TYPE ty_booking_dto.
+xco_cp_json=>data->from_string( lv_single_json )->write_to( REF #( ls_xco_back ) ).
+
+out->write( lv_json ).
+out->write( |RT={ lt_roundtrip[ 1 ]-travel_id }/{ lt_roundtrip[ 1 ]-ticket_price }/{ lt_roundtrip[ 1 ]-confirmed } XCO={ ls_xco_back-carrier_code }:{ ls_xco_back-ticket_price }| ).
+"#,
+        );
+        let out = res.console.plain_text();
+        assert!(out.contains("\"travelId\":\"00000042\""), "got: {out}");
+        assert!(out.contains("\"confirmed\":true"), "got: {out}");
+        assert!(
+            out.ends_with("RT=00000042/849.50/X XCO=LH:849.50"),
+            "got: {out}"
+        );
+    }
+
+    #[test]
+    fn e02_uuid_rtti_typedescr_structdescr_and_cast() {
+        let res = eval_ok(
+            r#"
+FINAL(lv_u36) = cl_system_uuid=>create_uuid_c36_static( ).
+FINAL(lv_u32) = cl_system_uuid=>create_uuid_c32_static( ).
+FINAL(lv_x16) = cl_system_uuid=>create_uuid_x16_static( ).
+
+FINAL(lv_uuid_ok) = matches(
+  val  = lv_u36
+  pcre = '^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$' ).
+
+DATA ls_flight TYPE /dmo/flight.
+FINAL(lo_descr) = CAST cl_abap_structdescr( cl_abap_typedescr=>describe_by_data( ls_flight ) ).
+FINAL(lt_comps) = lo_descr->get_components( ).
+
+FINAL(lo_by_name) = CAST cl_abap_structdescr( cl_abap_typedescr=>describe_by_name( '/DMO/CARRIER' ) ).
+
+out->write( |u36={ lv_uuid_ok } len32={ strlen( lv_u32 ) } xlen={ xstrlen( lv_x16 ) } kind={ lo_descr->kind } comps={ lines( lt_comps ) } first={ lt_comps[ 1 ]-name } carrier_comps={ lines( lo_by_name->components ) }| ).
+"#,
+        );
+        assert_eq!(
+            res.console.plain_text(),
+            "u36=X len32=32 xlen=16 kind=S comps=8 first=CARRIER_ID carrier_comps=3"
+        );
+    }
+
+    #[test]
+    fn e03_pcre_regex_builtins_and_cl_abap_regex_matcher() {
+        let res = eval_ok(
+            r#"
+FINAL(lv_code) = `Flight LH-0400 and SQ-0026 confirmed`.
+FINAL(lv_second) = match( val = lv_code pcre = '[A-Z]{2}-\d{4}' occ = 2 ).
+FINAL(lv_cnt)    = count( val = lv_code pcre = '\d{4}' ).
+FINAL(lv_swapped) = replace(
+  val  = `LH-0400 / SQ-0026`
+  pcre = '([A-Z]{2})-(\d{4})'
+  with = '$2($1)'
+  occ  = 0 ).
+
+FINAL(lo_re) = cl_abap_regex=>create_pcre( pattern = '([A-Z]{2})-(\d{4})' ).
+FINAL(lo_m)  = lo_re->create_matcher( text = lv_code ).
+
+DATA lv_pairs TYPE string.
+WHILE lo_m->find_next( ) = abap_true.
+  lv_pairs &&= |{ lo_m->get_submatch( 1 ) }#{ lo_m->get_submatch( 2 ) };|.
+ENDWHILE.
+
+out->write( |2nd={ lv_second } cnt={ lv_cnt } swap={ lv_swapped } pairs={ lv_pairs }| ).
+"#,
+        );
+        assert_eq!(
+            res.console.plain_text(),
+            "2nd=SQ-0026 cnt=2 swap=0400(LH) / 0026(SQ) pairs=LH#0400;SQ#0026;"
+        );
+    }
+
+    #[test]
+    fn e04_string_utclong_conv_codepage_and_random_int() {
+        let res = eval_ok(
+            r#"
+FINAL(lv_seg2)  = segment( val = `SAP-BTP-ABAP-CLOUD` index = 2 sep = `-` ).
+FINAL(lv_last)  = segment( val = `SAP-BTP-ABAP-CLOUD` index = -1 sep = `-` ).
+FINAL(lv_camel) = to_mixed( val = `OVERALL_TRAVEL_STATUS` ).
+FINAL(lv_snake) = from_mixed( val = lv_camel ).
+FINAL(lv_trim0) = shift_left( val = `00000420` sub = `0` ).
+FINAL(lv_dist)  = distance( val1 = `Lufthansa` val2 = `Lufthnasa` ).
+
+FINAL(lv_t0) = utclong_current( ).
+FINAL(lv_t1) = utclong_add( val = lv_t0 days = 5 hours = 2 minutes = 30 ).
+FINAL(lv_dt) = utclong_diff( high = lv_t1 low = lv_t0 ).
+
+FINAL(lv_bytes) = cl_abap_conv_codepage=>create_out( )->convert( source = `Hello Zürich` ).
+FINAL(lv_str)   = cl_abap_conv_codepage=>create_in( )->convert( source = lv_bytes ).
+
+FINAL(lo_rng) = cl_abap_random_int=>create( seed = 7 min = 10 max = 20 ).
+FINAL(lv_r1)  = lo_rng->get_next( ).
+FINAL(lv_ok_rng) = xsdbool( lv_r1 BETWEEN 10 AND 20 ).
+
+out->write( |{ lv_seg2 }/{ lv_last }/{ lv_camel }/{ lv_snake }/{ lv_trim0 }/d={ lv_dist }/dt={ lv_dt }/{ lv_str }/rng={ lv_ok_rng }| ).
+"#,
+        );
+        // 5 days (432000s) + 2h (7200s) + 30m (1800s) = 441000s; `Lufthansa` vs `Lufthnasa` = 2 edits
+        assert_eq!(
+            res.console.plain_text(),
+            "BTP/CLOUD/overallTravelStatus/OVERALL_TRAVEL_STATUS/420/d=2/dt=441000/Hello Zürich/rng=X"
+        );
+    }
+
+    #[test]
+    fn e05_let_bindings_range_tables_and_loop_at_group_by() {
+        let res = eval_ok(
+            r#"
+DATA lr_carr TYPE RANGE OF /dmo/carrier_id.
+lr_carr = VALUE #(
+  LET lc_inc = 'I' lc_exc = 'E' IN
+  ( sign = lc_inc option = 'CP' low = 'L*' )
+  ( sign = lc_inc option = 'EQ' low = 'SQ' )
+  ( sign = lc_exc option = 'EQ' low = 'LX' )
+).
+
+FINAL(lv_lh_in) = xsdbool( 'LH' IN lr_carr ).
+FINAL(lv_lx_in) = xsdbool( 'LX' IN lr_carr ).
+
+SELECT FROM /dmo/flight
+  FIELDS carrier_id, seats_occupied
+  WHERE carrier_id IN @lr_carr
+  ORDER BY carrier_id ASCENDING
+  INTO TABLE @FINAL(lt_flights).
+
+DATA lv_summary TYPE string.
+LOOP AT lt_flights INTO FINAL(ls_f)
+  GROUP BY ( carrid = ls_f-carrier_id cnt = GROUP SIZE idx = GROUP INDEX )
+  INTO FINAL(ls_grp).
+
+  FINAL(lv_seats_sum) = REDUCE i(
+    INIT total = 0
+    FOR m IN GROUP ls_grp
+    NEXT total = total + m-seats_occupied ).
+
+  DATA lv_loop_cnt TYPE i.
+  lv_loop_cnt = 0.
+  LOOP AT GROUP ls_grp INTO FINAL(ls_member).
+    lv_loop_cnt += 1.
+  ENDLOOP.
+
+  lv_summary &&= |#{ ls_grp-idx }:{ ls_grp-carrid }({ ls_grp-cnt }={ lv_loop_cnt })={ lv_seats_sum };|.
+ENDLOOP.
+
+out->write( |lh={ lv_lh_in } lx={ lv_lx_in } { lv_summary }| ).
+"#,
+        );
+        // LH has 4 flights (285 + 304 + 312 + 190 = 1091), SQ has 2 flights (448 + 251 = 699)
+        assert_eq!(
+            res.console.plain_text(),
+            "lh=X lx= #1:LH(4=4)=1091;#2:SQ(2=2)=699;"
+        );
+    }
+
+    #[test]
+    fn s07_abap_sql_with_cte_and_window_functions_over_partition() {
+        let res = eval_ok(
+            r#"
+WITH +eur_flights AS (
+  SELECT FROM /dmo/flight
+    FIELDS carrier_id, connection_id, price
+    WHERE currency_code = 'EUR'
+)
+SELECT FROM +eur_flights
+  FIELDS carrier_id,
+         price,
+         ROW_NUMBER( ) OVER( PARTITION BY carrier_id ORDER BY price DESCENDING ) AS rn,
+         SUM( price ) OVER( PARTITION BY carrier_id ) AS carrier_sum
+  ORDER BY carrier_id ASCENDING, price DESCENDING
+  INTO TABLE @FINAL(lt_ranked).
+
+FINAL(ls_lh1) = lt_ranked[ carrier_id = 'LH' rn = 1 ].
+FINAL(ls_lh2) = lt_ranked[ carrier_id = 'LH' rn = 2 ].
+
+out->write( |rows={ lines( lt_ranked ) } LH1={ ls_lh1-price }/sum={ ls_lh1-carrier_sum } LH2={ ls_lh2-price }| ).
+"#,
+        );
+        assert_eq!(
+            res.console.plain_text(),
+            "rows=6 LH1=920.00/sum=3204.50 LH2=849.50"
+        );
+    }
+
+    #[test]
+    fn s08_abap_sql_subqueries_exists_in_for_all_entries_and_set_ops() {
+        let res = eval_ok(
+            r#"
+* 1. Correlated EXISTS subquery (/dmo/travel has bookings in /dmo/booking)
+SELECT FROM /dmo/travel AS t
+  FIELDS t~travel_id
+  WHERE EXISTS (
+    SELECT booking_id FROM /dmo/booking AS b
+      WHERE b~travel_id = t~travel_id AND b~carrier_id = 'SQ'
+  )
+  ORDER BY t~travel_id ASCENDING
+  INTO TABLE @FINAL(lt_sq_travels).
+
+* 2. Uncorrelated IN ( SELECT ... )
+SELECT FROM /dmo/flight
+  FIELDS carrier_id, price
+  WHERE carrier_id IN ( SELECT carrier_id FROM /dmo/carrier WHERE currency_code = 'USD' )
+  ORDER BY price DESCENDING
+  INTO TABLE @FINAL(lt_usd_flights).
+
+* 3. FOR ALL ENTRIES IN @lt_keys (with duplicate keys verifying implicit DISTINCT!)
+TYPES: BEGIN OF ty_key,
+         carr TYPE c LENGTH 3,
+       END OF ty_key.
+DATA lt_keys TYPE STANDARD TABLE OF ty_key WITH EMPTY KEY.
+lt_keys = VALUE #( ( carr = 'BA' ) ( carr = 'BA' ) ( carr = 'JL' ) ).
+
+SELECT FROM /dmo/carrier
+  FIELDS carrier_id, name
+  FOR ALL ENTRIES IN @lt_keys
+  WHERE carrier_id = @lt_keys-carr
+  ORDER BY carrier_id ASCENDING
+  INTO TABLE @FINAL(lt_fae).
+
+* 4. INTERSECT & EXCEPT set operations
+SELECT carrier_id FROM /dmo/carrier WHERE currency_code = 'EUR' OR currency_code = 'USD'
+INTERSECT
+SELECT carrier_id FROM /dmo/flight WHERE price >= 950
+INTO TABLE @FINAL(lt_inter).
+
+out->write( |exists={ lt_sq_travels[ 1 ]-travel_id }({ lines( lt_sq_travels ) }) usd={ lines( lt_usd_flights ) } fae={ lines( lt_fae ) } inter={ lt_inter[ 1 ]-carrier_id }({ lines( lt_inter ) })| ).
+"#,
+        );
+        assert_eq!(
+            res.console.plain_text(),
+            "exists=00000003(1) usd=2 fae=2 inter=UA(1)"
+        );
+    }
+
+    #[test]
+    fn s09_abap_sql_scalar_functions_currency_unit_conversion_and_update_set() {
+        let res = eval_ok(
+            r#"
+UPDATE /dmo/flight
+  SET seats_occupied = seats_occupied + 10
+  WHERE carrier_id = 'AA' AND connection_id = '0017'.
+
+SELECT SINGLE
+    seats_occupied,
+    LEFT( plane_type_id, 4 ) AS model_prefix,
+    LPAD( carrier_id, 5, '*' ) AS padded_carr,
+    DATS_ADD_MONTHS( flight_date, 1 ) AS next_month,
+    CURRENCY_CONVERSION(
+      amount             = price,
+      source_currency    = currency_code,
+      target_currency    = 'EUR',
+      exchange_rate_date = flight_date ) AS price_eur
+  FROM /dmo/flight
+  WHERE carrier_id = 'AA' AND connection_id = '0017'
+  INTO @FINAL(ls_aa).
+
+SELECT SINGLE
+    UNIT_CONVERSION(
+      quantity    = distance,
+      source_unit = distance_unit,
+      target_unit = 'MI' ) AS miles
+  FROM /dmo/connection
+  WHERE carrier_id = 'LH' AND connection_id = '0400'
+  INTO @FINAL(lv_miles).
+
+out->write( |occ={ ls_aa-seats_occupied } pfx={ ls_aa-model_prefix } pad={ ls_aa-padded_carr } nm={ ls_aa-next_month } eur={ ls_aa-price_eur } mi={ lv_miles }| ).
+"#,
+        );
+        // AA 0017: 180 + 10 = 190; A321neo -> A321; ***AA; 20270214 + 1m -> 20270314; 420 USD * 0.92 = 386.40 EUR; 6162 KM = 3828.89 MI
+        assert_eq!(
+            res.console.plain_text(),
+            "occ=190 pfx=A321 pad=***AA nm=20270314 eur=386.40 mi=3828.89"
+        );
+    }
+
+    // ─── Milestone 6: ABAP 2611 / 2702 / 2027 Next-Gen Syntax & Runtime ──────
+
+    #[test]
+    fn n2611_01_rap_read_entity_with_changes_create_update_and_delete() {
+        let mut files = rap_travel_fixtures();
+        files.push(SourceFileInput {
+            name: "zcl_rap_with_changes.abap".into(),
+            content: r#"
+* 1. Create a new Travel, update '00000002', and delete '00000005' in one RAP LUW
+MODIFY ENTITIES OF ZI_RAP_Travel
+  ENTITY Travel
+  CREATE FIELDS ( AgencyId CustomerId BeginDate EndDate TotalPrice CurrencyCode Description )
+    WITH VALUE #( ( %cid = 'C1' AgencyId = '070001' CustomerId = '000001' BeginDate = '20270701' EndDate = '20270710' TotalPrice = '990.00' CurrencyCode = 'EUR' Description = `2611 Created` ) )
+  UPDATE FIELDS ( Description )
+    WITH VALUE #( ( TravelId = '00000002' Description = `2611 Updated` ) )
+  DELETE FROM VALUE #( ( TravelId = '00000005' ) )
+  MAPPED FINAL(ls_mapped).
+
+FINAL(lv_created_id) = ls_mapped-travel[ 1 ]-TravelId.
+
+DATA lt_changes TYPE TABLE FOR READ CHANGES ZI_RAP_Travel.
+
+READ ENTITIES OF ZI_RAP_Travel IN LOCAL MODE
+  ENTITY Travel
+  WITH CHANGES
+  ALL FIELDS WITH VALUE #(
+    ( TravelId = lv_created_id )
+    ( TravelId = '00000002' )
+    ( TravelId = '00000005' )
+    ( TravelId = '00000001' )
+  )
+  RESULT lt_changes
+  FAILED FINAL(ls_failed).
+
+FINAL(ls_c) = lt_changes[ TravelId = lv_created_id ].
+FINAL(ls_u) = lt_changes[ TravelId = '00000002' ].
+FINAL(ls_d) = lt_changes[ TravelId = '00000005' ].
+FINAL(ls_n) = lt_changes[ TravelId = '00000001' ].
+
+out->write( |cnt={ lines( lt_changes ) } failed={ lines( ls_failed-travel ) } C={ xsdbool( ls_c-%chg = if_abap_behv=>cop-create ) } U={ xsdbool( ls_u-%chg = if_abap_behv=>cop-update ) }/{ ls_u-%control-Description }/{ ls_u-%control-TotalPrice } D={ xsdbool( ls_d-%chg = if_abap_behv=>cop-delete ) } N='{ ls_n-%chg }'| ).
+"#
+            .into(),
+        });
+
+        let (ws, res) = run_sources(&files, VmConfig::default(), false);
+        assert!(!ws.has_errors(), "errors: {:?}", ws.diagnostics);
+        let exec = res.unwrap();
+        assert!(exec.runtime_error.is_none(), "{:?}", exec.runtime_error);
+        assert_eq!(
+            exec.console.plain_text(),
+            "cnt=4 failed=0 C=X U=X/01/00 D=X N=''"
+        );
+    }
+
+    #[test]
+    fn n2611_02_polymorphic_structures_type_any_structure_containing() {
+        let res = eval_ok(
+            r#"
+CLASS lcl_poly DEFINITION.
+  PUBLIC SECTION.
+    TYPES ty_pair TYPE ANY STRUCTURE CONTAINING
+      col1 TYPE i
+      col2 TYPE i.
+
+    CLASS-METHODS sum_and_bump
+      CHANGING cs_data TYPE ty_pair
+      RETURNING VALUE(rv_sum) TYPE i.
+ENDCLASS.
+
+CLASS lcl_poly IMPLEMENTATION.
+  METHOD sum_and_bump.
+    rv_sum = cs_data-col1 + cs_data-col2.
+    cs_data-col1 += 100.
+  ENDMETHOD.
+ENDCLASS.
+
+* Concrete structure A: extra fields + normal order (col1, col2)
+TYPES: BEGIN OF ty_doc_a,
+         doc_no TYPE string,
+         col1   TYPE i,
+         col2   TYPE i,
+         note   TYPE string,
+       END OF ty_doc_a.
+
+* Concrete structure B: reversed order (col2 before col1) + extra fields!
+TYPES: BEGIN OF ty_doc_b,
+         col2  TYPE i,
+         badge TYPE c LENGTH 4,
+         col1  TYPE i,
+       END OF ty_doc_b.
+
+* Incompatible structure C: missing `col2`
+TYPES: BEGIN OF ty_bad,
+         col1 TYPE i,
+       END OF ty_bad.
+
+DATA(ls_a) = VALUE ty_doc_a( doc_no = `INV-1` col1 = 10 col2 = 25 note = `KeptIntact` ).
+DATA(ls_b) = VALUE ty_doc_b( col2 = 7 badge = 'GOLD' col1 = 3 ).
+
+FINAL(lv_sum_a) = lcl_poly=>sum_and_bump( CHANGING cs_data = ls_a ).
+FINAL(lv_sum_b) = lcl_poly=>sum_and_bump( CHANGING cs_data = ls_b ).
+
+FIELD-SYMBOLS <fs_poly> TYPE lcl_poly=>ty_pair.
+ASSIGN ls_a TO <fs_poly>.
+<fs_poly>-col2 += 5.
+
+DATA lv_caught TYPE abap_bool.
+DATA ls_bad TYPE ty_bad.
+TRY.
+    ASSIGN ls_bad TO <fs_poly>.
+  CATCH cx_sy_move_cast_error.
+    lv_caught = abap_true.
+ENDTRY.
+
+out->write( |sumA={ lv_sum_a } a1={ ls_a-col1 } a2={ ls_a-col2 } note={ ls_a-note } sumB={ lv_sum_b } b1={ ls_b-col1 } badge={ ls_b-badge } caught={ lv_caught }| ).
+"#,
+        );
+        assert_eq!(
+            res.console.plain_text(),
+            "sumA=35 a1=110 a2=30 note=KeptIntact sumB=10 b1=103 badge=GOLD caught=X"
+        );
+    }
+
+    #[test]
+    fn n2611_03_typed_literals_in_abap_and_sql() {
+        let res = eval_ok(
+            r#"
+FINAL(lv_str)  = string`mystring`.
+FINAL(lv_d1)   = d`20271231`.
+FINAL(lv_d2)   = d`9991231`.
+FINAL(lv_time) = t`1253`.
+FINAL(lv_i8)   = int8`5000000000`.
+FINAL(lv_pack) = p`19.95`.
+FINAL(lv_bool) = b`true`.
+FINAL(lv_hex)  = xstring`4869`.
+
+SELECT SINGLE price
+  FROM /dmo/flight
+  WHERE carrier_id = c`LH`
+    AND flight_date = d`20270115`
+  INTO @FINAL(lv_sql_price).
+
+out->write( |{ lv_str }\|{ lv_d1 }\|{ lv_d2 }\|{ lv_time }\|{ lv_i8 }\|{ lv_pack }\|{ lv_bool }\|{ xstrlen( lv_hex ) }\|{ lv_sql_price }| ).
+"#,
+        );
+        assert_eq!(
+            res.console.plain_text(),
+            "mystring|20271231|09991231|125300|5000000000|19.95|X|2|849.50"
+        );
+    }
+
+    #[test]
+    fn n2611_04_delete_duplicates_without_sorting() {
+        let res = eval_ok(
+            r#"
+TYPES: BEGIN OF ty_leg,
+         carrid TYPE c LENGTH 3,
+         city   TYPE string,
+       END OF ty_leg.
+TYPES ty_legs TYPE STANDARD TABLE OF ty_leg WITH KEY carrid.
+
+DATA(lt_legs) = VALUE ty_legs(
+  ( carrid = 'SQ' city = `Singapore` )
+  ( carrid = 'LH' city = `Frankfurt` )
+  ( carrid = 'SQ' city = `Changi Dup` )
+  ( carrid = 'AA' city = `Dallas` )
+  ( carrid = 'LH' city = `Munich Dup` )
+).
+
+* Delete non-adjacent duplicates WITHOUT sorting — keeps SQ, LH, AA in exact original order!
+DELETE DUPLICATES FROM lt_legs COMPARING carrid.
+
+DATA lv_order TYPE string.
+LOOP AT lt_legs INTO FINAL(ls).
+  lv_order &&= |{ ls-carrid }:{ ls-city };|.
+ENDLOOP.
+
+out->write( |subrc={ sy-subrc } cnt={ lines( lt_legs ) } { lv_order }| ).
+"#,
+        );
+        assert_eq!(
+            res.console.plain_text(),
+            "subrc=0 cnt=3 SQ:Singapore;LH:Frankfurt;AA:Dallas;"
+        );
+    }
+
+    #[test]
+    fn n2611_05_recursive_structure_references_type_safe_linked_list() {
+        let res = eval_ok(
+            r#"
+TYPES: BEGIN OF ty_struc,
+         data TYPE i,
+         next TYPE REF TO ty_struc,
+       END OF ty_struc.
+
+DATA(lr_head) = NEW ty_struc(
+  data = 10
+  next = NEW ty_struc(
+    data = 20
+    next = NEW ty_struc( data = 30 )
+  )
+).
+
+* Mutate middle node through chained data reference dereference!
+lr_head->next->data = 25.
+
+DATA lv_chain TYPE string.
+DATA(lr_cur) = lr_head.
+WHILE lr_cur IS BOUND.
+  lv_chain &&= |{ lr_cur->data }->|.
+  lr_cur = lr_cur->next.
+ENDWHILE.
+
+out->write( lv_chain ).
+"#,
+        );
+        assert_eq!(res.console.plain_text(), "10->25->30->");
+    }
+
+    #[test]
+    fn n2611_06_circular_structure_references_mutual_graph() {
+        let res = eval_ok(
+            r#"
+TYPES: BEGIN OF ty_team,
+         title  TYPE string,
+         leader TYPE REF TO ty_member,
+       END OF ty_team,
+       BEGIN OF ty_member,
+         name TYPE string,
+         team TYPE REF TO ty_team,
+       END OF ty_member.
+
+DATA(lr_team)   = NEW ty_team( title = `ABAP Cloud Runtime` ).
+DATA(lr_member) = NEW ty_member( name = `Anna` team = lr_team ).
+lr_team->leader = lr_member.
+
+* Traverse circular reference cycle: team -> leader -> team -> leader!
+out->write( |{ lr_team->leader->name }@{ lr_team->leader->team->title }={ lr_member->team->leader->name }| ).
+"#,
+        );
+        assert_eq!(res.console.plain_text(), "Anna@ABAP Cloud Runtime=Anna");
+    }
+
+    #[test]
+    fn n2611_07_call_transformation_id_camel_case_roundtrip() {
+        let res = eval_ok(
+            r#"
+TYPES: BEGIN OF ty_payload,
+         travel_id    TYPE n LENGTH 8,
+         carrier_code TYPE c LENGTH 3,
+         comp__c      TYPE string,
+         _internal_   TYPE string,
+       END OF ty_payload.
+
+FINAL(ls_in) = VALUE ty_payload(
+  travel_id    = '00000077'
+  carrier_code = 'LH'
+  comp__c      = `double`
+  _internal_   = `edge`
+).
+
+DATA lv_camel_json TYPE string.
+CALL TRANSFORMATION id
+  OPTIONS name_handling = `lower_camel_case`
+  SOURCE travel_info = ls_in
+  RESULT JSON lv_camel_json.
+
+DATA ls_out TYPE ty_payload.
+CALL TRANSFORMATION id
+  OPTIONS name_handling = `lower_camel_case`
+          clear         = `all`
+  SOURCE JSON lv_camel_json
+  RESULT travel_info = ls_out.
+
+out->write( lv_camel_json ).
+out->write( |RT={ ls_out-travel_id }/{ ls_out-carrier_code }/{ ls_out-comp__c }/{ ls_out-_internal_ }| ).
+"#,
+        );
+        let out = res.console.plain_text();
+        assert!(out.contains("\"travelInfo\":{"), "got: {out}");
+        assert!(out.contains("\"travelId\":\"00000077\""), "got: {out}");
+        assert!(out.contains("\"comp_c\":\"double\""), "got: {out}");
+        assert!(out.contains("\"_internal_\":\"edge\""), "got: {out}");
+        assert!(out.ends_with("RT=00000077/LH/double/edge"), "got: {out}");
+    }
+
+    #[test]
+    fn n2611_08_cl_csv_writer_kernel_api_and_rfc4180_escaping() {
+        let res = eval_ok(
+            r#"
+TYPES: BEGIN OF ty_export,
+         code  TYPE c LENGTH 3,
+         title TYPE string,
+         fare  TYPE p LENGTH 8 DECIMALS 2,
+       END OF ty_export.
+TYPES ty_exports TYPE STANDARD TABLE OF ty_export WITH EMPTY KEY.
+
+FINAL(lt_rows) = VALUE ty_exports(
+  ( code = 'LH' title = `Frankfurt, Main`     fare = '849.50' )
+  ( code = 'SQ' title = `Suite "First" Class` fare = '1290.00' )
+).
+
+FINAL(lo_csv) = cl_csv_writer=>new( separator = ',' header = abap_true ).
+lo_csv->write_table( lt_rows ).
+FINAL(lv_csv) = lo_csv->get_csv( ).
+FINAL(lv_raw) = lo_csv->get_xstring( ).
+
+out->write( lv_csv ).
+out->write( |bytes={ xstrlen( lv_raw ) }| ).
+"#,
+        );
+        assert_eq!(
+            res.console.plain_text(),
+            "code,title,fare\nLH,\"Frankfurt, Main\",849.50\nSQ,\"Suite \"\"First\"\" Class\",1290.00\nbytes=78"
+        );
+    }
+
+    #[test]
+    fn n2611_09_native_boolean_type_b_first_class_bool_exprs_and_case_data_type_of() {
+        let res = eval_ok(
+            r#"
+DATA lv_active TYPE b VALUE true.
+DATA lv_price  TYPE i VALUE 750.
+
+* First-class ABAP 2611 / 2702 Boolean Value Expressions WITHOUT xsdbool( )!
+FINAL(lv_premium) = lv_active AND lv_price >= 500.
+FINAL(lv_cheap)   = lv_price < 200.
+
+TYPES ty_has_price TYPE ANY STRUCTURE CONTAINING price TYPE p LENGTH 8 DECIMALS 2.
+DATA ls_flight TYPE /dmo/flight.
+ls_flight-carrier_id = 'LH'.
+ls_flight-price      = '920.00'.
+
+FINAL(lv_compat) = ls_flight IS COMPATIBLE WITH ty_has_price.
+
+DATA lv_matched_branch TYPE string.
+CASE DATA TYPE OF ls_flight.
+  WHEN COMPATIBLE WITH i.
+    lv_matched_branch = `int`.
+  WHEN COMPATIBLE WITH ty_has_price ASSIGNING FIELD-SYMBOL(<fs_f>).
+    lv_matched_branch = |poly:{ <fs_f>-price }|.
+  WHEN OTHERS.
+    lv_matched_branch = `other`.
+ENDCASE.
+
+out->write( |prem={ lv_premium } cheap='{ lv_cheap }' compat={ lv_compat } case={ lv_matched_branch } tpl={ 10 > 3 }| ).
+"#,
+        );
+        assert_eq!(
+            res.console.plain_text(),
+            "prem=X cheap='' compat=X case=poly:920.00 tpl=X"
+        );
+    }
+}

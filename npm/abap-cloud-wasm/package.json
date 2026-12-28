@@ -1,0 +1,57 @@
+{
+  "name": "@sap-tutorials/abap-cloud-wasm",
+  "version": "0.1.0",
+  "description": "Zero-backend ABAP Cloud (2611/2702), ABAP CDS View Entity, ABAP SQL, Managed RAP, Pretty Printer, Language Intelligence, and Time-Travel Debugger WebAssembly engine for SAP Developers tutorials and Web IDE.",
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/sap-tutorials/abap-cloud-rs.git",
+    "directory": "npm/abap-cloud-wasm"
+  },
+  "homepage": "https://github.com/sap-tutorials/abap-cloud-rs",
+  "main": "./index.cjs",
+  "types": "./index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./index.d.ts",
+      "require": "./index.cjs",
+      "default": "./index.cjs"
+    },
+    "./web": {
+      "types": "./pkg-web/abap_cloud_wasm.d.ts",
+      "import": "./pkg-web/abap_cloud_wasm.js",
+      "default": "./pkg-web/abap_cloud_wasm.js"
+    },
+    "./wasm": "./pkg-web/abap_cloud_wasm_bg.wasm"
+  },
+  "files": [
+    "index.cjs",
+    "index.d.ts",
+    "README.md",
+    "pkg-node/package.json",
+    "pkg-node/abap_cloud_wasm.js",
+    "pkg-node/abap_cloud_wasm.d.ts",
+    "pkg-node/abap_cloud_wasm_bg.wasm",
+    "pkg-node/abap_cloud_wasm_bg.wasm.d.ts",
+    "pkg-web/abap_cloud_wasm.js",
+    "pkg-web/abap_cloud_wasm.d.ts",
+    "pkg-web/abap_cloud_wasm_bg.wasm",
+    "pkg-web/abap_cloud_wasm_bg.wasm.d.ts"
+  ],
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "scripts": {
+    "test": "node test/smoke.test.mjs"
+  },
+  "keywords": [
+    "sap",
+    "abap",
+    "abap-cloud",
+    "cds",
+    "rap",
+    "wasm",
+    "rust",
+    "tutorials"
+  ]
+}

@@ -1,0 +1,16 @@
+version = 1
+SPDX-PackageName = "abap-cloud-rs"
+SPDX-PackageSupplier = "Thomas Jung <thomas.jung@sap.com>"
+SPDX-PackageDownloadLocation = "https://github.com/sap-tutorials/abap-cloud-rs"
+
+[[annotations]]
+path = "**"
+precedence = "aggregate"
+SPDX-FileCopyrightText = "2026 SAP SE or an SAP affiliate company and abap-cloud-rs contributors"
+SPDX-License-Identifier = "Apache-2.0"
+
+[[annotations]]
+path = ["vendor/abap-syntax/**", "vendor/kirigami-parser/**"]
+precedence = "override"
+SPDX-FileCopyrightText = "2026 Nils Lutz"
+SPDX-License-Identifier = "MIT"

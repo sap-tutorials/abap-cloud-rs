@@ -1,0 +1,57 @@
+name: CI
+
+on:
+  push:
+    branches: [main, DEV]
+  pull_request:
+    branches: [main, DEV]
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Format check
+        run: cargo fmt --all -- --check
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Workspace tests
+        run: cargo test --workspace
+
+  wasm-and-web-ide:
+    runs-on: ubuntu-latest
+    needs: check
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: wasm-release
+      - name: Install wasm-bindgen-cli (0.2.130) and wasm-opt
+        uses: taiki-e/install-action@v2
+        with:
+          tool: wasm-bindgen-cli@0.2.130,wasm-opt
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Build @sap-tutorials/abap-cloud-wasm
+        run: bash scripts/build-wasm.sh
+      - name: Run Node WASM integration suites
+        run: |
+          node playground-poc/test-wasm.mjs
+          node npm/abap-cloud-wasm/test/smoke.test.mjs
+      - name: Build & test SAP Fiori Horizon Web IDE
+        working-directory: web-ide
+        run: |
+          npm ci --ignore-scripts
+          npx vitest run src/__tests__/ide-utils.test.ts
+          npm run build
