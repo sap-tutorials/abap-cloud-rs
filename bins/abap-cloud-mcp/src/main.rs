@@ -11,11 +11,12 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
 
+use abap_cloud_adt::{AdtState, SessionStore};
 use abap_cloud_mcp::hardening::RateLimiter;
 use abap_cloud_mcp::protocol::{JsonRpcRequest, JsonRpcResponse};
 use abap_cloud_mcp::tools::ToolRuntime;
 use abap_cloud_mcp::workspace::WorkspaceStore;
-use abap_cloud_mcp::{McpState, build_router, handle_rpc_request};
+use abap_cloud_mcp::{McpState, build_router_with_adt, handle_rpc_request};
 use clap::Parser;
 use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -69,12 +70,17 @@ struct Cli {
     /// Per-IP requests per minute limit (0 = unlimited; default: 120 in `--stateless` mode, 0 locally).
     #[arg(long, env = "ABAP_MCP_RATE_LIMIT_RPM")]
     rate_limit_rpm: Option<u32>,
+
+    /// Enable the SAP ADT HTTP/XML emulator (`/sap/bc/adt/*`) for `SAPSE.adt-vscode`.
+    #[arg(long, env = "ABAP_ADT_ENABLED", default_value_t = true, action = clap::ArgAction::Set)]
+    enable_adt: bool,
 }
 
 #[tokio::main]
 async fn main() -> ExitCode {
     let cli = Cli::parse();
 
+    let workspace_dir = cli.workspace.clone();
     let workspace = if cli.stateless {
         WorkspaceStore::stateless()
     } else if let Some(dir) = cli.workspace {
@@ -155,8 +161,32 @@ async fn main() -> ExitCode {
         }
     };
 
+    let adt_state = if cli.enable_adt {
+        let adt_store = if cli.stateless {
+            SessionStore::ephemeral()
+        } else if let Some(dir) = workspace_dir {
+            match SessionStore::local(dir) {
+                Ok(s) => s,
+                Err(e) => {
+                    eprintln!("error: failed to initialize ADT local store: {e}");
+                    return ExitCode::FAILURE;
+                }
+            }
+        } else {
+            SessionStore::ephemeral()
+        };
+        Some(AdtState::new(adt_store, cli.max_concurrent))
+    } else {
+        None
+    };
+
     eprintln!("abap-cloud-mcp listening on http://{addr}/mcp (and /mcp/abap)");
     eprintln!("  mode:           {}", state.mode_label());
+    if adt_state.is_some() {
+        eprintln!(
+            "  ADT endpoint:   http://{addr}/sap/bc/adt/discovery (note: SAPSE.adt-vscode requires HTTPS proxy or CF TLS route)"
+        );
+    }
     if let Some(root) = state.runtime.workspace.root_display() {
         eprintln!("  workspace:      {root}");
         eprintln!("  edit-file tool: {enable_edit_file}");
@@ -171,7 +201,7 @@ async fn main() -> ExitCode {
         eprintln!("  auth:           none (public anonymous)");
     }
 
-    let app = build_router(state);
+    let app = build_router_with_adt(state, adt_state);
     if let Err(e) = axum::serve(listener, app)
         .with_graceful_shutdown(shutdown_signal())
         .await

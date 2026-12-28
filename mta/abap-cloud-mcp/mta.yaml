@@ -25,6 +25,7 @@ modules:
       timeout: 60
     properties:
       ABAP_MCP_STATELESS: "true"
+      ABAP_ADT_ENABLED: "true"
       ABAP_MCP_HOST: "0.0.0.0"
       ABAP_MCP_MAX_CONCURRENT: "8"
       ABAP_MCP_RATE_LIMIT_RPM: "120"
