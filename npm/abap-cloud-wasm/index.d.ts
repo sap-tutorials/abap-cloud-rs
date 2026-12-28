@@ -8,6 +8,7 @@ export function disposeProgramJson(req_json: string): string;
 export function expandScratchpadJson(req_json: string): string;
 export function formatSourceJson(req_json: string): string;
 export function handleHttpJson(req_json: string): string;
+export function handleOdataJson(req_json: string): string;
 export function highlightSourceJson(req_json: string): string;
 export function hoverAtJson(req_json: string): string;
 export function invokeScriptJson(req_json: string): string;

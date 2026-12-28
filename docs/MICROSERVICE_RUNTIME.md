@@ -1,4 +1,4 @@
-# ABAP Cloud Scripting & Microservice Runtime (Phases 1 & 2)
+# ABAP Cloud Scripting & Microservice Runtime (Phases 1–3)
 
 > **Experimental Non-Production Developer Tooling**  
 > Built on `abap-cloud-rs` under the **[SAP Developer License Agreement (Version 3.2)](../LICENSE)** for non-production learning, local/CI business-rule prototyping, and side-by-side developer evaluation. All compile-time sandbox ceilings (`HARD_MAX_FUEL`, `HARD_MAX_HEAP_OBJECTS`, `MAX_WORKSPACE_FILES`, `MAX_DB_TABLE_ROWS`, and `CLOUD_SAP_NAMESPACE`) remain enforced on every execution path.
@@ -89,7 +89,15 @@ Implements standard SAP BTP ABAP Cloud HTTP service extension interfaces:
 | `invokeScriptJson(reqJson)` | Execute a method against a cached `programId` (or inline `files`) with `params`, `tables`, `context`, and `keyMode`. |
 | `handleHttpJson(reqJson)` | Execute `IF_HTTP_SERVICE_EXTENSION~HANDLE_REQUEST` against a cached `programId`. |
 | `compileSqlJson(reqJson)` | Compile a workspace CDS View Entity into parameterized SQL + typed bind params for `sqlite`, `postgres`, or `hana`. |
+| `handleOdataJson(reqJson)` | Execute OData V4 requests (`/$metadata`, CRUD, `$filter`/`$orderby`/`$select`/`$top`/`$skip`/`$count`, RAP bound actions) against a CDS `SRVD` with `DCL` enforcement. |
 | `disposeProgramJson(reqJson)` | Free a cached `programId` from WASM memory. |
+
+### CDS `SRVD` → OData V4 & `DCL` Authorization (`srvd_dcl_lower.rs`, `odata_runtime.rs`)
+
+- **`SRVD` (`DEFINE SERVICE <name> { EXPOSE <entity> [AS <alias>]; }`)**: Automatically mounted at `/odata/v4/<ServiceName>/` in `abap-cloud-serve` and via `module.handleOdata(...)` / `module.odataMiddleware(...)` in Node.js/CAP.
+  - Serves OData V4 Service Document (`/`), CSDL 4.0 XML (`/$metadata`), collection & single-entity `GET` (`$filter`, `$select`, `$orderby`, `$top`, `$skip`, `$count`), `POST`, `PATCH`, `DELETE`, and Managed RAP bound actions (`POST /<EntitySet>('<key>')/<Action>`).
+  - Writes automatically route through the Managed RAP runtime (`ON MODIFY` determinations, `ON SAVE` validations, managed early numbering, `COMMIT ENTITIES`) when a `BDEF` exists for the entity, or fall back to direct table DML otherwise.
+- **`DCL` (`DEFINE ROLE <name> { GRANT SELECT ON <entity> WHERE ...; }`)**: Evaluates `Compare`, `IsNull`, `aspect user` / `$session.user`, `$session.client`, `inheriting conditions from entity ...`, and `aspect pfcg_auth( OBJECT, FIELD, ACTVT = '03' )` against caller `RuntimeContext.roles` (extracted from `Authorization: Bearer <jwt>` claims, CAP `req.user.roles`, or `X-Roles` header).
 
 ### Static Table-Access Analysis & Parameterized SQL Compiler (`crates/abap-cloud-vm/src/sql_compiler.rs`)
 
@@ -218,9 +226,10 @@ cargo run -p abap-cloud-serve -- \
 ```
 
 Endpoints exposed:
-- **`GET /_health`** — Returns `{ status: "ok", runtime, storage: "sqlite" | "memory", classes, httpHandlers, tables }`.
+- **`GET /_health`** — Returns `{ status: "ok", runtime, storage: "sqlite" | "memory", classes, httpHandlers, services, tables }`.
+- **`GET|POST|PATCH|DELETE /odata/v4/{ServiceName}/...`** — Auto-mounted OData V4 router for every CDS `DEFINE SERVICE` (`SRVD`) in the workspace, enforcing `DCL` roles from `Authorization: Bearer <jwt>` / `X-Roles` and persisting Managed RAP / table `tableDeltas` atomically via `StorageBackend`.
 - **`POST /_rpc/{class}/{method}`** — Uses static `analyze_method_table_access` to load only tables read by the target method, invokes the ABAP Cloud method with JSON body as `params`, applies `tableDeltas` atomically via `StorageBackend`, and returns `ScriptInvokeResult` JSON.
-- **All other paths/methods** — Dispatched to `IF_HTTP_SERVICE_EXTENSION~HANDLE_REQUEST` (passing `X-User` → `sy-uname`, `X-Tenant` → `sy-mandt`, real UTC `sy-datum`/`sy-uzeit`, and per-request UUID entropy).
+- **All other paths/methods** — Dispatched to `IF_HTTP_SERVICE_EXTENSION~HANDLE_REQUEST` (passing `X-User`/JWT `sub` → `sy-uname`, `X-Tenant`/JWT `zid` → `sy-mandt`, real UTC `sy-datum`/`sy-uzeit`, and per-request UUID entropy).
 
 ---
 
@@ -244,5 +253,4 @@ cds compile examples/cap-abap-bookshop/srv/bookshop-service.cds --to json
 
 ## 5. Planned Next Phases
 
-- **Phase 3 — `SRVD` → OData V4 & `DCL` Authorization:** Lower CDS Service Definitions (`SRVD`) and Access Controls (`DCL`) in `abap-cloud-hir` to auto-expose Managed RAP business objects as OData V4 endpoints with JWT-backed user context.
 - **Phase 4 — Outbound HTTP, Postgres/HANA Backends, & Performance:** Add `CL_WEB_HTTP_CLIENT_MANAGER` / `IF_WEB_HTTP_CLIENT`, PostgreSQL / SAP HANA (`hdbconnect`) implementations of `StorageBackend` using `sql_compiler.rs`, $O(1)$ hash indexing for `HASHED TABLE`, and flat expression bytecode compilation.

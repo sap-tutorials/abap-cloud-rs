@@ -1,0 +1,723 @@
+//! ABAP CDS Service Definition (`SRVD`) and Access Control (`DCL`) lowerers.
+//!
+//! Lowers:
+//! - `DEFINE SERVICE <name> { EXPOSE <entity> [AS <alias>]; ... }` -> `ServiceDefinition`
+//! - `DEFINE ROLE <name> { GRANT SELECT ON <entity> [WHERE <cond>]; }` -> `DclRoleDef`
+
+use abap_syntax::{LineIndex, SourceText, Span};
+use kirigami_parser::cds::SyntaxKind as K;
+use kirigami_parser::cds::SyntaxNode;
+use kirigami_parser::cds::ast::{AstNode, SourceFile};
+use serde::{Deserialize, Serialize};
+
+use crate::diagnostics::{CloudDiagnostic, Severity, SourceLoc, Utf16Map};
+use crate::model::BinOp;
+
+/// Single `EXPOSE <entity> [AS <alias>];` entry inside a CDS Service Definition (`SRVD`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServiceExposure {
+    /// Uppercase canonical CDS View Entity or DDIC table name (`ZC_TRAVEL`).
+    pub entity_name: String,
+    /// Exposed OData V4 EntitySet name (`Travel` if `AS Travel`, else entity name).
+    pub alias: String,
+}
+
+/// Lowered CDS Service Definition (`DEFINE SERVICE ZUI_TRAVEL { ... }`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServiceDefinition {
+    /// Uppercase canonical service name (`ZUI_TRAVEL`).
+    pub name: String,
+    /// Original-case display name (`ZUI_Travel`).
+    pub display_name: String,
+    pub label: Option<String>,
+    pub exposures: Vec<ServiceExposure>,
+    pub loc: SourceLoc,
+}
+
+/// Operand value in a CDS DCL `WHERE` predicate.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "value", rename_all = "camelCase")]
+pub enum DclValue {
+    String(String),
+    Int(i64),
+    Bool(bool),
+    /// `aspect user` or `$session.user` -> matches `sy-uname` / JWT subject.
+    SessionUser,
+    /// `$session.client` -> matches `sy-mandt` / tenant.
+    SessionClient,
+}
+
+/// Row-level authorization predicate lowered from a CDS `DEFINE ROLE` (`DCL`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum DclRule {
+    /// `WHERE TRUE;` or unconditional `GRANT SELECT ON <entity>;`.
+    AllowAll,
+    /// `WHERE FALSE;`
+    DenyAll,
+    /// Scalar predicate: `Field = 'A'`, `CreatedBy = aspect user`, `TotalPrice > 100`.
+    Compare {
+        field: String,
+        op: DclCompareOp,
+        value: DclValue,
+    },
+    /// `Field IS [NOT] NULL` / `Field IS [NOT] INITIAL`.
+    IsNull {
+        field: String,
+        negated: bool,
+    },
+    /// `( Field1, ... ) = aspect pfcg_auth( OBJECT, AUTH_FIELD, ACTVT = '03' )`
+    /// Evaluates against caller `RuntimeContext.roles` (e.g. `ZAGENCY`, `ZAGENCY:03`, `ZAGENCY:AGENCY=070001`).
+    PfcgAuth {
+        fields: Vec<String>,
+        auth_object: String,
+        auth_fields: Vec<String>,
+        filters: Vec<(String, String)>,
+    },
+    /// `inheriting conditions from entity <target_entity>`
+    InheritFromEntity {
+        entity_name: String,
+    },
+    And {
+        lhs: Box<DclRule>,
+        rhs: Box<DclRule>,
+    },
+    Or {
+        lhs: Box<DclRule>,
+        rhs: Box<DclRule>,
+    },
+    Not {
+        inner: Box<DclRule>,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum DclCompareOp {
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    Like,
+}
+
+impl DclCompareOp {
+    #[must_use]
+    pub fn to_bin_op(self) -> Option<BinOp> {
+        match self {
+            Self::Eq => Some(BinOp::Eq),
+            Self::Ne => Some(BinOp::Ne),
+            Self::Lt => Some(BinOp::Lt),
+            Self::Le => Some(BinOp::Le),
+            Self::Gt => Some(BinOp::Gt),
+            Self::Ge => Some(BinOp::Ge),
+            Self::Like => None,
+        }
+    }
+}
+
+/// Lowered CDS Access Control (`DEFINE ROLE <name> { GRANT SELECT ON <entity> WHERE ... }`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DclRoleDef {
+    pub name: String,
+    pub target_entity: String,
+    pub rule: DclRule,
+    pub loc: SourceLoc,
+}
+
+// ─── 1. SRVD Lowering ────────────────────────────────────────────────────────
+
+pub fn lower_srvd_files(
+    srvd_sources: &[(String, SourceText)],
+    diagnostics: &mut Vec<CloudDiagnostic>,
+) -> Vec<ServiceDefinition> {
+    let mut services = Vec::new();
+
+    for (file_name, src) in srvd_sources {
+        let u16_map = Utf16Map::new(src.text());
+        let li = LineIndex::new(src.text());
+        let parse = kirigami_parser::cds::parse(src, abap_syntax::cds::Dialect::Srvd);
+        let Some(sf) = SourceFile::cast(parse.syntax()) else {
+            continue;
+        };
+        let header_label = extract_label_from_node(sf.syntax());
+
+        for def in sf.definitions() {
+            if def.kind() != K::ServiceDef {
+                continue;
+            }
+            let r = def.syntax().text_range();
+            let loc = SourceLoc::from_span_utf16(
+                file_name,
+                &li,
+                &u16_map,
+                Span::new(r.start().into(), r.end().into()),
+            );
+
+            let raw_name = def.name().map(|n| n.trim().to_string()).unwrap_or_default();
+            if raw_name.is_empty() {
+                continue;
+            }
+            let up_name = raw_name.to_ascii_uppercase();
+            if !crate::gatekeeper::is_allowed_playground_object_name(&up_name) {
+                diagnostics.push(CloudDiagnostic {
+                    code: "CLOUD_SAP_NAMESPACE".into(),
+                    severity: Severity::Error,
+                    message: format!(
+                        "Declaring CDS service definition `{up_name}` in an SAP-reserved namespace is forbidden. Use a customer (`Z*` / `Y*`) or `/DMO/*` name."
+                    ),
+                    loc,
+                    quick_fix: None,
+                });
+                continue;
+            }
+
+            let exposures = parse_srvd_exposures(def.syntax());
+            let label = extract_label_from_node(def.syntax()).or_else(|| header_label.clone());
+            services.push(ServiceDefinition {
+                name: up_name,
+                display_name: raw_name,
+                label,
+                exposures,
+                loc,
+            });
+        }
+    }
+
+    services
+}
+
+fn parse_srvd_exposures(service_node: &SyntaxNode) -> Vec<ServiceExposure> {
+    let mut exposures = Vec::new();
+    let text = service_node.text().to_string();
+    let Some(open) = text.find('{') else {
+        return exposures;
+    };
+    let Some(close) = text.rfind('}') else {
+        return exposures;
+    };
+    if close <= open {
+        return exposures;
+    }
+    let body = strip_cds_comments(&text[open + 1..close]);
+    for stmt in body.split(';') {
+        let tokens: Vec<&str> = stmt.split_whitespace().collect();
+        if tokens.len() < 2 || !tokens[0].eq_ignore_ascii_case("expose") {
+            continue;
+        }
+        let entity_raw = tokens[1].trim_matches(',');
+        if entity_raw.is_empty() {
+            continue;
+        }
+        let entity_name = entity_raw.to_ascii_uppercase();
+        let alias = if tokens.len() >= 4 && tokens[2].eq_ignore_ascii_case("as") {
+            tokens[3].trim_matches(',').to_string()
+        } else {
+            entity_raw.to_string()
+        };
+        exposures.push(ServiceExposure { entity_name, alias });
+    }
+    exposures
+}
+
+// ─── 2. DCL Lowering ─────────────────────────────────────────────────────────
+
+pub fn lower_dcl_files(
+    dcl_sources: &[(String, SourceText)],
+    diagnostics: &mut Vec<CloudDiagnostic>,
+) -> Vec<DclRoleDef> {
+    let mut roles = Vec::new();
+
+    for (file_name, src) in dcl_sources {
+        let u16_map = Utf16Map::new(src.text());
+        let li = LineIndex::new(src.text());
+        let parse = kirigami_parser::cds::parse(src, abap_syntax::cds::Dialect::Dcl);
+        let Some(sf) = SourceFile::cast(parse.syntax()) else {
+            continue;
+        };
+
+        for def in sf.definitions() {
+            if def.kind() != K::RoleDef {
+                continue;
+            }
+            let r = def.syntax().text_range();
+            let loc = SourceLoc::from_span_utf16(
+                file_name,
+                &li,
+                &u16_map,
+                Span::new(r.start().into(), r.end().into()),
+            );
+
+            let raw_name = def.name().map(|n| n.trim().to_string()).unwrap_or_default();
+            if raw_name.is_empty() {
+                continue;
+            }
+            let up_name = raw_name.to_ascii_uppercase();
+            if !crate::gatekeeper::is_allowed_playground_object_name(&up_name) {
+                diagnostics.push(CloudDiagnostic {
+                    code: "CLOUD_SAP_NAMESPACE".into(),
+                    severity: Severity::Error,
+                    message: format!(
+                        "Declaring CDS access control role `{up_name}` in an SAP-reserved namespace is forbidden. Use a customer (`Z*` / `Y*`) or `/DMO/*` name."
+                    ),
+                    loc,
+                    quick_fix: None,
+                });
+                continue;
+            }
+
+            let parsed_grants = parse_dcl_role_grants(&up_name, def.syntax(), &loc);
+            roles.extend(parsed_grants);
+        }
+    }
+
+    roles
+}
+
+fn parse_dcl_role_grants(
+    role_name: &str,
+    role_node: &SyntaxNode,
+    loc: &SourceLoc,
+) -> Vec<DclRoleDef> {
+    let mut out = Vec::new();
+    let text = role_node.text().to_string();
+    let Some(open) = text.find('{') else {
+        return out;
+    };
+    let Some(close) = text.rfind('}') else {
+        return out;
+    };
+    if close <= open {
+        return out;
+    }
+
+    let body = strip_cds_comments(&text[open + 1..close]);
+    for stmt in body.split(';') {
+        let trimmed = stmt.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let tokens = tokenize_dcl(trimmed);
+        // Expect: GRANT SELECT ON <entity> [WHERE <expr>]
+        let Some(on_idx) = tokens.iter().position(|t| t.eq_ignore_ascii_case("ON")) else {
+            continue;
+        };
+        if !tokens
+            .first()
+            .is_some_and(|t| t.eq_ignore_ascii_case("GRANT"))
+            || on_idx + 1 >= tokens.len()
+        {
+            continue;
+        }
+        let target_entity = tokens[on_idx + 1].to_ascii_uppercase();
+        let rule = if let Some(w_idx) = tokens
+            .iter()
+            .skip(on_idx + 2)
+            .position(|t| t.eq_ignore_ascii_case("WHERE"))
+        {
+            let start = on_idx + 2 + w_idx + 1;
+            let mut parser = DclParser::new(&tokens[start..]);
+            parser.parse_or().unwrap_or(DclRule::DenyAll)
+        } else {
+            DclRule::AllowAll
+        };
+
+        out.push(DclRoleDef {
+            name: role_name.to_string(),
+            target_entity,
+            rule,
+            loc: loc.clone(),
+        });
+    }
+    out
+}
+
+#[derive(Debug)]
+struct DclParser<'a> {
+    tokens: &'a [String],
+    pos: usize,
+}
+
+impl<'a> DclParser<'a> {
+    fn new(tokens: &'a [String]) -> Self {
+        Self { tokens, pos: 0 }
+    }
+
+    fn peek(&self) -> Option<&str> {
+        self.tokens.get(self.pos).map(String::as_str)
+    }
+
+    fn peek_at(&self, offset: usize) -> Option<&str> {
+        self.tokens.get(self.pos + offset).map(String::as_str)
+    }
+
+    fn next(&mut self) -> Option<String> {
+        let t = self.tokens.get(self.pos).cloned()?;
+        self.pos += 1;
+        Some(t)
+    }
+
+    fn eat_kw(&mut self, kw: &str) -> bool {
+        if self.peek().is_some_and(|t| t.eq_ignore_ascii_case(kw)) {
+            self.pos += 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn parse_or(&mut self) -> Option<DclRule> {
+        let mut lhs = self.parse_and()?;
+        while self.eat_kw("OR") {
+            let rhs = self.parse_and()?;
+            lhs = DclRule::Or {
+                lhs: Box::new(lhs),
+                rhs: Box::new(rhs),
+            };
+        }
+        Some(lhs)
+    }
+
+    fn parse_and(&mut self) -> Option<DclRule> {
+        let mut lhs = self.parse_not()?;
+        while self.eat_kw("AND") {
+            let rhs = self.parse_not()?;
+            lhs = DclRule::And {
+                lhs: Box::new(lhs),
+                rhs: Box::new(rhs),
+            };
+        }
+        Some(lhs)
+    }
+
+    fn parse_not(&mut self) -> Option<DclRule> {
+        if self.eat_kw("NOT") {
+            let inner = self.parse_not()?;
+            return Some(DclRule::Not {
+                inner: Box::new(inner),
+            });
+        }
+        self.parse_atom()
+    }
+
+    fn parse_atom(&mut self) -> Option<DclRule> {
+        let tok = self.peek()?;
+
+        // `TRUE` / `FALSE`
+        if tok.eq_ignore_ascii_case("TRUE") {
+            self.pos += 1;
+            return Some(DclRule::AllowAll);
+        }
+        if tok.eq_ignore_ascii_case("FALSE") {
+            self.pos += 1;
+            return Some(DclRule::DenyAll);
+        }
+
+        // `inheriting conditions from entity <ENT> [...]`
+        if tok.eq_ignore_ascii_case("INHERITING") {
+            return self.parse_inheriting();
+        }
+
+        // Parenthesized expression OR `( Field1, Field2 ) = aspect pfcg_auth(...)`
+        if tok == "(" {
+            if let Some(pfcg) = self.try_parse_pfcg_lhs() {
+                return Some(pfcg);
+            }
+            self.pos += 1; // consume '('
+            let inner = self.parse_or()?;
+            let _ = self.eat_kw(")");
+            return Some(inner);
+        }
+
+        // Field predicate: `<field> <op> <val>` or `<field> IS [NOT] NULL|INITIAL`
+        let field = self.next()?.to_ascii_uppercase();
+        if self.eat_kw("IS") {
+            let negated = self.eat_kw("NOT");
+            let _ = self.eat_kw("NULL") || self.eat_kw("INITIAL");
+            return Some(DclRule::IsNull { field, negated });
+        }
+
+        // Single-field `Field = aspect pfcg_auth(...)`
+        if self.peek() == Some("=")
+            && self
+                .peek_at(1)
+                .is_some_and(|t| t.eq_ignore_ascii_case("ASPECT"))
+            && self
+                .peek_at(2)
+                .is_some_and(|t| t.eq_ignore_ascii_case("PFCG_AUTH"))
+        {
+            self.pos += 3;
+            return self.parse_pfcg_args(vec![field]);
+        }
+
+        let op = match self.next()?.to_ascii_uppercase().as_str() {
+            "=" => DclCompareOp::Eq,
+            "<>" | "!=" => DclCompareOp::Ne,
+            "<" => DclCompareOp::Lt,
+            "<=" => DclCompareOp::Le,
+            ">" => DclCompareOp::Gt,
+            ">=" => DclCompareOp::Ge,
+            "LIKE" => DclCompareOp::Like,
+            _ => return None,
+        };
+
+        let value = self.parse_value()?;
+        Some(DclRule::Compare { field, op, value })
+    }
+
+    fn parse_inheriting(&mut self) -> Option<DclRule> {
+        let _ = self.eat_kw("INHERITING");
+        let _ = self.eat_kw("CONDITIONS");
+        let _ = self.eat_kw("FROM");
+        let _ = self.eat_kw("ENTITY");
+        let target = self.next()?.to_ascii_uppercase();
+        // Skip optional `default true/false` or `replacing { ... }`
+        while let Some(t) = self.peek() {
+            if t.eq_ignore_ascii_case("DEFAULT") {
+                self.pos += 2;
+            } else if t.eq_ignore_ascii_case("REPLACING") {
+                self.pos += 1;
+                if self.peek() == Some("{") {
+                    let mut depth = 0usize;
+                    while let Some(tok) = self.next() {
+                        if tok == "{" {
+                            depth += 1;
+                        } else if tok == "}" {
+                            depth = depth.saturating_sub(1);
+                            if depth == 0 {
+                                break;
+                            }
+                        }
+                    }
+                }
+            } else {
+                break;
+            }
+        }
+        Some(DclRule::InheritFromEntity {
+            entity_name: target,
+        })
+    }
+
+    fn try_parse_pfcg_lhs(&mut self) -> Option<DclRule> {
+        let saved = self.pos;
+        if !self.eat_kw("(") {
+            return None;
+        }
+        let mut fields = Vec::new();
+        while let Some(t) = self.peek() {
+            if t == ")" {
+                self.pos += 1;
+                break;
+            }
+            if t == "," {
+                self.pos += 1;
+                continue;
+            }
+            if matches!(t, "(" | "=" | "<>" | "<" | ">")
+                || t.eq_ignore_ascii_case("AND")
+                || t.eq_ignore_ascii_case("OR")
+                || t.eq_ignore_ascii_case("INHERITING")
+            {
+                self.pos = saved;
+                return None;
+            }
+            fields.push(self.next()?.to_ascii_uppercase());
+        }
+        if self.eat_kw("=") && self.eat_kw("ASPECT") && self.eat_kw("PFCG_AUTH") {
+            return self.parse_pfcg_args(fields);
+        }
+        self.pos = saved;
+        None
+    }
+
+    fn parse_pfcg_args(&mut self, fields: Vec<String>) -> Option<DclRule> {
+        if !self.eat_kw("(") {
+            return None;
+        }
+        let auth_object = self.next()?.to_ascii_uppercase();
+        let mut auth_fields = Vec::new();
+        let mut filters = Vec::new();
+
+        while let Some(t) = self.peek() {
+            if t == ")" {
+                self.pos += 1;
+                break;
+            }
+            if t == "," {
+                self.pos += 1;
+                continue;
+            }
+            let item = self.next()?.to_ascii_uppercase();
+            if self.eat_kw("=") {
+                let raw_val = self.next()?;
+                let clean = unquote_single(&raw_val);
+                filters.push((item, clean));
+            } else {
+                auth_fields.push(item);
+            }
+        }
+        Some(DclRule::PfcgAuth {
+            fields,
+            auth_object,
+            auth_fields,
+            filters,
+        })
+    }
+
+    fn parse_value(&mut self) -> Option<DclValue> {
+        if self.eat_kw("ASPECT") {
+            let aspect_name = self.next()?.to_ascii_uppercase();
+            return match aspect_name.as_str() {
+                "USER" => Some(DclValue::SessionUser),
+                _ => Some(DclValue::String(aspect_name)),
+            };
+        }
+        let tok = self.next()?;
+        let up = tok.to_ascii_uppercase();
+        if up == "$SESSION.USER" {
+            return Some(DclValue::SessionUser);
+        }
+        if up == "$SESSION.CLIENT" {
+            return Some(DclValue::SessionClient);
+        }
+        if up == "TRUE" {
+            return Some(DclValue::Bool(true));
+        }
+        if up == "FALSE" {
+            return Some(DclValue::Bool(false));
+        }
+        if tok.starts_with('\'') && tok.ends_with('\'') && tok.len() >= 2 {
+            return Some(DclValue::String(unquote_single(&tok)));
+        }
+        if let Ok(n) = tok.parse::<i64>() {
+            return Some(DclValue::Int(n));
+        }
+        Some(DclValue::String(tok))
+    }
+}
+
+fn unquote_single(s: &str) -> String {
+    if s.starts_with('\'') && s.ends_with('\'') && s.len() >= 2 {
+        s[1..s.len() - 1].replace("''", "'")
+    } else {
+        s.to_string()
+    }
+}
+
+fn tokenize_dcl(input: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let chars: Vec<char> = input.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        let ch = chars[i];
+        if ch.is_whitespace() {
+            i += 1;
+            continue;
+        }
+        if ch == '\'' {
+            let mut s = String::from("'");
+            i += 1;
+            while i < chars.len() {
+                s.push(chars[i]);
+                if chars[i] == '\'' {
+                    if i + 1 < chars.len() && chars[i + 1] == '\'' {
+                        s.push('\'');
+                        i += 2;
+                        continue;
+                    }
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            out.push(s);
+            continue;
+        }
+        if matches!(ch, '(' | ')' | '{' | '}' | ',') {
+            out.push(ch.to_string());
+            i += 1;
+            continue;
+        }
+        if matches!(ch, '=' | '<' | '>' | '!') {
+            let mut op = ch.to_string();
+            if i + 1 < chars.len() && matches!(chars[i + 1], '=' | '>') {
+                op.push(chars[i + 1]);
+                i += 2;
+            } else {
+                i += 1;
+            }
+            out.push(op);
+            continue;
+        }
+        let mut word = String::new();
+        while i < chars.len()
+            && !chars[i].is_whitespace()
+            && !matches!(
+                chars[i],
+                '(' | ')' | '{' | '}' | ',' | '=' | '<' | '>' | '!' | '\''
+            )
+        {
+            word.push(chars[i]);
+            i += 1;
+        }
+        if !word.is_empty() {
+            out.push(word);
+        }
+    }
+    out
+}
+
+fn strip_cds_comments(src: &str) -> String {
+    let mut out = String::with_capacity(src.len());
+    let bytes = src.as_bytes();
+    let mut i = 0;
+    let mut in_str = false;
+    while i < bytes.len() {
+        if bytes[i] == b'\'' {
+            in_str = !in_str;
+            out.push('\'');
+            i += 1;
+            continue;
+        }
+        if !in_str && i + 1 < bytes.len() {
+            if (bytes[i] == b'/' && bytes[i + 1] == b'/')
+                || (bytes[i] == b'-' && bytes[i + 1] == b'-')
+            {
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+                continue;
+            }
+            if bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                i += 2;
+                while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                    i += 1;
+                }
+                i = (i + 2).min(bytes.len());
+                continue;
+            }
+        }
+        out.push(bytes[i] as char);
+        i += 1;
+    }
+    out
+}
+
+fn extract_label_from_node(node: &SyntaxNode) -> Option<String> {
+    let txt = node.text().to_string();
+    for line in txt.lines() {
+        let t = line.trim();
+        if let Some(rest) = t.strip_prefix("@EndUserText.label")
+            && let Some((_, val)) = rest.split_once(':')
+        {
+            return Some(unquote_single(val.trim()));
+        }
+    }
+    None
+}

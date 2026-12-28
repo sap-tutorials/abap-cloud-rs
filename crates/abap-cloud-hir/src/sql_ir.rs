@@ -254,6 +254,8 @@ pub struct CdsViewDef {
     pub query: QueryPlan,
     /// Resolved output structure type (registered in `HirWorkspace::global_types`!).
     pub row_type: Rc<StructType>,
+    /// Original-case CDS element aliases (`"TRAVELID"` -> `"TravelId"`), for OData V4 CSDL/JSON.
+    pub field_display_names: std::collections::HashMap<String, String>,
     pub loc: SourceLoc,
 }
 

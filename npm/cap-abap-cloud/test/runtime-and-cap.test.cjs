@@ -642,3 +642,113 @@ ENDCLASS.
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('Phase 3: SRVD -> OData V4 router, CSDL $metadata, DCL row authorization, and Express odataMiddleware', () => {
+  const mod = compileAbapWorkspace({
+    files: [
+      {
+        name: 'zi_tickets.ddls.asddls',
+        content: `
+@AccessControl.authorizationCheck: #CHECK
+define view entity ZI_Tickets as select from tickets {
+  key id       as TicketId,
+      assignee as Assignee,
+      subject  as Subject,
+      priority as Priority
+}
+`,
+      },
+      {
+        name: 'zui_tickets_o4.srvd.assrvd',
+        content: `
+@EndUserText.label: 'Tickets Service'
+define service ZUI_Tickets_O4 {
+  expose ZI_Tickets as Tickets;
+}
+`,
+      },
+      {
+        name: 'zi_tickets.dcls.asdcls',
+        content: `
+@MappingRole: true
+define role ZI_Tickets_Role {
+  grant select on ZI_Tickets
+    where Assignee = aspect user or ( Priority ) = aspect pfcg_auth( ZTICKET_SUPERVISOR, PRIORITY, ACTVT = '03' );
+}
+`,
+      },
+    ],
+    tables: [
+      {
+        name: 'TICKETS',
+        keyFields: ['ID'],
+        columns: [
+          { name: 'ID', externalName: 'id', type: 'string', key: true },
+          { name: 'ASSIGNEE', externalName: 'assignee', type: 'string' },
+          { name: 'SUBJECT', externalName: 'subject', type: 'string' },
+          { name: 'PRIORITY', externalName: 'priority', type: 'int4' },
+        ],
+      },
+    ],
+  });
+
+  try {
+    assert.equal(mod.services.length, 1);
+    assert.equal(mod.services[0].basePath, '/odata/v4/ZUI_Tickets_O4');
+    assert.equal(mod.services[0].entities[0].hasDcl, true);
+
+    const tableRows = {
+      TICKETS: [
+        { id: '1', assignee: 'ALICE', subject: 'Fix OData filter', priority: 1 },
+        { id: '2', assignee: 'BOB', subject: 'Upgrade HANA', priority: 2 },
+        { id: '3', assignee: 'ALICE', subject: 'Write docs', priority: 3 },
+      ],
+    };
+
+    // 1. $metadata returns CSDL 4.0 XML
+    const meta = mod.handleOdata({ method: 'GET', path: '/odata/v4/ZUI_Tickets_O4/$metadata' });
+    assert.equal(meta.response.status, 200);
+    assert.equal(meta.response.headers['OData-Version'], '4.0');
+    assert.match(meta.response.body, /<EntitySet Name="Tickets"/);
+
+    // 2. ALICE sees ONLY her own rows (`aspect user`) + $filter works
+    const aliceRes = mod.handleOdata(
+      {
+        method: 'GET',
+        path: '/odata/v4/ZUI_Tickets_O4/Tickets',
+        query: { $filter: 'Priority le 2', $count: 'true' },
+      },
+      { tables: tableRows, context: { uname: 'ALICE' } },
+    );
+    const aliceBody = JSON.parse(aliceRes.response.body);
+    assert.equal(aliceBody['@odata.count'], 1);
+    assert.equal(aliceBody.value[0].subject, 'Fix OData filter');
+
+    // 3. Supervisor middleware sees ALL rows via req.user.roles
+    const mw = mod.odataMiddleware({ tables: tableRows });
+    let status = 0;
+    let body = '';
+    mw(
+      {
+        method: 'GET',
+        path: '/odata/v4/ZUI_Tickets_O4/Tickets',
+        query: { $orderby: 'Priority asc', $count: 'true' },
+        headers: {},
+        user: { id: 'MANAGER', roles: { 'ZTICKET_SUPERVISOR:03': true } },
+      },
+      {
+        status(c) {
+          status = c;
+        },
+        setHeader() {},
+        send(b) {
+          body = b;
+        },
+      },
+    );
+    assert.equal(status, 200);
+    assert.equal(JSON.parse(body)['@odata.count'], 3);
+  } finally {
+    mod.dispose();
+  }
+});
