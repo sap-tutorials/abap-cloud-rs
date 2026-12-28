@@ -120,6 +120,11 @@ pub fn lower_modify_entities(
 
         if kw_at(toks, cur, "UPDATE") {
             cur += 1;
+            let mut set_fields = false;
+            if kw_at(toks, cur, "SET") && kw_at(toks, cur + 1, "FIELDS") {
+                set_fields = true;
+                cur += 2;
+            }
             let (fields, next_c) = parse_optional_fields_list(toks, cur);
             cur = next_c;
             if kw_at(toks, cur, "WITH") || kw_at(toks, cur, "FROM") {
@@ -130,6 +135,7 @@ pub fn lower_modify_entities(
             operations.push(EmlModifyOp::Update {
                 entity: current_entity.clone(),
                 fields,
+                set_fields,
                 rows,
             });
             continue;

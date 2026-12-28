@@ -377,6 +377,32 @@ pub fn lower_abap_db_dml(
             if kw_at(toks, cur, "TABLE") {
                 cur += 1;
             }
+            // Subquery insert: `INSERT dbtab FROM ( SELECT ... )`
+            if toks.get(cur).is_some_and(|t| t.kind() == K::LParen)
+                && kw_at(toks, cur + 1, "SELECT")
+            {
+                let mut depth = 0i32;
+                let mut close_idx = toks.len();
+                for (i, t) in toks.iter().enumerate().skip(cur) {
+                    match t.kind() {
+                        K::LParen => depth += 1,
+                        K::RParen => {
+                            depth -= 1;
+                            if depth == 0 {
+                                close_idx = i;
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                let inner = &toks[cur + 1..close_idx];
+                let (plan, _, _) = lower_select_core(inner, scope)?;
+                return Ok(DbDmlKind::InsertSubquery {
+                    table,
+                    query: Box::new(plan),
+                });
+            }
             let end = toks[cur..]
                 .iter()
                 .position(|t| t.text().eq_ignore_ascii_case("ACCEPTING"))

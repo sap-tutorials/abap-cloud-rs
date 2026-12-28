@@ -12,6 +12,10 @@ pub struct RapActionDef {
     /// Uppercase action name (`ACCEPTTRAVEL`).
     pub name: String,
     pub returns_self: bool,
+    pub is_factory: bool,
+    pub has_instance_features: bool,
+    /// Optional uppercase abstract entity name from `parameter <AbstractEntity>`.
+    pub param_entity: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -50,6 +54,8 @@ pub struct RapAssocDef {
 #[derive(Debug, Clone)]
 pub struct RapDerivedTypes {
     pub tky_struct: Rc<StructType>,
+    pub key_struct: Rc<StructType>,
+    pub data_struct: Rc<StructType>,
     pub control_struct: Rc<StructType>,
     pub key_row: Rc<StructType>,
     pub create_row: Rc<StructType>,
@@ -57,6 +63,8 @@ pub struct RapDerivedTypes {
     pub read_result_row: Rc<StructType>,
     pub read_changes_row: Rc<StructType>,
     pub action_result_row: Rc<StructType>,
+    pub instance_features_row: Rc<StructType>,
+    pub requested_features_struct: Rc<StructType>,
     pub mapped_row: Rc<StructType>,
     pub failed_row: Rc<StructType>,
     pub reported_row: Rc<StructType>,
@@ -68,12 +76,18 @@ pub struct RapEntityBehavior {
     pub entity_name: String,
     /// Behavior alias (`TRAVEL`), or defaults to `entity_name` if omitted.
     pub alias: String,
+    /// For projection BDEFs, the underlying base root/entity CDS view name (`ZRAP100_R_TRAVELTP_SOL`).
+    pub base_entity_name: Option<String>,
     pub persistent_table: Option<String>,
     pub draft_table: Option<String>,
     pub impl_class: Option<String>,
+    pub early_numbering: bool,
     pub has_create: bool,
     pub has_update: bool,
     pub has_delete: bool,
+    pub update_instance_features: bool,
+    pub delete_instance_features: bool,
+    pub draft_edit_instance_features: bool,
     pub readonly_fields: Vec<String>,
     pub mandatory_fields: Vec<String>,
     pub managed_numbering_fields: Vec<String>,
@@ -110,6 +124,9 @@ pub struct RapBdef {
     /// Root CDS View Entity name (`ZI_RAP_TRAVEL`), uppercase.
     pub root_entity: String,
     pub managed: bool,
+    pub is_projection: bool,
+    /// When `is_projection == true`, the underlying base root BDEF entity name.
+    pub base_bdef_root: Option<String>,
     pub default_impl_class: Option<String>,
     pub with_draft: bool,
     pub entities: Vec<RapEntityBehavior>,
@@ -149,6 +166,7 @@ pub enum EmlModifyOp {
     Update {
         entity: String,
         fields: Option<Vec<String>>,
+        set_fields: bool,
         rows: HirExpr,
     },
     Delete {

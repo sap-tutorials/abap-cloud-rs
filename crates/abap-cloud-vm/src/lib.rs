@@ -30,6 +30,7 @@ pub use http_client::{
 };
 pub use http_runtime::{HttpInvokeResult, HttpRequestData, HttpResponseData};
 pub use odata_runtime::{ODataServiceInfo, ServiceEntityInfo};
+pub use rap_exec::InstanceFeatureFlags;
 pub use script::{JsonKeyMode, RuntimeContext, ScriptInvokeResult, TableDelta, TableSnapshot};
 pub use sql_compiler::{
     CompiledSql, MethodTableAccess, SqlDialect, SqlParam, analyze_method_table_access,
@@ -3373,5 +3374,972 @@ define service ZUI_Exp_Travel {
         assert!(mp_batch.response.headers["Content-Type"].contains("multipart/mixed; boundary="));
         assert!(mp_batch.response.body.contains("HTTP/1.1 200 OK"));
         assert!(mp_batch.response.body.contains("\"travelId\":\"00000001\""));
+    }
+
+    #[test]
+    fn rap100_full_workshop_exercises_1_through_9_end_to_end() {
+        let files = vec![
+            // Ex 1: Custom ADT DDL Database Table
+            SourceFileInput {
+                name: "zrap100_atravsol.tabl.abap".into(),
+                content: r#"
+@EndUserText.label : 'Travel data for RAP100'
+@AbapCatalog.tableCategory : #TRANSPARENT
+define table zrap100_atravsol {
+  key client            : abap.clnt not null;
+  key travel_id         : /dmo/travel_id not null;
+  agency_id             : /dmo/agency_id;
+  customer_id           : /dmo/customer_id;
+  begin_date            : /dmo/begin_date;
+  end_date              : /dmo/end_date;
+  @Semantics.amount.currencyCode : 'zrap100_atravsol.currency_code'
+  booking_fee           : /dmo/booking_fee;
+  @Semantics.amount.currencyCode : 'zrap100_atravsol.currency_code'
+  total_price           : /dmo/total_price;
+  currency_code         : /dmo/currency_code;
+  description           : /dmo/description;
+  overall_status        : /dmo/overall_status;
+  attachment            : /dmo/attachment;
+  mime_type             : /dmo/mime_type;
+  file_name             : /dmo/filename;
+  created_by            : abp_creation_user;
+  created_at            : abp_creation_tstmpl;
+  local_last_changed_by : abp_locinst_lastchange_user;
+  local_last_changed_at : abp_locinst_lastchange_tstmpl;
+  last_changed_at       : abp_lastchange_tstmpl;
+}
+"#
+                .into(),
+            },
+            // Ex 1 & 2: Root Interface CDS View Entity with VH associations & Large Object semantics
+            SourceFileInput {
+                name: "zrap100_r_traveltp_sol.ddls.asddls".into(),
+                content: r#"
+@AccessControl.authorizationCheck: #NOT_REQUIRED
+@EndUserText.label: 'RAP100 Root Travel BO'
+define root view entity ZRAP100_R_TRAVELTP_SOL
+  as select from zrap100_atravsol as Travel
+  association [0..1] to /DMO/I_Agency            as _Agency        on $projection.AgencyID = _Agency.AgencyID
+  association [0..1] to /DMO/I_Customer          as _Customer      on $projection.CustomerID = _Customer.CustomerID
+  association [1..1] to /DMO/I_Overall_Status_VH as _OverallStatus on $projection.OverallStatus = _OverallStatus.OverallStatus
+  association [0..1] to I_Currency               as _Currency      on $projection.CurrencyCode = _Currency.Currency
+{
+  key travel_id as TravelID,
+  agency_id as AgencyID,
+  customer_id as CustomerID,
+  begin_date as BeginDate,
+  end_date as EndDate,
+  @Semantics.amount.currencyCode: 'CurrencyCode'
+  booking_fee as BookingFee,
+  @Semantics.amount.currencyCode: 'CurrencyCode'
+  total_price as TotalPrice,
+  currency_code as CurrencyCode,
+  description as Description,
+  overall_status as OverallStatus,
+  @Semantics.largeObject: { mimeType: 'MimeType',
+                            fileName: 'FileName',
+                            acceptableMimeTypes: ['image/png', 'image/jpeg'],
+                            contentDispositionPreference: #ATTACHMENT }
+  attachment as Attachment,
+  @Semantics.mimeType: true
+  mime_type as MimeType,
+  file_name as FileName,
+  created_by as CreatedBy,
+  created_at as CreatedAt,
+  local_last_changed_by as LocalLastChangedBy,
+  local_last_changed_at as LocalLastChangedAt,
+  last_changed_at as LastChangedAt,
+  _Customer,
+  _Agency,
+  _OverallStatus,
+  _Currency
+}
+"#
+                .into(),
+            },
+            // Ex 2: Projection CDS View Entity with Value Helps, Text Elements & `: localized`
+            SourceFileInput {
+                name: "zrap100_c_traveltp_sol.ddls.asddls".into(),
+                content: r#"
+@AccessControl.authorizationCheck: #NOT_REQUIRED
+@Metadata.allowExtensions: true
+@EndUserText.label: 'RAP100 Travel Projection App'
+@Search.searchable: true
+@ObjectModel.semanticKey: ['TravelID']
+define root view entity ZRAP100_C_TRAVELTP_SOL
+  provider contract transactional_query
+  as projection on ZRAP100_R_TRAVELTP_SOL
+{
+  @Search.defaultSearchElement: true
+  key TravelID,
+
+  @Search.defaultSearchElement: true
+  @ObjectModel.text.element: ['AgencyName']
+  @Consumption.valueHelpDefinition: [{ entity : {name: '/DMO/I_Agency_StdVH', element: 'AgencyID' }, useForValidation: true }]
+  AgencyID,
+  _Agency.Name as AgencyName,
+
+  @Search.defaultSearchElement: true
+  @ObjectModel.text.element: ['CustomerName']
+  @Consumption.valueHelpDefinition: [{ entity : {name: '/DMO/I_Customer_StdVH', element: 'CustomerID' }, useForValidation: true }]
+  CustomerID,
+  _Customer.LastName as CustomerName,
+
+  BeginDate,
+  EndDate,
+  BookingFee,
+  TotalPrice,
+
+  @Consumption.valueHelpDefinition: [{ entity: {name: 'I_CurrencyStdVH', element: 'Currency' }, useForValidation: true }]
+  CurrencyCode,
+  Description,
+
+  @ObjectModel.text.element: ['OverallStatusText']
+  @Consumption.valueHelpDefinition: [{ entity: {name: '/DMO/I_Overall_Status_VH', element: 'OverallStatus' }, useForValidation: true }]
+  OverallStatus,
+  _OverallStatus._Text.Text as OverallStatusText : localized,
+
+  Attachment,
+  MimeType,
+  FileName,
+  LocalLastChangedAt
+}
+"#
+                .into(),
+            },
+            // Ex 2: DDLX Metadata Extension
+            SourceFileInput {
+                name: "zrap100_c_traveltp_sol.ddlx.asddlxs".into(),
+                content: r#"
+@Metadata.layer: #CUSTOMER
+@UI: {
+  headerInfo: {
+    typeName: 'Travel',
+    typeNamePlural: 'Travels',
+    imageUrl: 'Attachment',
+    description: { type: #STANDARD, value: 'TravelID' }
+  }
+}
+annotate view ZRAP100_C_TRAVELTP_SOL with
+{
+  @UI.facet: [ {
+    id: 'idIdentification',
+    type: #IDENTIFICATION_REFERENCE,
+    label: 'Travel',
+    position: 10
+  } ]
+
+  @UI: {
+    lineItem:       [ { position: 10, importance: #HIGH } ],
+    identification: [ { position: 10 } ],
+    selectionField: [ { position: 10 } ]
+  }
+  TravelID;
+
+  @UI: {
+    lineItem:       [ { position: 20, importance: #HIGH } ],
+    identification: [ { position: 20 } ],
+    selectionField: [ { position: 20 } ]
+  }
+  AgencyID;
+
+  @UI: {
+    lineItem:       [ { position: 100, importance: #HIGH },
+                      { type: #FOR_ACTION, dataAction: 'copyTravel', label: 'Copy Travel' },
+                      { type: #FOR_ACTION, dataAction: 'acceptTravel', label: 'Accept Travel' },
+                      { type: #FOR_ACTION, dataAction: 'rejectTravel', label: 'Reject Travel' } ],
+    identification: [ { position: 100 },
+                      { type: #FOR_ACTION, dataAction: 'deductDiscount', label: 'Deduct Discount' } ],
+    textArrangement: #TEXT_ONLY
+  }
+  OverallStatus;
+
+  @UI.hidden: true
+  LocalLastChangedAt;
+}
+"#
+                .into(),
+            },
+            // Ex 3-7: Root Managed BDEF (early numbering, draft, determinations, validations, actions, factory action, dynamic feature control)
+            SourceFileInput {
+                name: "zrap100_r_traveltp_sol.bdef.asbdef".into(),
+                content: r#"
+managed implementation in class ZRAP100_BP_TravelTP_SOL unique;
+strict ( 2 );
+with draft;
+define behavior for ZRAP100_R_TRAVELTP_SOL alias Travel
+persistent table zrap100_atravsol
+draft table zrap100_dtravsol
+etag master LocalLastChangedAt
+lock master total etag LastChangedAt
+authorization master ( global )
+early numbering
+{
+  field ( readonly ) TravelID, CreatedAt, CreatedBy, LastChangedAt, LocalLastChangedAt, LocalLastChangedBy;
+  field ( mandatory ) CustomerID, BeginDate, EndDate;
+
+  create;
+  update ( features : instance );
+  delete ( features : instance );
+
+  determination setStatusToOpen on modify { create; }
+  validation validateCustomer on save { create; field CustomerID; }
+  validation validateDates on save { create; field BeginDate, EndDate; }
+
+  action ( features : instance ) deductDiscount parameter /dmo/a_travel_discount result [1] $self;
+  factory action copyTravel [1];
+  action ( features : instance ) acceptTravel result [1] $self;
+  action ( features : instance ) rejectTravel result [1] $self;
+
+  draft action ( features : instance ) Edit;
+  draft action Activate optimized;
+  draft action Discard;
+  draft action Resume;
+  draft determine action Prepare {
+    validation validateCustomer;
+    validation validateDates;
+  }
+
+  mapping for zrap100_atravsol
+  {
+    TravelID           = travel_id;
+    AgencyID           = agency_id;
+    CustomerID         = customer_id;
+    BeginDate          = begin_date;
+    EndDate            = end_date;
+    BookingFee         = booking_fee;
+    TotalPrice         = total_price;
+    CurrencyCode       = currency_code;
+    Description        = description;
+    OverallStatus      = overall_status;
+    Attachment         = attachment;
+    MimeType           = mime_type;
+    FileName           = file_name;
+    CreatedBy          = created_by;
+    CreatedAt          = created_at;
+    LocalLastChangedBy = local_last_changed_by;
+    LocalLastChangedAt = local_last_changed_at;
+    LastChangedAt      = last_changed_at;
+  }
+}
+"#
+                .into(),
+            },
+            // Ex 1 & 6: Projection BDEF
+            SourceFileInput {
+                name: "zrap100_c_traveltp_sol.bdef.asbdef".into(),
+                content: r#"
+projection;
+strict ( 2 );
+use draft;
+define behavior for ZRAP100_C_TRAVELTP_SOL alias Travel
+use etag
+{
+  use create;
+  use update;
+  use delete;
+
+  use action Edit;
+  use action Activate;
+  use action Discard;
+  use action Resume;
+  use action Prepare;
+  use action deductDiscount;
+  use action copyTravel;
+  use action acceptTravel;
+  use action rejectTravel;
+}
+"#
+                .into(),
+            },
+            // Ex 1: Service Definition exposing the Projection View
+            SourceFileInput {
+                name: "zrap100_ui_travel_sol.srvd.srvdsrv".into(),
+                content: r#"
+@EndUserText.label: 'Service definition for ZRAP100_C_TRAVELTP_SOL'
+define service ZRAP100_UI_TRAVEL_SOL {
+  expose ZRAP100_C_TRAVELTP_SOL as Travel;
+}
+"#
+                .into(),
+            },
+            // Ex 3-7: Verbatim RAP100 Behavior Implementation Pool
+            SourceFileInput {
+                name: "zrap100_bp_traveltp_sol.clas.locals_imp.abap".into(),
+                content: r#"
+CLASS LHC_TRAVEL DEFINITION INHERITING FROM CL_ABAP_BEHAVIOR_HANDLER.
+  PRIVATE SECTION.
+    CONSTANTS:
+      BEGIN OF travel_status,
+        open     TYPE c LENGTH 1 VALUE 'O',
+        accepted TYPE c LENGTH 1 VALUE 'A',
+        rejected TYPE c LENGTH 1 VALUE 'X',
+      END OF travel_status.
+
+    METHODS:
+      GET_GLOBAL_AUTHORIZATIONS FOR GLOBAL AUTHORIZATION
+        IMPORTING REQUEST requested_authorizations FOR Travel RESULT result,
+      earlynumbering_create FOR NUMBERING
+        IMPORTING entities FOR CREATE Travel,
+      setStatusToOpen FOR DETERMINE ON MODIFY
+        IMPORTING keys FOR Travel~setStatusToOpen,
+      validateCustomer FOR VALIDATE ON SAVE
+        IMPORTING keys FOR Travel~validateCustomer,
+      validateDates FOR VALIDATE ON SAVE
+        IMPORTING keys FOR Travel~validateDates,
+      deductDiscount FOR MODIFY
+        IMPORTING keys FOR ACTION Travel~deductDiscount RESULT result,
+      copyTravel FOR MODIFY
+        IMPORTING keys FOR ACTION Travel~copyTravel,
+      acceptTravel FOR MODIFY
+        IMPORTING keys FOR ACTION Travel~acceptTravel RESULT result,
+      rejectTravel FOR MODIFY
+        IMPORTING keys FOR ACTION Travel~rejectTravel RESULT result,
+      get_instance_features FOR INSTANCE FEATURES
+        IMPORTING keys REQUEST requested_features FOR Travel RESULT result.
+ENDCLASS.
+
+CLASS LHC_TRAVEL IMPLEMENTATION.
+  METHOD GET_GLOBAL_AUTHORIZATIONS.
+  ENDMETHOD.
+
+  METHOD earlynumbering_create.
+    DATA:
+      entity        TYPE STRUCTURE FOR CREATE ZRAP100_R_TravelTP_sol,
+      travel_id_max TYPE /dmo/travel_id.
+
+    LOOP AT entities INTO entity WHERE TravelID IS NOT INITIAL.
+      APPEND CORRESPONDING #( entity ) TO mapped-travel.
+    ENDLOOP.
+
+    DATA(entities_wo_travelid) = entities.
+    DELETE entities_wo_travelid WHERE TravelID IS NOT INITIAL.
+
+    SELECT SINGLE FROM zrap100_atravsol FIELDS MAX( travel_id ) AS travelID INTO @travel_id_max.
+    SELECT SINGLE FROM zrap100_dtravsol FIELDS MAX( travelid ) INTO @DATA(max_travelid_draft).
+    IF max_travelid_draft > travel_id_max.
+      travel_id_max = max_travelid_draft.
+    ENDIF.
+
+    LOOP AT entities_wo_travelid INTO entity.
+      travel_id_max += 1.
+      entity-TravelID = travel_id_max.
+      APPEND VALUE #( %cid      = entity-%cid
+                      %key      = entity-%key
+                      %is_draft = entity-%is_draft ) TO mapped-travel.
+    ENDLOOP.
+  ENDMETHOD.
+
+  METHOD setStatusToOpen.
+    READ ENTITIES OF ZRAP100_R_TravelTP_sol IN LOCAL MODE
+      ENTITY Travel FIELDS ( OverallStatus ) WITH CORRESPONDING #( keys )
+      RESULT DATA(travels)
+      FAILED DATA(read_failed).
+
+    DELETE travels WHERE OverallStatus IS NOT INITIAL.
+    CHECK travels IS NOT INITIAL.
+
+    MODIFY ENTITIES OF ZRAP100_R_TravelTP_sol IN LOCAL MODE
+      ENTITY Travel
+        UPDATE SET FIELDS
+        WITH VALUE #( FOR travel IN travels ( %tky = travel-%tky OverallStatus = travel_status-open ) )
+      REPORTED DATA(update_reported).
+
+    reported = CORRESPONDING #( DEEP update_reported ).
+  ENDMETHOD.
+
+  METHOD validateCustomer.
+    READ ENTITIES OF ZRAP100_R_TravelTP_sol IN LOCAL MODE
+      ENTITY Travel FIELDS ( CustomerID ) WITH CORRESPONDING #( keys )
+      RESULT DATA(travels).
+
+    DATA customers TYPE SORTED TABLE OF /dmo/customer WITH UNIQUE KEY customer_id.
+    customers = CORRESPONDING #( travels DISCARDING DUPLICATES MAPPING customer_id = customerID EXCEPT * ).
+    DELETE customers WHERE customer_id IS INITIAL.
+    IF customers IS NOT INITIAL.
+      SELECT FROM /dmo/customer FIELDS customer_id
+        FOR ALL ENTRIES IN @customers
+        WHERE customer_id = @customers-customer_id
+        INTO TABLE @DATA(valid_customers).
+    ENDIF.
+
+    LOOP AT travels INTO DATA(travel).
+      IF travel-CustomerID IS INITIAL.
+        APPEND VALUE #( %tky = travel-%tky ) TO failed-travel.
+        APPEND VALUE #( %tky = travel-%tky
+                        %state_area = 'VALIDATE_CUSTOMER'
+                        %msg = NEW /dmo/cm_flight_messages(
+                                 textid = /dmo/cm_flight_messages=>enter_customer_id
+                                 severity = if_abap_behv_message=>severity-error )
+                        %element-CustomerID = if_abap_behv=>mk-on ) TO reported-travel.
+      ELSEIF travel-CustomerID IS NOT INITIAL AND NOT line_exists( valid_customers[ customer_id = travel-CustomerID ] ).
+        APPEND VALUE #( %tky = travel-%tky ) TO failed-travel.
+        APPEND VALUE #( %tky = travel-%tky
+                        %state_area = 'VALIDATE_CUSTOMER'
+                        %msg = NEW /dmo/cm_flight_messages(
+                                 customer_id = travel-customerid
+                                 textid = /dmo/cm_flight_messages=>customer_unkown
+                                 severity = if_abap_behv_message=>severity-error )
+                        %element-CustomerID = if_abap_behv=>mk-on ) TO reported-travel.
+      ENDIF.
+    ENDLOOP.
+  ENDMETHOD.
+
+  METHOD validateDates.
+    READ ENTITIES OF ZRAP100_R_TravelTP_sol IN LOCAL MODE
+      ENTITY Travel FIELDS ( BeginDate EndDate TravelID ) WITH CORRESPONDING #( keys )
+      RESULT DATA(travels).
+
+    LOOP AT travels INTO DATA(travel).
+      IF travel-BeginDate IS INITIAL.
+        APPEND VALUE #( %tky = travel-%tky ) TO failed-travel.
+        APPEND VALUE #( %tky = travel-%tky
+                        %state_area = 'VALIDATE_DATES'
+                        %msg = NEW /dmo/cm_flight_messages(
+                                 textid = /dmo/cm_flight_messages=>enter_begin_date
+                                 severity = if_abap_behv_message=>severity-error )
+                        %element-BeginDate = if_abap_behv=>mk-on ) TO reported-travel.
+      ENDIF.
+      IF travel-EndDate < travel-BeginDate AND travel-BeginDate IS NOT INITIAL AND travel-EndDate IS NOT INITIAL.
+        APPEND VALUE #( %tky = travel-%tky ) TO failed-travel.
+        APPEND VALUE #( %tky = travel-%tky
+                        %state_area = 'VALIDATE_DATES'
+                        %msg = NEW /dmo/cm_flight_messages(
+                                 textid = /dmo/cm_flight_messages=>begin_date_bef_end_date
+                                 begin_date = travel-BeginDate
+                                 end_date = travel-EndDate
+                                 severity = if_abap_behv_message=>severity-error )
+                        %element-BeginDate = if_abap_behv=>mk-on
+                        %element-EndDate = if_abap_behv=>mk-on ) TO reported-travel.
+      ENDIF.
+    ENDLOOP.
+  ENDMETHOD.
+
+  METHOD deductDiscount.
+    DATA travels_for_update TYPE TABLE FOR UPDATE ZRAP100_R_TravelTP_sol.
+    DATA(keys_with_valid_discount) = keys.
+
+    LOOP AT keys_with_valid_discount ASSIGNING FIELD-SYMBOL(<key_with_valid_discount>)
+      WHERE %param-discount_percent IS INITIAL OR %param-discount_percent > 100 OR %param-discount_percent <= 0.
+      APPEND VALUE #( %tky = <key_with_valid_discount>-%tky ) TO failed-travel.
+      APPEND VALUE #( %tky = <key_with_valid_discount>-%tky
+                      %msg = NEW /dmo/cm_flight_messages(
+                               textid = /dmo/cm_flight_messages=>discount_invalid
+                               severity = if_abap_behv_message=>severity-error )
+                      %element-TotalPrice = if_abap_behv=>mk-on
+                      %op-%action-deductDiscount = if_abap_behv=>mk-on ) TO reported-travel.
+      DELETE keys_with_valid_discount.
+    ENDLOOP.
+
+    CHECK keys_with_valid_discount IS NOT INITIAL.
+
+    READ ENTITIES OF ZRAP100_R_TravelTP_sol IN LOCAL MODE
+      ENTITY Travel FIELDS ( BookingFee ) WITH CORRESPONDING #( keys_with_valid_discount )
+      RESULT DATA(travels).
+
+    LOOP AT travels ASSIGNING FIELD-SYMBOL(<travel>).
+      DATA percentage TYPE decfloat16.
+      DATA(discount_percent) = keys_with_valid_discount[ KEY draft %tky = <travel>-%tky ]-%param-discount_percent.
+      percentage = discount_percent / 100.
+      DATA(reduced_fee) = <travel>-BookingFee * ( 1 - percentage ).
+      APPEND VALUE #( %tky = <travel>-%tky BookingFee = reduced_fee ) TO travels_for_update.
+    ENDLOOP.
+
+    MODIFY ENTITIES OF ZRAP100_R_TravelTP_sol IN LOCAL MODE
+      ENTITY Travel UPDATE FIELDS ( BookingFee ) WITH travels_for_update.
+
+    READ ENTITIES OF ZRAP100_R_TravelTP_sol IN LOCAL MODE
+      ENTITY Travel ALL FIELDS WITH CORRESPONDING #( travels )
+      RESULT DATA(travels_with_discount).
+
+    result = VALUE #( FOR travel IN travels_with_discount ( %tky = travel-%tky %param = travel ) ).
+  ENDMETHOD.
+
+  METHOD copyTravel.
+    DATA travels TYPE TABLE FOR CREATE zrap100_r_traveltp_sol\\travel.
+
+    READ ENTITIES OF zrap100_r_traveltp_sol IN LOCAL MODE
+      ENTITY travel ALL FIELDS WITH CORRESPONDING #( keys )
+      RESULT DATA(travel_read_result)
+      FAILED failed.
+
+    LOOP AT travel_read_result ASSIGNING FIELD-SYMBOL(<travel>).
+      APPEND VALUE #( %cid      = keys[ KEY entity %key = <travel>-%key ]-%cid
+                      %is_draft = keys[ KEY entity %key = <travel>-%key ]-%param-%is_draft
+                      %data     = CORRESPONDING #( <travel> EXCEPT TravelID ) )
+        TO travels ASSIGNING FIELD-SYMBOL(<new_travel>).
+      <new_travel>-BeginDate     = cl_abap_context_info=>get_system_date( ).
+      <new_travel>-EndDate       = cl_abap_context_info=>get_system_date( ) + 30.
+      <new_travel>-OverallStatus = travel_status-open.
+    ENDLOOP.
+
+    MODIFY ENTITIES OF zrap100_r_traveltp_sol IN LOCAL MODE
+      ENTITY travel
+      CREATE FIELDS ( AgencyID CustomerID BeginDate EndDate BookingFee
+                      TotalPrice CurrencyCode OverallStatus Description )
+      WITH travels
+      MAPPED DATA(mapped_create).
+
+    mapped-travel = mapped_create-travel.
+  ENDMETHOD.
+
+  METHOD acceptTravel.
+    MODIFY ENTITIES OF zrap100_r_traveltp_sol IN LOCAL MODE
+      ENTITY Travel UPDATE FIELDS ( OverallStatus )
+      WITH VALUE #( FOR key IN keys ( %tky = key-%tky OverallStatus = travel_status-accepted ) )
+      FAILED failed REPORTED reported.
+    READ ENTITIES OF zrap100_r_traveltp_sol IN LOCAL MODE
+      ENTITY Travel ALL FIELDS WITH CORRESPONDING #( keys )
+      RESULT DATA(travels).
+    result = VALUE #( FOR travel IN travels ( %tky = travel-%tky %param = travel ) ).
+  ENDMETHOD.
+
+  METHOD rejectTravel.
+    MODIFY ENTITIES OF zrap100_r_traveltp_sol IN LOCAL MODE
+      ENTITY Travel UPDATE FIELDS ( OverallStatus )
+      WITH VALUE #( FOR key IN keys ( %tky = key-%tky OverallStatus = travel_status-rejected ) )
+      FAILED failed REPORTED reported.
+    READ ENTITIES OF zrap100_r_traveltp_sol IN LOCAL MODE
+      ENTITY Travel ALL FIELDS WITH CORRESPONDING #( keys )
+      RESULT DATA(travels).
+    result = VALUE #( FOR travel IN travels ( %tky = travel-%tky %param = travel ) ).
+  ENDMETHOD.
+
+  METHOD get_instance_features.
+    READ ENTITIES OF ZRAP100_R_TravelTP_sol IN LOCAL MODE
+      ENTITY travel FIELDS ( TravelID OverallStatus ) WITH CORRESPONDING #( keys )
+      RESULT DATA(travels)
+      FAILED failed.
+
+    result = VALUE #( FOR travel IN travels (
+      %tky                   = travel-%tky
+      %features-%update      = COND #( WHEN travel-OverallStatus = travel_status-accepted
+                                       THEN if_abap_behv=>fc-o-disabled ELSE if_abap_behv=>fc-o-enabled )
+      %features-%delete      = COND #( WHEN travel-OverallStatus = travel_status-open
+                                       THEN if_abap_behv=>fc-o-enabled ELSE if_abap_behv=>fc-o-disabled )
+      %action-deductDiscount = COND #( WHEN travel-OverallStatus = travel_status-open
+                                       THEN if_abap_behv=>fc-o-enabled ELSE if_abap_behv=>fc-o-disabled )
+    ) ).
+  ENDMETHOD.
+ENDCLASS.
+"#
+                .into(),
+            },
+            // Ex 1: Data Generator (`INSERT dbtab FROM ( SELECT ... )` + `COMMIT WORK`)
+            SourceFileInput {
+                name: "zcl_rap100_gen_data_sol.clas.abap".into(),
+                content: r#"
+CLASS zcl_rap100_gen_data_sol DEFINITION PUBLIC FINAL CREATE PUBLIC.
+  PUBLIC SECTION.
+    INTERFACES if_oo_adt_classrun.
+ENDCLASS.
+CLASS zcl_rap100_gen_data_sol IMPLEMENTATION.
+  METHOD if_oo_adt_classrun~main.
+    DATA:
+      attachment TYPE /dmo/attachment,
+      file_name  TYPE /dmo/filename,
+      mime_type  TYPE /dmo/mime_type.
+
+    DELETE FROM zrap100_atravsol.
+    INSERT zrap100_atravsol FROM (
+      SELECT FROM /dmo/travel AS travel
+        FIELDS
+          travel~travel_id     AS travel_id,
+          travel~agency_id     AS agency_id,
+          travel~customer_id   AS customer_id,
+          travel~begin_date    AS begin_date,
+          travel~end_date      AS end_date,
+          travel~booking_fee   AS booking_fee,
+          travel~total_price   AS total_price,
+          travel~currency_code AS currency_code,
+          travel~description   AS description,
+          CASE travel~status
+            WHEN 'N' THEN 'O'
+            WHEN 'P' THEN 'O'
+            WHEN 'B' THEN 'A'
+            ELSE 'X'
+          END                  AS overall_status,
+          @attachment          AS attachment,
+          @mime_type           AS mime_type,
+          @file_name           AS file_name,
+          travel~createdby     AS created_by,
+          travel~createdat     AS created_at,
+          travel~lastchangedby AS last_changed_by,
+          travel~lastchangedat AS last_changed_at,
+          travel~lastchangedat AS local_last_changed_at
+        ORDER BY travel_id UP TO 10 ROWS
+    ).
+    COMMIT WORK.
+    out->write( |Generated rows: { sy-dbcnt }| ).
+  ENDMETHOD.
+ENDCLASS.
+"#
+                .into(),
+            },
+            // Ex 8: Verbatim RAP100 ABAP Unit Test with `cl_cds_test_environment` & `cl_osql_test_environment`
+            SourceFileInput {
+                name: "zrap100_tc_travel_eml_sol.clas.abap".into(),
+                content: r#"
+CLASS zrap100_tc_travel_eml_sol DEFINITION PUBLIC FINAL CREATE PUBLIC
+  FOR TESTING RISK LEVEL HARMLESS DURATION SHORT.
+  PRIVATE SECTION.
+    CLASS-DATA:
+      cds_test_environment TYPE REF TO if_cds_test_environment,
+      sql_test_environment TYPE REF TO if_osql_test_environment,
+      begin_date           TYPE /dmo/begin_date,
+      end_date             TYPE /dmo/end_date,
+      agency_mock_data     TYPE STANDARD TABLE OF /dmo/agency,
+      customer_mock_data   TYPE STANDARD TABLE OF /dmo/customer.
+    CLASS-METHODS:
+      class_setup,
+      class_teardown.
+    METHODS:
+      setup,
+      teardown,
+      create_with_action FOR TESTING RAISING cx_static_check,
+      copy_travel_factory FOR TESTING RAISING cx_static_check.
+ENDCLASS.
+
+CLASS zrap100_tc_travel_eml_sol IMPLEMENTATION.
+  METHOD class_setup.
+    cds_test_environment = cl_cds_test_environment=>create_for_multiple_cds(
+      i_for_entities = VALUE #( ( i_for_entity = 'ZRAP100_R_TravelTP_sol' ) ) ).
+    sql_test_environment = cl_osql_test_environment=>create(
+      i_dependency_list = VALUE #( ( '/DMO/AGENCY' ) ( '/DMO/CUSTOMER' ) ) ).
+    begin_date = cl_abap_context_info=>get_system_date( ) + 10.
+    end_date   = cl_abap_context_info=>get_system_date( ) + 30.
+    agency_mock_data   = VALUE #( ( agency_id = '070041' name = 'Agency 070041' ) ).
+    customer_mock_data = VALUE #( ( customer_id = '000093' last_name = 'Customer 000093' ) ).
+  ENDMETHOD.
+
+  METHOD class_teardown.
+    cds_test_environment->destroy( ).
+    sql_test_environment->destroy( ).
+  ENDMETHOD.
+
+  METHOD setup.
+    cds_test_environment->clear_doubles( ).
+    sql_test_environment->clear_doubles( ).
+    sql_test_environment->insert_test_data( agency_mock_data ).
+    sql_test_environment->insert_test_data( customer_mock_data ).
+  ENDMETHOD.
+
+  METHOD teardown.
+    ROLLBACK ENTITIES.
+  ENDMETHOD.
+
+  METHOD create_with_action.
+    MODIFY ENTITIES OF ZRAP100_R_TravelTP_sol
+      ENTITY Travel
+        CREATE FIELDS ( AgencyID CustomerID BeginDate EndDate Description TotalPrice BookingFee CurrencyCode )
+        WITH VALUE #( ( %cid         = 'ROOT1'
+                        AgencyID     = agency_mock_data[ 1 ]-agency_id
+                        CustomerID   = customer_mock_data[ 1 ]-customer_id
+                        BeginDate    = begin_date
+                        EndDate      = end_date
+                        Description  = 'TestTravel 1'
+                        TotalPrice   = '1100'
+                        BookingFee   = '20'
+                        CurrencyCode = 'EUR' ) )
+      ENTITY Travel
+        EXECUTE acceptTravel FROM VALUE #( ( %cid_ref = 'ROOT1' ) )
+      ENTITY Travel
+        EXECUTE deductDiscount FROM VALUE #( ( %cid_ref = 'ROOT1' %param-discount_percent = '20' ) )
+      MAPPED   DATA(mapped)
+      FAILED   DATA(failed)
+      REPORTED DATA(reported).
+
+    cl_abap_unit_assert=>assert_initial( msg = 'failed'   act = failed ).
+    cl_abap_unit_assert=>assert_initial( msg = 'reported' act = reported ).
+    cl_abap_unit_assert=>assert_not_initial( msg = 'mapped-travel' act = mapped-travel ).
+
+    COMMIT ENTITIES RESPONSES
+      FAILED   DATA(commit_failed)
+      REPORTED DATA(commit_reported).
+
+    cl_abap_unit_assert=>assert_initial( msg = 'commit_failed'   act = commit_failed ).
+    cl_abap_unit_assert=>assert_initial( msg = 'commit_reported' act = commit_reported ).
+
+    SELECT * FROM ZRAP100_R_TravelTP_sol INTO TABLE @DATA(lt_travel).
+    cl_abap_unit_assert=>assert_not_initial( msg = 'travel from db' act = lt_travel ).
+    cl_abap_unit_assert=>assert_not_initial( msg = 'travel-id' act = lt_travel[ 1 ]-TravelID ).
+    cl_abap_unit_assert=>assert_equals( msg = 'overall status' exp = 'A' act = lt_travel[ 1 ]-OverallStatus ).
+    cl_abap_unit_assert=>assert_equals( msg = 'discounted booking_fee' exp = '16' act = lt_travel[ 1 ]-BookingFee ).
+  ENDMETHOD.
+
+  METHOD copy_travel_factory.
+    MODIFY ENTITIES OF ZRAP100_R_TravelTP_sol
+      ENTITY Travel
+        CREATE FIELDS ( AgencyID CustomerID BeginDate EndDate Description TotalPrice BookingFee CurrencyCode )
+        WITH VALUE #( ( %cid = 'ORIG' AgencyID = '070041' CustomerID = '000093'
+                        BeginDate = begin_date EndDate = end_date Description = 'Original Trip'
+                        TotalPrice = '500' BookingFee = '50' CurrencyCode = 'EUR' ) )
+      MAPPED DATA(m1).
+    COMMIT ENTITIES.
+    FINAL(lv_orig_id) = m1-travel[ 1 ]-TravelID.
+
+    MODIFY ENTITIES OF ZRAP100_R_TravelTP_sol
+      ENTITY Travel
+        EXECUTE copyTravel FROM VALUE #( ( %cid = 'COPY1' TravelID = lv_orig_id ) )
+      MAPPED DATA(m2)
+      FAILED DATA(f2).
+    cl_abap_unit_assert=>assert_initial( msg = 'copy failed' act = f2 ).
+    cl_abap_unit_assert=>assert_not_initial( msg = 'copy mapped' act = m2-travel ).
+    COMMIT ENTITIES.
+
+    SELECT * FROM ZRAP100_R_TravelTP_sol INTO TABLE @DATA(lt_all).
+    cl_abap_unit_assert=>assert_equals( msg = 'two rows after copy' exp = 2 act = lines( lt_all ) ).
+  ENDMETHOD.
+ENDCLASS.
+"#
+                .into(),
+            },
+        ];
+
+        let ws = lower_workspace(&files);
+        assert!(
+            !ws.has_errors(),
+            "RAP100 workspace diagnostics: {:?}",
+            ws.diagnostics
+        );
+
+        // Verify Ex 2 DDLX + DDLS UI metadata merged cleanly on projection view!
+        let ui = ws
+            .ui_metadata
+            .get("ZRAP100_C_TRAVELTP_SOL")
+            .expect("merged UI metadata for ZRAP100_C_TRAVELTP_SOL");
+        assert!(ui.searchable);
+        assert_eq!(ui.semantic_keys, vec!["TravelID"]);
+        assert_eq!(
+            ui.header_info.as_ref().and_then(|h| h.type_name.as_deref()),
+            Some("Travel")
+        );
+        assert_eq!(ui.facets.len(), 1);
+        let status_f = ui
+            .fields
+            .iter()
+            .find(|f| f.field_upper == "OVERALLSTATUS")
+            .expect("OverallStatus field annotations");
+        assert_eq!(status_f.line_item_actions.len(), 3);
+        assert_eq!(status_f.identification_actions.len(), 1);
+        assert_eq!(
+            status_f.value_help.as_ref().map(|v| v.entity_name.as_str()),
+            Some("/DMO/I_Overall_Status_VH")
+        );
+        let fee_f = ui
+            .fields
+            .iter()
+            .find(|f| f.field_upper == "BOOKINGFEE")
+            .expect("BookingFee inherited semantics from base view");
+        assert_eq!(fee_f.currency_code_field.as_deref(), Some("CurrencyCode"));
+
+        let prog = compile_workspace(&ws);
+
+        // 1. Run Ex 8 ABAP Unit test suite (early numbering, determinations, validations, actions, factory action, test doubles)!
+        let mut vm_unit = Vm::new(&prog, VmConfig::default());
+        let unit_res = vm_unit.execute(true);
+        assert!(
+            unit_res.runtime_error.is_none(),
+            "unit runtime error: {:?}",
+            unit_res.runtime_error
+        );
+        assert_eq!(unit_res.unit_tests.len(), 2);
+        for ut in &unit_res.unit_tests {
+            assert!(
+                ut.passed,
+                "RAP100 unit test {} failed: {:?} (exp={:?}, act={:?})",
+                ut.method_name, ut.failure_message, ut.expected, ut.actual
+            );
+        }
+
+        // 2. Run Ex 1 data generator (`INSERT zrap100_atravsol FROM ( SELECT ... )`)!
+        let mut vm = Vm::new(&prog, VmConfig::default());
+        let gen_res = vm.execute(false);
+        assert!(
+            gen_res.runtime_error.is_none(),
+            "gen_data error: {:?}",
+            gen_res.runtime_error
+        );
+        assert!(gen_res.console.plain_text().contains("Generated rows: 6"));
+
+        // 3. Query OData V4 Projection Service (`ZRAP100_UI_TRAVEL_SOL/Travel`) -> verify joined VH & localized text!
+        let get_res = vm.handle_odata_request(
+            None,
+            &HttpRequestData {
+                method: "GET".into(),
+                path: "/odata/v4/ZRAP100_UI_TRAVEL_SOL/Travel".into(),
+                ..HttpRequestData::default()
+            },
+            JsonKeyMode::CamelCase,
+        );
+        assert_eq!(get_res.response.status, 200, "{}", get_res.response.body);
+        let get_json: serde_json::Value = serde_json::from_str(&get_res.response.body).unwrap();
+        let rows = get_json["value"].as_array().unwrap();
+        assert_eq!(rows.len(), 6, "rows: {rows:?}");
+        assert_eq!(
+            rows[0]["agencyName"], "Sunshine Travel",
+            "row0: {}",
+            rows[0]
+        );
+        assert_eq!(
+            rows[0]["overallStatusText"], "Accepted",
+            "row0: {}",
+            rows[0]
+        );
+
+        // 4. OData POST through Projection BDEF -> early numbering + setStatusToOpen ('O') + validations!
+        let post_res = vm.handle_odata_request(
+            None,
+            &HttpRequestData {
+                method: "POST".into(),
+                path: "/odata/v4/ZRAP100_UI_TRAVEL_SOL/Travel".into(),
+                body: serde_json::json!({
+                    "AgencyID": "070001",
+                    "CustomerID": "000001",
+                    "BeginDate": "2027-08-01",
+                    "EndDate": "2027-08-10",
+                    "BookingFee": 40,
+                    "TotalPrice": 1200,
+                    "CurrencyCode": "EUR",
+                    "Description": "Created through RAP100 Projection OData"
+                })
+                .to_string(),
+                ..HttpRequestData::default()
+            },
+            JsonKeyMode::CamelCase,
+        );
+        assert_eq!(post_res.response.status, 201, "{}", post_res.response.body);
+        let created: serde_json::Value = serde_json::from_str(&post_res.response.body).unwrap();
+        let new_id = created["travelID"]
+            .as_str()
+            .or_else(|| created["TravelID"].as_str())
+            .unwrap_or_else(|| panic!("expected travelID in {created}"))
+            .to_string();
+        assert_eq!(new_id, "00000007", "created: {created}");
+        assert_eq!(created["overallStatus"], "O", "created: {created}");
+
+        // 5. OData parameterized bound action `deductDiscount` (`40 * 0.75 = 30`)!
+        let disc_res = vm.handle_odata_request(
+            None,
+            &HttpRequestData {
+                method: "POST".into(),
+                path: format!("/odata/v4/ZRAP100_UI_TRAVEL_SOL/Travel('{new_id}')/deductDiscount"),
+                body: serde_json::json!({ "discount_percent": 25 }).to_string(),
+                ..HttpRequestData::default()
+            },
+            JsonKeyMode::CamelCase,
+        );
+        assert_eq!(disc_res.response.status, 200, "{}", disc_res.response.body);
+        let disc_json: serde_json::Value = serde_json::from_str(&disc_res.response.body).unwrap();
+        assert_eq!(disc_json["bookingFee"], 30.0, "disc_json: {disc_json}");
+
+        // 6. Ex 7 Dynamic Instance Feature Control: Open ('O') vs Accepted ('A')!
+        let proj_bdef = prog.bdefs.get("ZRAP100_C_TRAVELTP_SOL").unwrap().clone();
+        let proj_eb = &proj_bdef.entities[0];
+        let feats = vm
+            .eval_instance_features(
+                &proj_bdef,
+                proj_eb,
+                &[
+                    (
+                        vec![(
+                            "TRAVELID".into(),
+                            abap_cloud_value::AbapValue::Numc {
+                                digits: "00000001".into(),
+                                len: 8,
+                            },
+                        )],
+                        false,
+                    ),
+                    (
+                        vec![(
+                            "TRAVELID".into(),
+                            abap_cloud_value::AbapValue::Numc {
+                                digits: new_id.clone(),
+                                len: 8,
+                            },
+                        )],
+                        false,
+                    ),
+                ],
+                &abap_cloud_hir::SourceLoc::synthetic("test"),
+            )
+            .expect("eval_instance_features");
+        // Travel 00000001 is Accepted ('A') -> update/delete/deductDiscount disabled
+        assert!(!feats[0].update_enabled);
+        assert!(!feats[0].delete_enabled);
+        assert_eq!(feats[0].actions.get("DEDUCTDISCOUNT"), Some(&false));
+        // Newly created travel is Open ('O') -> update/delete/deductDiscount enabled!
+        assert!(feats[1].update_enabled);
+        assert!(feats[1].delete_enabled);
+        assert_eq!(feats[1].actions.get("DEDUCTDISCOUNT"), Some(&true));
+
+        // 7. Ex 5 Negative Validation: unknown CustomerID triggers `/dmo/cm_flight_messages` & rejects OData POST!
+        let bad_post = vm.handle_odata_request(
+            None,
+            &HttpRequestData {
+                method: "POST".into(),
+                path: "/odata/v4/ZRAP100_UI_TRAVEL_SOL/Travel".into(),
+                body: serde_json::json!({
+                    "AgencyID": "070001",
+                    "CustomerID": "999999",
+                    "BeginDate": "2027-08-10",
+                    "EndDate": "2027-08-01",
+                    "CurrencyCode": "EUR",
+                    "Description": "Invalid customer and dates"
+                })
+                .to_string(),
+                ..HttpRequestData::default()
+            },
+            JsonKeyMode::CamelCase,
+        );
+        assert_eq!(bad_post.response.status, 400, "{}", bad_post.response.body);
+        assert!(
+            bad_post.response.body.contains("Customer 999999 unknown"),
+            "expected flight message in {}",
+            bad_post.response.body
+        );
+
+        // 8. Ex 9 External EML (`TYPE TABLE FOR READ IMPORT`, `%fail-cause`, `COMMIT ENTITIES RESPONSE OF`)
+        let mut ex9_files = files;
+        ex9_files.push(SourceFileInput {
+            name: "zrap100_cl_eml_sol.clas.abap".into(),
+            content: r#"
+CLASS zrap100_cl_eml_sol DEFINITION PUBLIC FINAL CREATE PUBLIC.
+  PUBLIC SECTION.
+    INTERFACES if_oo_adt_classrun.
+    CLASS-METHODS check_missing_read RETURNING VALUE(rv_cause) TYPE string.
+ENDCLASS.
+CLASS zrap100_cl_eml_sol IMPLEMENTATION.
+  METHOD if_oo_adt_classrun~main.
+    out->write( check_missing_read( ) ).
+  ENDMETHOD.
+  METHOD check_missing_read.
+    DATA travels TYPE TABLE FOR READ IMPORT ZRAP100_R_TRAVELTP_SOL.
+    travels = VALUE #( ( TravelID = '99999999' %is_draft = if_abap_behv=>mk-off ) ).
+    READ ENTITIES OF ZRAP100_R_TRAVELTP_SOL
+      ENTITY Travel ALL FIELDS WITH travels
+      RESULT DATA(lt_read)
+      FAILED DATA(failed).
+    IF failed IS NOT INITIAL.
+      rv_cause = failed-travel[ 1 ]-%fail-cause.
+    ENDIF.
+  ENDMETHOD.
+ENDCLASS.
+"#
+            .into(),
+        });
+        let ws9 = lower_workspace(&ex9_files);
+        assert!(!ws9.has_errors(), "{:?}", ws9.diagnostics);
+        let prog9 = compile_workspace(&ws9);
+        let mut vm9 = Vm::new(&prog9, VmConfig::default());
+        let inv9 = vm9.invoke_script_method(
+            "ZRAP100_CL_EML_SOL",
+            "CHECK_MISSING_READ",
+            &std::collections::HashMap::new(),
+            JsonKeyMode::CamelCase,
+        );
+        assert!(inv9.ok, "inv9: {inv9:?}");
+        assert_eq!(inv9.returning, Some(serde_json::json!("NOT_FOUND")));
     }
 }

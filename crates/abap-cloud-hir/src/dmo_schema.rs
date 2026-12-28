@@ -269,6 +269,11 @@ pub fn builtin_dmo_schemas() -> Vec<DdicTableSchema> {
                 field("CURRENCY_CODE", AbapType::Char(5)),
                 field("DESCRIPTION", AbapType::String),
                 field("OVERALL_STATUS", AbapType::Char(1)),
+                field("STATUS", AbapType::Char(1)),
+                field("CREATEDBY", AbapType::Char(12)),
+                field("CREATEDAT", AbapType::String),
+                field("LASTCHANGEDBY", AbapType::Char(12)),
+                field("LASTCHANGEDAT", AbapType::String),
             ],
         }),
         external_field_names: HashMap::new(),
@@ -296,8 +301,46 @@ pub fn builtin_dmo_schemas() -> Vec<DdicTableSchema> {
         external_field_names: HashMap::new(),
     };
 
+    let overall_status_vh = DdicTableSchema {
+        name: "/DMO/I_OVERALL_STATUS_VH".into(),
+        external_name: None,
+        key_fields: vec!["OVERALLSTATUS".into()],
+        row_type: Rc::new(StructType {
+            name: Some("/DMO/I_OVERALL_STATUS_VH".into()),
+            fields: vec![
+                field("OVERALLSTATUS", AbapType::Char(1)),
+                field("TEXT", AbapType::String),
+            ],
+        }),
+        external_field_names: HashMap::new(),
+    };
+
+    let currency = DdicTableSchema {
+        name: "I_CURRENCY".into(),
+        external_name: None,
+        key_fields: vec!["CURRENCY".into()],
+        row_type: Rc::new(StructType {
+            name: Some("I_CURRENCY".into()),
+            fields: vec![
+                field("CURRENCY", AbapType::Char(5)),
+                field("DECIMALS", AbapType::Int4),
+                field("CURRENCYISOCODE", AbapType::Char(3)),
+                field("CURRENCY_TEXT", AbapType::String),
+            ],
+        }),
+        external_field_names: HashMap::new(),
+    };
+
     vec![
-        carrier, connection, flight, agency, customer, travel, booking,
+        carrier,
+        connection,
+        flight,
+        agency,
+        customer,
+        travel,
+        booking,
+        overall_status_vh,
+        currency,
     ]
 }
 
@@ -318,4 +361,13 @@ pub fn register_dmo_types(global_types: &mut HashMap<String, AbapType>) {
             global_types.insert(format!("/DMO/T_{short}"), tab_ty);
         }
     }
+
+    // Standard RAP100 abstract entity `/DMO/A_TRAVEL_DISCOUNT` for `deductDiscount` action parameter
+    global_types.insert(
+        "/DMO/A_TRAVEL_DISCOUNT".into(),
+        AbapType::Struct(Rc::new(StructType {
+            name: Some("/DMO/A_TRAVEL_DISCOUNT".into()),
+            fields: vec![field("DISCOUNT_PERCENT", AbapType::Int4)],
+        })),
+    );
 }

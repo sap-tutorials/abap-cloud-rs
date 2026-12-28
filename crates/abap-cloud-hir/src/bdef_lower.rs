@@ -28,7 +28,8 @@ pub fn lower_bdef_files(
     global_types: &mut HashMap<String, AbapType>,
     diagnostics: &mut Vec<CloudDiagnostic>,
 ) -> Vec<RapBdef> {
-    let mut out = Vec::new();
+    let mut base_bdefs = Vec::new();
+    let mut proj_bdefs = Vec::new();
 
     for (file_name, src) in bdef_sources {
         let u16_map = Utf16Map::new(src.text());
@@ -47,7 +48,13 @@ pub fn lower_bdef_files(
         );
 
         match lower_single_bdef(&sf, cds_views, global_types, loc.clone()) {
-            Ok(Some(bdef)) => out.push(bdef),
+            Ok(Some(bdef)) => {
+                if bdef.is_projection {
+                    proj_bdefs.push(bdef);
+                } else {
+                    base_bdefs.push(bdef);
+                }
+            }
             Ok(None) => {}
             Err(msg) => diagnostics.push(CloudDiagnostic {
                 code: "BDEF_LOWER_ERROR".into(),
@@ -59,7 +66,97 @@ pub fn lower_bdef_files(
         }
     }
 
-    out
+    // Resolve projection BDEFs against their underlying base BDEFs so `SRVD` exposing `ZC_*`
+    // inherits `persistent_table`, `draft_table`, `impl_class`, `early_numbering`, determinations,
+    // validations, mappings, and typed actions while honoring `use create/update/delete/action`!
+    for pb in &mut proj_bdefs {
+        link_projection_to_base_bdef(pb, &base_bdefs, cds_views, global_types);
+    }
+
+    base_bdefs.extend(proj_bdefs);
+    base_bdefs
+}
+
+fn link_projection_to_base_bdef(
+    proj: &mut RapBdef,
+    base_bdefs: &[RapBdef],
+    cds_views: &[CdsViewDef],
+    global_types: &mut HashMap<String, AbapType>,
+) {
+    for ent in &mut proj.entities {
+        // Find base CDS view name from `AS PROJECTION ON <BaseEntity>`
+        let base_entity = cds_views
+            .iter()
+            .find(|v| v.name == ent.entity_name)
+            .and_then(|v| match &v.query.from.kind {
+                crate::sql_ir::SqlSourceKind::NamedEntity { name, .. } => Some(name.clone()),
+                _ => None,
+            });
+        let Some(base_ent_name) = base_entity else {
+            continue;
+        };
+        let Some((base_bdef, base_eb)) = base_bdefs
+            .iter()
+            .find_map(|b| b.find_entity(&base_ent_name).map(|eb| (b, eb)))
+        else {
+            continue;
+        };
+
+        if proj.base_bdef_root.is_none() {
+            proj.base_bdef_root = Some(base_bdef.root_entity.clone());
+        }
+        ent.base_entity_name = Some(base_eb.entity_name.clone());
+        if ent.persistent_table.is_none() {
+            ent.persistent_table = base_eb.persistent_table.clone();
+        }
+        if ent.draft_table.is_none() {
+            ent.draft_table = base_eb.draft_table.clone();
+        }
+        if ent.impl_class.is_none() {
+            ent.impl_class = base_eb.impl_class.clone();
+        }
+        ent.early_numbering = base_eb.early_numbering;
+        ent.update_instance_features = base_eb.update_instance_features;
+        ent.delete_instance_features = base_eb.delete_instance_features;
+        ent.draft_edit_instance_features = base_eb.draft_edit_instance_features;
+        if ent.readonly_fields.is_empty() {
+            ent.readonly_fields = base_eb.readonly_fields.clone();
+        }
+        if ent.mandatory_fields.is_empty() {
+            ent.mandatory_fields = base_eb.mandatory_fields.clone();
+        }
+        if ent.managed_numbering_fields.is_empty() {
+            ent.managed_numbering_fields = base_eb.managed_numbering_fields.clone();
+        }
+        ent.determinations = base_eb.determinations.clone();
+        ent.validations = base_eb.validations.clone();
+        ent.prepare_validations = base_eb.prepare_validations.clone();
+        ent.prepare_determinations = base_eb.prepare_determinations.clone();
+        if ent.field_mapping.is_empty() {
+            ent.field_mapping = base_eb.field_mapping.clone();
+        }
+
+        // Enrich `use action <Name>` entries with base action metadata (factory, param_entity, features)
+        let allowed_actions: Vec<String> = ent.actions.iter().map(|a| a.name.clone()).collect();
+        let mut resolved_actions = Vec::new();
+        for name in allowed_actions {
+            if let Some(ba) = base_eb.actions.iter().find(|a| a.name == name) {
+                resolved_actions.push(ba.clone());
+            } else {
+                resolved_actions.push(RapActionDef {
+                    name,
+                    returns_self: true,
+                    is_factory: false,
+                    has_instance_features: false,
+                    param_entity: None,
+                });
+            }
+        }
+        ent.actions = resolved_actions;
+    }
+
+    // Re-register action-specific derived types for projection entities
+    register_bdef_action_import_types(&proj.root_entity, &proj.entities, global_types);
 }
 
 fn lower_single_bdef(
@@ -69,6 +166,7 @@ fn lower_single_bdef(
     loc: SourceLoc,
 ) -> Result<Option<RapBdef>, String> {
     let mut managed = true;
+    let mut is_projection = false;
     let mut default_impl_class = None;
     let mut with_draft = false;
 
@@ -79,6 +177,12 @@ fn lower_single_bdef(
             .is_some_and(|t| t.eq_ignore_ascii_case("unmanaged"))
         {
             managed = false;
+        }
+        if toks
+            .first()
+            .is_some_and(|t| t.eq_ignore_ascii_case("projection"))
+        {
+            is_projection = true;
         }
         if toks.iter().any(|t| t.eq_ignore_ascii_case("draft")) {
             with_draft = true;
@@ -150,8 +254,10 @@ fn lower_single_bdef(
     });
 
     // Register derived RAP types under canonical lookup keys in `global_types`!
+    // Projection BDEFs do not overwrite base BDEF alias keys (`TRAVEL`).
     register_bdef_derived_types(
         &root_entity,
+        is_projection,
         &entities,
         &mapped_response_type,
         &failed_response_type,
@@ -162,6 +268,8 @@ fn lower_single_bdef(
     Ok(Some(RapBdef {
         root_entity,
         managed,
+        is_projection,
+        base_bdef_root: None,
         default_impl_class,
         with_draft,
         entities,
@@ -188,17 +296,23 @@ fn lower_entity_behavior(
         .alias()
         .map_or_else(|| entity_name.clone(), |a| a.trim().to_ascii_uppercase());
 
-    // Header tokens before `{`: `persistent table /dmo/travel`, `draft table zrap_d_travel`, `implementation in class zbp_...`
+    // Header tokens before `{`: `persistent table /dmo/travel`, `draft table zrap_d_travel`, `early numbering`, `implementation in class zbp_...`
     let header_toks = header_tokens_before_block(def.syntax());
     let persistent_table = find_table_after_kw_pair(&header_toks, "persistent", "table");
     let mut draft_table = find_table_after_kw_pair(&header_toks, "draft", "table");
     let impl_class = find_word_after(&header_toks, "class")
         .map(|s| s.to_ascii_uppercase())
         .or_else(|| default_impl.map(str::to_string));
+    let mut early_numbering = header_toks
+        .windows(2)
+        .any(|w| w[0].eq_ignore_ascii_case("early") && w[1].eq_ignore_ascii_case("numbering"));
 
     let mut has_create = false;
     let mut has_update = false;
     let mut has_delete = false;
+    let mut update_instance_features = false;
+    let mut delete_instance_features = false;
+    let mut draft_edit_instance_features = false;
     let mut readonly_fields = Vec::new();
     let mut mandatory_fields = Vec::new();
     let mut managed_numbering_fields = Vec::new();
@@ -213,13 +327,34 @@ fn lower_entity_behavior(
     for stmt in def.statements() {
         let words = stmt.words();
         let toks = stmt_tokens(stmt.syntax());
+        let has_inst_feat = stmt_has_instance_features(&toks);
 
-        if words == "create" || words.starts_with("create ") {
+        if words == "create"
+            || words.starts_with("create ")
+            || words == "use create"
+            || words.starts_with("use create ")
+        {
             has_create = true;
-        } else if words == "update" || words.starts_with("update ") {
+        } else if words == "update"
+            || words.starts_with("update ")
+            || words == "use update"
+            || words.starts_with("use update ")
+        {
             has_update = true;
-        } else if words == "delete" || words.starts_with("delete ") {
+            if has_inst_feat {
+                update_instance_features = true;
+            }
+        } else if words == "delete"
+            || words.starts_with("delete ")
+            || words == "use delete"
+            || words.starts_with("use delete ")
+        {
             has_delete = true;
+            if has_inst_feat {
+                delete_instance_features = true;
+            }
+        } else if words == "early numbering" || words.starts_with("early numbering ") {
+            early_numbering = true;
         } else if words.starts_with("draft table") {
             if draft_table.is_none() {
                 draft_table = find_table_after_kw_pair(&toks, "draft", "table");
@@ -227,10 +362,23 @@ fn lower_entity_behavior(
         } else if words.starts_with("draft determine action") {
             parse_prepare_block(&stmt, &mut prepare_validations, &mut prepare_determinations);
         } else if words.starts_with("draft action") {
-            if let Some(act) = parse_action_stmt(&toks) {
+            if let Some(act) = parse_action_stmt(&toks, false) {
+                if act.name == "EDIT" && act.has_instance_features {
+                    draft_edit_instance_features = true;
+                }
                 actions.push(act);
             }
-        } else if words.starts_with("association") {
+        } else if words.starts_with("use action") {
+            if let Some(act) = parse_action_stmt(&toks, false) {
+                actions.push(act);
+            }
+        } else if words.starts_with("factory action")
+            || words.starts_with("internal factory action")
+        {
+            if let Some(act) = parse_action_stmt(&toks, true) {
+                actions.push(act);
+            }
+        } else if words.starts_with("association") || words.starts_with("use association") {
             if let Some(assoc_name) = find_word_after(&toks, "association") {
                 let norm = assoc_name.trim_start_matches('\\').to_ascii_uppercase();
                 let assoc_has_create = stmt.statements().into_iter().any(|s| {
@@ -249,8 +397,11 @@ fn lower_entity_behavior(
                 &mut mandatory_fields,
                 &mut managed_numbering_fields,
             );
-        } else if words.starts_with("action") || words.starts_with("internal action") {
-            if let Some(act) = parse_action_stmt(&toks) {
+        } else if words.starts_with("action")
+            || words.starts_with("internal action")
+            || words.starts_with("static action")
+        {
+            if let Some(act) = parse_action_stmt(&toks, false) {
                 actions.push(act);
             }
         } else if words.starts_with("determination") {
@@ -268,18 +419,24 @@ fn lower_entity_behavior(
 
     // Resolve entity fields & key fields from `CdsViewDef` or `global_types`
     let (key_fields, all_fields) = resolve_entity_fields(&entity_name, cds_views, global_types);
-    let derived = build_entity_derived_types(&entity_name, &key_fields, &all_fields, with_draft);
+    let derived =
+        build_entity_derived_types(&entity_name, &key_fields, &all_fields, &actions, with_draft);
 
     Ok((
         RapEntityBehavior {
             entity_name,
             alias,
+            base_entity_name: None,
             persistent_table,
             draft_table,
             impl_class,
+            early_numbering,
             has_create,
             has_update,
             has_delete,
+            update_instance_features,
+            delete_instance_features,
+            draft_edit_instance_features,
             readonly_fields,
             mandatory_fields,
             managed_numbering_fields,
@@ -355,9 +512,10 @@ fn build_entity_derived_types(
     entity_name: &str,
     key_fields: &[String],
     all_fields: &[(String, AbapType)],
+    actions: &[RapActionDef],
     with_draft: bool,
 ) -> RapDerivedTypes {
-    let mut key_struct_fields: Vec<StructField> = all_fields
+    let pure_key_fields: Vec<StructField> = all_fields
         .iter()
         .filter(|(n, _)| key_fields.contains(n))
         .map(|(n, ty)| StructField {
@@ -365,6 +523,12 @@ fn build_entity_derived_types(
             ty: ty.clone(),
         })
         .collect();
+    let key_struct = Rc::new(StructType {
+        name: Some(format!("%KEY_{entity_name}")),
+        fields: pure_key_fields.clone(),
+    });
+
+    let mut key_struct_fields = pure_key_fields;
     if with_draft {
         key_struct_fields.push(StructField {
             name: "%IS_DRAFT".into(),
@@ -377,7 +541,18 @@ fn build_entity_derived_types(
         fields: key_struct_fields.clone(),
     });
 
-    // `%CONTROL`: one `x(1)` / `n(2)` flag field per entity attribute (`01` = enabled, `00` = initial)
+    let data_struct = Rc::new(StructType {
+        name: Some(format!("%DATA_{entity_name}")),
+        fields: all_fields
+            .iter()
+            .map(|(n, ty)| StructField {
+                name: n.clone(),
+                ty: ty.clone(),
+            })
+            .collect(),
+    });
+
+    // `%CONTROL` / `%ELEMENT`: one `n(2)` flag field per entity attribute (`01` = enabled, `00` = initial)
     let control_fields: Vec<StructField> = all_fields
         .iter()
         .map(|(n, _)| StructField {
@@ -390,8 +565,77 @@ fn build_entity_derived_types(
         fields: control_fields,
     });
 
+    // `%ACTION` flags struct for `%OP-%ACTION-<act>` and `%FEATURES-%ACTION-<act>` / `%ACTION-<act>`
+    let mut action_flag_fields: Vec<StructField> = actions
+        .iter()
+        .map(|a| StructField {
+            name: a.name.clone(),
+            ty: AbapType::Numc(2),
+        })
+        .collect();
+    for builtin_act in ["EDIT", "ACTIVATE", "DISCARD", "RESUME", "PREPARE"] {
+        if !action_flag_fields.iter().any(|f| f.name == builtin_act) {
+            action_flag_fields.push(StructField {
+                name: builtin_act.into(),
+                ty: AbapType::Numc(2),
+            });
+        }
+    }
+    let action_flags_struct = Rc::new(StructType {
+        name: Some(format!("%ACTION_{entity_name}")),
+        fields: action_flag_fields,
+    });
+
+    let op_struct = Rc::new(StructType {
+        name: Some(format!("%OP_{entity_name}")),
+        fields: vec![
+            StructField {
+                name: "%CREATE".into(),
+                ty: AbapType::Numc(2),
+            },
+            StructField {
+                name: "%UPDATE".into(),
+                ty: AbapType::Numc(2),
+            },
+            StructField {
+                name: "%DELETE".into(),
+                ty: AbapType::Numc(2),
+            },
+            StructField {
+                name: "%ACTION".into(),
+                ty: AbapType::Struct(Rc::clone(&action_flags_struct)),
+            },
+        ],
+    });
+
+    let features_sub_struct = Rc::new(StructType {
+        name: Some(format!("%FEATURES_{entity_name}")),
+        fields: vec![
+            StructField {
+                name: "%UPDATE".into(),
+                ty: AbapType::Numc(2),
+            },
+            StructField {
+                name: "%DELETE".into(),
+                ty: AbapType::Numc(2),
+            },
+            StructField {
+                name: "%ACTION".into(),
+                ty: AbapType::Struct(Rc::clone(&action_flags_struct)),
+            },
+            StructField {
+                name: "%FIELD".into(),
+                ty: AbapType::Struct(Rc::clone(&control_struct)),
+            },
+        ],
+    });
+
     // `key_row` (`TYPE LINE OF TABLE FOR DELETE / ACTION IMPORT / KEY`)
     let mut key_row_fields = vec![
+        StructField {
+            name: "%CID".into(),
+            ty: AbapType::String,
+        },
         StructField {
             name: "%CID_REF".into(),
             ty: AbapType::String,
@@ -400,18 +644,48 @@ fn build_entity_derived_types(
             name: "%TKY".into(),
             ty: AbapType::Struct(Rc::clone(&tky_struct)),
         },
+        StructField {
+            name: "%KEY".into(),
+            ty: AbapType::Struct(Rc::clone(&key_struct)),
+        },
     ];
     key_row_fields.extend(key_struct_fields.clone());
+    // Default `%PARAM` struct containing `%IS_DRAFT` (for factory actions like `copyTravel`)
+    let default_param_struct = Rc::new(StructType {
+        name: Some(format!("%PARAM_{entity_name}")),
+        fields: vec![StructField {
+            name: "%IS_DRAFT".into(),
+            ty: AbapType::Numc(2),
+        }],
+    });
+    key_row_fields.push(StructField {
+        name: "%PARAM".into(),
+        ty: AbapType::Struct(default_param_struct),
+    });
     let key_row = Rc::new(StructType {
         name: Some(format!("KEY FOR {entity_name}")),
         fields: key_row_fields,
     });
 
-    // `create_row` (`%CID`, `%IS_DRAFT`?, all entity fields, `%CONTROL`)
-    let mut create_fields = vec![StructField {
-        name: "%CID".into(),
-        ty: AbapType::String,
-    }];
+    // `create_row` (`%CID`, `%KEY`, `%TKY`, `%DATA`, `%IS_DRAFT`?, all entity fields, `%CONTROL`)
+    let mut create_fields = vec![
+        StructField {
+            name: "%CID".into(),
+            ty: AbapType::String,
+        },
+        StructField {
+            name: "%TKY".into(),
+            ty: AbapType::Struct(Rc::clone(&tky_struct)),
+        },
+        StructField {
+            name: "%KEY".into(),
+            ty: AbapType::Struct(Rc::clone(&key_struct)),
+        },
+        StructField {
+            name: "%DATA".into(),
+            ty: AbapType::Struct(Rc::clone(&data_struct)),
+        },
+    ];
     if with_draft {
         create_fields.push(StructField {
             name: "%IS_DRAFT".into(),
@@ -433,7 +707,7 @@ fn build_entity_derived_types(
         fields: create_fields,
     });
 
-    // `update_row` (`%CID_REF`, `%TKY`, `%IS_DRAFT`?, all entity fields, `%CONTROL`)
+    // `update_row` (`%CID_REF`, `%TKY`, `%KEY`, `%DATA`, `%IS_DRAFT`?, all entity fields, `%CONTROL`)
     let mut update_fields = vec![
         StructField {
             name: "%CID_REF".into(),
@@ -442,6 +716,14 @@ fn build_entity_derived_types(
         StructField {
             name: "%TKY".into(),
             ty: AbapType::Struct(Rc::clone(&tky_struct)),
+        },
+        StructField {
+            name: "%KEY".into(),
+            ty: AbapType::Struct(Rc::clone(&key_struct)),
+        },
+        StructField {
+            name: "%DATA".into(),
+            ty: AbapType::Struct(Rc::clone(&data_struct)),
         },
     ];
     if with_draft {
@@ -465,11 +747,21 @@ fn build_entity_derived_types(
         fields: update_fields,
     });
 
-    // `read_result_row` (`%TKY`, `%IS_DRAFT`?, + all entity fields)
-    let mut read_res_fields = vec![StructField {
-        name: "%TKY".into(),
-        ty: AbapType::Struct(Rc::clone(&tky_struct)),
-    }];
+    // `read_result_row` (`%TKY`, `%KEY`, `%DATA`, `%IS_DRAFT`?, + all entity fields)
+    let mut read_res_fields = vec![
+        StructField {
+            name: "%TKY".into(),
+            ty: AbapType::Struct(Rc::clone(&tky_struct)),
+        },
+        StructField {
+            name: "%KEY".into(),
+            ty: AbapType::Struct(Rc::clone(&key_struct)),
+        },
+        StructField {
+            name: "%DATA".into(),
+            ty: AbapType::Struct(Rc::clone(&data_struct)),
+        },
+    ];
     if with_draft {
         read_res_fields.push(StructField {
             name: "%IS_DRAFT".into(),
@@ -517,7 +809,7 @@ fn build_entity_derived_types(
         fields: read_chg_fields,
     });
 
-    // `action_result_row` (`%CID_REF`, `%TKY`, `%PARAM` = entity structure, plus direct key fields)
+    // `action_result_row` (`%CID_REF`, `%TKY`, `%KEY`, `%PARAM` = entity structure, plus direct key fields)
     let param_struct = Rc::new(StructType {
         name: Some(entity_name.to_string()),
         fields: read_res_fields,
@@ -531,6 +823,10 @@ fn build_entity_derived_types(
             name: "%TKY".into(),
             ty: AbapType::Struct(Rc::clone(&tky_struct)),
         },
+        StructField {
+            name: "%KEY".into(),
+            ty: AbapType::Struct(Rc::clone(&key_struct)),
+        },
     ];
     act_res_fields.extend(key_struct_fields.clone());
     act_res_fields.push(StructField {
@@ -542,7 +838,44 @@ fn build_entity_derived_types(
         fields: act_res_fields,
     });
 
-    // `mapped_row` (`%CID`, `%TKY`, key fields)
+    // `instance_features_row` (`%TKY`, `%KEY`, `%IS_DRAFT`?, `%FEATURES`, `%UPDATE`, `%DELETE`, `%ACTION`, `%FIELD`)
+    let mut feat_row_fields = vec![
+        StructField {
+            name: "%TKY".into(),
+            ty: AbapType::Struct(Rc::clone(&tky_struct)),
+        },
+        StructField {
+            name: "%KEY".into(),
+            ty: AbapType::Struct(Rc::clone(&key_struct)),
+        },
+    ];
+    feat_row_fields.extend(key_struct_fields.clone());
+    feat_row_fields.push(StructField {
+        name: "%FEATURES".into(),
+        ty: AbapType::Struct(Rc::clone(&features_sub_struct)),
+    });
+    feat_row_fields.push(StructField {
+        name: "%UPDATE".into(),
+        ty: AbapType::Numc(2),
+    });
+    feat_row_fields.push(StructField {
+        name: "%DELETE".into(),
+        ty: AbapType::Numc(2),
+    });
+    feat_row_fields.push(StructField {
+        name: "%ACTION".into(),
+        ty: AbapType::Struct(Rc::clone(&action_flags_struct)),
+    });
+    feat_row_fields.push(StructField {
+        name: "%FIELD".into(),
+        ty: AbapType::Struct(Rc::clone(&control_struct)),
+    });
+    let instance_features_row = Rc::new(StructType {
+        name: Some(format!("STRUCTURE FOR INSTANCE FEATURES {entity_name}")),
+        fields: feat_row_fields,
+    });
+
+    // `mapped_row` (`%CID`, `%TKY`, `%KEY`, key fields)
     let mut mapped_fields = vec![
         StructField {
             name: "%CID".into(),
@@ -552,6 +885,10 @@ fn build_entity_derived_types(
             name: "%TKY".into(),
             ty: AbapType::Struct(Rc::clone(&tky_struct)),
         },
+        StructField {
+            name: "%KEY".into(),
+            ty: AbapType::Struct(Rc::clone(&key_struct)),
+        },
     ];
     mapped_fields.extend(key_struct_fields.clone());
     let mapped_row = Rc::new(StructType {
@@ -559,7 +896,14 @@ fn build_entity_derived_types(
         fields: mapped_fields,
     });
 
-    // `failed_row` (`%CID`, `%TKY`, key fields, `%FAIL`)
+    // `failed_row` (`%CID`, `%TKY`, `%KEY`, key fields, `%FAIL` = struct { CAUSE })
+    let fail_struct = Rc::new(StructType {
+        name: Some(format!("%FAIL_{entity_name}")),
+        fields: vec![StructField {
+            name: "CAUSE".into(),
+            ty: AbapType::String,
+        }],
+    });
     let mut failed_fields = vec![
         StructField {
             name: "%CID".into(),
@@ -569,18 +913,22 @@ fn build_entity_derived_types(
             name: "%TKY".into(),
             ty: AbapType::Struct(Rc::clone(&tky_struct)),
         },
+        StructField {
+            name: "%KEY".into(),
+            ty: AbapType::Struct(Rc::clone(&key_struct)),
+        },
     ];
     failed_fields.extend(key_struct_fields.clone());
     failed_fields.push(StructField {
         name: "%FAIL".into(),
-        ty: AbapType::String,
+        ty: AbapType::Struct(fail_struct),
     });
     let failed_row = Rc::new(StructType {
         name: Some(format!("FAILED LINE FOR {entity_name}")),
         fields: failed_fields,
     });
 
-    // `reported_row` (`%CID`, `%TKY`, key fields, `%MSG`)
+    // `reported_row` (`%CID`, `%TKY`, `%KEY`, key fields, `%STATE_AREA`, `%MSG`, `%ELEMENT`, `%OP`)
     let mut reported_fields = vec![
         StructField {
             name: "%CID".into(),
@@ -590,11 +938,27 @@ fn build_entity_derived_types(
             name: "%TKY".into(),
             ty: AbapType::Struct(Rc::clone(&tky_struct)),
         },
+        StructField {
+            name: "%KEY".into(),
+            ty: AbapType::Struct(Rc::clone(&key_struct)),
+        },
     ];
     reported_fields.extend(key_struct_fields);
     reported_fields.push(StructField {
+        name: "%STATE_AREA".into(),
+        ty: AbapType::String,
+    });
+    reported_fields.push(StructField {
         name: "%MSG".into(),
         ty: AbapType::String,
+    });
+    reported_fields.push(StructField {
+        name: "%ELEMENT".into(),
+        ty: AbapType::Struct(Rc::clone(&control_struct)),
+    });
+    reported_fields.push(StructField {
+        name: "%OP".into(),
+        ty: AbapType::Struct(op_struct),
     });
     let reported_row = Rc::new(StructType {
         name: Some(format!("REPORTED LINE FOR {entity_name}")),
@@ -603,6 +967,8 @@ fn build_entity_derived_types(
 
     RapDerivedTypes {
         tky_struct,
+        key_struct,
+        data_struct,
         control_struct,
         key_row,
         create_row,
@@ -610,6 +976,8 @@ fn build_entity_derived_types(
         read_result_row,
         read_changes_row,
         action_result_row,
+        instance_features_row,
+        requested_features_struct: features_sub_struct,
         mapped_row,
         failed_row,
         reported_row,
@@ -753,26 +1121,35 @@ fn populate_entity_associations(
 
 fn register_bdef_derived_types(
     root_entity: &str,
+    is_projection: bool,
     entities: &[RapEntityBehavior],
     mapped_resp: &Rc<StructType>,
     failed_resp: &Rc<StructType>,
     reported_resp: &Rc<StructType>,
     global_types: &mut HashMap<String, AbapType>,
 ) {
+    let mut insert_type = |k: String, v: AbapType| {
+        if is_projection {
+            global_types.entry(k).or_insert(v);
+        } else {
+            global_types.insert(k, v);
+        }
+    };
+
     for key_root in std::iter::once(root_entity.to_string()).chain(
         entities
             .iter()
             .flat_map(|e| [e.entity_name.clone(), e.alias.clone()]),
     ) {
-        global_types.insert(
+        insert_type(
             format!("RAP::RESPONSE_MAPPED::{key_root}"),
             AbapType::Struct(Rc::clone(mapped_resp)),
         );
-        global_types.insert(
+        insert_type(
             format!("RAP::RESPONSE_FAILED::{key_root}"),
             AbapType::Struct(Rc::clone(failed_resp)),
         );
-        global_types.insert(
+        insert_type(
             format!("RAP::RESPONSE_REPORTED::{key_root}"),
             AbapType::Struct(Rc::clone(reported_resp)),
         );
@@ -785,53 +1162,63 @@ fn register_bdef_derived_types(
             format!("{root_entity}\\{}", ent.alias),
             format!("{root_entity}~{}", ent.alias),
         ] {
-            global_types.insert(
+            insert_type(
                 format!("RAP::TABLE_FOR_CREATE::{key}"),
                 std_tab(AbapType::Struct(Rc::clone(&ent.derived.create_row))),
             );
-            global_types.insert(
+            insert_type(
                 format!("RAP::STRUCT_FOR_CREATE::{key}"),
                 AbapType::Struct(Rc::clone(&ent.derived.create_row)),
             );
-            global_types.insert(
+            insert_type(
                 format!("RAP::TABLE_FOR_UPDATE::{key}"),
                 std_tab(AbapType::Struct(Rc::clone(&ent.derived.update_row))),
             );
-            global_types.insert(
+            insert_type(
                 format!("RAP::STRUCT_FOR_UPDATE::{key}"),
                 AbapType::Struct(Rc::clone(&ent.derived.update_row)),
             );
-            global_types.insert(
+            insert_type(
                 format!("RAP::TABLE_FOR_DELETE::{key}"),
                 std_tab(AbapType::Struct(Rc::clone(&ent.derived.key_row))),
             );
-            global_types.insert(
+            insert_type(
                 format!("RAP::TABLE_FOR_READ_IMPORT::{key}"),
                 std_tab(AbapType::Struct(Rc::clone(&ent.derived.key_row))),
             );
-            global_types.insert(
+            insert_type(
                 format!("RAP::TABLE_FOR_READ_RESULT::{key}"),
                 std_tab(AbapType::Struct(Rc::clone(&ent.derived.read_result_row))),
             );
-            global_types.insert(
+            insert_type(
                 format!("RAP::STRUCT_FOR_READ_RESULT::{key}"),
                 AbapType::Struct(Rc::clone(&ent.derived.read_result_row)),
             );
-            global_types.insert(
+            insert_type(
                 format!("RAP::TABLE_FOR_READ_CHANGES::{key}"),
                 std_tab(AbapType::Struct(Rc::clone(&ent.derived.read_changes_row))),
             );
-            global_types.insert(
+            insert_type(
                 format!("RAP::STRUCT_FOR_READ_CHANGES::{key}"),
                 AbapType::Struct(Rc::clone(&ent.derived.read_changes_row)),
             );
-            global_types.insert(
+            insert_type(
                 format!("RAP::TABLE_FOR_KEY::{key}"),
                 std_tab(AbapType::Struct(Rc::clone(&ent.derived.key_row))),
             );
-            global_types.insert(
+            insert_type(
                 format!("RAP::TABLE_FOR_ACTION_RESULT::{key}"),
                 std_tab(AbapType::Struct(Rc::clone(&ent.derived.action_result_row))),
+            );
+            insert_type(
+                format!("RAP::TABLE_FOR_INSTANCE_FEATURES::{key}"),
+                std_tab(AbapType::Struct(Rc::clone(
+                    &ent.derived.instance_features_row,
+                ))),
+            );
+            insert_type(
+                format!("RAP::STRUCT_FOR_REQUESTED_FEATURES::{key}"),
+                AbapType::Struct(Rc::clone(&ent.derived.requested_features_struct)),
             );
         }
 
@@ -844,33 +1231,79 @@ fn register_bdef_derived_types(
             for parent_key in [&ent.entity_name, &ent.alias] {
                 for assoc_suffix in [assoc.name.as_str(), bare_assoc] {
                     let qual = format!("{parent_key}\\{assoc_suffix}");
-                    global_types.insert(
+                    insert_type(
                         format!("RAP::TABLE_FOR_CREATE::{qual}"),
                         std_tab(AbapType::Struct(Rc::clone(&assoc.create_by_assoc_row))),
                     );
-                    global_types.insert(
+                    insert_type(
                         format!("RAP::STRUCT_FOR_CREATE::{qual}"),
                         AbapType::Struct(Rc::clone(&assoc.create_by_assoc_row)),
                     );
-                    global_types.insert(
+                    insert_type(
                         format!("RAP::TABLE_FOR_READ_LINK::{qual}"),
                         std_tab(AbapType::Struct(Rc::clone(&assoc.read_link_row))),
                     );
-                    global_types.insert(
+                    insert_type(
                         format!("RAP::STRUCT_FOR_READ_LINK::{qual}"),
                         AbapType::Struct(Rc::clone(&assoc.read_link_row)),
                     );
-                    global_types.insert(
+                    insert_type(
                         format!("RAP::TABLE_FOR_READ_IMPORT::{qual}"),
                         std_tab(AbapType::Struct(Rc::clone(&ent.derived.key_row))),
                     );
                     if let Some(te) = target_ent {
-                        global_types.insert(
+                        insert_type(
                             format!("RAP::TABLE_FOR_READ_RESULT::{qual}"),
                             std_tab(AbapType::Struct(Rc::clone(&te.derived.read_result_row))),
                         );
                     }
                 }
+            }
+        }
+    }
+
+    register_bdef_action_import_types(root_entity, entities, global_types);
+}
+
+fn register_bdef_action_import_types(
+    root_entity: &str,
+    entities: &[RapEntityBehavior],
+    global_types: &mut HashMap<String, AbapType>,
+) {
+    for ent in entities {
+        for act in &ent.actions {
+            let Some(param_ent_name) = &act.param_entity else {
+                continue;
+            };
+            let Some(param_ty) = global_types.get(param_ent_name).cloned() else {
+                continue;
+            };
+            let mut fields: Vec<StructField> = ent
+                .derived
+                .key_row
+                .fields
+                .iter()
+                .filter(|f| f.name != "%PARAM")
+                .cloned()
+                .collect();
+            fields.push(StructField {
+                name: "%PARAM".into(),
+                ty: param_ty,
+            });
+            let act_imp_row = Rc::new(StructType {
+                name: Some(format!("ACTION IMPORT {}~{}", ent.entity_name, act.name)),
+                fields,
+            });
+            let tab = std_tab(AbapType::Struct(act_imp_row));
+            for key in [
+                ent.entity_name.clone(),
+                ent.alias.clone(),
+                format!("{root_entity}\\{}", ent.alias),
+            ] {
+                global_types.insert(
+                    format!("RAP::TABLE_FOR_ACTION_IMPORT::{key}~{}", act.name),
+                    tab.clone(),
+                );
             }
         }
     }
@@ -926,11 +1359,45 @@ fn parse_field_characteristics(
     }
 }
 
-fn parse_action_stmt(toks: &[String]) -> Option<RapActionDef> {
+fn stmt_has_instance_features(toks: &[String]) -> bool {
+    toks.iter().any(|t| t.eq_ignore_ascii_case("features"))
+        && toks.iter().any(|t| t.eq_ignore_ascii_case("instance"))
+}
+
+fn parse_action_stmt(toks: &[String], is_factory: bool) -> Option<RapActionDef> {
     let act_pos = toks.iter().position(|t| t.eq_ignore_ascii_case("action"))?;
-    let name = toks.get(act_pos + 1)?.to_ascii_uppercase();
+    let mut cur = act_pos + 1;
+    // Skip optional `( features : instance, ... )` modifier group before action name!
+    if toks.get(cur).is_some_and(|t| t == "(") {
+        let mut depth = 0i32;
+        while cur < toks.len() {
+            if toks[cur] == "(" {
+                depth += 1;
+            } else if toks[cur] == ")" {
+                depth -= 1;
+                if depth == 0 {
+                    cur += 1;
+                    break;
+                }
+            }
+            cur += 1;
+        }
+    }
+    let name = toks.get(cur)?.to_ascii_uppercase();
     let returns_self = toks.iter().any(|t| t.eq_ignore_ascii_case("$self"));
-    Some(RapActionDef { name, returns_self })
+    let has_instance_features = stmt_has_instance_features(toks);
+    let param_entity = toks
+        .iter()
+        .position(|t| t.eq_ignore_ascii_case("parameter"))
+        .and_then(|p| toks.get(p + 1))
+        .map(|s| s.to_ascii_uppercase());
+    Some(RapActionDef {
+        name,
+        returns_self,
+        is_factory,
+        has_instance_features,
+        param_entity,
+    })
 }
 
 fn parse_determination_stmt(stmt: &Stmt, toks: &[String]) -> Option<RapDeterminationDef> {

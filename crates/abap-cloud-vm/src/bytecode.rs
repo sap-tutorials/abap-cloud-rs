@@ -168,6 +168,7 @@ pub struct CompiledProgram {
     pub services: HashMap<String, ServiceDefinition>,
     pub service_order: Vec<String>,
     pub dcl_roles: Vec<DclRoleDef>,
+    pub ui_metadata: HashMap<String, abap_cloud_hir::EntityUiMetadata>,
     pub extra_tables: Vec<DdicTableSchema>,
     pub global_types: HashMap<String, AbapType>,
 }

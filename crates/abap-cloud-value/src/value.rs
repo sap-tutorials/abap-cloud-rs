@@ -882,10 +882,20 @@ impl AbapValue {
                         })))
                     }
                 }
-                other => Err(ValueError::IncompatibleTypes {
-                    from: other.abap_type().label(),
-                    to: target.label(),
-                }),
+                other => {
+                    // Allow scalar string assignment into RAP `%FAIL` single-field `{ CAUSE }` struct
+                    if target_st.fields.len() == 1 && target_st.fields[0].name == "CAUSE" {
+                        let c = other.convert_to(&target_st.fields[0].ty)?;
+                        return Ok(Self::Struct(Box::new(StructValue {
+                            ty: Rc::clone(target_st),
+                            fields: vec![c],
+                        })));
+                    }
+                    Err(ValueError::IncompatibleTypes {
+                        from: other.abap_type().label(),
+                        to: target.label(),
+                    })
+                }
             },
             AbapType::Table(target_tt) => match self {
                 Self::Table(src_tt) => {
@@ -933,17 +943,40 @@ impl AbapValue {
         src: &AbapValue,
         mappings: &[(String, String)],
     ) -> Result<(), ValueError> {
+        self.move_corresponding_with_options(src, mappings, false, &[], false)
+    }
+
+    /// `CORRESPONDING #( [DEEP] src [DISCARDING DUPLICATES] [MAPPING dst = src ...] [EXCEPT * | f1 f2 ...] )`
+    pub fn move_corresponding_with_options(
+        &mut self,
+        src: &AbapValue,
+        mappings: &[(String, String)],
+        except_all: bool,
+        except_fields: &[String],
+        discarding_duplicates: bool,
+    ) -> Result<(), ValueError> {
         match (self, src) {
             (Self::Struct(dst_s), Self::Struct(src_s)) => {
                 let dst_fields = dst_s.ty.fields.clone();
                 for (idx, df) in dst_fields.iter().enumerate() {
-                    let src_name = mappings
+                    let mapped_src = mappings
                         .iter()
                         .find(|(target_f, _)| target_f.eq_ignore_ascii_case(&df.name))
-                        .map_or(df.name.as_str(), |(_, src_f)| src_f.as_str());
+                        .map(|(_, src_f)| src_f.as_str());
+                    if mapped_src.is_none()
+                        && (except_all
+                            || except_fields
+                                .iter()
+                                .any(|ef| ef.eq_ignore_ascii_case(&df.name)))
+                    {
+                        continue;
+                    }
+                    let src_name = mapped_src.unwrap_or(df.name.as_str());
                     if let Some(sv) = src_s.get(src_name) {
-                        if matches!(df.ty, AbapType::Struct(_))
-                            && matches!(sv, AbapValue::Struct(_))
+                        if (matches!(df.ty, AbapType::Struct(_))
+                            && matches!(sv, AbapValue::Struct(_)))
+                            || (matches!(df.ty, AbapType::Table(_))
+                                && matches!(sv, AbapValue::Table(_)))
                         {
                             dst_s.fields[idx].move_corresponding_from(sv, &[])?;
                         } else {
@@ -958,7 +991,30 @@ impl AbapValue {
                 dst_tab.clear();
                 for srow in &src_rc.rows {
                     let mut drow = AbapValue::initial_for(&dst_tab.ty.row_type);
-                    drow.move_corresponding_from(srow, mappings)?;
+                    drow.move_corresponding_with_options(
+                        srow,
+                        mappings,
+                        except_all,
+                        except_fields,
+                        false,
+                    )?;
+                    if discarding_duplicates {
+                        let is_dup = if dst_tab.ty.key_fields.is_empty() {
+                            dst_tab.rows.iter().any(|ex| ex.abap_eq(&drow))
+                        } else {
+                            dst_tab.rows.iter().any(|ex| {
+                                dst_tab.ty.key_fields.iter().all(|kf| {
+                                    match (ex.field(kf), drow.field(kf)) {
+                                        (Some(a), Some(b)) => a.abap_eq(b),
+                                        _ => false,
+                                    }
+                                })
+                            })
+                        };
+                        if is_dup {
+                            continue;
+                        }
+                    }
                     let _ = dst_tab.append(drow)?;
                 }
                 Ok(())

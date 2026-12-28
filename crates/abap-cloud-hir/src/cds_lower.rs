@@ -22,15 +22,18 @@ pub fn lower_cds_files(
     global_types: &mut HashMap<String, AbapType>,
     diagnostics: &mut Vec<CloudDiagnostic>,
 ) -> Vec<CdsViewDef> {
-    // Also register standard `/DMO/I_*` released interface view aliases on top of `/DMO/*` tables
+    // Also register standard `/DMO/I_*` released interface view & VH aliases on top of `/DMO/*` tables
     for (view_alias, base_tab) in [
         ("/DMO/I_CARRIER", "/DMO/CARRIER"),
         ("/DMO/I_CONNECTION", "/DMO/CONNECTION"),
         ("/DMO/I_FLIGHT", "/DMO/FLIGHT"),
         ("/DMO/I_AGENCY", "/DMO/AGENCY"),
+        ("/DMO/I_AGENCY_STDVH", "/DMO/AGENCY"),
         ("/DMO/I_CUSTOMER", "/DMO/CUSTOMER"),
+        ("/DMO/I_CUSTOMER_STDVH", "/DMO/CUSTOMER"),
         ("/DMO/I_TRAVEL_U", "/DMO/TRAVEL"),
         ("/DMO/I_BOOKING_U", "/DMO/BOOKING"),
+        ("I_CURRENCYSTDVH", "I_CURRENCY"),
     ] {
         if let Some(ty) = global_types.get(base_tab).cloned() {
             global_types.insert(view_alias.to_string(), ty);
@@ -48,6 +51,31 @@ pub fn lower_cds_files(
         let header_label = extract_end_user_label(sf.annotations());
 
         for def in sf.definitions() {
+            if def.kind() == K::AbstractEntityDef {
+                let r = def.syntax().text_range();
+                let loc = SourceLoc::from_span_utf16(
+                    file_name,
+                    &li,
+                    &u16_map,
+                    Span::new(r.start().into(), r.end().into()),
+                );
+                if let Some((aname, st)) = lower_abstract_entity(&def) {
+                    if !crate::gatekeeper::is_allowed_playground_object_name(&aname) {
+                        diagnostics.push(CloudDiagnostic {
+                            code: "CLOUD_SAP_NAMESPACE".into(),
+                            severity: Severity::Error,
+                            message: format!(
+                                "Declaring CDS abstract entity `{aname}` in an SAP-reserved namespace is forbidden in the ABAP Cloud Playground. Use a customer (`Z*` / `Y*`) or `/DMO/*` name."
+                            ),
+                            loc,
+                            quick_fix: None,
+                        });
+                    } else {
+                        global_types.insert(aname, AbapType::Struct(Rc::new(st)));
+                    }
+                }
+                continue;
+            }
             if !matches!(def.kind(), K::ViewEntityDef | K::ViewDef) {
                 continue;
             }
@@ -1068,6 +1096,80 @@ pub fn infer_default_col_name(expr: &SqlExpr) -> Option<String> {
     }
 }
 
+fn lower_abstract_entity(def: &Definition) -> Option<(String, StructType)> {
+    let raw_name = def.name()?.trim().to_ascii_uppercase();
+    if raw_name.is_empty() {
+        return None;
+    }
+    let mut fields = Vec::new();
+    let text = def.syntax().text().to_string();
+    if let (Some(open), Some(close)) = (text.find('{'), text.rfind('}'))
+        && close > open
+    {
+        for raw_stmt in text[open + 1..close].split(';') {
+            let cleaned = raw_stmt.trim();
+            if cleaned.is_empty() {
+                continue;
+            }
+            // Strip any leading `@...` annotation lines
+            let mut body_line = cleaned;
+            while let Some(pos) = body_line.find('@') {
+                if body_line[..pos].trim().is_empty()
+                    && let Some(nl) = body_line[pos..].find('\n')
+                {
+                    body_line = body_line[pos + nl + 1..].trim();
+                    continue;
+                }
+                break;
+            }
+            if let Some((lhs, rhs)) = body_line.split_once(':') {
+                let words: Vec<&str> = lhs.split_whitespace().collect();
+                let fname = words
+                    .last()
+                    .copied()
+                    .unwrap_or("")
+                    .trim()
+                    .to_ascii_uppercase();
+                if fname.is_empty() {
+                    continue;
+                }
+                let ty = crate::table_lower::parse_ddl_column_type(rhs.trim());
+                fields.push(StructField { name: fname, ty });
+            }
+        }
+    }
+    Some((
+        raw_name.clone(),
+        StructType {
+            name: Some(raw_name),
+            fields,
+        },
+    ))
+}
+
+fn fuzzy_field_type<'a>(st: &'a StructType, col: &str) -> Option<&'a AbapType> {
+    if let Some(ty) = st.field_type(col) {
+        return Some(ty);
+    }
+    let norm: String = col
+        .chars()
+        .filter(|c| *c != '_')
+        .map(|c| c.to_ascii_uppercase())
+        .collect();
+    st.fields
+        .iter()
+        .find(|f| {
+            let fn_norm: String = f
+                .name
+                .chars()
+                .filter(|c| *c != '_')
+                .map(|c| c.to_ascii_uppercase())
+                .collect();
+            fn_norm == norm
+        })
+        .map(|f| &f.ty)
+}
+
 pub fn infer_sql_expr_type(
     expr: &SqlExpr,
     primary_struct: Option<&StructType>,
@@ -1087,12 +1189,12 @@ pub fn infer_sql_expr_type(
             if segments.len() == 1 {
                 let col = &segments[0].name;
                 if let Some(ps) = primary_struct
-                    && let Some(ty) = ps.field_type(col)
+                    && let Some(ty) = fuzzy_field_type(ps, col)
                 {
                     return ty.clone();
                 }
                 for st in source_structs.values() {
-                    if let Some(ty) = st.field_type(col) {
+                    if let Some(ty) = fuzzy_field_type(st, col) {
                         return ty.clone();
                     }
                 }
@@ -1101,7 +1203,13 @@ pub fn infer_sql_expr_type(
                 let qualifier = &segments[segments.len() - 2].name;
                 let col = &segments[segments.len() - 1].name;
                 if let Some(st) = source_structs.get(qualifier)
-                    && let Some(ty) = st.field_type(col)
+                    && let Some(ty) = fuzzy_field_type(st, col)
+                {
+                    return ty.clone();
+                }
+                if segments.len() >= 3
+                    && let Some(st) = source_structs.get(&segments[0].name)
+                    && let Some(ty) = fuzzy_field_type(st, col)
                 {
                     return ty.clone();
                 }

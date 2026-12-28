@@ -109,6 +109,7 @@ pub fn compile_workspace(ws: &HirWorkspace) -> CompiledProgram {
         services,
         service_order,
         dcl_roles: ws.dcl_roles.clone(),
+        ui_metadata: ws.ui_metadata.clone(),
         extra_tables: ws.extra_tables.clone(),
         global_types: ws.global_types.clone(),
     }

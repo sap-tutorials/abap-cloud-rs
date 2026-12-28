@@ -982,6 +982,8 @@ impl<'a, 's> ExprParser<'a, 's> {
                 }
             }
             "CORRESPONDING" => {
+                // Optional `DEEP` modifier (`CORRESPONDING #( DEEP update_reported )`)
+                let _ = self.eat_kw("DEEP");
                 let base = if self.eat_kw("BASE") {
                     if !self.eat_kind(K::LParen) {
                         return Err("expected `(` after BASE".into());
@@ -996,9 +998,12 @@ impl<'a, 's> ExprParser<'a, 's> {
                 };
                 let source = self.parse_expr()?;
                 // Optional `DISCARDING DUPLICATES`
-                if self.eat_kw("DISCARDING") {
+                let discarding_duplicates = if self.eat_kw("DISCARDING") {
                     let _ = self.eat_kw("DUPLICATES");
-                }
+                    true
+                } else {
+                    false
+                };
                 let mut mappings = Vec::new();
                 if self.eat_kw("MAPPING") {
                     while !self.is_eof() && !self.at_kind(K::RParen) && !self.at_kw("EXCEPT") {
@@ -1019,9 +1024,18 @@ impl<'a, 's> ExprParser<'a, 's> {
                         mappings.push((dst, src_f));
                     }
                 }
+                let mut except_all = false;
+                let mut except_fields = Vec::new();
                 if self.eat_kw("EXCEPT") {
                     while !self.is_eof() && !self.at_kind(K::RParen) {
-                        self.pos += 1;
+                        if let Some(tok) = self.bump() {
+                            let t = tok.text().trim();
+                            if t == "*" {
+                                except_all = true;
+                            } else if !t.is_empty() && t != "," {
+                                except_fields.push(t.to_ascii_uppercase());
+                            }
+                        }
                     }
                 }
                 HirExpr::ConstructorCorresponding {
@@ -1030,6 +1044,9 @@ impl<'a, 's> ExprParser<'a, 's> {
                     base,
                     source: Box::new(source),
                     mappings,
+                    except_all,
+                    except_fields,
+                    discarding_duplicates,
                 }
             }
             "FILTER" => {
