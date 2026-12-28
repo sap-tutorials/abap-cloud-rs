@@ -679,10 +679,8 @@ fn lower_cds_case_expr(node: &SyntaxNode) -> SqlExpr {
             else_expr,
         }
     } else {
-        let operand = first_child.map_or_else(
-            || SqlExpr::Literal(AbapValue::Int4(0)),
-            |c| lower_cds_expr(&c),
-        );
+        let operand =
+            first_child.map_or(SqlExpr::Literal(AbapValue::Int4(0)), |c| lower_cds_expr(&c));
         let mut branches = Vec::new();
         for w in node.children().filter(|n| n.kind() == K::WhenClause) {
             let mut kids = w.children();
