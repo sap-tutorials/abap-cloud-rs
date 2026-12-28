@@ -118,9 +118,37 @@ export class AbapRuntimeError extends Error {
   plainConsole: string;
 }
 
+export interface MethodTableAccess {
+  reads: string[];
+  writes: string[];
+}
+
+export interface CompiledSql {
+  dialect: 'sqlite' | 'postgres' | 'hana';
+  sql: string;
+  params: Array<{ kind: string; value?: unknown }>;
+}
+
+export interface TableSpec {
+  entity: string;
+  mode?: 'auto' | 'read' | 'write' | 'readwrite';
+  where?: Record<string, unknown> | null;
+  limit?: number | null;
+}
+
 export class CompiledAbapModule {
   programId: number;
-  classes: Array<{ name: string; interfaces: string[]; methods: unknown[] }>;
+  classes: Array<{
+    name: string;
+    interfaces: string[];
+    methods: Array<{
+      name: string;
+      isStatic: boolean;
+      params: string[];
+      reads: string[];
+      writes: string[];
+    }>;
+  }>;
   httpHandlers: string[];
   tables: string[];
 
@@ -141,6 +169,16 @@ export class CompiledAbapModule {
     opts?: InvokeOptions & { className?: string },
   ): HttpInvokeResult;
 
+  getMethodTableAccess(
+    classOrTarget: string,
+    methodName?: string,
+  ): MethodTableAccess | null;
+
+  compileSql(
+    entityName: string,
+    opts?: { dialect?: 'sqlite' | 'postgres' | 'hana'; params?: Record<string, string> },
+  ): CompiledSql;
+
   expressMiddleware(
     opts?: InvokeOptions & { className?: string },
   ): (req: any, res: any, next?: any) => void;
@@ -148,7 +186,19 @@ export class CompiledAbapModule {
   dispose(): void;
 }
 
+export interface WatchOptions extends CompileOptions {
+  debounceMs?: number;
+  onReload?: (mod: CompiledAbapModule) => void;
+  onError?: (err: Error) => void;
+}
+
+export interface LiveAbapModule extends CompiledAbapModule {
+  reload(): CompiledAbapModule;
+}
+
 export function compileAbapWorkspace(options: CompileOptions): CompiledAbapModule;
+export function watchAbapWorkspace(options: WatchOptions): LiveAbapModule;
+export function parseTableSpec(entry: string | TableSpec): TableSpec;
 export function loadAbapDirectory(dirPath: string): SourceFileInput[];
 export function toAbapIdentifier(name: string): string;
 export function csnEntityToAbapTable(

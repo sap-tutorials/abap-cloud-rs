@@ -71,3 +71,8 @@ pub fn handle_http_json_wasm(req_json: &str) -> String {
 pub fn dispose_program_json_wasm(req_json: &str) -> String {
     crate::dispose_program_json(req_json)
 }
+
+#[wasm_bindgen(js_name = compileSqlJson)]
+pub fn compile_sql_json_wasm(req_json: &str) -> String {
+    crate::compile_sql_json(req_json)
+}

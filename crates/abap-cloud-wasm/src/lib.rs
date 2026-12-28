@@ -19,7 +19,8 @@ use abap_cloud_hir::{
 use abap_cloud_vm::{
     CompiledProgram, DataPreviewResult, DebugSessionTrace, ExecutionResult, HARD_MAX_PREVIEW_ROWS,
     HARD_MAX_TRACE_STEPS, HttpInvokeResult, HttpRequestData, JsonKeyMode, RuntimeContext,
-    ScriptInvokeResult, Vm, VmConfig, compile_workspace, disassemble_program,
+    ScriptInvokeResult, SqlDialect, Vm, VmConfig, analyze_method_table_access,
+    compile_query_plan_with_string_params, compile_workspace, disassemble_program,
 };
 use serde::{Deserialize, Serialize};
 
@@ -443,6 +444,8 @@ pub struct CompiledMethodInfo {
     pub name: String,
     pub is_static: bool,
     pub params: Vec<String>,
+    pub reads: Vec<String>,
+    pub writes: Vec<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -591,10 +594,15 @@ pub fn compile_script_workspace_json(req_json: &str) -> String {
                 .method_order
                 .iter()
                 .filter_map(|mn| c.methods.get(mn))
-                .map(|m| CompiledMethodInfo {
-                    name: m.sig.name.clone(),
-                    is_static: m.sig.is_static,
-                    params: m.sig.params.iter().map(|p| p.name.clone()).collect(),
+                .map(|m| {
+                    let access = analyze_method_table_access(&prog, &c.name, &m.sig.name);
+                    CompiledMethodInfo {
+                        name: m.sig.name.clone(),
+                        is_static: m.sig.is_static,
+                        params: m.sig.params.iter().map(|p| p.name.clone()).collect(),
+                        reads: access.reads,
+                        writes: access.writes,
+                    }
                 })
                 .collect(),
         })
@@ -760,6 +768,73 @@ pub fn dispose_program_json(req_json: &str) -> String {
         "disposed": disposed,
     })
     .to_string()
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CompileSqlRequest {
+    #[serde(default)]
+    pub program_id: Option<u64>,
+    #[serde(default)]
+    pub files: Vec<SourceFileInput>,
+    #[serde(default)]
+    pub extra_tables: Vec<ExternalTableDef>,
+    pub entity_name: String,
+    #[serde(default)]
+    pub dialect: SqlDialect,
+    #[serde(default)]
+    pub params: HashMap<String, String>,
+}
+
+/// Compile a workspace CDS View Entity into parameterized SQL for SQLite, PostgreSQL, or SAP HANA.
+#[must_use]
+pub fn compile_sql_json(req_json: &str) -> String {
+    let req: CompileSqlRequest = match serde_json::from_str(req_json) {
+        Ok(r) => r,
+        Err(e) => return err_json(format!("invalid compileSql request JSON: {e}")),
+    };
+    let target = req.entity_name.trim().to_ascii_uppercase();
+
+    let emit_from_prog = |prog: &CompiledProgram| -> String {
+        let Some(view) = prog.cds_views.get(&target) else {
+            return err_json(format!("CDS View Entity `{target}` not found in workspace"));
+        };
+        match compile_query_plan_with_string_params(&view.query, req.dialect, &req.params) {
+            Ok(compiled) => serde_json::json!({
+                "ok": true,
+                "entity": target,
+                "compiled": compiled,
+            })
+            .to_string(),
+            Err(e) => err_json(e),
+        }
+    };
+
+    if let Some(pid) = req.program_id {
+        return PROGRAM_CACHE.with(|cache| {
+            let c = cache.borrow();
+            match c.programs.get(&pid) {
+                Some(prog) => emit_from_prog(prog),
+                None => err_json(format!("Unknown or disposed programId `{pid}`")),
+            }
+        });
+    }
+
+    let ddic: Vec<_> = req
+        .extra_tables
+        .iter()
+        .map(ExternalTableDef::to_ddic_schema)
+        .collect();
+    let ws = lower_workspace_with_tables(&req.files, &ddic);
+    if ws.has_errors() {
+        return serde_json::json!({
+            "ok": false,
+            "diagnostics": ws.diagnostics,
+        })
+        .to_string();
+    }
+    let prog = compile_workspace(&ws);
+    emit_from_prog(&prog)
 }
 
 #[cfg(test)]

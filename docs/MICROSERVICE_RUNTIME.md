@@ -1,4 +1,4 @@
-# ABAP Cloud Scripting & Microservice Runtime (Phase 1)
+# ABAP Cloud Scripting & Microservice Runtime (Phases 1 & 2)
 
 > **Experimental Non-Production Developer Tooling**  
 > Built on `abap-cloud-rs` under the **[SAP Developer License Agreement (Version 3.2)](../LICENSE)** for non-production learning, local/CI business-rule prototyping, and side-by-side developer evaluation. All compile-time sandbox ceilings (`HARD_MAX_FUEL`, `HARD_MAX_HEAP_OBJECTS`, `MAX_WORKSPACE_FILES`, `MAX_DB_TABLE_ROWS`, and `CLOUD_SAP_NAMESPACE`) remain enforced on every execution path.
@@ -85,10 +85,16 @@ Implements standard SAP BTP ABAP Cloud HTTP service extension interfaces:
 
 | Export | Purpose |
 |---|---|
-| `compileScriptWorkspaceJson(reqJson)` | Lower & compile ABAP/CDS files + `extraTables` once; returns `{ ok, programId, diagnostics, classes, httpHandlers, tables }`. |
+| `compileScriptWorkspaceJson(reqJson)` | Lower & compile ABAP/CDS files + `extraTables` once; returns `{ ok, programId, diagnostics, classes (with static reads/writes per method), httpHandlers, tables }`. |
 | `invokeScriptJson(reqJson)` | Execute a method against a cached `programId` (or inline `files`) with `params`, `tables`, `context`, and `keyMode`. |
 | `handleHttpJson(reqJson)` | Execute `IF_HTTP_SERVICE_EXTENSION~HANDLE_REQUEST` against a cached `programId`. |
+| `compileSqlJson(reqJson)` | Compile a workspace CDS View Entity into parameterized SQL + typed bind params for `sqlite`, `postgres`, or `hana`. |
 | `disposeProgramJson(reqJson)` | Free a cached `programId` from WASM memory. |
+
+### Static Table-Access Analysis & Parameterized SQL Compiler (`crates/abap-cloud-vm/src/sql_compiler.rs`)
+
+- **`analyze_method_table_access(prog, class, method)`**: Statically walks compiled bytecode chunks (including nested `TRY`/`LOOP`/`SELECT` and expanding CDS View Entities recursively to their base tables) to return `MethodTableAccess { reads, writes }`. Exposed automatically on every method in `compileScriptWorkspaceJson` so CAP and `abap-cloud-serve` skip `SELECT` on write-only tables and auto-discover tables when `@abap.tables` is omitted.
+- **`compile_query_plan_to_sql(plan, dialect, host_values)`** & **`compile_create_table_ddl(schema, dialect)`**: Pure-Rust compiler translating ABAP SQL / CDS `QueryPlan` and `DdicTableSchema` into parameterized SQL (`?` for SQLite/HANA, `$1/$2` for PostgreSQL) and dialect-specific DDL (`NUMERIC` / `DECIMAL` / `NVARCHAR` / `REAL`).
 
 ---
 
@@ -101,14 +107,22 @@ When `@sap-tutorials/cap-abap-cloud` is listed in a CAP project's `dependencies`
 ```cds
 @abap.dir: 'srv/abap'
 service BookshopService {
-  entity Books as projection on db.Books;
+  entity Books as projection on db.Books actions {
+    @abap.on: 'zcl_bookshop_rules=>restock_book'
+    @abap.tables: ['Books[ID=$params.ID]']
+    action restock(amount: Integer) returns {
+      id    : String;
+      title : String;
+      stock : Integer;
+    };
+  };
 
   @abap.before.CREATE: 'zcl_bookshop_rules=>validate_order'
-  @abap.tables: ['Books']
+  @abap.tables: ['Books[ID=book_ID]']
   entity Orders as projection on db.Orders;
 
   @abap.on: 'zcl_bookshop_rules=>submit_order'
-  @abap.tables: ['Books', 'Orders']
+  @abap.tables: ['Books[ID=bookId]', 'Orders:write']
   action submitOrder(bookId: String, quantity: Integer) returns {
     orderId     : String;
     bookTitle   : String;
@@ -122,10 +136,15 @@ service BookshopService {
 }
 ```
 
-Supported annotations:
-- Service level: `@abap.dir: 'srv/abap'` (defaults to `cds.env.abap.dir`).
-- Unbound actions/functions: `@abap.on: 'zcl_cls=>method'`, `@abap.tables: ['EntityA', 'EntityB']`.
-- Entities: `@abap.before.<EVENT>`, `@abap.on.<EVENT>`, `@abap.after.<EVENT>` (`CREATE`, `READ`, `UPDATE`, `DELETE`, `*`), plus bound actions with `@abap.on` and `@abap.tables`.
+Supported annotations & Phase 2 selective pushdown:
+- Service level: `@abap.dir: 'srv/abap'` (defaults to `cds.env.abap.dir`), `@abap.watch: true` (dev hot-reload via `watchAbapWorkspace`).
+- Unbound actions/functions: `@abap.on: 'zcl_cls=>method'`, optional `@abap.tables: [...]`.
+- Entities & bound actions: `@abap.before.<EVENT>`, `@abap.on.<EVENT>`, `@abap.after.<EVENT>` (`CREATE`, `READ`, `UPDATE`, `DELETE`, `*`), plus bound actions with automatic `req.params` key merging (`$params.<key>`).
+- Selective `@abap.tables` scoping:
+  - `'Books[ID=bookId]'` / `'Books[ID=$params.ID,currency="EUR"]'` — pushes `WHERE` filter directly into CAP `SELECT.from(entity).where(...)`.
+  - `'Orders:write'` — write-only table (0 `SELECT` round-trips; only `INSERT`/`UPDATE`/`DELETE` deltas persisted).
+  - `'Books'` (or omitting `@abap.tables` completely) — uses static WASM `reads`/`writes` analysis to auto-discover tables and automatically skip `SELECT` on write-only tables!
+  - Object form `{ entity: 'Books', where: { ID: '$data.bookId' }, limit: 100, mode: 'readwrite' }`.
 
 ### CAP CSN → ABAP Cloud Type Mapping (`src/csn-bridge.cjs`)
 
@@ -185,21 +204,22 @@ mod.dispose();
 
 ## 3. Standalone Pure-Rust HTTP Harness (`bins/abap-cloud-serve`)
 
-Run any ABAP Cloud `IF_HTTP_SERVICE_EXTENSION` class or static/instance RPC class as a multi-threaded HTTP/1.1 service:
+Run any ABAP Cloud `IF_HTTP_SERVICE_EXTENSION` class or static/instance RPC class as a multi-threaded HTTP/1.1 service backed by either the in-memory JSON store or **ACID transactional SQLite (`--sqlite`)**:
 
 ```bash
+# With ACID SQLite persistence (auto-creates tables via compile_create_table_ddl + WAL mode)
 cargo run -p abap-cloud-serve -- \
   path/to/zcl_my_api.clas.abap \
   --bind 127.0.0.1:8080 \
   --tables tables.json \
-  --data data.json \
-  --persist \
+  --data seed-data.json \
+  --sqlite ./service-data.db \
   --workers 4
 ```
 
 Endpoints exposed:
-- **`GET /_health`** — Returns `{ status: "ok", classes, httpHandlers, tables }`.
-- **`POST /_rpc/{class}/{method}`** — Invokes any ABAP Cloud method with JSON body as `params`, applies `tableDeltas` to the shared store, and returns `ScriptInvokeResult` JSON.
+- **`GET /_health`** — Returns `{ status: "ok", runtime, storage: "sqlite" | "memory", classes, httpHandlers, tables }`.
+- **`POST /_rpc/{class}/{method}`** — Uses static `analyze_method_table_access` to load only tables read by the target method, invokes the ABAP Cloud method with JSON body as `params`, applies `tableDeltas` atomically via `StorageBackend`, and returns `ScriptInvokeResult` JSON.
 - **All other paths/methods** — Dispatched to `IF_HTTP_SERVICE_EXTENSION~HANDLE_REQUEST` (passing `X-User` → `sy-uname`, `X-Tenant` → `sy-mandt`, real UTC `sy-datum`/`sy-uzeit`, and per-request UUID entropy).
 
 ---
@@ -224,6 +244,5 @@ cds compile examples/cap-abap-bookshop/srv/bookshop-service.cds --to json
 
 ## 5. Planned Next Phases
 
-- **Phase 2 — Live Storage Backend & Selective Pushdown:** Support `WHERE`-filtered CAP entity pre-fetching (e.g. `@abap.tables` with key/query scoping) and pluggable SQL persistence (SQLite / PostgreSQL / SAP HANA via `hdbconnect`) for `abap-cloud-serve`.
 - **Phase 3 — `SRVD` → OData V4 & `DCL` Authorization:** Lower CDS Service Definitions (`SRVD`) and Access Controls (`DCL`) in `abap-cloud-hir` to auto-expose Managed RAP business objects as OData V4 endpoints with JWT-backed user context.
-- **Phase 4 — Outbound HTTP & Performance:** Add `CL_WEB_HTTP_CLIENT_MANAGER` / `IF_WEB_HTTP_CLIENT`, $O(1)$ hash indexing for `HASHED TABLE`, and flat expression bytecode compilation.
+- **Phase 4 — Outbound HTTP, Postgres/HANA Backends, & Performance:** Add `CL_WEB_HTTP_CLIENT_MANAGER` / `IF_WEB_HTTP_CLIENT`, PostgreSQL / SAP HANA (`hdbconnect`) implementations of `StorageBackend` using `sql_compiler.rs`, $O(1)$ hash indexing for `HASHED TABLE`, and flat expression bytecode compilation.

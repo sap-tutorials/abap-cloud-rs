@@ -8,6 +8,7 @@ pub mod dmo_seed;
 pub mod http_runtime;
 pub mod rap_exec;
 pub mod script;
+pub mod sql_compiler;
 pub mod sql_exec;
 pub mod stdlib;
 pub mod stdlib_classes;
@@ -24,6 +25,11 @@ pub use debug::{DebugSessionTrace, DebugStepSnapshot, DebugValueView, RapBufferE
 pub use dmo_seed::{DbTableStore, InMemoryDb};
 pub use http_runtime::{HttpInvokeResult, HttpRequestData, HttpResponseData};
 pub use script::{JsonKeyMode, RuntimeContext, ScriptInvokeResult, TableDelta};
+pub use sql_compiler::{
+    CompiledSql, MethodTableAccess, SqlDialect, SqlParam, analyze_method_table_access,
+    compile_create_table_ddl, compile_query_plan_to_sql, compile_query_plan_with_string_params,
+    quote_ident,
+};
 pub use stdlib::SyState;
 pub use vm::{
     DataPreviewResult, ExecutionResult, HARD_MAX_FUEL, HARD_MAX_HEAP_OBJECTS,
@@ -2613,5 +2619,149 @@ ENDCLASS.
         assert_eq!(parsed["name"], "CAP");
         assert_eq!(parsed["tenant"], "t01");
         assert_eq!(parsed["body"], "ping");
+    }
+
+    #[test]
+    fn p2_01_static_table_access_analyzer_separates_reads_writes_and_expands_cds_views() {
+        let cds = r#"
+@AccessControl.authorizationCheck: #NOT_REQUIRED
+define view entity ZI_LowStockBooks as select from books {
+  key id as Id,
+      stock as Stock
+} where stock < 5
+"#;
+        let abap = r#"
+CLASS zcl_stock_mgr DEFINITION PUBLIC FINAL CREATE PUBLIC.
+  PUBLIC SECTION.
+    CLASS-METHODS reorder_and_log.
+    CLASS-METHODS log_only IMPORTING iv_id TYPE string.
+ENDCLASS.
+
+CLASS zcl_stock_mgr IMPLEMENTATION.
+  METHOD reorder_and_log.
+    SELECT id, stock FROM zi_lowstockbooks INTO TABLE @DATA(lt_low).
+    LOOP AT lt_low INTO DATA(ls_row).
+      UPDATE books SET stock = 20 WHERE id = @ls_row-id.
+      DATA ls_ord TYPE orders.
+      ls_ord-id = ls_row-id.
+      INSERT orders FROM @ls_ord.
+    ENDLOOP.
+  ENDMETHOD.
+
+  METHOD log_only.
+    DATA ls_ord TYPE orders.
+    ls_ord-id = iv_id.
+    INSERT orders FROM @ls_ord.
+  ENDMETHOD.
+ENDCLASS.
+"#;
+        use abap_cloud_hir::{ExternalColumnDef, ExternalTableDef, lower_workspace_with_tables};
+        let mk_tbl = |name: &str| {
+            ExternalTableDef {
+                name: name.into(),
+                external_name: None,
+                key_fields: vec!["ID".into()],
+                columns: vec![
+                    ExternalColumnDef {
+                        name: "ID".into(),
+                        external_name: None,
+                        col_type: "string".into(),
+                        length: None,
+                        decimals: None,
+                        key: true,
+                    },
+                    ExternalColumnDef {
+                        name: "STOCK".into(),
+                        external_name: None,
+                        col_type: "int4".into(),
+                        length: None,
+                        decimals: None,
+                        key: false,
+                    },
+                ],
+            }
+            .to_ddic_schema()
+        };
+        let ws = lower_workspace_with_tables(
+            &[
+                SourceFileInput {
+                    name: "zi_lowstockbooks.ddls.asddls".into(),
+                    content: cds.into(),
+                },
+                SourceFileInput {
+                    name: "zcl_stock_mgr.clas.abap".into(),
+                    content: abap.into(),
+                },
+            ],
+            &[mk_tbl("BOOKS"), mk_tbl("ORDERS")],
+        );
+        assert!(!ws.has_errors(), "{:?}", ws.diagnostics);
+        let prog = compile_workspace(&ws);
+
+        let a1 = analyze_method_table_access(&prog, "zcl_stock_mgr", "reorder_and_log");
+        assert_eq!(a1.reads, vec!["BOOKS"]);
+        assert_eq!(a1.writes, vec!["BOOKS", "ORDERS"]);
+
+        // Write-only method must have EMPTY `reads` so CAP skips SELECT.from(Orders)!
+        let a2 = analyze_method_table_access(&prog, "zcl_stock_mgr", "log_only");
+        assert!(a2.reads.is_empty());
+        assert_eq!(a2.writes, vec!["ORDERS"]);
+    }
+
+    #[test]
+    fn p2_02_query_plan_to_parameterized_sql_for_sqlite_postgres_and_hana() {
+        let cds = r#"
+@AccessControl.authorizationCheck: #NOT_REQUIRED
+define view entity ZI_CarrierStats
+  with parameters p_curr : abap.cuky(5)
+  as select from /dmo/flight as f
+    inner join /dmo/carrier as c on f.carrier_id = c.carrier_id
+{
+  key c.carrier_id          as CarrierId,
+      c.name                as CarrierName,
+      count( * )            as FlightCount,
+      sum( f.price )        as TotalRevenue
+}
+where f.currency_code = $parameters.p_curr
+group by c.carrier_id, c.name
+"#;
+        let ws = lower_workspace(&[SourceFileInput {
+            name: "zi_carrierstats.ddls.asddls".into(),
+            content: cds.into(),
+        }]);
+        assert!(!ws.has_errors(), "{:?}", ws.diagnostics);
+        let view = &ws.cds_views[0];
+        let mut params = std::collections::HashMap::new();
+        params.insert(
+            "P_CURR".into(),
+            abap_cloud_value::AbapValue::Str(std::rc::Rc::from("EUR")),
+        );
+
+        let sqlite = compile_query_plan_to_sql(&view.query, SqlDialect::Sqlite, &params).unwrap();
+        assert!(sqlite.sql.contains("INNER JOIN \"/DMO/CARRIER\" AS \"C\""));
+        assert!(sqlite.sql.contains("WHERE \"F\".\"CURRENCY_CODE\" = ?"));
+        assert!(
+            sqlite
+                .sql
+                .contains("GROUP BY \"C\".\"CARRIER_ID\", \"C\".\"NAME\"")
+        );
+        assert_eq!(sqlite.params, vec![SqlParam::Text("EUR".into())]);
+
+        let pg = compile_query_plan_to_sql(&view.query, SqlDialect::Postgres, &params).unwrap();
+        assert!(pg.sql.contains("WHERE \"F\".\"CURRENCY_CODE\" = $1"));
+
+        let hana = compile_query_plan_to_sql(&view.query, SqlDialect::Hana, &params).unwrap();
+        assert!(hana.sql.contains("WHERE \"F\".\"CURRENCY_CODE\" = ?"));
+
+        // Verify DDL generation across dialects
+        let schema = &abap_cloud_hir::builtin_dmo_schemas()[2]; // /DMO/FLIGHT
+        let ddl_sqlite = compile_create_table_ddl(schema, SqlDialect::Sqlite);
+        let ddl_pg = compile_create_table_ddl(schema, SqlDialect::Postgres);
+        let ddl_hana = compile_create_table_ddl(schema, SqlDialect::Hana);
+        assert!(
+            ddl_sqlite.contains("PRIMARY KEY (\"CARRIER_ID\", \"CONNECTION_ID\", \"FLIGHT_DATE\")")
+        );
+        assert!(ddl_pg.contains("\"PRICE\" NUMERIC(15, 2)"));
+        assert!(ddl_hana.contains("\"PRICE\" DECIMAL(15, 2)"));
     }
 }

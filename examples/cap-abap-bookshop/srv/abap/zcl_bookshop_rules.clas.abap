@@ -39,8 +39,20 @@ CLASS zcl_bookshop_rules DEFINITION PUBLIC FINAL CREATE PUBLIC.
              quantity TYPE i,
            END OF ty_order_check.
 
+    TYPES: BEGIN OF ty_restock_res,
+             id    TYPE string,
+             title TYPE string,
+             stock TYPE i,
+           END OF ty_restock_res.
+
     CLASS-METHODS validate_order
       IMPORTING is_order TYPE ty_order_check
+      RAISING   zcx_bookshop_error.
+
+    CLASS-METHODS restock_book
+      IMPORTING iv_id     TYPE string
+                iv_amount TYPE i
+      RETURNING VALUE(rs_book) TYPE ty_restock_res
       RAISING   zcx_bookshop_error.
 
     CLASS-METHODS submit_order
@@ -70,6 +82,26 @@ CLASS zcl_bookshop_rules IMPLEMENTATION.
         iv_text = |Insufficient stock for book { is_order-book_id }: available { ls_book-stock }, requested { is_order-quantity }.|
       ).
     ENDIF.
+  ENDMETHOD.
+
+  METHOD restock_book.
+    IF iv_amount <= 0.
+      RAISE EXCEPTION NEW zcx_bookshop_error( iv_text = `Restock amount must be greater than zero.` ).
+    ENDIF.
+    SELECT SINGLE id, title, stock
+      FROM books
+      WHERE id = @iv_id
+      INTO @DATA(ls_book).
+    IF sy-subrc <> 0.
+      RAISE EXCEPTION TYPE cx_sy_itab_line_not_found.
+    ENDIF.
+    DATA(lv_updated) = ls_book-stock + iv_amount.
+    UPDATE books SET stock = @lv_updated WHERE id = @iv_id.
+    rs_book = VALUE ty_restock_res(
+      id    = ls_book-id
+      title = ls_book-title
+      stock = lv_updated
+    ).
   ENDMETHOD.
 
   METHOD submit_order.

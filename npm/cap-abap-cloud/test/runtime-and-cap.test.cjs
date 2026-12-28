@@ -2,6 +2,8 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
 const path = require('node:path');
 
 const {
@@ -9,6 +11,8 @@ const {
   AbapRuntimeError,
   compileAbapWorkspace,
   csnEntitiesToAbapTables,
+  parseTableSpec,
+  watchAbapWorkspace,
   wireCapService,
 } = require('../index.cjs');
 
@@ -344,5 +348,297 @@ test('CAP Plugin + CSN Bridge: BookshopService @abap.on & @abap.before.CREATE en
     assert.equal(notFound.status, 404);
   } finally {
     wired.module.dispose();
+  }
+});
+
+test('Phase 2: Selective WHERE pushdown, write-only skip, auto table discovery, and bound actions', async () => {
+  assert.deepEqual(parseTableSpec('Books[ID=bookId]'), {
+    entity: 'Books',
+    mode: 'readwrite',
+    where: { ID: 'bookId' },
+    limit: null,
+  });
+  assert.deepEqual(parseTableSpec('Orders:write'), {
+    entity: 'Orders',
+    mode: 'write',
+    where: null,
+    limit: null,
+  });
+
+  const BooksEntity = {
+    kind: 'entity',
+    name: 'BookshopService.Books',
+    elements: {
+      ID: { key: true, type: 'cds.String', length: 36 },
+      title: { type: 'cds.String', length: 120 },
+      stock: { type: 'cds.Integer' },
+      price: { type: 'cds.Decimal', precision: 10, scale: 2 },
+      currency: { type: 'cds.String', length: 5 },
+    },
+    actions: {
+      restock: {
+        '@abap.on': 'zcl_bookshop_rules=>restock_book',
+        '@abap.tables': ['Books[ID=$params.ID]'],
+      },
+    },
+  };
+  const OrdersEntity = {
+    kind: 'entity',
+    name: 'BookshopService.Orders',
+    elements: {
+      ID: { key: true, type: 'cds.String', length: 36 },
+      book_ID: { type: 'cds.String', length: 36 },
+      quantity: { type: 'cds.Integer' },
+      discountPct: { type: 'cds.Integer' },
+      totalPrice: { type: 'cds.Decimal', precision: 10, scale: 2 },
+      orderedBy: { type: 'cds.String', length: 40 },
+      orderedOn: { type: 'cds.Date' },
+    },
+  };
+
+  const dbStore = {
+    'BookshopService.Books': [
+      { ID: 'B1', title: 'Clean ABAP Cloud', stock: 10, price: 50.0, currency: 'EUR' },
+      { ID: 'B2', title: 'CAP in Action', stock: 5, price: 40.0, currency: 'EUR' },
+    ],
+    'BookshopService.Orders': [
+      { ID: 'EXISTING', book_ID: 'B2', quantity: 1, discountPct: 0, totalPrice: 40, orderedBy: 'X', orderedOn: '2026-01-01' },
+    ],
+  };
+
+  const recordedQueries = [];
+  const cdsMock = {
+    root: path.resolve(__dirname, '../../../examples/cap-abap-bookshop'),
+    env: { abap: { dir: 'srv/abap', maxFuel: 250_000, seedDmo: false } },
+    ql: {
+      SELECT: {
+        from(entity) {
+          const q = { op: 'SELECT', entity: entity.name, whereFilter: null, limitVal: null };
+          q.where = (f) => {
+            q.whereFilter = f;
+            return q;
+          };
+          q.limit = (n) => {
+            q.limitVal = n;
+            return q;
+          };
+          return q;
+        },
+      },
+      INSERT: {
+        into(entity) {
+          return {
+            entries(rows) {
+              return { op: 'INSERT', entity: entity.name, rows };
+            },
+          };
+        },
+      },
+      UPDATE(entity) {
+        return {
+          set(data) {
+            return {
+              where(filter) {
+                return { op: 'UPDATE', entity: entity.name, data, filter };
+              },
+            };
+          },
+        };
+      },
+      DELETE: {
+        from(entity) {
+          return {
+            where(filter) {
+              return { op: 'DELETE', entity: entity.name, filter };
+            },
+          };
+        },
+      },
+    },
+    tx() {
+      return {
+        async run(q) {
+          recordedQueries.push(q);
+          const rows = dbStore[q.entity];
+          if (q.op === 'SELECT') {
+            let out = rows.map((r) => ({ ...r }));
+            if (q.whereFilter) {
+              out = out.filter((r) =>
+                Object.entries(q.whereFilter).every(([k, v]) => r[k] === v),
+              );
+            }
+            if (q.limitVal) out = out.slice(0, q.limitVal);
+            return out;
+          }
+          if (q.op === 'INSERT') {
+            for (const r of q.rows) rows.push({ ...r });
+            return q.rows.length;
+          }
+          if (q.op === 'UPDATE') {
+            let cnt = 0;
+            for (const r of rows) {
+              if (Object.entries(q.filter).every(([k, v]) => r[k] === v)) {
+                Object.assign(r, q.data);
+                cnt++;
+              }
+            }
+            return cnt;
+          }
+          return 0;
+        },
+      };
+    },
+  };
+
+  const handlers = {};
+  const srvMock = {
+    name: 'BookshopService',
+    definition: { '@abap.dir': 'srv/abap' },
+    entities: { Books: BooksEntity, Orders: OrdersEntity },
+    operations: {
+      // Scoped WHERE pushdown + explicit `:write` skip
+      submitScoped: {
+        '@abap.on': 'zcl_bookshop_rules=>submit_order',
+        '@abap.tables': ['Books[ID=bookId]', 'Orders:write'],
+      },
+      // NO `@abap.tables` declared at all -> auto-discovered via static WASM `reads`/`writes`!
+      submitAuto: {
+        '@abap.on': 'zcl_bookshop_rules=>submit_order',
+      },
+    },
+    before() {},
+    on(event, entityOrFn, maybeFn) {
+      handlers[event] = typeof entityOrFn === 'function' ? entityOrFn : maybeFn;
+    },
+    after() {},
+  };
+
+  const wired = wireCapService(cdsMock, srvMock, { dir: BOOKSHOP_DIR });
+  try {
+    // Verify static table-access metadata exposed by WASM
+    const access = wired.module.getMethodTableAccess('zcl_bookshop_rules=>submit_order');
+    assert.deepEqual(access, { reads: ['BOOKS'], writes: ['BOOKS', 'ORDERS'] });
+
+    // 1. Scoped pushdown: SELECT on Books MUST include `{ ID: 'B1' }` and NEVER SELECT Orders!
+    recordedQueries.length = 0;
+    const r1 = await handlers.submitScoped({
+      data: { bookId: 'B1', quantity: 2 },
+      user: { id: 'ALICE' },
+    });
+    assert.equal(r1.stockLeft, 8);
+    const selects1 = recordedQueries.filter((q) => q.op === 'SELECT');
+    assert.equal(selects1.length, 1, 'Orders:write must NOT issue a SELECT');
+    assert.equal(selects1[0].entity, 'BookshopService.Books');
+    assert.deepEqual(selects1[0].whereFilter, { ID: 'B1' });
+    // Existing order untouched, new order appended
+    assert.equal(dbStore['BookshopService.Orders'].length, 2);
+
+    // 2. Auto-discovered tables (no @abap.tables annotation): reads ONLY Books, skips Orders!
+    recordedQueries.length = 0;
+    const r2 = await handlers.submitAuto({
+      data: { bookId: 'B2', quantity: 1 },
+      user: { id: 'BOB' },
+    });
+    assert.equal(r2.stockLeft, 4);
+    const selects2 = recordedQueries.filter((q) => q.op === 'SELECT');
+    assert.equal(selects2.length, 1);
+    assert.equal(selects2[0].entity, 'BookshopService.Books');
+    assert.equal(dbStore['BookshopService.Orders'].length, 3);
+
+    // 3. Bound action `Books(ID='B1')/restock(amount=15)` extracts key from `req.params`
+    recordedQueries.length = 0;
+    const r3 = await handlers.restock({
+      params: [{ ID: 'B1' }],
+      data: { amount: 15 },
+      user: { id: 'ADMIN' },
+    });
+    assert.equal(r3.id, 'B1');
+    assert.equal(r3.stock, 23); // 8 + 15
+    assert.equal(dbStore['BookshopService.Books'][0].stock, 23);
+    const selects3 = recordedQueries.filter((q) => q.op === 'SELECT');
+    assert.deepEqual(selects3[0].whereFilter, { ID: 'B1' });
+  } finally {
+    wired.module.dispose();
+  }
+});
+
+test('Phase 2: Dev hot-reload (watchAbapWorkspace) and parameterized SQL compiler (compileSql)', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'abap-watch-'));
+  const abapFile = path.join(tmpDir, 'zcl_live.clas.abap');
+  const cdsFile = path.join(tmpDir, 'zi_live_flights.ddls.asddls');
+
+  try {
+    fs.writeFileSync(
+      abapFile,
+      `
+CLASS zcl_live DEFINITION PUBLIC FINAL CREATE PUBLIC.
+  PUBLIC SECTION.
+    CLASS-METHODS version RETURNING VALUE(rv) TYPE i.
+ENDCLASS.
+CLASS zcl_live IMPLEMENTATION.
+  METHOD version.
+    rv = 1.
+  ENDMETHOD.
+ENDCLASS.
+`,
+    );
+    fs.writeFileSync(
+      cdsFile,
+      `
+@AccessControl.authorizationCheck: #NOT_REQUIRED
+define view entity ZI_Live_Flights
+  with parameters p_curr : abap.cuky(5)
+  as select from /dmo/flight as f
+{
+  key f.carrier_id as CarrierId,
+      sum( f.price ) as TotalPrice
+}
+where f.currency_code = $parameters.p_curr
+group by f.carrier_id
+`,
+    );
+
+    const live = watchAbapWorkspace({ dir: tmpDir });
+    try {
+      const pid1 = live.programId;
+      assert.equal(live.invoke('zcl_live=>version').returning, 1);
+
+      // Verify compileSql across Postgres & HANA dialects
+      const pg = live.compileSql('ZI_Live_Flights', {
+        dialect: 'postgres',
+        params: { p_curr: 'EUR' },
+      });
+      assert.match(pg.sql, /WHERE "F"\."CURRENCY_CODE" = \$1/);
+      assert.deepEqual(pg.params, [{ kind: 'text', value: 'EUR' }]);
+
+      const hana = live.compileSql('ZI_Live_Flights', {
+        dialect: 'hana',
+        params: { p_curr: 'USD' },
+      });
+      assert.match(hana.sql, /WHERE "F"\."CURRENCY_CODE" = \?/);
+
+      // Edit file on disk and trigger reload() -> new programId + updated return value!
+      fs.writeFileSync(
+        abapFile,
+        `
+CLASS zcl_live DEFINITION PUBLIC FINAL CREATE PUBLIC.
+  PUBLIC SECTION.
+    CLASS-METHODS version RETURNING VALUE(rv) TYPE i.
+ENDCLASS.
+CLASS zcl_live IMPLEMENTATION.
+  METHOD version.
+    rv = 2.
+  ENDMETHOD.
+ENDCLASS.
+`,
+      );
+      live.reload();
+      assert.notEqual(live.programId, pid1);
+      assert.equal(live.invoke('zcl_live=>version').returning, 2);
+    } finally {
+      live.dispose();
+    }
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
