@@ -9,6 +9,7 @@ use crate::diagnostics::{CloudDiagnostic, SourceLoc};
 use crate::dmo_schema::DdicTableSchema;
 use crate::rap_ir::{HirEmlCommit, HirEmlModify, HirEmlRead, RapBdef};
 use crate::sql_ir::{CdsViewDef, DbDmlKind, HirSelect};
+use crate::srvd_dcl_lower::{DclRoleDef, ServiceDefinition};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -33,6 +34,8 @@ pub struct HirWorkspace {
     pub classes: Vec<HirClass>,
     pub cds_views: Vec<CdsViewDef>,
     pub bdefs: Vec<RapBdef>,
+    pub services: Vec<ServiceDefinition>,
+    pub dcl_roles: Vec<DclRoleDef>,
     pub extra_tables: Vec<DdicTableSchema>,
     pub global_types: HashMap<String, AbapType>,
     pub diagnostics: Vec<CloudDiagnostic>,

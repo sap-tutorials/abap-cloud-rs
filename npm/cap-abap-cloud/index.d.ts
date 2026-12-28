@@ -42,6 +42,7 @@ export interface RuntimeContext {
   systemUrl?: string;
   uuidSeed?: number;
   seedDmo?: boolean;
+  roles?: string[];
 }
 
 export interface TableDelta {
@@ -136,6 +137,21 @@ export interface TableSpec {
   limit?: number | null;
 }
 
+export interface ODataServiceInfo {
+  name: string;
+  displayName: string;
+  label?: string;
+  basePath: string;
+  entities: Array<{
+    alias: string;
+    entityName: string;
+    keys: string[];
+    actions: string[];
+    hasBdef: boolean;
+    hasDcl: boolean;
+  }>;
+}
+
 export class CompiledAbapModule {
   programId: number;
   classes: Array<{
@@ -150,6 +166,7 @@ export class CompiledAbapModule {
     }>;
   }>;
   httpHandlers: string[];
+  services: ODataServiceInfo[];
   tables: string[];
 
   invoke(
@@ -169,6 +186,11 @@ export class CompiledAbapModule {
     opts?: InvokeOptions & { className?: string },
   ): HttpInvokeResult;
 
+  handleOdata(
+    request: HttpRequestData,
+    opts?: InvokeOptions & { serviceName?: string },
+  ): HttpInvokeResult;
+
   getMethodTableAccess(
     classOrTarget: string,
     methodName?: string,
@@ -181,6 +203,10 @@ export class CompiledAbapModule {
 
   expressMiddleware(
     opts?: InvokeOptions & { className?: string },
+  ): (req: any, res: any, next?: any) => void;
+
+  odataMiddleware(
+    opts?: InvokeOptions & { serviceName?: string },
   ): (req: any, res: any, next?: any) => void;
 
   dispose(): void;

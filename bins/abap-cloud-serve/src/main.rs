@@ -180,6 +180,9 @@ fn main() -> ExitCode {
             println!("  storage:       {}", srv.meta.storage_backend);
             println!("  classes:       {:?}", srv.meta.classes);
             println!("  http handlers: {:?}", srv.meta.http_handlers);
+            for odata in &srv.meta.services {
+                println!("  odata v4:      http://{}{}/", srv.addr, odata.base_path);
+            }
             println!("  extra tables:  {:?}", srv.meta.tables);
             println!("  health:        http://{}/_health", srv.addr);
             println!(

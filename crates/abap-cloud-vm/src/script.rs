@@ -36,6 +36,10 @@ pub struct RuntimeContext {
     pub uuid_seed: Option<u64>,
     #[serde(default = "default_seed_dmo")]
     pub seed_dmo: bool,
+    /// Caller authorization roles/scopes (from JWT `scope`/`roles`, CAP `req.user`, or `X-Roles` header)
+    /// evaluated by CDS DCL `aspect pfcg_auth(...)` predicates.
+    #[serde(default)]
+    pub roles: Vec<String>,
 }
 
 fn default_seed_dmo() -> bool {
@@ -54,6 +58,7 @@ impl Default for RuntimeContext {
             system_url: None,
             uuid_seed: None,
             seed_dmo: true,
+            roles: Vec::new(),
         }
     }
 }

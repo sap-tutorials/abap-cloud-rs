@@ -90,6 +90,13 @@ pub fn compile_workspace(ws: &HirWorkspace) -> CompiledProgram {
         bdefs.insert(bdef.root_entity.clone(), bdef.clone());
     }
 
+    let mut services = HashMap::new();
+    let mut service_order = Vec::new();
+    for srv in &ws.services {
+        service_order.push(srv.name.clone());
+        services.insert(srv.name.clone(), srv.clone());
+    }
+
     CompiledProgram {
         mode: ws.mode,
         entrypoint_class: ws.entrypoint_class.clone(),
@@ -99,6 +106,9 @@ pub fn compile_workspace(ws: &HirWorkspace) -> CompiledProgram {
         cds_views,
         cds_view_order,
         bdefs,
+        services,
+        service_order,
+        dcl_roles: ws.dcl_roles.clone(),
         extra_tables: ws.extra_tables.clone(),
         global_types: ws.global_types.clone(),
     }
