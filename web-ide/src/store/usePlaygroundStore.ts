@@ -69,6 +69,7 @@ export interface PlaygroundState {
   lastServiceResult: HttpInvokeResult | null;
   lastServiceElapsedMs: number | null;
   serviceHistory: ServiceHistoryEntry[];
+  fioriPreviewTarget: { serviceName: string; entityAlias: string } | null;
 
   // Actions
   bootstrap: () => Promise<void>;
@@ -111,6 +112,7 @@ export interface PlaygroundState {
     roles?: string;
   }) => Promise<void>;
   resetSandboxDb: () => Promise<void>;
+  openFioriPreview: (serviceName?: string, entityAlias?: string) => Promise<void>;
   setServiceRequestDraft: (patch: {
     kind?: 'odata' | 'http';
     selectedODataService?: string;
@@ -140,6 +142,9 @@ const initialStarter = STARTER_TEMPLATES[0];
 
 function computeModeLabel(fileName: string, engineMode?: 'scratchpad' | 'adtClass'): string {
   const low = fileName.toLowerCase();
+  if (low.endsWith('.tabl.abap') || low.endsWith('.astabl') || low.endsWith('.tabl')) {
+    return 'DDIC Table (TABL)';
+  }
   if (low.endsWith('.asddls') || low.endsWith('.ddls') || low.endsWith('.ddls.acds')) {
     return 'ABAP CDS (DDLS)';
   }
@@ -247,6 +252,7 @@ export const usePlaygroundStore = create<PlaygroundState>((set, get) => ({
   lastServiceResult: null,
   lastServiceElapsedMs: null,
   serviceHistory: [],
+  fioriPreviewTarget: null,
 
   bootstrap: async () => {
     // 1. Check URL `#ws=...` permalink first!
@@ -312,9 +318,19 @@ export const usePlaygroundStore = create<PlaygroundState>((set, get) => ({
       lastServiceResult: null,
       lastServiceElapsedMs: null,
       serviceHistory: [],
+      fioriPreviewTarget: null,
     });
     scheduleDraftSave(get);
-    if (tpl.publishOnLoad) {
+    if (tpl.openFioriOnLoad) {
+      // Seed custom table via F9 data generator if present, publish OData V4 service, and open Fiori Preview!
+      const hasClassrun = files.some(
+        (f) => f.name.endsWith('.clas.abap') && f.content.toLowerCase().includes('if_oo_adt_classrun')
+      );
+      if (hasClassrun) {
+        await get().runConsole();
+      }
+      await get().openFioriPreview();
+    } else if (tpl.publishOnLoad) {
       const ok = await get().publishServices();
       if (ok) {
         await get().sendServiceRequest();
@@ -872,6 +888,40 @@ export const usePlaygroundStore = create<PlaygroundState>((set, get) => ({
       dirtyTables: [],
       previewResult: null,
       toastMessage: 'Reset in-memory /DMO/ Sandbox DB back to initial seed data.',
+    });
+  },
+
+  openFioriPreview: async (serviceName, entityAlias) => {
+    let s = get();
+    const curSig = computeFilesSignature(s.files);
+    if (s.publishedProgramId === null || s.publishedFilesSignature !== curSig) {
+      const ok = await get().publishServices();
+      if (!ok) return;
+      s = get();
+    }
+    const srv =
+      (serviceName
+        ? s.publishedServices.find(
+            (x) =>
+              x.name.toUpperCase() === serviceName.toUpperCase() ||
+              x.displayName.toUpperCase() === serviceName.toUpperCase()
+          )
+        : undefined) || s.publishedServices[0];
+    if (!srv || srv.entities.length === 0) {
+      set({
+        activeOutputTab: 'services',
+        toastMessage: 'Publish a CDS Service Definition (SRVD) with at least one entity set to preview a Fiori App.',
+      });
+      return;
+    }
+    const ent =
+      (entityAlias
+        ? srv.entities.find((e) => e.alias.toLowerCase() === entityAlias.toLowerCase())
+        : undefined) || srv.entities[0];
+    set({
+      selectedODataService: srv.name,
+      fioriPreviewTarget: { serviceName: srv.name, entityAlias: ent.alias },
+      activeOutputTab: 'fiori',
     });
   },
 

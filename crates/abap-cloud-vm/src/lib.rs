@@ -29,7 +29,7 @@ pub use http_client::{
     OutboundHttpRequest, OutboundHttpResponse, OutboundHttpTransport, outbound_cache_key,
 };
 pub use http_runtime::{HttpInvokeResult, HttpRequestData, HttpResponseData};
-pub use odata_runtime::{ODataServiceInfo, ServiceEntityInfo};
+pub use odata_runtime::{ODataServiceInfo, ServiceActionInfo, ServiceEntityInfo, ServiceFieldInfo};
 pub use rap_exec::InstanceFeatureFlags;
 pub use script::{JsonKeyMode, RuntimeContext, ScriptInvokeResult, TableDelta, TableSnapshot};
 pub use sql_compiler::{
@@ -4298,6 +4298,180 @@ ENDCLASS.
             bad_post.response.body.contains("Customer 999999 unknown"),
             "expected flight message in {}",
             bad_post.response.body
+        );
+        let bad_json: serde_json::Value = serde_json::from_str(&bad_post.response.body).unwrap();
+        let bad_details = bad_json["error"]["details"]
+            .as_array()
+            .expect("structured validation error details");
+        assert!(
+            bad_details.iter().any(|d| d["target"] == "customerID"),
+            "expected field-targeted validation detail: {bad_details:?}"
+        );
+
+        // 7b. Phase 3 OData V4 CSDL `$metadata` with DraftRoot & UI `<Annotations>`!
+        let meta_res = vm.handle_odata_request(
+            None,
+            &HttpRequestData {
+                method: "GET".into(),
+                path: "/odata/v4/ZRAP100_UI_TRAVEL_SOL/$metadata".into(),
+                ..HttpRequestData::default()
+            },
+            JsonKeyMode::CamelCase,
+        );
+        assert_eq!(meta_res.response.status, 200);
+        assert!(meta_res.response.body.contains("Common.v1.DraftRoot"));
+        assert!(meta_res.response.body.contains("UI.v1.LineItem"));
+        assert!(meta_res.response.body.contains("UI.v1.HeaderInfo"));
+        assert!(meta_res.response.body.contains("draftActivate"));
+
+        // 7c. Phase 3 OData V4 Managed Draft Lifecycle across stateless calls:
+        //     POST draft -> PATCH invalid -> draftPrepare (400 + field target) -> PATCH fix -> draftActivate -> copyTravel (factory 201) -> draftEdit -> draftDiscard!
+        let draft_create = vm.handle_odata_request(
+            None,
+            &HttpRequestData {
+                method: "POST".into(),
+                path: "/odata/v4/ZRAP100_UI_TRAVEL_SOL/Travel".into(),
+                body: serde_json::json!({
+                    "IsActiveEntity": false,
+                    "AgencyID": "070001",
+                    "CustomerID": "999999",
+                    "BeginDate": "2027-09-01",
+                    "EndDate": "2027-09-10",
+                    "BookingFee": 50,
+                    "TotalPrice": 900,
+                    "CurrencyCode": "EUR",
+                    "Description": "Draft Trip"
+                })
+                .to_string(),
+                ..HttpRequestData::default()
+            },
+            JsonKeyMode::CamelCase,
+        );
+        assert_eq!(
+            draft_create.response.status, 201,
+            "{}",
+            draft_create.response.body
+        );
+        let d_json: serde_json::Value = serde_json::from_str(&draft_create.response.body).unwrap();
+        assert_eq!(d_json["IsActiveEntity"], false);
+        let draft_id = d_json["travelID"].as_str().unwrap().to_string();
+
+        // Draft Prepare rejects invalid customer `999999` with targeted detail!
+        let prep_fail = vm.handle_odata_request(
+            None,
+            &HttpRequestData {
+                method: "POST".into(),
+                path: format!(
+                    "/odata/v4/ZRAP100_UI_TRAVEL_SOL/Travel(TravelID='{draft_id}',IsActiveEntity=false)/draftPrepare"
+                ),
+                body: "{}".into(),
+                ..HttpRequestData::default()
+            },
+            JsonKeyMode::CamelCase,
+        );
+        assert_eq!(
+            prep_fail.response.status, 400,
+            "{}",
+            prep_fail.response.body
+        );
+        assert!(prep_fail.response.body.contains("Customer 999999 unknown"));
+
+        // PATCH draft with valid customer `000001` & updated description
+        let draft_patch = vm.handle_odata_request(
+            None,
+            &HttpRequestData {
+                method: "PATCH".into(),
+                path: format!(
+                    "/odata/v4/ZRAP100_UI_TRAVEL_SOL/Travel(TravelID='{draft_id}',IsActiveEntity=false)"
+                ),
+                body: serde_json::json!({
+                    "CustomerID": "000001",
+                    "Description": "Activated Draft Trip"
+                })
+                .to_string(),
+                ..HttpRequestData::default()
+            },
+            JsonKeyMode::CamelCase,
+        );
+        assert_eq!(
+            draft_patch.response.status, 200,
+            "{}",
+            draft_patch.response.body
+        );
+
+        // Activate draft -> promotes to Active (`IsActiveEntity: true`)!
+        let draft_act = vm.handle_odata_request(
+            None,
+            &HttpRequestData {
+                method: "POST".into(),
+                path: format!(
+                    "/odata/v4/ZRAP100_UI_TRAVEL_SOL/Travel(TravelID='{draft_id}',IsActiveEntity=false)/draftActivate"
+                ),
+                body: "{}".into(),
+                ..HttpRequestData::default()
+            },
+            JsonKeyMode::CamelCase,
+        );
+        assert_eq!(
+            draft_act.response.status, 200,
+            "{}",
+            draft_act.response.body
+        );
+        let act_json: serde_json::Value = serde_json::from_str(&draft_act.response.body).unwrap();
+        assert_eq!(act_json["IsActiveEntity"], true);
+        assert_eq!(act_json["description"], "Activated Draft Trip");
+        assert_eq!(act_json["@sap.features"]["update"], true);
+
+        // Factory Action `copyTravel` via OData -> returns 201 with brand-new TravelID!
+        let copy_res = vm.handle_odata_request(
+            None,
+            &HttpRequestData {
+                method: "POST".into(),
+                path: format!(
+                    "/odata/v4/ZRAP100_UI_TRAVEL_SOL/Travel(TravelID='{draft_id}',IsActiveEntity=true)/copyTravel"
+                ),
+                body: "{}".into(),
+                ..HttpRequestData::default()
+            },
+            JsonKeyMode::CamelCase,
+        );
+        assert_eq!(copy_res.response.status, 201, "{}", copy_res.response.body);
+        let copy_json: serde_json::Value = serde_json::from_str(&copy_res.response.body).unwrap();
+        assert_ne!(copy_json["travelID"].as_str(), Some(draft_id.as_str()));
+
+        // Edit active row into draft -> then Discard draft!
+        let edit_res = vm.handle_odata_request(
+            None,
+            &HttpRequestData {
+                method: "POST".into(),
+                path: format!(
+                    "/odata/v4/ZRAP100_UI_TRAVEL_SOL/Travel(TravelID='{draft_id}',IsActiveEntity=true)/draftEdit"
+                ),
+                body: "{}".into(),
+                ..HttpRequestData::default()
+            },
+            JsonKeyMode::CamelCase,
+        );
+        assert_eq!(edit_res.response.status, 200, "{}", edit_res.response.body);
+        let edit_json: serde_json::Value = serde_json::from_str(&edit_res.response.body).unwrap();
+        assert_eq!(edit_json["IsActiveEntity"], false);
+
+        let discard_res = vm.handle_odata_request(
+            None,
+            &HttpRequestData {
+                method: "POST".into(),
+                path: format!(
+                    "/odata/v4/ZRAP100_UI_TRAVEL_SOL/Travel(TravelID='{draft_id}',IsActiveEntity=false)/draftDiscard"
+                ),
+                body: "{}".into(),
+                ..HttpRequestData::default()
+            },
+            JsonKeyMode::CamelCase,
+        );
+        assert_eq!(
+            discard_res.response.status, 204,
+            "{}",
+            discard_res.response.body
         );
 
         // 8. Ex 9 External EML (`TYPE TABLE FOR READ IMPORT`, `%fail-cause`, `COMMIT ENTITIES RESPONSE OF`)

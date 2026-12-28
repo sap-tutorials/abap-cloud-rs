@@ -6,6 +6,7 @@ import { usePlaygroundStore } from '../store/usePlaygroundStore';
 
 function badgeForFile(name: string): string {
   const low = name.toLowerCase();
+  if (low.includes('.tabl.') || low.endsWith('.astabl') || low.endsWith('.tabl')) return 'TABL';
   if (low.includes('.srvd') || low.endsWith('.srvdsrv')) return 'SRVD';
   if (low.includes('.dcl')) return 'DCL';
   if (low.includes('.ddlx') || low.endsWith('.asddlxs')) return 'DDLX';
@@ -27,6 +28,9 @@ export function ProjectExplorer() {
   const cdsFiles = files.filter((f) => {
     const l = f.name.toLowerCase();
     return (
+      l.includes('.tabl.') ||
+      l.endsWith('.astabl') ||
+      l.endsWith('.tabl') ||
       l.includes('.ddls') ||
       l.includes('.ddlx') ||
       l.endsWith('.asddlxs') ||

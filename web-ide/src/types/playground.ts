@@ -181,6 +181,7 @@ export interface StarterTemplate {
   defaultActiveFile?: string;
   runUnitOnLoad?: boolean;
   publishOnLoad?: boolean;
+  openFioriOnLoad?: boolean;
 }
 
 export interface TableDelta {
@@ -191,6 +192,86 @@ export interface TableDelta {
   deleted: Array<Record<string, unknown>>;
 }
 
+export interface UiHeaderInfo {
+  typeName?: string;
+  typeNamePlural?: string;
+  titleValue?: string;
+  descriptionValue?: string;
+  imageUrl?: string;
+}
+
+export interface UiFacetDef {
+  id: string;
+  facetType: string;
+  label?: string;
+  position: number;
+  targetElement?: string;
+}
+
+export interface UiActionAnnotation {
+  dataAction: string;
+  label: string;
+  position: number;
+}
+
+export interface ValueHelpDef {
+  entityName: string;
+  element: string;
+  useForValidation: boolean;
+}
+
+export interface LargeObjectDef {
+  mimeType?: string;
+  fileName?: string;
+  acceptableMimeTypes?: string[];
+}
+
+export interface UiFieldAnnotation {
+  fieldName: string;
+  fieldUpper: string;
+  label?: string;
+  lineItemPosition?: number;
+  lineItemImportance?: string;
+  identificationPosition?: number;
+  selectionFieldPosition?: number;
+  hidden?: boolean;
+  textElement?: string;
+  textArrangement?: string;
+  currencyCodeField?: string;
+  valueHelp?: ValueHelpDef;
+  largeObject?: LargeObjectDef;
+  defaultSearchElement?: boolean;
+  lineItemActions?: UiActionAnnotation[];
+  identificationActions?: UiActionAnnotation[];
+}
+
+export interface EntityUiMetadata {
+  entityName: string;
+  label?: string;
+  searchable?: boolean;
+  semanticKeys?: string[];
+  headerInfo?: UiHeaderInfo;
+  facets?: UiFacetDef[];
+  fields?: UiFieldAnnotation[];
+}
+
+export interface ServiceFieldInfo {
+  name: string;
+  displayName: string;
+  jsonName: string;
+  edmType: string;
+  isKey: boolean;
+  isReadonly: boolean;
+  isMandatory: boolean;
+}
+
+export interface ServiceActionInfo {
+  name: string;
+  isFactory: boolean;
+  hasInstanceFeatures: boolean;
+  params?: ServiceFieldInfo[];
+}
+
 export interface ServiceEntityInfo {
   alias: string;
   entityName: string;
@@ -198,6 +279,15 @@ export interface ServiceEntityInfo {
   actions: string[];
   hasBdef: boolean;
   hasDcl: boolean;
+  withDraft?: boolean;
+  hasCreate?: boolean;
+  hasUpdate?: boolean;
+  hasDelete?: boolean;
+  readonlyFields?: string[];
+  mandatoryFields?: string[];
+  fields?: ServiceFieldInfo[];
+  actionDefs?: ServiceActionInfo[];
+  uiMetadata?: EntityUiMetadata;
 }
 
 export interface ODataServiceInfo {
@@ -247,5 +337,13 @@ export interface ServiceHistoryEntry {
   deltaCount: number;
 }
 
-export type OutputTabId = 'console' | 'services' | 'debug' | 'preview' | 'unit' | 'problems' | 'disasm';
+export type OutputTabId =
+  | 'console'
+  | 'services'
+  | 'fiori'
+  | 'debug'
+  | 'preview'
+  | 'unit'
+  | 'problems'
+  | 'disasm';
 export type DockPosition = 'right' | 'bottom';
