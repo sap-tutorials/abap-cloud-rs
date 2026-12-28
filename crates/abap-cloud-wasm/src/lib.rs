@@ -35,6 +35,8 @@ pub struct WorkspaceRequest {
     pub max_fuel: Option<u64>,
     #[serde(default)]
     pub max_heap_objects: Option<usize>,
+    #[serde(default)]
+    pub tables: HashMap<String, Vec<serde_json::Value>>,
 }
 
 #[derive(Debug, Serialize)]
@@ -56,6 +58,10 @@ pub struct RunResponse {
     pub execution: Option<ExecutionResult>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub plain_console: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub table_deltas: Vec<TableDelta>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub updated_tables: HashMap<String, Vec<serde_json::Value>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -111,6 +117,19 @@ pub fn check_workspace_json(req_json: &str) -> String {
     serde_json::to_string(&resp).unwrap_or_else(|e| err_json(e.to_string()))
 }
 
+fn export_mutated_tables(
+    vm: &Vm<'_>,
+    deltas: &[TableDelta],
+) -> HashMap<String, Vec<serde_json::Value>> {
+    let mut out = HashMap::new();
+    for delta in deltas {
+        if let Some(rows) = vm.export_table_rows_json(&delta.table, JsonKeyMode::Upper) {
+            out.insert(delta.table.clone(), rows);
+        }
+    }
+    out
+}
+
 /// Compile and execute workspace inside the fuel-capped ABAP Cloud VM.
 #[must_use]
 pub fn run_workspace_json(req_json: &str) -> String {
@@ -125,6 +144,8 @@ pub fn run_workspace_json(req_json: &str) -> String {
             diagnostics: ws.diagnostics,
             execution: None,
             plain_console: None,
+            table_deltas: Vec::new(),
+            updated_tables: HashMap::new(),
         };
         return serde_json::to_string(&resp).unwrap_or_else(|e| err_json(e.to_string()));
     }
@@ -140,15 +161,28 @@ pub fn run_workspace_json(req_json: &str) -> String {
 
     let prog = compile_workspace(&ws);
     let mut vm = Vm::new(&prog, cfg);
+    if !req.tables.is_empty() {
+        vm.load_table_rows(&req.tables);
+    }
+    let before_snap = (!req.run_unit_tests).then(|| vm.snapshot_all_tables());
     let exec = vm.execute(req.run_unit_tests);
     let plain = exec.console.plain_text();
     let ok = exec.runtime_error.is_none() && exec.unit_tests.iter().all(|u| u.passed);
+    let (table_deltas, updated_tables) = if ok && let Some(snap) = &before_snap {
+        let deltas = vm.compute_all_table_deltas(snap, JsonKeyMode::CamelCase);
+        let updated = export_mutated_tables(&vm, &deltas);
+        (deltas, updated)
+    } else {
+        (Vec::new(), HashMap::new())
+    };
 
     let resp = RunResponse {
         ok,
         diagnostics: ws.diagnostics,
         execution: Some(exec),
         plain_console: Some(plain),
+        table_deltas,
+        updated_tables,
     };
     serde_json::to_string(&resp).unwrap_or_else(|e| err_json(e.to_string()))
 }
@@ -267,6 +301,8 @@ pub struct PreviewRequest {
     pub params: std::collections::HashMap<String, String>,
     #[serde(default = "default_preview_limit")]
     pub max_rows: usize,
+    #[serde(default)]
+    pub tables: HashMap<String, Vec<serde_json::Value>>,
 }
 
 fn default_preview_limit() -> usize {
@@ -317,6 +353,9 @@ pub fn preview_entity_json(req_json: &str) -> String {
 
     let prog = compile_workspace(&ws);
     let mut vm = Vm::new(&prog, VmConfig::default());
+    if !req.tables.is_empty() {
+        vm.load_table_rows(&req.tables);
+    }
     match vm.preview_entity(
         &target_entity,
         &req.params,
@@ -351,6 +390,8 @@ pub struct DebugRequest {
     pub max_fuel: Option<u64>,
     #[serde(default = "default_max_trace_steps")]
     pub max_trace_steps: usize,
+    #[serde(default)]
+    pub tables: HashMap<String, Vec<serde_json::Value>>,
 }
 
 fn default_max_trace_steps() -> usize {
@@ -391,6 +432,9 @@ pub fn debug_workspace_json(req_json: &str) -> String {
 
     let prog = compile_workspace(&ws);
     let mut vm = Vm::new(&prog, cfg);
+    if !req.tables.is_empty() {
+        vm.load_table_rows(&req.tables);
+    }
     let trace = vm.execute_with_trace(
         req.run_unit_tests,
         req.max_trace_steps.clamp(10, HARD_MAX_TRACE_STEPS),
@@ -539,6 +583,8 @@ pub struct HandleHttpResponse {
     pub result: Option<HttpInvokeResult>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub updated_tables: HashMap<String, Vec<serde_json::Value>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -710,11 +756,17 @@ pub fn handle_http_json(req_json: &str) -> String {
             vm.load_table_rows(&req.tables);
         }
         let res = vm.handle_http_request(req.class_name.as_deref(), &req.request, req.key_mode);
+        let updated_tables = if res.ok && !res.table_deltas.is_empty() {
+            export_mutated_tables(&vm, &res.table_deltas)
+        } else {
+            HashMap::new()
+        };
         serde_json::to_string(&HandleHttpResponse {
             ok: res.ok,
             diagnostics,
             result: Some(res),
             error: None,
+            updated_tables,
         })
         .unwrap_or_else(|e| err_json(e.to_string()))
     };
@@ -729,6 +781,7 @@ pub fn handle_http_json(req_json: &str) -> String {
                     diagnostics: Vec::new(),
                     result: None,
                     error: Some(format!("Unknown or disposed programId `{pid}`")),
+                    updated_tables: HashMap::new(),
                 })
                 .unwrap_or_else(|e| err_json(e.to_string())),
             }
@@ -747,6 +800,7 @@ pub fn handle_http_json(req_json: &str) -> String {
             diagnostics: ws.diagnostics,
             result: None,
             error: Some("Workspace failed ABAP Cloud compilation.".into()),
+            updated_tables: HashMap::new(),
         })
         .unwrap_or_else(|e| err_json(e.to_string()));
     }
@@ -882,11 +936,17 @@ pub fn handle_odata_json(req_json: &str) -> String {
             vm.load_table_rows(&req.tables);
         }
         let res = vm.handle_odata_request(req.service_name.as_deref(), &req.request, req.key_mode);
+        let updated_tables = if res.ok && !res.table_deltas.is_empty() {
+            export_mutated_tables(&vm, &res.table_deltas)
+        } else {
+            HashMap::new()
+        };
         serde_json::to_string(&HandleHttpResponse {
             ok: res.ok,
             diagnostics,
             result: Some(res),
             error: None,
+            updated_tables,
         })
         .unwrap_or_else(|e| err_json(e.to_string()))
     };
@@ -901,6 +961,7 @@ pub fn handle_odata_json(req_json: &str) -> String {
                     diagnostics: Vec::new(),
                     result: None,
                     error: Some(format!("Unknown or disposed programId `{pid}`")),
+                    updated_tables: HashMap::new(),
                 })
                 .unwrap_or_else(|e| err_json(e.to_string())),
             }
@@ -919,6 +980,7 @@ pub fn handle_odata_json(req_json: &str) -> String {
             diagnostics: ws.diagnostics,
             result: None,
             error: Some("Workspace failed ABAP Cloud compilation.".into()),
+            updated_tables: HashMap::new(),
         })
         .unwrap_or_else(|e| err_json(e.to_string()));
     }
@@ -1049,5 +1111,202 @@ ENDCLASS.
         let after_dispose: serde_json::Value =
             serde_json::from_str(&invoke_script_json(&inv_req.to_string())).unwrap();
         assert_eq!(after_dispose["ok"], false);
+    }
+
+    #[test]
+    fn persistent_sandbox_db_roundtrips_across_run_odata_and_preview() {
+        let files = serde_json::json!([
+            {
+                "name": "zi_rap_travel.ddls.asddls",
+                "content": r#"
+@AccessControl.authorizationCheck: #NOT_REQUIRED
+@EndUserText.label: 'Travel Entity'
+define root view entity ZI_RAP_Travel
+  as select from /dmo/travel
+{
+  key travel_id      as TravelId,
+      agency_id      as AgencyId,
+      customer_id    as CustomerId,
+      begin_date     as BeginDate,
+      end_date       as EndDate,
+      total_price    as TotalPrice,
+      currency_code  as CurrencyCode,
+      description    as Description,
+      overall_status as OverallStatus
+}
+"#
+            },
+            {
+                "name": "zi_rap_travel.bdef.asbdef",
+                "content": r#"
+managed implementation in class zbp_i_rap_travel unique;
+strict ( 2 );
+define behavior for ZI_RAP_Travel alias Travel
+persistent table /dmo/travel
+lock master
+{
+  create;
+  update;
+  delete;
+  field ( readonly, numbering : managed ) TravelId;
+  action acceptTravel result [1] $self;
+  mapping for /dmo/travel
+  {
+    TravelId      = travel_id;
+    AgencyId      = agency_id;
+    CustomerId    = customer_id;
+    BeginDate     = begin_date;
+    EndDate       = end_date;
+    TotalPrice    = total_price;
+    CurrencyCode  = currency_code;
+    Description   = description;
+    OverallStatus = overall_status;
+  }
+}
+"#
+            },
+            {
+                "name": "zbp_i_rap_travel.clas.abap",
+                "content": r#"
+CLASS lhc_travel DEFINITION INHERITING FROM cl_abap_behavior_handler.
+  PRIVATE SECTION.
+    METHODS acceptTravel FOR MODIFY
+      IMPORTING keys FOR ACTION Travel~acceptTravel RESULT result.
+ENDCLASS.
+CLASS lhc_travel IMPLEMENTATION.
+  METHOD acceptTravel.
+    MODIFY ENTITIES OF ZI_RAP_Travel IN LOCAL MODE
+      ENTITY Travel UPDATE FIELDS ( OverallStatus )
+      WITH VALUE #( FOR k IN keys ( %tky = k-%tky OverallStatus = 'A' ) ).
+    READ ENTITIES OF ZI_RAP_Travel IN LOCAL MODE
+      ENTITY Travel ALL FIELDS WITH CORRESPONDING #( keys )
+      RESULT FINAL(lt_updated).
+    result = VALUE #( FOR t IN lt_updated ( %tky = t-%tky %param = t ) ).
+  ENDMETHOD.
+ENDCLASS.
+"#
+            },
+            {
+                "name": "zui_travel_o4.srvd.srvdsrv",
+                "content": r#"
+@EndUserText.label: 'Travel OData V4 Service'
+define service ZUI_Travel_O4 {
+  expose ZI_RAP_Travel as Travel;
+}
+"#
+            },
+            {
+                "name": "zcl_seed.clas.abap",
+                "content": r#"
+CLASS zcl_seed DEFINITION PUBLIC FINAL CREATE PUBLIC.
+  PUBLIC SECTION.
+    INTERFACES if_oo_adt_classrun.
+ENDCLASS.
+CLASS zcl_seed IMPLEMENTATION.
+  METHOD if_oo_adt_classrun~main.
+    MODIFY ENTITIES OF ZI_RAP_Travel ENTITY Travel
+      CREATE FIELDS ( AgencyId CustomerId BeginDate EndDate TotalPrice CurrencyCode Description OverallStatus )
+      WITH VALUE #( ( %cid = 'S1' AgencyId = '070001' CustomerId = '000001' BeginDate = '20270801' EndDate = '20270805' TotalPrice = '500.00' CurrencyCode = 'EUR' Description = `Seeded via F9` OverallStatus = 'O' ) ).
+    COMMIT ENTITIES.
+  ENDMETHOD.
+ENDCLASS.
+"#
+            }
+        ]);
+
+        // 1. Run F9 seeder -> captures updatedTables['/DMO/TRAVEL']
+        let run_resp: serde_json::Value = serde_json::from_str(&run_workspace_json(
+            &serde_json::json!({ "files": files }).to_string(),
+        ))
+        .unwrap();
+        assert_eq!(run_resp["ok"], true, "run_resp: {run_resp}");
+        let mut session_tables = run_resp["updatedTables"].as_object().unwrap().clone();
+        assert!(session_tables.contains_key("/DMO/TRAVEL"));
+
+        // 2. Compile & publish SRVD
+        let comp_resp: serde_json::Value = serde_json::from_str(&compile_script_workspace_json(
+            &serde_json::json!({ "files": files }).to_string(),
+        ))
+        .unwrap();
+        assert_eq!(comp_resp["ok"], true, "comp_resp: {comp_resp}");
+        let pid = comp_resp["programId"].as_u64().unwrap();
+        assert_eq!(comp_resp["services"][0]["displayName"], "ZUI_Travel_O4");
+
+        // 3. OData POST creates another Travel on top of F9 session tables
+        let post_resp: serde_json::Value = serde_json::from_str(&handle_odata_json(
+            &serde_json::json!({
+                "programId": pid,
+                "tables": session_tables,
+                "request": {
+                    "method": "POST",
+                    "path": "/odata/v4/ZUI_Travel_O4/Travel",
+                    "body": serde_json::json!({
+                        "AgencyId": "070001",
+                        "CustomerId": "000001",
+                        "BeginDate": "2027-09-01",
+                        "EndDate": "2027-09-07",
+                        "TotalPrice": 999.5,
+                        "CurrencyCode": "USD",
+                        "Description": "Created via OData POST",
+                        "OverallStatus": "O"
+                    }).to_string()
+                }
+            })
+            .to_string(),
+        ))
+        .unwrap();
+        assert_eq!(post_resp["ok"], true, "post_resp: {post_resp}");
+        assert_eq!(post_resp["result"]["response"]["status"], 201);
+        let created_body: serde_json::Value =
+            serde_json::from_str(post_resp["result"]["response"]["body"].as_str().unwrap())
+                .unwrap();
+        let created_id = created_body["TravelId"]
+            .as_str()
+            .or_else(|| created_body["travelId"].as_str())
+            .unwrap_or_else(|| panic!("expected TravelId in created body: {created_body}"))
+            .to_string();
+        for (k, v) in post_resp["updatedTables"].as_object().unwrap() {
+            session_tables.insert(k.clone(), v.clone());
+        }
+
+        // 4. OData Bound Action `acceptTravel` flips OverallStatus to 'A'
+        let act_resp: serde_json::Value = serde_json::from_str(&handle_odata_json(
+            &serde_json::json!({
+                "programId": pid,
+                "tables": session_tables,
+                "request": {
+                    "method": "POST",
+                    "path": format!("/odata/v4/ZUI_Travel_O4/Travel('{created_id}')/acceptTravel"),
+                    "body": "{}"
+                }
+            })
+            .to_string(),
+        ))
+        .unwrap();
+        assert_eq!(act_resp["ok"], true, "act_resp: {act_resp}");
+        for (k, v) in act_resp["updatedTables"].as_object().unwrap() {
+            session_tables.insert(k.clone(), v.clone());
+        }
+
+        // 5. F8 Data Preview sees BOTH the F9-seeded row AND the OData-created+accepted row!
+        let prev_resp: serde_json::Value = serde_json::from_str(&preview_entity_json(
+            &serde_json::json!({
+                "files": files,
+                "entityName": "ZI_RAP_Travel",
+                "tables": session_tables
+            })
+            .to_string(),
+        ))
+        .unwrap();
+        assert_eq!(prev_resp["ok"], true, "prev_resp: {prev_resp}");
+        let prev_json = prev_resp["preview"].to_string();
+        assert!(
+            prev_json.contains("Seeded via F9"),
+            "missing F9 row: {prev_json}"
+        );
+        assert!(
+            prev_json.contains("Created via OData POST"),
+            "missing OData POST row: {prev_json}"
+        );
     }
 }

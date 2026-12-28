@@ -140,7 +140,7 @@ pub struct ScriptInvokeResult {
 }
 
 /// Snapshot of table rows captured before VM execution so exact deltas can be computed afterward.
-pub(crate) type TableSnapshot = HashMap<String, Vec<StructValue>>;
+pub type TableSnapshot = HashMap<String, Vec<StructValue>>;
 
 struct MethodCallOutput {
     returning: Option<serde_json::Value>,
@@ -304,6 +304,22 @@ impl Vm<'_> {
             }
         }
         deltas
+    }
+
+    /// Snapshot all currently registered tables (used before execution to compute deltas).
+    #[must_use]
+    pub fn snapshot_all_tables(&self) -> TableSnapshot {
+        self.snapshot_tables(false)
+    }
+
+    /// Compute exact per-table `TableDelta`s against a pre-execution snapshot.
+    #[must_use]
+    pub fn compute_all_table_deltas(
+        &self,
+        before: &TableSnapshot,
+        key_mode: JsonKeyMode,
+    ) -> Vec<TableDelta> {
+        self.compute_table_deltas(before, key_mode)
     }
 
     /// Export all current rows of a registered table as JSON (using `external_field_names` if set).

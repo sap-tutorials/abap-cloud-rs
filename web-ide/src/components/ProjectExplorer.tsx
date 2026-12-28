@@ -6,6 +6,9 @@ import { usePlaygroundStore } from '../store/usePlaygroundStore';
 
 function badgeForFile(name: string): string {
   const low = name.toLowerCase();
+  if (low.includes('.srvd') || low.endsWith('.srvdsrv')) return 'SRVD';
+  if (low.includes('.dcl')) return 'DCL';
+  if (low.includes('.ddlx') || low.endsWith('.asddlxs')) return 'DDLX';
   if (low.includes('.ddls') || low.endsWith('.cds')) return 'DDLS';
   if (low.includes('.bdef')) return 'BDEF';
   if (low.includes('.intf.')) return 'INTF';
@@ -23,7 +26,15 @@ export function ProjectExplorer() {
 
   const cdsFiles = files.filter((f) => {
     const l = f.name.toLowerCase();
-    return l.includes('.ddls') || l.includes('.bdef') || l.includes('.dcl');
+    return (
+      l.includes('.ddls') ||
+      l.includes('.ddlx') ||
+      l.endsWith('.asddlxs') ||
+      l.includes('.bdef') ||
+      l.includes('.dcl') ||
+      l.includes('.srvd') ||
+      l.endsWith('.srvdsrv')
+    );
   });
   const abapFiles = files.filter((f) => !cdsFiles.includes(f));
 
