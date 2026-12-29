@@ -174,6 +174,58 @@ pub struct CompiledProgram {
 }
 
 impl CompiledProgram {
+    /// Returns true if `cls` implements `IF_OO_ADT_CLASSRUN` (`~MAIN`).
+    #[must_use]
+    pub fn is_runnable_class(&self, cls_name: &str) -> bool {
+        let up = cls_name.to_ascii_uppercase();
+        self.classes.get(&up).is_some_and(|c| {
+            !c.is_for_testing
+                && (c
+                    .interfaces
+                    .iter()
+                    .any(|i| i.eq_ignore_ascii_case("IF_OO_ADT_CLASSRUN"))
+                    || c.methods.contains_key("IF_OO_ADT_CLASSRUN~MAIN"))
+        })
+    }
+
+    /// Resolve which `IF_OO_ADT_CLASSRUN` class to run, preferring explicit `entry_class`,
+    /// then any runnable class declared in `active_file`, and finally `self.entrypoint_class`.
+    #[must_use]
+    pub fn resolve_entrypoint(
+        &self,
+        entry_class: Option<&str>,
+        active_file: Option<&str>,
+    ) -> Option<String> {
+        if let Some(ec) = entry_class.map(str::trim).filter(|s| !s.is_empty()) {
+            let up = ec.to_ascii_uppercase();
+            if self.is_runnable_class(&up) {
+                return Some(up);
+            }
+        }
+        if let Some(af) = active_file.map(str::trim).filter(|s| !s.is_empty()) {
+            for cname in &self.class_order {
+                if !self.is_runnable_class(cname) {
+                    continue;
+                }
+                if let Some(c) = self.classes.get(cname)
+                    && c.methods
+                        .values()
+                        .any(|m| m.loc.file.eq_ignore_ascii_case(af))
+                {
+                    return Some(cname.clone());
+                }
+            }
+            let base = af.rsplit(['/', '\\']).next().unwrap_or(af);
+            if let Some(stem) = base.split('.').next() {
+                let up = stem.to_ascii_uppercase();
+                if self.is_runnable_class(&up) {
+                    return Some(up);
+                }
+            }
+        }
+        self.entrypoint_class.clone()
+    }
+
     /// Returns all classes in the workspace implementing `IF_HTTP_SERVICE_EXTENSION`.
     #[must_use]
     pub fn http_handler_classes(&self) -> Vec<String> {

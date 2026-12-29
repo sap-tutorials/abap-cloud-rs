@@ -48,6 +48,8 @@ pub struct EntityTxBuffer {
     pub drafts: Vec<BufferedEntityInstance>,
     /// Draft keys explicitly discarded via `EXECUTE Discard` (reported in `FAILED`, even with `WITH CHANGES`).
     pub discarded_draft_keys: Vec<KeyPairs>,
+    /// Whether `drafts` has already been hydrated from `self.db`'s `draft_table` in this VM session.
+    pub drafts_hydrated: bool,
     pub next_seq: Option<u64>,
 }
 
@@ -91,6 +93,12 @@ impl Vm<'_> {
             ));
         };
 
+        if bdef.with_draft {
+            for eb in &bdef.entities {
+                self.hydrate_drafts_from_db(eb);
+            }
+        }
+
         let mut mapped =
             AbapValue::initial_for(&AbapType::Struct(Rc::clone(&bdef.mapped_response_type)));
         let mut failed =
@@ -103,6 +111,9 @@ impl Vm<'_> {
             self.exec_eml_modify_inner(&bdef, eml, &mut mapped, &mut failed, &mut reported, loc);
         self.rap_buffer.reentrancy_depth = self.rap_buffer.reentrancy_depth.saturating_sub(1);
         run_res?;
+
+        ensure_failed_default_cause(&mut failed);
+        normalize_reported_state_messages(&mut reported);
 
         if let Some(mp) = &eml.mapped_target {
             self.write_place(mp, AssignOp::Assign, mapped, loc)?;
@@ -717,6 +728,12 @@ impl Vm<'_> {
                 loc,
             ));
         };
+
+        if bdef.with_draft {
+            for eb in &bdef.entities {
+                self.hydrate_drafts_from_db(eb);
+            }
+        }
 
         let mut failed =
             AbapValue::initial_for(&AbapType::Struct(Rc::clone(&bdef.failed_response_type)));
@@ -1462,6 +1479,9 @@ impl Vm<'_> {
             }
         }
 
+        ensure_failed_default_cause(&mut failed);
+        normalize_reported_state_messages(&mut reported);
+
         let has_failures = response_struct_has_entries(&failed);
 
         if let Some(fp) = &eml.failed_target {
@@ -2161,10 +2181,12 @@ impl Vm<'_> {
             .rap_buffer
             .entities
             .get(&buf_key)
-            .is_some_and(|b| !b.drafts.is_empty());
+            .is_some_and(|b| b.drafts_hydrated || !b.drafts.is_empty());
         if already_loaded {
             return;
         }
+        let ent_buf = self.rap_buffer.entities.entry(buf_key.clone()).or_default();
+        ent_buf.drafts_hydrated = true;
         let Some(store) = self.db.get_table(dtab_name).cloned() else {
             return;
         };
@@ -2193,7 +2215,8 @@ impl Vm<'_> {
     }
 
     pub(crate) fn sync_draft_table_in_db(&mut self, eb: &RapEntityBehavior, buf_key: &str) {
-        let Some(dtab_name) = &eb.draft_table else {
+        let resolved = self.resolve_handler_eb(eb);
+        let Some(dtab_name) = &resolved.draft_table else {
             return;
         };
         let drafts: Vec<StructValue> = self
@@ -2780,6 +2803,84 @@ fn response_struct_has_entries(resp: &AbapValue) -> bool {
         return false;
     };
     s.fields.iter().any(|f| !f.is_initial())
+}
+
+/// Process RAP state-message invalidation entries in `reported`:
+/// When a validation appends `VALUE #( %tky = ... %state_area = 'VALIDATE_...' )` with an initial
+/// `%msg`, SAP RAP clears previously stored state messages for that `(%tky, %state_area)` and does
+/// not surface the bare invalidation marker in `REPORTED` (preserving `assert_initial( commit_reported )`
+/// when all validations pass).
+fn normalize_reported_state_messages(reported: &mut AbapValue) {
+    let AbapValue::Struct(sv) = reported else {
+        return;
+    };
+    for field in &mut sv.fields {
+        let AbapValue::Table(rc_t) = field else {
+            continue;
+        };
+        let mut out_rows: Vec<AbapValue> = Vec::with_capacity(rc_t.rows.len());
+        for row in &rc_t.rows {
+            if let AbapValue::Struct(rsv) = row {
+                let state_area = rsv
+                    .get("%STATE_AREA")
+                    .map(|v| v.to_abap_string().trim().to_string())
+                    .unwrap_or_default();
+                let msg_is_empty = rsv
+                    .get("%MSG")
+                    .is_none_or(|m| m.is_initial() || m.to_abap_string().trim().is_empty());
+                if !state_area.is_empty() && msg_is_empty {
+                    let tky_sig = rsv.get("%TKY").map(AbapValue::to_abap_string);
+                    out_rows.retain(|prev| {
+                        let AbapValue::Struct(psv) = prev else {
+                            return true;
+                        };
+                        let prev_area = psv
+                            .get("%STATE_AREA")
+                            .map(|v| v.to_abap_string().trim().to_string())
+                            .unwrap_or_default();
+                        let prev_tky = psv.get("%TKY").map(AbapValue::to_abap_string);
+                        !(prev_area == state_area && prev_tky == tky_sig)
+                    });
+                    continue;
+                }
+            }
+            out_rows.push(row.clone());
+        }
+        Rc::make_mut(rc_t).rows = out_rows;
+    }
+}
+
+/// Populate default `%FAIL-CAUSE = 'UNSPECIFIC'` (`if_abap_behv=>cause-unspecific`) on `FAILED`
+/// rows appended by validations/actions without an explicit `%fail-cause`.
+fn ensure_failed_default_cause(failed: &mut AbapValue) {
+    let AbapValue::Struct(sv) = failed else {
+        return;
+    };
+    for field in &mut sv.fields {
+        let AbapValue::Table(rc_t) = field else {
+            continue;
+        };
+        let itab = Rc::make_mut(rc_t);
+        for row in &mut itab.rows {
+            if let AbapValue::Struct(rsv) = row
+                && let Some(fslot) = rsv.get_mut("%FAIL")
+            {
+                match fslot {
+                    AbapValue::Struct(fs) => {
+                        if let Some(cslot) = fs.get_mut("CAUSE")
+                            && cslot.is_initial()
+                        {
+                            *cslot = AbapValue::Str(Rc::from("UNSPECIFIC"));
+                        }
+                    }
+                    other if other.is_initial() => {
+                        *other = AbapValue::Str(Rc::from("UNSPECIFIC"));
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
 }
 
 fn changing_arg(param_name: &str, local_var_name: &str) -> HirCallArg {

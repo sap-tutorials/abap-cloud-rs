@@ -849,7 +849,14 @@ impl AbapValue {
             AbapType::NamedDataType(_) => Ok(self.clone()),
             AbapType::Struct(target_st) => match self {
                 Self::Struct(src_st) => {
-                    // Positional assignment if exact same layout, otherwise field-wise when compatible
+                    let is_rap_derived = |st: &StructType| {
+                        st.name
+                            .as_deref()
+                            .is_some_and(|n| n.starts_with('%') || n.contains(" LINE FOR "))
+                    };
+                    // Positional assignment if exact same layout, name-based for RAP derived structs
+                    // (e.g. Base vs Projection `%ELEMENT`/`%CONTROL`/`%DATA`/`REPORTED LINE FOR ...`),
+                    // otherwise positional fallback for flat/compatible ABAP structures.
                     if src_st.ty.fields.len() == target_st.fields.len()
                         && src_st
                             .ty
@@ -861,6 +868,19 @@ impl AbapValue {
                         let mut fields = Vec::with_capacity(target_st.fields.len());
                         for (val, tf) in src_st.fields.iter().zip(&target_st.fields) {
                             fields.push(val.convert_to(&tf.ty)?);
+                        }
+                        Ok(Self::Struct(Box::new(StructValue {
+                            ty: Rc::clone(target_st),
+                            fields,
+                        })))
+                    } else if is_rap_derived(&src_st.ty) || is_rap_derived(target_st) {
+                        let mut fields = Vec::with_capacity(target_st.fields.len());
+                        for tf in &target_st.fields {
+                            if let Some(sv) = src_st.get(&tf.name) {
+                                fields.push(sv.convert_to(&tf.ty)?);
+                            } else {
+                                fields.push(Self::initial_for(&tf.ty));
+                            }
                         }
                         Ok(Self::Struct(Box::new(StructValue {
                             ty: Rc::clone(target_st),

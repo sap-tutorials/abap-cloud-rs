@@ -37,6 +37,10 @@ pub struct WorkspaceRequest {
     pub max_heap_objects: Option<usize>,
     #[serde(default)]
     pub tables: HashMap<String, Vec<serde_json::Value>>,
+    #[serde(default)]
+    pub entry_class: Option<String>,
+    #[serde(default)]
+    pub active_file: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -160,12 +164,13 @@ pub fn run_workspace_json(req_json: &str) -> String {
     let cfg = cfg.clamped();
 
     let prog = compile_workspace(&ws);
+    let entry_cls = prog.resolve_entrypoint(req.entry_class.as_deref(), req.active_file.as_deref());
     let mut vm = Vm::new(&prog, cfg);
     if !req.tables.is_empty() {
         vm.load_table_rows(&req.tables);
     }
     let before_snap = (!req.run_unit_tests).then(|| vm.snapshot_all_tables());
-    let exec = vm.execute(req.run_unit_tests);
+    let exec = vm.execute_with_entrypoint(entry_cls.as_deref(), req.run_unit_tests);
     let plain = exec.console.plain_text();
     let ok = exec.runtime_error.is_none() && exec.unit_tests.iter().all(|u| u.passed);
     let (table_deltas, updated_tables) = if ok && let Some(snap) = &before_snap {
@@ -392,6 +397,10 @@ pub struct DebugRequest {
     pub max_trace_steps: usize,
     #[serde(default)]
     pub tables: HashMap<String, Vec<serde_json::Value>>,
+    #[serde(default)]
+    pub entry_class: Option<String>,
+    #[serde(default)]
+    pub active_file: Option<String>,
 }
 
 fn default_max_trace_steps() -> usize {
@@ -431,11 +440,13 @@ pub fn debug_workspace_json(req_json: &str) -> String {
     let cfg = cfg.clamped();
 
     let prog = compile_workspace(&ws);
+    let entry_cls = prog.resolve_entrypoint(req.entry_class.as_deref(), req.active_file.as_deref());
     let mut vm = Vm::new(&prog, cfg);
     if !req.tables.is_empty() {
         vm.load_table_rows(&req.tables);
     }
-    let trace = vm.execute_with_trace(
+    let trace = vm.execute_with_trace_and_entrypoint(
+        entry_cls.as_deref(),
         req.run_unit_tests,
         req.max_trace_steps.clamp(10, HARD_MAX_TRACE_STEPS),
     );
