@@ -48,6 +48,11 @@ pub fn build_adt_router(state: AdtState) -> Router {
         )
         .route("/sap/public/bc/icf/logoff", get(handlers::logoff_handler))
         .route(
+            "/sap/public/bc/icf/virtualhost",
+            get(handlers::virtualhost_handler),
+        )
+        .route("/sap/bc/adt/feeds", get(handlers::feeds_handler))
+        .route(
             "/sap/bc/adt/core/discovery",
             get(handlers::discovery_handler),
         )
@@ -314,6 +319,14 @@ pub fn build_adt_router(state: AdtState) -> Router {
         .route(
             "/sap/bc/adt/datapreview/freestyle",
             post(handlers::datapreview_freestyle_handler),
+        )
+        .route(
+            "/sap/bc/adt/datapreview/cds",
+            get(handlers::datapreview_cds_handler).post(handlers::datapreview_cds_handler),
+        )
+        .route(
+            "/sap/bc/adt/datapreview/ddic",
+            get(handlers::datapreview_ddic_handler).post(handlers::datapreview_ddic_handler),
         )
         // 13. Internal CAP cache-eviction hook (HMAC-SHA256 authenticated)
         .route(
@@ -1105,5 +1118,170 @@ mod tests {
         let np_xml = read_body(np).await;
         assert!(np_xml.contains("adtcore:name=\"ZPLAYGROUND\""));
         assert!(np_xml.contains("adtcore:name=\"ZCL_DEMO_HELLO\""));
+    }
+
+    #[tokio::test]
+    async fn eclipse_adt_compatibility_endpoints_work() {
+        let app = test_app();
+        let cookie = establish_session(&app).await;
+
+        // 1. GET /sap/public/bc/icf/virtualhost returns clean JSON
+        let vh = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/sap/public/bc/icf/virtualhost")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(vh.status(), StatusCode::OK);
+        assert!(
+            vh.headers()
+                .get(header::CONTENT_TYPE)
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .contains("application/json")
+        );
+        assert_eq!(read_body(vh).await, "{}");
+
+        // 2. GET /sap/bc/adt/feeds returns empty Atom feed (no 404 on Eclipse logon)
+        let feeds = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/sap/bc/adt/feeds")
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(feeds.status(), StatusCode::OK);
+        assert!(
+            feeds
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .contains("application/atom+xml")
+        );
+        assert!(read_body(feeds).await.contains("<atom:feed"));
+
+        // 3. Favorite package ZLOCAL (Eclipse Cloud default) lists playground objects
+        let zlocal = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/sap/bc/adt/repository/nodestructure?parent_name=ZLOCAL&parent_type=DEVC%2FK")
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(zlocal.status(), StatusCode::OK);
+        let zlocal_xml = read_body(zlocal).await;
+        assert!(zlocal_xml.contains("ZCL_DEMO_HELLO"));
+        assert!(zlocal_xml.contains("ZI_DEMO_FLIGHT"));
+
+        // 4. Class metadata advertises objectstructure link so Eclipse Outline loads cleanly
+        let cls = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/sap/bc/adt/oo/classes/zcl_demo_hello")
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(cls.status(), StatusCode::OK);
+        let cls_xml = read_body(cls).await;
+        assert!(
+            cls_xml.contains("rel=\"http://www.sap.com/adt/relations/objectstructure\""),
+            "expected objectstructure atom:link on class metadata: {cls_xml}"
+        );
+
+        // 5. Pretty printer settings uses Eclipse ADT's canonical ppsettings media type + StatusMessage on PUT
+        let pp_get = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/sap/bc/adt/abapsource/prettyprinter/settings")
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(pp_get.status(), StatusCode::OK);
+        assert!(
+            pp_get
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .contains("application/vnd.sap.adt.ppsettings+xml")
+        );
+        let pp_put = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::PUT)
+                    .uri("/sap/bc/adt/abapsource/prettyprinter/settings")
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::from(
+                        r#"<prettyprintersettings:PrettyPrinterSettings xmlns:prettyprintersettings="http://www.sap.com/adt/prettyprintersettings" prettyprintersettings:indentation="true" prettyprintersettings:style="keywordLower"/>"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(pp_put.status(), StatusCode::OK);
+        assert!(read_body(pp_put).await.contains("<SEVERITY>OK</SEVERITY>"));
+
+        // 6. Eclipse F8 Data Preview on CDS View Entity (/datapreview/cds) & DDIC Table (/datapreview/ddic)
+        let cds_dp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/sap/bc/adt/datapreview/cds?object_name=ZI_DEMO_FLIGHT&rowNumber=5")
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(cds_dp.status(), StatusCode::OK);
+        let cds_xml = read_body(cds_dp).await;
+        assert!(cds_xml.contains("<dataPreview:name>ZI_DEMO_FLIGHT</dataPreview:name>"));
+        assert!(
+            cds_xml
+                .contains("<dataPreview:cdsEntityName>ZI_DEMO_FLIGHT</dataPreview:cdsEntityName>")
+        );
+        assert!(cds_xml.contains("<dataPreview:data>LH</dataPreview:data>"));
+
+        let ddic_dp = app
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/sap/bc/adt/datapreview/ddic?ddicEntityName=%2FDMO%2FFLIGHT&rowNumber=5")
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ddic_dp.status(), StatusCode::OK);
+        let ddic_xml = read_body(ddic_dp).await;
+        assert!(ddic_xml.contains("<dataPreview:name>/DMO/FLIGHT</dataPreview:name>"));
+        assert!(ddic_xml.contains("<dataPreview:data>LH</dataPreview:data>"));
     }
 }

@@ -25,9 +25,9 @@ use crate::xml::{
     abapunit_result_xml, activation_xml, atc_background_run_status_xml, atc_customizing_xml,
     atc_run_xml, atc_variants_xml, atc_worklist_xml, check_reporters_xml, checkruns_xml,
     compatibility_graph_xml, completion_proposals_xml, datapreview_xml, discovery_xml,
-    dmo_table_ddl_source, dmo_table_metadata_xml, elementinfo_xml, extract_all_xml_attrs,
-    extract_xml_attr, extract_xml_tag_text, http_session_xml, inactive_objects_xml,
-    lock_result_xml, nodestructure_dmo_tables_xml, nodestructure_objects_xml,
+    dmo_table_ddl_source, dmo_table_metadata_xml, elementinfo_xml, empty_feeds_xml,
+    extract_all_xml_attrs, extract_xml_attr, extract_xml_tag_text, http_session_xml,
+    inactive_objects_xml, lock_result_xml, nodestructure_dmo_tables_xml, nodestructure_objects_xml,
     nodestructure_packages_xml, object_metadata_xml, objectstructure_xml, package_metadata_xml,
     prettyprinter_settings_xml, quickfix_evaluation_xml, quickfix_mutation_xml, quicksearch_xml,
     repository_nodepath_xml, repository_typestructure_xml, srvd_sourcetypes_xml,
@@ -234,6 +234,32 @@ pub async fn sessions_delete_handler(
     StatusCode::OK.into_response()
 }
 
+/// `GET /sap/public/bc/icf/virtualhost` — ADT Cloud Project wizard host-discovery endpoint.
+/// Returning `{}` tells Eclipse ADT & `SAPSE.adt-vscode` to use the entered host for both UI and API
+/// when connecting directly (the portal AppRouter overrides this with `{ relatedUrls: { ui, api } }`
+/// when fronted by a CDN that restricts `PUT`/`DELETE`).
+pub async fn virtualhost_handler() -> Response {
+    (
+        StatusCode::OK,
+        [(header::CONTENT_TYPE, "application/json; charset=utf-8")],
+        "{}",
+    )
+        .into_response()
+}
+
+/// `GET /sap/bc/adt/feeds` — empty Atom feed for Eclipse ADT's `FeedsLogonListener`.
+pub async fn feeds_handler(State(state): State<AdtState>, headers: HeaderMap) -> Response {
+    let cookie_sid = extract_session_cookie(&headers);
+    let (_, csrf) = state.store.ensure_session(None, cookie_sid.as_deref());
+    xml_response(
+        StatusCode::OK,
+        "application/atom+xml; type=feed; charset=utf-8",
+        empty_feeds_xml(),
+        &csrf,
+        None,
+    )
+}
+
 /// `GET /sap/public/bc/icf/logoff`
 pub async fn logoff_handler(State(state): State<AdtState>, headers: HeaderMap) -> Response {
     if let Some(sid) = extract_session_cookie(&headers) {
@@ -377,7 +403,8 @@ pub async fn nodestructure_handler(
         } else if parent_name == "/DMO/FLIGHT" {
             let schemas = builtin_dmo_schemas();
             nodestructure_dmo_tables_xml(&schemas, node_key.as_deref())
-        } else if parent_name == DEFAULT_PACKAGE || parent_name == "$TMP" {
+        } else if parent_name == DEFAULT_PACKAGE || parent_name == "$TMP" || parent_name == "ZLOCAL"
+        {
             let objs: Vec<&AdtObject> = session.objects.values().collect();
             nodestructure_objects_xml(&objs, node_key.as_deref())
         } else {
@@ -444,7 +471,7 @@ pub async fn quicksearch_handler(
     let (csrf, xml) = state.store.with_session(cookie_sid.as_deref(), |session| {
         let mut hits: Vec<(String, String, String, String, String)> = Vec::new();
 
-        // Packages (`ZPLAYGROUND` and `$TMP` alias)
+        // Packages (`ZPLAYGROUND`, `ZLOCAL` default Eclipse Cloud favorite, and `$TMP` alias)
         if obj_type_filter.is_empty() || obj_type_filter.contains("DEVC") {
             if wildcard_match(&raw_query, DEFAULT_PACKAGE) {
                 hits.push((
@@ -454,7 +481,17 @@ pub async fn quicksearch_handler(
                     DEFAULT_PACKAGE.into(),
                     "ABAP Cloud Playground Package".into(),
                 ));
-            } else if wildcard_match(&raw_query, "$TMP") {
+            }
+            if wildcard_match(&raw_query, "ZLOCAL") {
+                hits.push((
+                    "/sap/bc/adt/packages/zlocal".into(),
+                    "DEVC/K".into(),
+                    "ZLOCAL".into(),
+                    "ZLOCAL".into(),
+                    "Local Cloud Package (mapped to ZPLAYGROUND)".into(),
+                ));
+            }
+            if wildcard_match(&raw_query, "$TMP") {
                 hits.push((
                     "/sap/bc/adt/packages/%24tmp".into(),
                     "DEVC/K".into(),
@@ -1751,7 +1788,7 @@ pub async fn prettyprinter_settings_get_handler(
     });
     xml_response(
         StatusCode::OK,
-        "application/vnd.sap.adt.prettyprintersettings+xml; charset=utf-8",
+        "application/vnd.sap.adt.ppsettings+xml; charset=utf-8",
         xml,
         &csrf,
         None,
@@ -1776,7 +1813,13 @@ pub async fn prettyprinter_settings_put_handler(
         session.pretty_printer_style = style;
         session.csrf_token.clone()
     });
-    plain_response(StatusCode::OK, String::new(), &csrf, None)
+    xml_response(
+        StatusCode::OK,
+        "application/vnd.sap.as+xml; charset=utf-8; dataname=com.sap.adt.StatusMessage",
+        validation_ok_xml(),
+        &csrf,
+        None,
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -2512,15 +2555,66 @@ pub async fn datapreview_freestyle_handler(
     Query(params): Query<HashMap<String, String>>,
     body: Bytes,
 ) -> Response {
-    let cookie_sid = extract_session_cookie(&headers);
-    let sql = String::from_utf8_lossy(&body).into_owned();
+    datapreview_execute(&state, &headers, &params, &body).await
+}
+
+/// `GET` / `POST /sap/bc/adt/datapreview/cds` — Eclipse ADT `F8` Data Preview on CDS View Entities.
+pub async fn datapreview_cds_handler(
+    State(state): State<AdtState>,
+    headers: HeaderMap,
+    Query(params): Query<HashMap<String, String>>,
+    body: Bytes,
+) -> Response {
+    datapreview_execute(&state, &headers, &params, &body).await
+}
+
+/// `GET` / `POST /sap/bc/adt/datapreview/ddic` — Eclipse ADT `F8` Data Preview on DDIC tables.
+pub async fn datapreview_ddic_handler(
+    State(state): State<AdtState>,
+    headers: HeaderMap,
+    Query(params): Query<HashMap<String, String>>,
+    body: Bytes,
+) -> Response {
+    datapreview_execute(&state, &headers, &params, &body).await
+}
+
+async fn datapreview_execute(
+    state: &AdtState,
+    headers: &HeaderMap,
+    params: &HashMap<String, String>,
+    body: &Bytes,
+) -> Response {
+    let cookie_sid = extract_session_cookie(headers);
+    let sql = String::from_utf8_lossy(body).into_owned();
     let max_rows = params
         .get("rowNumber")
         .and_then(|s| s.parse::<usize>().ok())
         .unwrap_or(100)
         .min(500);
 
-    let entity_name = extract_from_entity(&sql).unwrap_or_else(|| "/DMO/FLIGHT".to_owned());
+    let entity_from_query = params
+        .get("object_name")
+        .or_else(|| params.get("cdsEntityName"))
+        .or_else(|| params.get("ddlSourceName"))
+        .or_else(|| params.get("ddicEntityName"))
+        .map(|s| decode_adt_name(s))
+        .filter(|s| !s.is_empty());
+
+    let entity_name = entity_from_query
+        .or_else(|| extract_from_entity(&sql))
+        .unwrap_or_else(|| "/DMO/FLIGHT".to_owned());
+
+    let accept = headers
+        .get(header::ACCEPT)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default();
+    let content_type = if accept.contains("application/vnd.sap.adt.datapreview.table+xml")
+        && !accept.contains("application/vnd.sap.adt.datapreview.table.v1+xml")
+    {
+        "application/vnd.sap.adt.datapreview.table+xml; charset=utf-8"
+    } else {
+        "application/vnd.sap.adt.datapreview.table.v1+xml; charset=utf-8"
+    };
 
     let (csrf, files) = state.store.with_session(cookie_sid.as_deref(), |session| {
         (
@@ -2544,7 +2638,7 @@ pub async fn datapreview_freestyle_handler(
     match preview {
         Ok(Ok(data)) => xml_response(
             StatusCode::OK,
-            "application/vnd.sap.adt.datapreview.table.v1+xml; charset=utf-8",
+            content_type,
             datapreview_xml(&data),
             &csrf,
             None,
