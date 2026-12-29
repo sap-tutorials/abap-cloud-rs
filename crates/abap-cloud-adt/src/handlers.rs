@@ -30,7 +30,8 @@ use crate::xml::{
     lock_result_xml, nodestructure_dmo_tables_xml, nodestructure_objects_xml,
     nodestructure_packages_xml, object_metadata_xml, objectstructure_xml, package_metadata_xml,
     prettyprinter_settings_xml, quickfix_evaluation_xml, quickfix_mutation_xml, quicksearch_xml,
-    syntax_check_result_xml, transportchecks_xml, xml_unescape,
+    repository_nodepath_xml, repository_typestructure_xml, srvd_sourcetypes_xml,
+    syntax_check_result_xml, transportchecks_xml, validation_ok_xml, xml_unescape,
 };
 
 /// Shared ADT server state.
@@ -380,24 +381,33 @@ pub async fn quicksearch_handler(
     let (csrf, xml) = state.store.with_session(cookie_sid.as_deref(), |session| {
         let mut hits: Vec<(String, String, String, String, String)> = Vec::new();
 
-        // Packages
-        if (obj_type_filter.is_empty() || obj_type_filter.contains("DEVC"))
-            && wildcard_match(&raw_query, DEFAULT_PACKAGE)
-        {
-            hits.push((
-                "/sap/bc/adt/packages/zplayground".into(),
-                "DEVC/K".into(),
-                DEFAULT_PACKAGE.into(),
-                DEFAULT_PACKAGE.into(),
-                "ABAP Cloud Playground Package".into(),
-            ));
+        // Packages (`ZPLAYGROUND` and `$TMP` alias)
+        if obj_type_filter.is_empty() || obj_type_filter.contains("DEVC") {
+            if wildcard_match(&raw_query, DEFAULT_PACKAGE) {
+                hits.push((
+                    "/sap/bc/adt/packages/zplayground".into(),
+                    "DEVC/K".into(),
+                    DEFAULT_PACKAGE.into(),
+                    DEFAULT_PACKAGE.into(),
+                    "ABAP Cloud Playground Package".into(),
+                ));
+            } else if wildcard_match(&raw_query, "$TMP") {
+                hits.push((
+                    "/sap/bc/adt/packages/%24tmp".into(),
+                    "DEVC/K".into(),
+                    "$TMP".into(),
+                    "$TMP".into(),
+                    "Local Playground Package (mapped to ZPLAYGROUND)".into(),
+                ));
+            }
         }
 
         // Session workspace objects
         for obj in session.objects.values() {
             let type_ok = obj_type_filter.is_empty()
                 || obj_type_filter.contains(obj.obj_type.short_type())
-                || obj_type_filter.contains(obj.obj_type.adt_type());
+                || obj_type_filter.contains(obj.obj_type.adt_type())
+                || (obj.obj_type == AdtObjectType::Ddls && obj_type_filter.contains("STOB"));
             if type_ok && wildcard_match(&raw_query, &obj.name) {
                 hits.push((
                     obj.uri(),
@@ -457,6 +467,172 @@ pub async fn transportchecks_handler(
         &csrf,
         None,
     )
+}
+
+/// `POST /sap/bc/adt/repository/nodepath?uri=...` — maps an ADT URI to its package/category tree path.
+pub async fn nodepath_handler(
+    State(state): State<AdtState>,
+    headers: HeaderMap,
+    Query(params): Query<HashMap<String, String>>,
+) -> Response {
+    let cookie_sid = extract_session_cookie(&headers);
+    let raw_uri = params.get("uri").map(String::as_str).unwrap_or_default();
+
+    let found = state.store.with_session(cookie_sid.as_deref(), |session| {
+        let csrf = session.csrf_token.clone();
+        if let Some(obj) = session.find_by_uri(raw_uri) {
+            let cat = match obj.obj_type {
+                AdtObjectType::Clas | AdtObjectType::Intf => "source_library",
+                AdtObjectType::Srvd => "business_services",
+                AdtObjectType::Ddls
+                | AdtObjectType::Bdef
+                | AdtObjectType::Ddlx
+                | AdtObjectType::Dcls => "core_data_services",
+            };
+            return Some((
+                csrf,
+                repository_nodepath_xml(
+                    &obj.package,
+                    &obj.uri(),
+                    obj.obj_type.adt_type(),
+                    &obj.name,
+                    cat,
+                ),
+            ));
+        }
+        // Also support read-only /DMO/* DDIC tables
+        let lower = raw_uri.to_ascii_lowercase();
+        if let Some(idx) = lower.find("/sap/bc/adt/ddic/tables/") {
+            let seg = lower[idx + "/sap/bc/adt/ddic/tables/".len()..]
+                .split(['/', '?', '#'])
+                .next()
+                .unwrap_or_default();
+            let tbl_name = decode_adt_name(seg);
+            if let Some(schema) = builtin_dmo_schemas()
+                .into_iter()
+                .find(|s| s.name == tbl_name)
+            {
+                let encoded = schema.name.to_ascii_lowercase().replace('/', "%2f");
+                return Some((
+                    csrf,
+                    repository_nodepath_xml(
+                        "/DMO/FLIGHT",
+                        &format!("/sap/bc/adt/ddic/tables/{encoded}"),
+                        "TABL/DT",
+                        &schema.name,
+                        "dictionary",
+                    ),
+                ));
+            }
+        }
+        None
+    });
+
+    match found {
+        Some((csrf, xml)) => xml_response(
+            StatusCode::OK,
+            "application/xml; charset=utf-8",
+            xml,
+            &csrf,
+            None,
+        ),
+        None => (
+            StatusCode::NOT_FOUND,
+            format!("ADT URI `{raw_uri}` not found."),
+        )
+            .into_response(),
+    }
+}
+
+/// `POST /sap/bc/adt/repository/typestructure` — Workbench Object Type Registry (`WbTypeRegistry`).
+pub async fn typestructure_handler(State(state): State<AdtState>, headers: HeaderMap) -> Response {
+    let cookie_sid = extract_session_cookie(&headers);
+    let (_, csrf) = state.store.ensure_session(None, cookie_sid.as_deref());
+    xml_response(
+        StatusCode::OK,
+        "application/vnd.sap.as+xml; charset=utf-8; dataname=com.sap.adt.RepositoryTypeList",
+        repository_typestructure_xml(),
+        &csrf,
+        None,
+    )
+}
+
+/// `GET /sap/bc/adt/ddic/srvd/sourcetypes` — Service Definition source types value list.
+pub async fn srvd_sourcetypes_handler(
+    State(state): State<AdtState>,
+    headers: HeaderMap,
+) -> Response {
+    let cookie_sid = extract_session_cookie(&headers);
+    let (_, csrf) = state.store.ensure_session(None, cookie_sid.as_deref());
+    xml_response(
+        StatusCode::OK,
+        "application/vnd.sap.adt.nameditems.v1+xml; charset=utf-8",
+        srvd_sourcetypes_xml(),
+        &csrf,
+        None,
+    )
+}
+
+/// `POST /sap/bc/adt/oo/validation/objectname` & CDS/RAP creation validation endpoints.
+pub async fn validation_objectname_handler(
+    State(state): State<AdtState>,
+    headers: HeaderMap,
+    Query(params): Query<HashMap<String, String>>,
+) -> Response {
+    let cookie_sid = extract_session_cookie(&headers);
+    let objname = params
+        .get("objname")
+        .or_else(|| params.get("name"))
+        .map(String::as_str)
+        .unwrap_or_default();
+
+    let validated = match validate_object_name(objname) {
+        Ok(n) => n,
+        Err(msg) => return (StatusCode::BAD_REQUEST, msg).into_response(),
+    };
+
+    let objtype = params
+        .get("objtype")
+        .map(|s| s.to_ascii_uppercase())
+        .unwrap_or_default();
+
+    let check = state.store.with_session(cookie_sid.as_deref(), |session| {
+        let duplicate = session.objects.values().any(|o| {
+            o.name == validated
+                && (objtype.is_empty() || o.obj_type.adt_type().eq_ignore_ascii_case(&objtype))
+        });
+        if duplicate {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                format!("Object `{validated}` already exists in this playground session."),
+            ));
+        }
+        if let Err(limit_err) = session.check_sandbox_limits(1, 0) {
+            return Err((StatusCode::BAD_REQUEST, limit_err));
+        }
+        Ok(session.csrf_token.clone())
+    });
+
+    let accept = headers
+        .get(header::ACCEPT)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default();
+    let content_type = if accept.contains("com.sap.adt.StatusMessage") {
+        "application/vnd.sap.as+xml; charset=utf-8; dataname=com.sap.adt.StatusMessage"
+    } else {
+        "application/vnd.sap.as+xml; charset=utf-8; dataname=com.sap.adt.oo.clifname.check"
+    };
+
+    match check {
+        Ok(csrf) => xml_response(
+            StatusCode::OK,
+            content_type,
+            validation_ok_xml(),
+            &csrf,
+            None,
+        ),
+        Err((status, msg)) => (status, msg).into_response(),
+    }
 }
 
 // ---------------------------------------------------------------------------

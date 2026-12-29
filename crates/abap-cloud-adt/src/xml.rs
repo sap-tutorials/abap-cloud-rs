@@ -133,29 +133,61 @@ pub fn discovery_xml() -> String {
     </app:collection>
     <app:collection href="/sap/bc/adt/ddic/ddl/sources">
       <atom:title>CDS Data Definitions</atom:title>
-      <atom:category term="ddlsources" scheme="http://www.sap.com/adt/categories/ddic/ddl"/>
+      <atom:category term="ddlsources" scheme="http://www.sap.com/adt/categories/ddic/ddlsources"/>
+      <app:accept>application/vnd.sap.adt.ddlSource+xml</app:accept>
       <app:accept>application/vnd.sap.adt.ddl.source.v2+xml</app:accept>
       <app:accept>application/vnd.sap.adt.ddl.source+xml</app:accept>
     </app:collection>
+    <app:collection href="/sap/bc/adt/ddic/ddl/validation">
+      <atom:title>CDS Data Definition Validation</atom:title>
+      <atom:category term="validation" scheme="http://www.sap.com/adt/categories/ddic/ddlsources"/>
+      <adtcomp:templateLinks>
+        <adtcomp:templateLink rel="http://www.sap.com/adt/categories/ddic/ddlsources/validation" template="/sap/bc/adt/ddic/ddl/validation{?objname,packagename,description,template}"/>
+      </adtcomp:templateLinks>
+    </app:collection>
     <app:collection href="/sap/bc/adt/bo/behaviordefinitions">
       <atom:title>Behavior Definitions</atom:title>
-      <atom:category term="behaviordefinitions" scheme="http://www.sap.com/adt/categories/bo"/>
+      <atom:category term="bdef" scheme="http://www.sap.com/wbobj/raps"/>
       <app:accept>application/vnd.sap.adt.blues.v1+xml</app:accept>
+    </app:collection>
+    <app:collection href="/sap/bc/adt/bo/behaviordefinitions/validation">
+      <atom:title>Behavior Definition Validation</atom:title>
+      <atom:category term="bdef/validation" scheme="http://www.sap.com/wbobj/raps"/>
     </app:collection>
     <app:collection href="/sap/bc/adt/ddic/srvd/sources">
       <atom:title>Service Definitions</atom:title>
-      <atom:category term="srvdsources" scheme="http://www.sap.com/adt/categories/ddic/srvd"/>
+      <atom:category term="srvdsrv" scheme="http://www.sap.com/wbobj/raps"/>
       <app:accept>application/vnd.sap.adt.ddic.srvd.v1+xml</app:accept>
+    </app:collection>
+    <app:collection href="/sap/bc/adt/ddic/srvd/validation">
+      <atom:title>Service Definition Validation</atom:title>
+      <atom:category term="srvdsrv/validation" scheme="http://www.sap.com/wbobj/raps"/>
+    </app:collection>
+    <app:collection href="/sap/bc/adt/ddic/srvd/sourcetypes">
+      <atom:title>Service Definition Source Types</atom:title>
+      <atom:category term="srvd/sourceTypes" scheme="http://www.sap.com/wbobj/raps"/>
     </app:collection>
     <app:collection href="/sap/bc/adt/ddic/ddlx/sources">
       <atom:title>Metadata Extensions</atom:title>
-      <atom:category term="ddlxsources" scheme="http://www.sap.com/adt/categories/ddic/ddlx"/>
+      <atom:category term="ddlxex" scheme="http://www.sap.com/wbobj/cds"/>
       <app:accept>application/vnd.sap.adt.ddic.ddlx.v1+xml</app:accept>
+    </app:collection>
+    <app:collection href="/sap/bc/adt/ddic/ddlx/validation">
+      <atom:title>Metadata Extension Validation</atom:title>
+      <atom:category term="ddlxex/validation" scheme="http://www.sap.com/wbobj/cds"/>
     </app:collection>
     <app:collection href="/sap/bc/adt/acm/dcl/sources">
       <atom:title>Access Controls</atom:title>
-      <atom:category term="dclsources" scheme="http://www.sap.com/adt/categories/acm/dcl"/>
+      <atom:category term="dclsources" scheme="http://www.sap.com/adt/categories/acm/dclsources"/>
+      <app:accept>application/vnd.sap.adt.dclSource+xml</app:accept>
       <app:accept>application/vnd.sap.adt.acm.dcl.source.v1+xml</app:accept>
+    </app:collection>
+    <app:collection href="/sap/bc/adt/acm/dcl/validation">
+      <atom:title>Access Control Validation</atom:title>
+      <atom:category term="validation" scheme="http://www.sap.com/adt/categories/acm/dclsources"/>
+      <adtcomp:templateLinks>
+        <adtcomp:templateLink rel="http://www.sap.com/adt/categories/acm/dclsources/validation" template="/sap/bc/adt/acm/dcl/validation{?objname,packagename,description,template}"/>
+      </adtcomp:templateLinks>
     </app:collection>
     <app:collection href="/sap/bc/adt/ddic/tables">
       <atom:title>Database Tables</atom:title>
@@ -171,9 +203,13 @@ pub fn discovery_xml() -> String {
       <atom:category term="nodestructure" scheme="http://www.sap.com/adt/categories/repository"/>
       <app:accept>application/vnd.sap.as+xml;charset=UTF-8;dataname=null</app:accept>
     </app:collection>
+    <app:collection href="/sap/bc/adt/repository/nodepath">
+      <atom:title>Repository Node Path</atom:title>
+      <atom:category term="nodepath" scheme="http://www.sap.com/adt/categories/respository"/>
+    </app:collection>
     <app:collection href="/sap/bc/adt/repository/informationsystem/search">
       <atom:title>Repository Information System Search</atom:title>
-      <atom:category term="search" scheme="http://www.sap.com/adt/categories/repository"/>
+      <atom:category term="search" scheme="http://www.sap.com/adt/categories/respository"/>
       <adtcomp:templateLinks>
         <adtcomp:templateLink rel="http://www.sap.com/adt/relations/informationsystem/search/quicksearch" template="/sap/bc/adt/repository/informationsystem/search{?operation,query,useWorklist,noDescription,maxResults,objectType,packageName,userName}" type="application/xml"/>
       </adtcomp:templateLinks>
@@ -207,6 +243,7 @@ pub fn discovery_xml() -> String {
     <app:collection href="/sap/bc/adt/cts/transportchecks">
       <atom:title>Transport Checks</atom:title>
       <atom:category term="transportchecks" scheme="http://www.sap.com/adt/categories/cts"/>
+      <app:accept>application/vnd.sap.as+xml;charset=utf-8;dataname=com.sap.adt.transport.service.checkData</app:accept>
     </app:collection>
     <app:collection href="/sap/bc/adt/abapunit/testruns">
       <atom:title>ABAP Unit Testruns</atom:title>
@@ -339,11 +376,14 @@ pub fn compatibility_graph_xml() -> String {
                 "fullRepositoryTree",
                 "repositoryQueryService",
                 "typeMetaData",
+                "treePath",
             ],
         ),
         ("COM.SAP.ADT.SOURCESERVICES", &["outline", "codecompletion"]),
         ("COM.SAP.ADT.ATC", &["atc"]),
         ("COM.SAP.ADT.SAPGUI", &["reentranceTickets"]),
+        ("COM.SAP.ADT.WBTYPEREGISTRY", &["fullTypeMetaData"]),
+        ("COM.SAP.CTS", &["service", "resource"]),
     ];
 
     let edges: &[(&str, &str, &str, &str, bool)] = &[
@@ -782,6 +822,174 @@ pub fn lock_result_xml(lock_handle: &str) -> String {
   </asx:values>
 </asx:abap>"#
     )
+}
+
+/// `POST /sap/bc/adt/repository/nodepath?uri=...` (`application/xml`).
+///
+/// Maps an ADT object URI back to its repository tree path (package -> object) so
+/// newly created objects auto-open in VS Code and Quick Open (`Ctrl+Shift+A`) resolves files.
+#[must_use]
+pub fn repository_nodepath_xml(
+    package_name: &str,
+    object_uri: &str,
+    object_type: &str,
+    object_name: &str,
+    category: &str,
+) -> String {
+    let pkg_low = package_name.to_ascii_lowercase().replace('/', "%2f");
+    let pkg_uri = format!("/sap/bc/adt/packages/{pkg_low}");
+    format!(
+        r#"<?xml version="1.0" encoding="utf-8"?>
+<projectexplorer:nodepath xmlns:projectexplorer="http://www.sap.com/adt/projectexplorer" xmlns:adtcore="http://www.sap.com/adt/core">
+  <projectexplorer:objectLinkReferences>
+    <projectexplorer:objectLinkReference adtcore:uri="{}" adtcore:type="DEVC/K" adtcore:name="{}" projectexplorer:category="package"/>
+    <projectexplorer:objectLinkReference adtcore:uri="{}" adtcore:type="{}" adtcore:name="{}" projectexplorer:category="{}"/>
+  </projectexplorer:objectLinkReferences>
+  <projectexplorer:author name="{DEFAULT_USER}"/>
+</projectexplorer:nodepath>"#,
+        xml_escape(&pkg_uri),
+        xml_escape(package_name),
+        xml_escape(object_uri),
+        xml_escape(object_type),
+        xml_escape(object_name),
+        xml_escape(category),
+    )
+}
+
+/// `POST /sap/bc/adt/repository/typestructure` response XML
+/// (`application/vnd.sap.as+xml; charset=utf-8; dataname=com.sap.adt.RepositoryTypeList`).
+///
+/// Populates `SAPSE.adt-vscode`'s Workbench Type Registry (`WbTypeRegistry`) so
+/// **ABAP: Create New Object** lists all ABAP Cloud object types supported by the playground.
+#[must_use]
+pub fn repository_typestructure_xml() -> String {
+    let entries: &[(&str, &str, &str, &str, &str, &str)] = &[
+        (
+            "CLAS/OC",
+            "Class",
+            "Classes",
+            "source_library",
+            "Source Code Library",
+            "/sap/bc/adt/oo/classes/{name}",
+        ),
+        (
+            "INTF/OI",
+            "Interface",
+            "Interfaces",
+            "source_library",
+            "Source Code Library",
+            "/sap/bc/adt/oo/interfaces/{name}",
+        ),
+        (
+            "DDLS/DF",
+            "Data Definition",
+            "Data Definitions",
+            "core_data_services",
+            "Core Data Services",
+            "/sap/bc/adt/ddic/ddl/sources/{name}",
+        ),
+        (
+            "BDEF/BDO",
+            "Behavior Definition",
+            "Behavior Definitions",
+            "core_data_services",
+            "Core Data Services",
+            "/sap/bc/adt/bo/behaviordefinitions/{name}",
+        ),
+        (
+            "SRVD/SRV",
+            "Service Definition",
+            "Service Definitions",
+            "business_services",
+            "Business Services",
+            "/sap/bc/adt/ddic/srvd/sources/{name}",
+        ),
+        (
+            "DDLX/EX",
+            "Metadata Extension",
+            "Metadata Extensions",
+            "core_data_services",
+            "Core Data Services",
+            "/sap/bc/adt/ddic/ddlx/sources/{name}",
+        ),
+        (
+            "DCLS/DL",
+            "Access Control",
+            "Access Controls",
+            "core_data_services",
+            "Core Data Services",
+            "/sap/bc/adt/acm/dcl/sources/{name}",
+        ),
+    ];
+
+    let mut body = String::new();
+    for (wb_type, label, plural, cat, cat_label, uri_tmpl) in entries {
+        body.push_str(&format!(
+            r#"      <SEU_ADT_OBJECT_TYPE_DESCRIPTOR>
+        <OBJECT_TYPE>{wb_type}</OBJECT_TYPE>
+        <CATEGORY>{cat}</CATEGORY>
+        <OBJECT_TYPE_LABEL>{label}</OBJECT_TYPE_LABEL>
+        <OBJECT_TYPE_LABEL_PLURAL>{plural}</OBJECT_TYPE_LABEL_PLURAL>
+        <CATEGORY_LABEL>{cat_label}</CATEGORY_LABEL>
+        <PARENT_OBJECT_TYPE/>
+        <OBJNAME_MAXLENGTH>30</OBJNAME_MAXLENGTH>
+        <URI_TEMPLATE>{uri_tmpl}</URI_TEMPLATE>
+        <CAPABILITIES>
+          <SEU_ACTION>CREATE</SEU_ACTION>
+          <SEU_ACTION>EDIT</SEU_ACTION>
+          <SEU_ACTION>SHOW</SEU_ACTION>
+          <SEU_ACTION>DELETE</SEU_ACTION>
+        </CAPABILITIES>
+        <USER_AUTHORIZATIONS>
+          <SEU_ACTION>CREATE</SEU_ACTION>
+          <SEU_ACTION>EDIT</SEU_ACTION>
+          <SEU_ACTION>SHOW</SEU_ACTION>
+          <SEU_ACTION>DELETE</SEU_ACTION>
+        </USER_AUTHORIZATIONS>
+      </SEU_ADT_OBJECT_TYPE_DESCRIPTOR>
+"#
+        ));
+    }
+
+    format!(
+        r#"<?xml version="1.0" encoding="utf-8"?>
+<asx:abap xmlns:asx="http://www.sap.com/abapxml" version="1.0">
+  <asx:values>
+    <DATA>
+{body}    </DATA>
+  </asx:values>
+</asx:abap>"#
+    )
+}
+
+/// `GET /sap/bc/adt/ddic/srvd/sourcetypes` (`application/vnd.sap.adt.nameditems.v1+xml`).
+#[must_use]
+pub fn srvd_sourcetypes_xml() -> String {
+    r#"<?xml version="1.0" encoding="utf-8"?>
+<nameditem:namedItemList xmlns:nameditem="http://www.sap.com/adt/nameditem">
+  <nameditem:totalItemCount>1</nameditem:totalItemCount>
+  <nameditem:namedItem>
+    <nameditem:name>S</nameditem:name>
+    <nameditem:description>Definition</nameditem:description>
+  </nameditem:namedItem>
+</nameditem:namedItemList>"#
+        .to_owned()
+}
+
+/// `POST /sap/bc/adt/oo/validation/objectname` and CDS/RAP creation validation response XML
+/// (`application/vnd.sap.as+xml; charset=utf-8; dataname=com.sap.adt.oo.clifname.check`).
+#[must_use]
+pub fn validation_ok_xml() -> String {
+    r#"<?xml version="1.0" encoding="utf-8"?>
+<asx:abap xmlns:asx="http://www.sap.com/abapxml" version="1.0">
+  <asx:values>
+    <DATA>
+      <SEVERITY>OK</SEVERITY>
+      <SHORT_TEXT/>
+    </DATA>
+  </asx:values>
+</asx:abap>"#
+        .to_owned()
 }
 
 /// `GET /sap/bc/adt/checkruns/reporters` response XML (`application/vnd.sap.adt.reporters+xml`).

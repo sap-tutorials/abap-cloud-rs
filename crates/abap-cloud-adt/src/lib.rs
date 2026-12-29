@@ -50,10 +50,18 @@ pub fn build_adt_router(state: AdtState) -> Router {
             "/sap/bc/adt/compatibility/graph",
             get(handlers::compatibility_graph_handler),
         )
-        // 2. Repository tree, packages, quicksearch & local transport checks
+        // 2. Repository tree, packages, quicksearch, typestructure & local transport checks
         .route(
             "/sap/bc/adt/repository/nodestructure",
             post(handlers::nodestructure_handler),
+        )
+        .route(
+            "/sap/bc/adt/repository/nodepath",
+            post(handlers::nodepath_handler),
+        )
+        .route(
+            "/sap/bc/adt/repository/typestructure",
+            post(handlers::typestructure_handler),
         )
         .route(
             "/sap/bc/adt/packages/{name}",
@@ -66,6 +74,34 @@ pub fn build_adt_router(state: AdtState) -> Router {
         .route(
             "/sap/bc/adt/cts/transportchecks",
             post(handlers::transportchecks_handler),
+        )
+        .route(
+            "/sap/bc/adt/oo/validation/objectname",
+            post(handlers::validation_objectname_handler),
+        )
+        .route(
+            "/sap/bc/adt/ddic/ddl/validation",
+            post(handlers::validation_objectname_handler),
+        )
+        .route(
+            "/sap/bc/adt/bo/behaviordefinitions/validation",
+            post(handlers::validation_objectname_handler),
+        )
+        .route(
+            "/sap/bc/adt/ddic/srvd/validation",
+            post(handlers::validation_objectname_handler),
+        )
+        .route(
+            "/sap/bc/adt/ddic/srvd/sourcetypes",
+            get(handlers::srvd_sourcetypes_handler),
+        )
+        .route(
+            "/sap/bc/adt/ddic/ddlx/validation",
+            post(handlers::validation_objectname_handler),
+        )
+        .route(
+            "/sap/bc/adt/acm/dcl/validation",
+            post(handlers::validation_objectname_handler),
         )
         // 3. ABAP Classes (CLAS) + includes + F9 ClassRun
         .route("/sap/bc/adt/oo/classes", post(handlers::clas_create))
@@ -945,5 +981,118 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(tabl_check.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn object_creation_typestructure_validation_sourcetypes_and_nodepath_work() {
+        let app = test_app();
+        let cookie = establish_session(&app).await;
+
+        // 1. POST /sap/bc/adt/repository/typestructure lists all 7 ABAP Cloud types with CREATE auth
+        let ts = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/sap/bc/adt/repository/typestructure")
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ts.status(), StatusCode::OK);
+        assert!(
+            ts.headers()
+                .get(header::CONTENT_TYPE)
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .contains("dataname=com.sap.adt.RepositoryTypeList")
+        );
+        let ts_xml = read_body(ts).await;
+        for wb_type in [
+            "CLAS/OC", "INTF/OI", "DDLS/DF", "BDEF/BDO", "SRVD/SRV", "DDLX/EX", "DCLS/DL",
+        ] {
+            assert!(
+                ts_xml.contains(&format!("<OBJECT_TYPE>{wb_type}</OBJECT_TYPE>")),
+                "missing {wb_type} in typestructure"
+            );
+        }
+
+        // 2. GET /sap/bc/adt/ddic/srvd/sourcetypes returns namedItemList with Definition ('S')
+        let st = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/sap/bc/adt/ddic/srvd/sourcetypes")
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(st.status(), StatusCode::OK);
+        assert!(
+            read_body(st)
+                .await
+                .contains("<nameditem:name>S</nameditem:name>")
+        );
+
+        // 3. Object name validation (StatusMessage for DDLS, clifname.check for CLAS, 400 on duplicate)
+        let val_ddls = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/sap/bc/adt/ddic/ddl/validation?objname=ZI_NEW_ENTITY&packagename=ZPLAYGROUND")
+                    .header(header::COOKIE, &cookie)
+                    .header(header::ACCEPT, "application/vnd.sap.as+xml;dataname=com.sap.adt.StatusMessage")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(val_ddls.status(), StatusCode::OK);
+        assert!(
+            val_ddls
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .contains("dataname=com.sap.adt.StatusMessage")
+        );
+
+        let val_dup = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/sap/bc/adt/oo/validation/objectname?objname=ZCL_DEMO_HELLO&objtype=CLAS%2FOC")
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(val_dup.status(), StatusCode::BAD_REQUEST);
+
+        // 4. POST /sap/bc/adt/repository/nodepath resolves ZCL_DEMO_HELLO to ZPLAYGROUND package path
+        let np = app
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/sap/bc/adt/repository/nodepath?uri=%2Fsap%2Fbc%2Fadt%2Foo%2Fclasses%2Fzcl_demo_hello%2Fsource%2Fmain")
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(np.status(), StatusCode::OK);
+        let np_xml = read_body(np).await;
+        assert!(np_xml.contains("adtcore:name=\"ZPLAYGROUND\""));
+        assert!(np_xml.contains("adtcore:name=\"ZCL_DEMO_HELLO\""));
     }
 }
