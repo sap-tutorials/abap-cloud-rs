@@ -261,8 +261,8 @@ pub fn discovery_xml() -> String {
     </app:collection>
     <app:collection href="/sap/bc/adt/abapsource/prettyprinter/settings">
       <atom:title>Pretty Printer Settings</atom:title>
-      <atom:category term="prettyprintersettings" scheme="http://www.sap.com/adt/categories/abapsource"/>
-      <app:accept>application/vnd.sap.adt.prettyprintersettings+xml</app:accept>
+      <atom:category term="settings" scheme="http://www.sap.com/adt/categories/abapsource/prettyprinter"/>
+      <app:accept>application/vnd.sap.adt.ppsettings+xml</app:accept>
     </app:collection>
     <app:collection href="/sap/bc/adt/abapsource/codecompletion/proposal">
       <atom:title>Code Completion</atom:title>
@@ -327,6 +327,33 @@ pub fn discovery_xml() -> String {
         <adtcomp:templateLink rel="http://www.sap.com/adt/categories/datapreview/freestyle" template="/sap/bc/adt/datapreview/freestyle{?rowNumber}"/>
         <adtcomp:templateLink rel="http://www.sap.com/adt/categories/datapreview/freestyle/check" template="/sap/bc/adt/datapreview/freestyle{?action,uniqueURI}"/>
       </adtcomp:templateLinks>
+    </app:collection>
+    <app:collection href="/sap/bc/adt/datapreview/cds">
+      <atom:title>Data Preview for CDS</atom:title>
+      <atom:category term="DatapreviewCds" scheme="http://www.sap.com/adt/categories/datapreview"/>
+      <app:accept>application/vnd.sap.adt.datapreview.table.v1+xml</app:accept>
+      <app:accept>application/vnd.sap.adt.datapreview.table+xml</app:accept>
+      <adtcomp:templateLinks>
+        <adtcomp:templateLink rel="http://www.sap.com/adt/categories/datapreview/cds" template="/sap/bc/adt/datapreview/cds{?rowNumber,ddlSourceName,cdsEntityName,colNumber}"/>
+        <adtcomp:templateLink rel="http://www.sap.com/adt/categories/datapreview/cds/metadata" template="/sap/bc/adt/datapreview/cds{?object_name}"/>
+        <adtcomp:templateLink rel="http://www.sap.com/adt/categories/datapreview/cds/launchfreestyle" template="/sap/bc/adt/datapreview/freestyle{?rowNumber}"/>
+      </adtcomp:templateLinks>
+    </app:collection>
+    <app:collection href="/sap/bc/adt/datapreview/ddic">
+      <atom:title>Data Preview for DDIC</atom:title>
+      <atom:category term="DatapreviewDdic" scheme="http://www.sap.com/adt/categories/datapreview"/>
+      <app:accept>application/vnd.sap.adt.datapreview.table.v1+xml</app:accept>
+      <app:accept>application/vnd.sap.adt.datapreview.table+xml</app:accept>
+      <adtcomp:templateLinks>
+        <adtcomp:templateLink rel="http://www.sap.com/adt/categories/datapreview/ddic" template="/sap/bc/adt/datapreview/ddic{?rowNumber,ddicEntityName,colNumber}"/>
+        <adtcomp:templateLink rel="http://www.sap.com/adt/categories/datapreview/ddic/colcount" template="/sap/bc/adt/datapreview/ddic{?rowNumber,ddicEntityName,colNumber}"/>
+        <adtcomp:templateLink rel="http://www.sap.com/adt/categories/datapreview/ddic/metadata" template="/sap/bc/adt/datapreview/ddic{?object_name}"/>
+        <adtcomp:templateLink rel="http://www.sap.com/adt/categories/datapreview/ddic/launchfreestyle" template="/sap/bc/adt/datapreview/freestyle{?rowNumber}"/>
+      </adtcomp:templateLinks>
+    </app:collection>
+    <app:collection href="/sap/bc/adt/feeds">
+      <atom:title>Feeds</atom:title>
+      <atom:category term="feeds" scheme="http://www.sap.com/adt/categories/feeds"/>
     </app:collection>
   </app:workspace>
 </app:service>"#
@@ -675,6 +702,7 @@ pub fn object_metadata_xml(obj: &AdtObject) -> (&'static str, String) {
                 r#"<?xml version="1.0" encoding="utf-8"?>
 <class:abapClass xmlns:class="http://www.sap.com/adt/oo/classes" xmlns:abapsource="http://www.sap.com/adt/abapsource" xmlns:adtcore="http://www.sap.com/adt/core" xmlns:atom="http://www.w3.org/2005/Atom" adtcore:type="CLAS/OC" adtcore:name="{name}" adtcore:description="{desc}" adtcore:language="{DEFAULT_LANGUAGE}" adtcore:masterLanguage="{DEFAULT_LANGUAGE}" adtcore:responsible="{DEFAULT_USER}" adtcore:version="{ver}" adtcore:abapLanguageVersion="cloudDevelopment" class:final="true" class:visibility="public" class:category="generalObjectType" abapsource:sourceUri="source/main" abapsource:fixPointArithmetic="true" abapsource:activeUnicodeCheck="true">
   <atom:link href="source/main" rel="http://www.sap.com/adt/relations/source" type="text/plain" title="Source Content" etag={etag}/>
+  <atom:link href="objectstructure" rel="http://www.sap.com/adt/relations/objectstructure" type="application/vnd.sap.adt.objectstructure.v2+xml" title="Object Structure"/>
   <atom:link href="/sap/bc/adt/oo/classrun/{low}" rel="http://www.sap.com/adt/relations/oo/classrun" type="text/plain" title="ABAP Class Run"/>
   <adtcore:packageRef adtcore:uri="/sap/bc/adt/packages/{pkg_low}" adtcore:type="DEVC/K" adtcore:name="{pkg}"/>
 {includes}
@@ -690,6 +718,7 @@ pub fn object_metadata_xml(obj: &AdtObject) -> (&'static str, String) {
                 r#"<?xml version="1.0" encoding="utf-8"?>
 <intf:abapInterface xmlns:intf="http://www.sap.com/adt/oo/interfaces" xmlns:abapsource="http://www.sap.com/adt/abapsource" xmlns:adtcore="http://www.sap.com/adt/core" xmlns:atom="http://www.w3.org/2005/Atom" adtcore:type="INTF/OI" adtcore:name="{name}" adtcore:description="{desc}" adtcore:language="{DEFAULT_LANGUAGE}" adtcore:masterLanguage="{DEFAULT_LANGUAGE}" adtcore:responsible="{DEFAULT_USER}" adtcore:version="{ver}" adtcore:abapLanguageVersion="cloudDevelopment" abapsource:sourceUri="source/main">
   <atom:link href="source/main" rel="http://www.sap.com/adt/relations/source" type="text/plain" title="Source Content" etag={etag}/>
+  <atom:link href="objectstructure" rel="http://www.sap.com/adt/relations/objectstructure" type="application/vnd.sap.adt.objectstructure.v2+xml" title="Object Structure"/>
   <adtcore:packageRef adtcore:uri="/sap/bc/adt/packages/{pkg_low}" adtcore:type="DEVC/K" adtcore:name="{pkg}"/>
 </intf:abapInterface>"#
             );
@@ -1283,7 +1312,19 @@ pub fn transportchecks_xml(package: &str) -> String {
     )
 }
 
-/// `POST /sap/bc/adt/datapreview/freestyle` response XML (`dataPreview:tableData`).
+/// `GET /sap/bc/adt/feeds` empty Atom feed (`application/atom+xml; type=feed`) so Eclipse ADT's
+/// `FeedsLogonListener` connects cleanly without logging a 404 error.
+#[must_use]
+pub fn empty_feeds_xml() -> String {
+    r#"<?xml version="1.0" encoding="utf-8"?>
+<atom:feed xmlns:atom="http://www.w3.org/2005/Atom">
+  <atom:title>ABAP Cloud Playground Feeds</atom:title>
+</atom:feed>"#
+        .to_owned()
+}
+
+/// `POST /sap/bc/adt/datapreview/{freestyle,cds,ddic}` and `GET /sap/bc/adt/datapreview/{cds,ddic}`
+/// response XML (`dataPreview:tableData`, matching Eclipse ADT's `dataPreview.core.xsd`).
 #[must_use]
 pub fn datapreview_xml(preview: &DataPreviewResult) -> String {
     let mut cols_xml = String::new();
@@ -1304,27 +1345,29 @@ pub fn datapreview_xml(preview: &DataPreviewResult) -> String {
             "N" | "NUMC" => "N",
             _ => "C",
         };
+        let esc_col = xml_escape(col_name);
         cols_xml.push_str(&format!(
             r#"  <dataPreview:columns>
-    <dataPreview:metadata dataPreview:name="{}" dataPreview:type="{abap_code}" dataPreview:description="{}" dataPreview:keyAttribute="false" dataPreview:colType="" dataPreview:isKeyFigure="false"/>
+    <dataPreview:metadata dataPreview:name="{esc_col}" dataPreview:camelCaseName="{esc_col}" dataPreview:type="{abap_code}" dataPreview:description="{esc_col}" dataPreview:keyAttribute="false" dataPreview:colType="" dataPreview:simpleType="" dataPreview:isKeyFigure="false" dataPreview:columnSelected="true"/>
     <dataPreview:dataSet>
 {cells}    </dataPreview:dataSet>
   </dataPreview:columns>
 "#,
-            xml_escape(col_name),
-            xml_escape(col_name),
         ));
     }
+    let esc_entity = xml_escape(&preview.entity_name);
     format!(
         r#"<?xml version="1.0" encoding="utf-8"?>
-<dataPreview:tableData xmlns:dataPreview="http://www.sap.com/adt/dataPreview">
+<dataPreview:tableData xmlns:dataPreview="http://www.sap.com/adt/dataPreview" xmlns:atom="http://www.w3.org/2005/Atom">
+  <dataPreview:name>{esc_entity}</dataPreview:name>
+  <dataPreview:cdsEntityName>{esc_entity}</dataPreview:cdsEntityName>
+  <dataPreview:cdsCamelCaseName>{esc_entity}</dataPreview:cdsCamelCaseName>
   <dataPreview:totalRows>{}</dataPreview:totalRows>
   <dataPreview:isHanaAnalyticalView>false</dataPreview:isHanaAnalyticalView>
-  <dataPreview:executedQueryString>{}</dataPreview:executedQueryString>
+  <dataPreview:executedQueryString>SELECT * FROM {esc_entity}</dataPreview:executedQueryString>
   <dataPreview:queryExecutionTime>1</dataPreview:queryExecutionTime>
 {cols_xml}</dataPreview:tableData>"#,
         preview.row_count,
-        xml_escape(&preview.entity_name),
     )
 }
 
