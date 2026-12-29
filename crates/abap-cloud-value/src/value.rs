@@ -219,6 +219,57 @@ impl ItabData {
         None
     }
 
+    /// Zero-allocation counterpart to [`Self::find_by_predicates`] for VM bytecode stack slices
+    /// (`keys.len() == vals.len()`).
+    #[must_use]
+    pub fn find_by_key_slices(
+        &self,
+        keys: &[String],
+        vals: &[AbapValue],
+    ) -> Option<(usize, &AbapValue)> {
+        debug_assert_eq!(keys.len(), vals.len());
+
+        // Fast path 1: O(1) primary-key hash index for `HASHED TABLE`
+        if matches!(self.ty.kind, TableKind::Hashed)
+            && self.hash_index.len() == self.rows.len()
+            && let Some(fp) = key_slices_fingerprint(keys, vals, &self.ty.key_fields)
+            && let Some(&idx) = self.hash_index.get(&fp)
+            && let Some(row) = self.rows.get(idx)
+            && row_matches_key_slices(row, keys, vals)
+        {
+            return Some((idx + 1, row));
+        }
+
+        // Fast path 2: O(log n) binary search for `SORTED TABLE`
+        if matches!(self.ty.kind, TableKind::Sorted)
+            && !self.rows.is_empty()
+            && let Some(probe_vals) =
+                extract_ordered_key_slice_vals(keys, vals, &self.ty.key_fields)
+        {
+            let pos = self.rows.partition_point(|row| {
+                compare_row_to_key_vals(row, &self.ty.key_fields, &probe_vals).is_lt()
+            });
+            let mut idx = pos;
+            while let Some(row) = self.rows.get(idx) {
+                if !compare_row_to_key_vals(row, &self.ty.key_fields, &probe_vals).is_eq() {
+                    break;
+                }
+                if row_matches_key_slices(row, keys, vals) {
+                    return Some((idx + 1, row));
+                }
+                idx += 1;
+            }
+            return None;
+        }
+
+        for (i, row) in self.rows.iter().enumerate() {
+            if row_matches_key_slices(row, keys, vals) {
+                return Some((i + 1, row));
+            }
+        }
+        None
+    }
+
     pub fn sort(&mut self, specs: &[SortSpec], default_descending: bool) {
         if matches!(self.ty.kind, TableKind::Sorted) {
             return;
@@ -271,6 +322,69 @@ fn row_matches_predicates(row: &AbapValue, predicates: &[(String, AbapValue)]) -
             false
         }
     })
+}
+
+fn row_matches_key_slices(row: &AbapValue, keys: &[String], vals: &[AbapValue]) -> bool {
+    keys.iter().zip(vals).all(|(field, expected)| {
+        if field.eq_ignore_ascii_case("table_line") || field.is_empty() {
+            row.abap_eq(expected)
+        } else if let Some(val) = row.field(field) {
+            val.abap_eq(expected)
+        } else {
+            false
+        }
+    })
+}
+
+fn key_slices_fingerprint(
+    keys: &[String],
+    vals: &[AbapValue],
+    key_fields: &[String],
+) -> Option<String> {
+    if key_fields.is_empty() {
+        let idx = keys
+            .iter()
+            .position(|f| f.is_empty() || f.eq_ignore_ascii_case("table_line"))?;
+        return Some(abap_value_fingerprint(&vals[idx]));
+    }
+    let mut out = String::new();
+    for (i, k) in key_fields.iter().enumerate() {
+        if i > 0 {
+            out.push('\x1f');
+        }
+        let idx = if k.eq_ignore_ascii_case("table_line") {
+            keys.iter()
+                .position(|f| f.is_empty() || f.eq_ignore_ascii_case("table_line"))?
+        } else {
+            keys.iter().position(|f| f.eq_ignore_ascii_case(k))?
+        };
+        out.push_str(&abap_value_fingerprint(&vals[idx]));
+    }
+    Some(out)
+}
+
+fn extract_ordered_key_slice_vals<'a>(
+    keys: &[String],
+    vals: &'a [AbapValue],
+    key_fields: &[String],
+) -> Option<Vec<&'a AbapValue>> {
+    if key_fields.is_empty() {
+        let idx = keys
+            .iter()
+            .position(|f| f.is_empty() || f.eq_ignore_ascii_case("table_line"))?;
+        return Some(vec![&vals[idx]]);
+    }
+    let mut out = Vec::with_capacity(key_fields.len());
+    for k in key_fields {
+        let idx = if k.eq_ignore_ascii_case("table_line") {
+            keys.iter()
+                .position(|f| f.is_empty() || f.eq_ignore_ascii_case("table_line"))?
+        } else {
+            keys.iter().position(|f| f.eq_ignore_ascii_case(k))?
+        };
+        out.push(&vals[idx]);
+    }
+    Some(out)
 }
 
 /// Canonical string fingerprint for an `AbapValue` key component so ABAP-equal values
@@ -849,6 +963,9 @@ impl AbapValue {
             AbapType::NamedDataType(_) => Ok(self.clone()),
             AbapType::Struct(target_st) => match self {
                 Self::Struct(src_st) => {
+                    if Rc::ptr_eq(&src_st.ty, target_st) {
+                        return Ok(self.clone());
+                    }
                     let is_rap_derived = |st: &StructType| {
                         st.name
                             .as_deref()

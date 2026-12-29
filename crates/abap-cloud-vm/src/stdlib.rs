@@ -42,46 +42,97 @@ impl Default for SyState {
     }
 }
 
+/// Compile-time resolved field of the ABAP `sy` / `syst` system structure.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SyField {
+    Subrc,
+    Tabix,
+    Index,
+    Dbcnt,
+    Datum,
+    Uzeit,
+    Mandt,
+    Sysid,
+    Uname,
+    Langu,
+    Unknown,
+}
+
+impl SyField {
+    #[must_use]
+    pub fn from_name(field: &str) -> Self {
+        if field.eq_ignore_ascii_case("SUBRC") {
+            Self::Subrc
+        } else if field.eq_ignore_ascii_case("TABIX") {
+            Self::Tabix
+        } else if field.eq_ignore_ascii_case("INDEX") {
+            Self::Index
+        } else if field.eq_ignore_ascii_case("DBCNT") {
+            Self::Dbcnt
+        } else if field.eq_ignore_ascii_case("DATUM") {
+            Self::Datum
+        } else if field.eq_ignore_ascii_case("UZEIT") {
+            Self::Uzeit
+        } else if field.eq_ignore_ascii_case("MANDT") {
+            Self::Mandt
+        } else if field.eq_ignore_ascii_case("SYSID") {
+            Self::Sysid
+        } else if field.eq_ignore_ascii_case("UNAME") {
+            Self::Uname
+        } else if field.eq_ignore_ascii_case("LANGU") {
+            Self::Langu
+        } else {
+            Self::Unknown
+        }
+    }
+}
+
 impl SyState {
     #[must_use]
-    pub fn get_field(&self, field: &str) -> AbapValue {
-        match field.to_ascii_uppercase().as_str() {
-            "SUBRC" => AbapValue::Int4(self.subrc),
-            "TABIX" => AbapValue::Int4(self.tabix),
-            "INDEX" => AbapValue::Int4(self.index),
-            "DBCNT" => AbapValue::Int4(self.dbcnt),
-            "DATUM" => {
+    #[inline]
+    pub fn get_known_field(&self, field: SyField) -> AbapValue {
+        match field {
+            SyField::Subrc => AbapValue::Int4(self.subrc),
+            SyField::Tabix => AbapValue::Int4(self.tabix),
+            SyField::Index => AbapValue::Int4(self.index),
+            SyField::Dbcnt => AbapValue::Int4(self.dbcnt),
+            SyField::Datum => {
                 let mut d = *b"20261227";
                 for (i, b) in self.datum.bytes().take(8).enumerate() {
                     d[i] = b;
                 }
                 AbapValue::Date(d)
             }
-            "UZEIT" => {
+            SyField::Uzeit => {
                 let mut t = *b"120000";
                 for (i, b) in self.uzeit.bytes().take(6).enumerate() {
                     t[i] = b;
                 }
                 AbapValue::Time(t)
             }
-            "MANDT" => AbapValue::Char {
+            SyField::Mandt => AbapValue::Char {
                 value: self.mandt.clone(),
                 len: 3,
             },
-            "SYSID" => AbapValue::Char {
+            SyField::Sysid => AbapValue::Char {
                 value: self.sysid.clone(),
                 len: 3,
             },
-            "UNAME" => AbapValue::Char {
+            SyField::Uname => AbapValue::Char {
                 value: self.uname.clone(),
                 len: 12,
             },
-            "LANGU" => AbapValue::Char {
+            SyField::Langu => AbapValue::Char {
                 value: self.langu.clone(),
                 len: 1,
             },
-            _ => AbapValue::Int4(0),
+            SyField::Unknown => AbapValue::Int4(0),
         }
+    }
+
+    #[must_use]
+    pub fn get_field(&self, field: &str) -> AbapValue {
+        self.get_known_field(SyField::from_name(field))
     }
 
     #[must_use]
@@ -197,23 +248,36 @@ pub fn eval_pure_builtin(
     name: &str,
     named_args: &[(Option<String>, AbapValue)],
 ) -> Result<AbapValue, String> {
+    let arg_names: Vec<Option<String>> = named_args.iter().map(|(k, _)| k.clone()).collect();
+    let arg_vals: Vec<AbapValue> = named_args.iter().map(|(_, v)| v.clone()).collect();
+    eval_pure_builtin_parts(name, &arg_names, &arg_vals)
+}
+
+/// Zero-allocation slice-based entry point for VM stack bytecode `Op::CallBuiltin`.
+pub fn eval_pure_builtin_parts(
+    name: &str,
+    arg_names: &[Option<String>],
+    arg_vals: &[AbapValue],
+) -> Result<AbapValue, String> {
+    debug_assert_eq!(arg_names.len(), arg_vals.len());
+
+    let first_ref = || arg_vals.first();
     let first = || {
-        named_args
+        arg_vals
             .first()
-            .map(|(_, v)| v.clone())
+            .cloned()
             .unwrap_or_else(|| AbapValue::Str(Rc::from("")))
     };
     let get_arg = |key: &str| -> Option<&AbapValue> {
-        named_args
+        arg_names
             .iter()
+            .zip(arg_vals)
             .find(|(k, _)| k.as_deref().is_some_and(|n| n.eq_ignore_ascii_case(key)))
             .map(|(_, v)| v)
             .or_else(|| {
-                if key.eq_ignore_ascii_case("VAL")
-                    && named_args.len() == 1
-                    && named_args[0].0.is_none()
+                if key.eq_ignore_ascii_case("VAL") && arg_vals.len() == 1 && arg_names[0].is_none()
                 {
-                    Some(&named_args[0].1)
+                    Some(&arg_vals[0])
                 } else {
                     None
                 }
@@ -227,19 +291,34 @@ pub fn eval_pure_builtin(
     };
 
     match name {
-        "LINES" => match first() {
-            AbapValue::Table(t) => Ok(AbapValue::Int4(t.len() as i32)),
+        "LINES" => match first_ref() {
+            Some(AbapValue::Table(t)) => Ok(AbapValue::Int4(t.len() as i32)),
             _ => Ok(AbapValue::Int4(0)),
         },
-        "XSTRLEN" => match get_arg("VAL").cloned().unwrap_or_else(first) {
-            AbapValue::XString(bytes) => Ok(AbapValue::Int4(bytes.len() as i32)),
-            other => Ok(AbapValue::Int4((other.to_abap_string().len() / 2) as i32)),
+        "XSTRLEN" => match get_arg("VAL").or_else(first_ref) {
+            Some(AbapValue::XString(bytes)) => Ok(AbapValue::Int4(bytes.len() as i32)),
+            Some(other) => Ok(AbapValue::Int4((other.to_abap_string().len() / 2) as i32)),
+            None => Ok(AbapValue::Int4(0)),
         },
         "STRLEN" => {
-            let v = get_arg("VAL").cloned().unwrap_or_else(first);
-            let len = match v {
-                AbapValue::Char { value, .. } => value.trim_end_matches(' ').chars().count(),
-                other => other.to_abap_string().chars().count(),
+            let len = match get_arg("VAL").or_else(first_ref) {
+                Some(AbapValue::Str(s)) => {
+                    if s.is_ascii() {
+                        s.len()
+                    } else {
+                        s.chars().count()
+                    }
+                }
+                Some(AbapValue::Char { value, .. }) => {
+                    let trimmed = value.trim_end_matches(' ');
+                    if trimmed.is_ascii() {
+                        trimmed.len()
+                    } else {
+                        trimmed.chars().count()
+                    }
+                }
+                Some(other) => other.to_abap_string().chars().count(),
+                None => 0,
             };
             Ok(AbapValue::Int4(len as i32))
         }
@@ -249,19 +328,19 @@ pub fn eval_pure_builtin(
             Ok(AbapValue::Int4(len as i32))
         }
         "TO_UPPER" => {
-            let s = get_arg("VAL")
-                .cloned()
-                .unwrap_or_else(first)
-                .to_abap_string()
-                .to_uppercase();
+            let s = match get_arg("VAL").or_else(first_ref) {
+                Some(AbapValue::Str(raw)) => raw.to_uppercase(),
+                Some(other) => other.to_abap_string().to_uppercase(),
+                None => String::new(),
+            };
             Ok(AbapValue::Str(Rc::from(s)))
         }
         "TO_LOWER" => {
-            let s = get_arg("VAL")
-                .cloned()
-                .unwrap_or_else(first)
-                .to_abap_string()
-                .to_lowercase();
+            let s = match get_arg("VAL").or_else(first_ref) {
+                Some(AbapValue::Str(raw)) => raw.to_lowercase(),
+                Some(other) => other.to_abap_string().to_lowercase(),
+                None => String::new(),
+            };
             Ok(AbapValue::Str(Rc::from(s)))
         }
         "TO_MIXED" => {
@@ -655,19 +734,18 @@ pub fn eval_pure_builtin(
                 .replace('"', "&quot;");
             Ok(AbapValue::Str(Rc::from(escaped)))
         }
-        "ABS" => {
-            let v = get_arg("VAL").cloned().unwrap_or_else(first);
-            match v {
-                AbapValue::Int4(n) => Ok(AbapValue::Int4(n.abs())),
-                AbapValue::Int8(n) => Ok(AbapValue::Int8(n.abs())),
-                AbapValue::Float(n) => Ok(AbapValue::Float(n.abs())),
-                AbapValue::Packed(mut p) => {
-                    p.raw = p.raw.abs();
-                    Ok(AbapValue::Packed(p))
-                }
-                other => Ok(AbapValue::Int8(other.to_i64().unwrap_or(0).abs())),
+        "ABS" => match get_arg("VAL").or_else(first_ref) {
+            Some(AbapValue::Int4(n)) => Ok(AbapValue::Int4(n.abs())),
+            Some(AbapValue::Int8(n)) => Ok(AbapValue::Int8(n.abs())),
+            Some(AbapValue::Float(n)) => Ok(AbapValue::Float(n.abs())),
+            Some(AbapValue::Packed(p)) => {
+                let mut cp = *p;
+                cp.raw = cp.raw.abs();
+                Ok(AbapValue::Packed(cp))
             }
-        }
+            Some(other) => Ok(AbapValue::Int8(other.to_i64().unwrap_or(0).abs())),
+            None => Ok(AbapValue::Int4(0)),
+        },
         "SIGN" => {
             let v = get_arg("VAL").cloned().unwrap_or_else(first);
             let f = v.to_f64().unwrap_or(0.0);
@@ -741,26 +819,26 @@ pub fn eval_pure_builtin(
             Ok(AbapValue::Packed(rounded))
         }
         "NMAX" | "CMAX" => {
-            let mut best: Option<AbapValue> = None;
-            for (_, v) in named_args {
+            let mut best: Option<&AbapValue> = None;
+            for v in arg_vals {
                 best = Some(match best {
-                    None => v.clone(),
-                    Some(cur) if v.abap_cmp(&cur).is_gt() => v.clone(),
+                    None => v,
+                    Some(cur) if v.abap_cmp(cur).is_gt() => v,
                     Some(cur) => cur,
                 });
             }
-            Ok(best.unwrap_or(AbapValue::Int4(0)))
+            Ok(best.cloned().unwrap_or(AbapValue::Int4(0)))
         }
         "NMIN" | "CMIN" => {
-            let mut best: Option<AbapValue> = None;
-            for (_, v) in named_args {
+            let mut best: Option<&AbapValue> = None;
+            for v in arg_vals {
                 best = Some(match best {
-                    None => v.clone(),
-                    Some(cur) if v.abap_cmp(&cur).is_lt() => v.clone(),
+                    None => v,
+                    Some(cur) if v.abap_cmp(cur).is_lt() => v,
                     Some(cur) => cur,
                 });
             }
-            Ok(best.unwrap_or(AbapValue::Int4(0)))
+            Ok(best.cloned().unwrap_or(AbapValue::Int4(0)))
         }
         "XSDBOOL" => {
             let b = matches!(first(), AbapValue::Bool(true));

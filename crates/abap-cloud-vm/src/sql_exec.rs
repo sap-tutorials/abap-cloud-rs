@@ -584,7 +584,7 @@ impl Vm<'_> {
 
         let saved_var = fae_var_name
             .as_ref()
-            .and_then(|vn| self.frames.last().and_then(|f| f.locals.get(vn).cloned()));
+            .and_then(|vn| self.frames.last().and_then(|f| f.get_local(vn).cloned()));
 
         let mut out_ty: Option<Rc<StructType>> = None;
         let mut out_assocs = Vec::new();
@@ -595,7 +595,7 @@ impl Vm<'_> {
             if let Some(vn) = &fae_var_name
                 && let Some(frame) = self.frames.last_mut()
             {
-                frame.locals.insert(vn.clone(), entry_row.clone());
+                frame.set_local(vn, entry_row.clone());
             }
             match self.eval_query_plan_ctx(
                 &single_entry_plan,
@@ -627,11 +627,7 @@ impl Vm<'_> {
         if let Some(vn) = fae_var_name
             && let Some(frame) = self.frames.last_mut()
         {
-            if let Some(prev) = saved_var {
-                frame.locals.insert(vn, prev);
-            } else {
-                frame.locals.remove(&vn);
-            }
+            frame.restore_local(&vn, saved_var);
         }
         if let Some(sig) = loop_err {
             return Err(sig);

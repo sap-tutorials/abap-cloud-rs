@@ -16,14 +16,19 @@ use abap_cloud_value::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::bytecode::{Chunk, CompiledProgram, Op, SelectDescriptor};
+use crate::bytecode::{
+    Chunk, CompiledMethod, CompiledProgram, Op, SelectDescriptor, TemplateSegment,
+};
 use crate::console::MemoryConsole;
 use crate::debug::{
     DebugRecorder, DebugSessionTrace, DebugStepSnapshot, snapshot_abap_value, snapshot_rap_buffer,
 };
 use crate::dmo_seed::InMemoryDb;
 use crate::rap_exec::RapTransactionalBuffer;
-use crate::stdlib::{SyState, eval_in_range_table, eval_pure_builtin, std_exception_superclass};
+use crate::stdlib::{
+    SyState, eval_in_range_table, eval_pure_builtin, eval_pure_builtin_parts,
+    std_exception_superclass,
+};
 use crate::stdlib_classes::std_rtti_superclass;
 
 /// Hard compile-time ceiling on VM instruction/loop fuel steps per execution.
@@ -183,11 +188,114 @@ pub(crate) struct CallFrame {
     pub(crate) class_name: String,
     pub(crate) method_name: String,
     pub(crate) me: Option<HeapId>,
-    pub(crate) locals: HashMap<String, AbapValue>,
+    /// Indexed local variable slots (`None` = compile-time slot not yet declared/active).
+    pub(crate) slots: Vec<Option<AbapValue>>,
+    /// Slot ID -> uppercase variable name (shared from `CompiledMethod` for O(1) frame push).
+    pub(crate) slot_names: Rc<Vec<String>>,
+    /// Uppercase variable name -> slot ID (shared from `CompiledMethod`).
+    pub(crate) slot_map: Rc<HashMap<String, u16>>,
+    /// Dynamic locals not statically assigned a method slot (host frames, `WHERE` row fields, `__RAP_*`, etc.).
+    pub(crate) dynamic_locals: HashMap<String, AbapValue>,
     field_symbols: HashMap<String, FsBinding>,
     field_symbol_types: HashMap<String, AbapType>,
     saved_sy_index: Vec<i32>,
     current_loc: SourceLoc,
+}
+
+impl CallFrame {
+    pub(crate) fn new_for_method(
+        class_name: String,
+        method_name: String,
+        me: Option<HeapId>,
+        method: &CompiledMethod,
+        loc: SourceLoc,
+    ) -> Self {
+        Self {
+            class_name,
+            method_name,
+            me,
+            slots: vec![None; method.local_names.len()],
+            slot_names: Rc::clone(&method.local_names),
+            slot_map: Rc::clone(&method.local_slots),
+            dynamic_locals: HashMap::new(),
+            field_symbols: HashMap::new(),
+            field_symbol_types: HashMap::new(),
+            saved_sy_index: Vec::new(),
+            current_loc: loc,
+        }
+    }
+
+    pub(crate) fn new_host(tag: &str, locals: HashMap<String, AbapValue>, loc: SourceLoc) -> Self {
+        Self {
+            class_name: tag.into(),
+            method_name: tag.into(),
+            me: None,
+            slots: Vec::new(),
+            slot_names: Rc::new(Vec::new()),
+            slot_map: Rc::new(HashMap::new()),
+            dynamic_locals: locals,
+            field_symbols: HashMap::new(),
+            field_symbol_types: HashMap::new(),
+            saved_sy_index: Vec::new(),
+            current_loc: loc,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn get_local(&self, up_name: &str) -> Option<&AbapValue> {
+        if let Some(&slot) = self.slot_map.get(up_name) {
+            return self.slots[slot as usize].as_ref();
+        }
+        self.dynamic_locals.get(up_name)
+    }
+
+    #[inline]
+    pub(crate) fn contains_local(&self, up_name: &str) -> bool {
+        if let Some(&slot) = self.slot_map.get(up_name) {
+            return self.slots[slot as usize].is_some();
+        }
+        self.dynamic_locals.contains_key(up_name)
+    }
+
+    #[inline]
+    pub(crate) fn set_local(&mut self, up_name: &str, val: AbapValue) -> Option<AbapValue> {
+        if let Some(&slot) = self.slot_map.get(up_name) {
+            return self.slots[slot as usize].replace(val);
+        }
+        self.dynamic_locals.insert(up_name.to_string(), val)
+    }
+
+    #[inline]
+    pub(crate) fn remove_local(&mut self, up_name: &str) -> Option<AbapValue> {
+        if let Some(&slot) = self.slot_map.get(up_name) {
+            return self.slots[slot as usize].take();
+        }
+        self.dynamic_locals.remove(up_name)
+    }
+
+    #[inline]
+    pub(crate) fn restore_local(&mut self, up_name: &str, prev: Option<AbapValue>) {
+        if let Some(&slot) = self.slot_map.get(up_name) {
+            self.slots[slot as usize] = prev;
+        } else if let Some(old) = prev {
+            self.dynamic_locals.insert(up_name.to_string(), old);
+        } else {
+            self.dynamic_locals.remove(up_name);
+        }
+    }
+
+    pub(crate) fn iter_locals(&self) -> impl Iterator<Item = (&str, &AbapValue)> {
+        let slotted = self
+            .slot_names
+            .iter()
+            .zip(&self.slots)
+            .filter_map(|(name, opt)| opt.as_ref().map(|v| (name.as_str(), v)));
+        let dyn_it = self
+            .dynamic_locals
+            .iter()
+            .map(|(name, v)| (name.as_str(), v));
+        slotted.chain(dyn_it)
+    }
 }
 
 pub struct Vm<'p> {
@@ -305,16 +413,7 @@ impl<'p> Vm<'p> {
         locals: HashMap<String, AbapValue>,
         loc: SourceLoc,
     ) {
-        self.frames.push(CallFrame {
-            class_name: tag.into(),
-            method_name: tag.into(),
-            me: None,
-            locals,
-            field_symbols: HashMap::new(),
-            field_symbol_types: HashMap::new(),
-            saved_sy_index: Vec::new(),
-            current_loc: loc,
-        });
+        self.frames.push(CallFrame::new_host(tag, locals, loc));
     }
 
     pub(crate) fn alloc_stdlib_object(
@@ -442,16 +541,11 @@ impl<'p> Vm<'p> {
         };
 
         // Ensure a dummy frame exists in case a default expression needs evaluation
-        self.frames.push(CallFrame {
-            class_name: "__PREVIEW".into(),
-            method_name: "__PREVIEW".into(),
-            me: None,
-            locals: HashMap::new(),
-            field_symbols: HashMap::new(),
-            field_symbol_types: HashMap::new(),
-            saved_sy_index: Vec::new(),
-            current_loc: loc.clone(),
-        });
+        self.frames.push(CallFrame::new_host(
+            "__PREVIEW",
+            HashMap::new(),
+            loc.clone(),
+        ));
         let rel_res = self.eval_query_plan(&plan, &HashMap::new(), &loc, 0);
         self.frames.pop();
 
@@ -702,6 +796,9 @@ impl<'p> Vm<'p> {
         message: impl Into<String>,
         loc: &SourceLoc,
     ) -> VmSignal {
+        if let Some(frame) = self.frames.last_mut() {
+            frame.current_loc.clone_from(loc);
+        }
         let msg = message.into();
         let obj_id = self.alloc_exception_object(exc_class, &msg);
         VmSignalKind::AbapException {
@@ -777,16 +874,8 @@ impl<'p> Vm<'p> {
         loc: &SourceLoc,
     ) -> Result<AbapValue, VmSignal> {
         if self.frames.is_empty() {
-            self.frames.push(CallFrame {
-                class_name: "__INIT".into(),
-                method_name: "__INIT".into(),
-                me: None,
-                locals: HashMap::new(),
-                field_symbols: HashMap::new(),
-                field_symbol_types: HashMap::new(),
-                saved_sy_index: Vec::new(),
-                current_loc: loc.clone(),
-            });
+            self.frames
+                .push(CallFrame::new_host("__INIT", HashMap::new(), loc.clone()));
             let res = self.eval_expr(expr, expected_ty, loc);
             self.frames.pop();
             res
@@ -1041,16 +1130,25 @@ impl<'p> Vm<'p> {
 
         self.ensure_class_initialized(&defining_cls, call_loc)?;
 
-        let cmethod = self
+        let cmethod: &'p CompiledMethod = self
             .program
             .classes
             .get(&defining_cls)
             .and_then(|c| c.methods.get(&resolved_mname))
-            .cloned()
             .unwrap();
 
+        if let Some(caller) = self.frames.last_mut() {
+            caller.current_loc.clone_from(call_loc);
+        }
+
         // Evaluate arguments in CALLER frame before pushing callee frame!
-        let mut frame_locals: HashMap<String, AbapValue> = HashMap::new();
+        let mut callee_frame = CallFrame::new_for_method(
+            defining_cls,
+            resolved_mname,
+            me_id,
+            cmethod,
+            cmethod.loc.clone(),
+        );
         let mut writebacks: Vec<(String, HirPlace)> = Vec::new();
         let mut returning_param = None;
 
@@ -1065,7 +1163,7 @@ impl<'p> Vm<'p> {
             } else {
                 AbapValue::initial_for(&p.ty)
             };
-            frame_locals.insert(p.name.clone(), init_v);
+            callee_frame.set_local(&p.name, init_v);
         }
 
         // Single positional argument shorthand -> first IMPORTING parameter
@@ -1074,12 +1172,12 @@ impl<'p> Vm<'p> {
             .params
             .iter()
             .find(|p| p.kind == ParamKind::Importing)
-            .map(|p| (p.name.clone(), p.ty.clone()));
+            .map(|p| (p.name.as_str(), &p.ty));
 
         for arg in args {
             if let Some(wb_place) = &arg.target_place {
                 if let Some(pname) = &arg.name {
-                    // For `CHANGING p = var`, also copy initial value from `var` into `frame_locals`!
+                    // For `CHANGING p = var`, also copy initial value from `var` into `callee_frame`!
                     let p_meta = cmethod
                         .sig
                         .params
@@ -1092,7 +1190,7 @@ impl<'p> Vm<'p> {
                         let coerced = existing_val
                             .convert_to(pty)
                             .map_err(|e| self.raise_value_error(e, call_loc))?;
-                        frame_locals.insert(pname.to_ascii_uppercase(), coerced);
+                        callee_frame.set_local(&pname.to_ascii_uppercase(), coerced);
                     }
                     writebacks.push((pname.to_ascii_uppercase(), wb_place.clone()));
                 }
@@ -1108,8 +1206,8 @@ impl<'p> Vm<'p> {
                     .find(|p| p.name == up_p)
                     .map_or(AbapType::Any, |p| p.ty.clone());
                 (up_p, ty)
-            } else if let Some((imp_n, imp_ty)) = &default_imp_param {
-                (imp_n.clone(), imp_ty.clone())
+            } else if let Some((imp_n, imp_ty)) = default_imp_param {
+                (imp_n.to_string(), imp_ty.clone())
             } else {
                 continue;
             };
@@ -1118,13 +1216,13 @@ impl<'p> Vm<'p> {
             let coerced = val
                 .convert_to(&expected_ty)
                 .map_err(|e| self.raise_value_error(e, call_loc))?;
-            frame_locals.insert(pname, coerced);
+            callee_frame.set_local(&pname, coerced);
         }
 
         if let Some(id) = me_id {
             let inst_cls = self.heap[id].class_name.clone();
-            frame_locals.insert(
-                "ME".into(),
+            callee_frame.set_local(
+                "ME",
                 AbapValue::ObjRef {
                     class_name: inst_cls,
                     target: Some(id),
@@ -1132,16 +1230,7 @@ impl<'p> Vm<'p> {
             );
         }
 
-        self.frames.push(CallFrame {
-            class_name: defining_cls,
-            method_name: resolved_mname,
-            me: me_id,
-            locals: frame_locals,
-            field_symbols: HashMap::new(),
-            field_symbol_types: HashMap::new(),
-            saved_sy_index: Vec::new(),
-            current_loc: cmethod.loc.clone(),
-        });
+        self.frames.push(callee_frame);
 
         let exec_res = self.run_chunk(&cmethod.chunk);
         let finished_frame = self.frames.pop().unwrap();
@@ -1154,7 +1243,7 @@ impl<'p> Vm<'p> {
 
         // Write back EXPORTING / CHANGING / RECEIVING parameters to caller frame!
         for (pname, caller_place) in writebacks {
-            if let Some(val) = finished_frame.locals.get(&pname) {
+            if let Some(val) = finished_frame.get_local(&pname) {
                 self.write_place(&caller_place, AssignOp::Assign, val.clone(), call_loc)?;
             }
         }
@@ -1171,7 +1260,7 @@ impl<'p> Vm<'p> {
         }
 
         if let Some(rname) = returning_param
-            && let Some(val) = finished_frame.locals.get(&rname)
+            && let Some(val) = finished_frame.get_local(&rname)
         {
             return Ok(val.clone());
         }
@@ -1402,22 +1491,52 @@ impl<'p> Vm<'p> {
     }
 
     fn run_chunk(&mut self, chunk: &Chunk) -> Result<FlowOutcome, VmSignal> {
-        let mut stack: Vec<AbapValue> = Vec::new();
+        let mut saved_slots: Vec<(u16, Option<AbapValue>)> = Vec::new();
+        let res = self.run_chunk_inner(chunk, &mut saved_slots);
+        if res.is_err()
+            && !saved_slots.is_empty()
+            && let Some(frame) = self.frames.last_mut()
+        {
+            for (slot, prev) in saved_slots.into_iter().rev() {
+                if let Some(target) = frame.slots.get_mut(slot as usize) {
+                    *target = prev;
+                }
+            }
+        }
+        res
+    }
+
+    fn run_chunk_inner(
+        &mut self,
+        chunk: &Chunk,
+        saved_slots: &mut Vec<(u16, Option<AbapValue>)>,
+    ) -> Result<FlowOutcome, VmSignal> {
+        let mut stack: Vec<AbapValue> = Vec::with_capacity(16);
         let mut ip: usize = 0;
 
         while ip < chunk.code.len() {
             let loc = &chunk.locs[ip];
-            self.consume_fuel(loc)?;
-            if let Some(frame) = self.frames.last_mut() {
-                frame.current_loc.clone_from(loc);
+            if self.fuel_left == 0 {
+                if let Some(frame) = self.frames.last_mut() {
+                    frame.current_loc.clone_from(loc);
+                }
+                return self.consume_fuel(loc).map(|()| FlowOutcome::Normal);
             }
+            self.fuel_left -= 1;
 
             if self.debug_recorder.is_some()
                 && !matches!(
                     chunk.code[ip],
-                    Op::EnterCountLoop | Op::LeaveCountLoop | Op::Pop
+                    Op::EnterCountLoop
+                        | Op::LeaveCountLoop
+                        | Op::Pop
+                        | Op::SaveSlot(_)
+                        | Op::RestoreSlot(_)
                 )
             {
+                if let Some(frame) = self.frames.last_mut() {
+                    frame.current_loc.clone_from(loc);
+                }
                 let is_bp = matches!(
                     &chunk.code[ip],
                     Op::ExecStmt(sidx) if matches!(chunk.stmts[*sidx as usize], HirStmtKind::BreakPoint)
@@ -1430,6 +1549,75 @@ impl<'p> Vm<'p> {
                     stack.push(chunk.constants[*cidx as usize].clone());
                     ip += 1;
                 }
+                Op::LoadSlot(slot) => {
+                    let sidx = *slot as usize;
+                    let frame = self.frames.last().unwrap();
+                    if let Some(val) = frame.slots.get(sidx).and_then(Option::as_ref) {
+                        stack.push(val.clone());
+                    } else {
+                        let name = frame.slot_names[sidx].clone();
+                        let val = self.read_var_upper(&name, loc)?;
+                        stack.push(val);
+                    }
+                    ip += 1;
+                }
+                Op::LoadVar(nidx) => {
+                    let val = self.read_var_upper(&chunk.names[*nidx as usize], loc)?;
+                    stack.push(val);
+                    ip += 1;
+                }
+                Op::LoadSyField(sf) => {
+                    stack.push(self.sy.get_known_field(*sf));
+                    ip += 1;
+                }
+                Op::LoadField(fidx) => {
+                    let field = &chunk.names[*fidx as usize];
+                    let bval = stack.pop().unwrap_or(AbapValue::Int4(0));
+                    let val = self.extract_field_owned(bval, field, loc)?;
+                    stack.push(val);
+                    ip += 1;
+                }
+                Op::LoadSlotField { slot, field_idx } => {
+                    let sidx = *slot as usize;
+                    let field = &chunk.names[*field_idx as usize];
+                    let fast_val = {
+                        let frame = self.frames.last().unwrap();
+                        match frame.slots.get(sidx).and_then(Option::as_ref) {
+                            Some(AbapValue::Struct(s)) => {
+                                if let Some(fv) = s.get(field) {
+                                    Some(Ok(fv.clone()))
+                                } else {
+                                    Some(Err(()))
+                                }
+                            }
+                            _ => None,
+                        }
+                    };
+                    let val = match fast_val {
+                        Some(Ok(v)) => v,
+                        Some(Err(())) => {
+                            return Err(self.raise_system_exception(
+                                "CX_SY_DYN_CALL_ILLEGAL_TYPE",
+                                format!("Unknown structure component `{field}`"),
+                                loc,
+                            ));
+                        }
+                        None => {
+                            let bval = {
+                                let frame = self.frames.last().unwrap();
+                                if let Some(v) = frame.slots.get(sidx).and_then(Option::as_ref) {
+                                    v.clone()
+                                } else {
+                                    let name = frame.slot_names[sidx].clone();
+                                    self.read_var_upper(&name, loc)?
+                                }
+                            };
+                            self.extract_field_owned(bval, field, loc)?
+                        }
+                    };
+                    stack.push(val);
+                    ip += 1;
+                }
                 Op::EvalExpr(eidx) => {
                     let val = self.eval_expr(&chunk.exprs[*eidx as usize], None, loc)?;
                     stack.push(val);
@@ -1439,8 +1627,8 @@ impl<'p> Vm<'p> {
                     let _ = stack.pop();
                     ip += 1;
                 }
-                Op::DeclareLocal {
-                    name,
+                Op::DeclareLocalSlot {
+                    slot,
                     ty_idx,
                     has_init,
                     ..
@@ -1460,14 +1648,11 @@ impl<'p> Vm<'p> {
                     } else {
                         AbapValue::initial_for(&resolved_ty)
                     };
-                    self.frames
-                        .last_mut()
-                        .unwrap()
-                        .locals
-                        .insert(name.clone(), val);
+                    self.frames.last_mut().unwrap().slots[*slot as usize] = Some(val);
                     ip += 1;
                 }
-                Op::DeclareFs { name, ty_idx } => {
+                Op::DeclareFs { name_idx, ty_idx } => {
+                    let name = &chunk.names[*name_idx as usize];
                     let resolved_ty = self.resolve_runtime_type(&chunk.types[*ty_idx as usize]);
                     let frame = self.frames.last_mut().unwrap();
                     frame
@@ -1475,6 +1660,42 @@ impl<'p> Vm<'p> {
                         .insert(name.clone(), FsBinding::Unassigned);
                     if resolved_ty != AbapType::Any {
                         frame.field_symbol_types.insert(name.clone(), resolved_ty);
+                    }
+                    ip += 1;
+                }
+                Op::StoreSlot {
+                    slot,
+                    op,
+                    inline_decl,
+                } => {
+                    let val = stack.pop().unwrap_or(AbapValue::Int4(0));
+                    self.store_slot(*slot, *op, *inline_decl, val, loc)?;
+                    ip += 1;
+                }
+                Op::StoreSlotField {
+                    slot,
+                    field_idx,
+                    op,
+                } => {
+                    let val = stack.pop().unwrap_or(AbapValue::Int4(0));
+                    let field = &chunk.names[*field_idx as usize];
+                    self.store_slot_field(*slot, field, *op, val, loc)?;
+                    ip += 1;
+                }
+                Op::ClearSlot(slot) => {
+                    let sidx = *slot as usize;
+                    if let Some(existing) = self.frames.last_mut().unwrap().slots[sidx].as_mut() {
+                        existing.clear();
+                    } else {
+                        let name = self.frames.last().unwrap().slot_names[sidx].clone();
+                        self.clear_place(
+                            &HirPlace::Ident {
+                                name,
+                                inline_decl: false,
+                                is_final: false,
+                            },
+                            loc,
+                        )?;
                     }
                     ip += 1;
                 }
@@ -1489,10 +1710,13 @@ impl<'p> Vm<'p> {
                     self.clear_place(place, loc)?;
                     ip += 1;
                 }
-                Op::AssignFs { fs_name, place_idx } => {
+                Op::AssignFs {
+                    fs_name_idx,
+                    place_idx,
+                } => {
+                    let fs_name = &chunk.names[*fs_name_idx as usize];
                     let place = &chunk.places[*place_idx as usize];
                     let binding = self.bind_fs_to_place(place, loc);
-                    // Validate polymorphic (`ANY STRUCTURE CONTAINING ...`) or typed field-symbol constraints!
                     if !matches!(binding, FsBinding::Unassigned)
                         && let Some(fs_ty) = self
                             .frames
@@ -1512,7 +1736,8 @@ impl<'p> Vm<'p> {
                     self.sy.subrc = if assigned { 0 } else { 4 };
                     ip += 1;
                 }
-                Op::UnassignFs(fs_name) => {
+                Op::UnassignFs(fs_name_idx) => {
+                    let fs_name = &chunk.names[*fs_name_idx as usize];
                     self.frames
                         .last_mut()
                         .unwrap()
@@ -1532,6 +1757,350 @@ impl<'p> Vm<'p> {
                     let res = self.eval_unary(*op, &v, loc)?;
                     stack.push(res);
                     ip += 1;
+                }
+                Op::ToBool => {
+                    let v = stack.pop().unwrap_or(AbapValue::Bool(false));
+                    stack.push(AbapValue::Bool(is_truthy(&v)));
+                    ip += 1;
+                }
+                Op::IsInitial { negated } => {
+                    let v = stack.pop().unwrap_or(AbapValue::Int4(0));
+                    stack.push(AbapValue::Bool(v.is_initial() ^ *negated));
+                    ip += 1;
+                }
+                Op::IsBound { negated } => {
+                    let v = stack.pop().unwrap_or(AbapValue::Int4(0));
+                    stack.push(AbapValue::Bool(v.is_bound() ^ *negated));
+                    ip += 1;
+                }
+                Op::IsAssigned {
+                    fs_name_idx,
+                    negated,
+                } => {
+                    let fs_name = &chunk.names[*fs_name_idx as usize];
+                    let assigned = self
+                        .frames
+                        .last()
+                        .and_then(|f| f.field_symbols.get(fs_name))
+                        .is_some_and(|b| !matches!(b, FsBinding::Unassigned));
+                    stack.push(AbapValue::Bool(assigned ^ *negated));
+                    ip += 1;
+                }
+                Op::Between { negated } => {
+                    let hv = stack.pop().unwrap_or(AbapValue::Int4(0));
+                    let lv = stack.pop().unwrap_or(AbapValue::Int4(0));
+                    let v = stack.pop().unwrap_or(AbapValue::Int4(0));
+                    let inside = v.abap_cmp(&lv).is_ge() && v.abap_cmp(&hv).is_le();
+                    stack.push(AbapValue::Bool(inside ^ *negated));
+                    ip += 1;
+                }
+                Op::ConvertTo(ty_idx) => {
+                    let v = stack.pop().unwrap_or(AbapValue::Int4(0));
+                    let raw_ty = &chunk.types[*ty_idx as usize];
+                    let coerced = match (&v, raw_ty) {
+                        (AbapValue::Int4(_), AbapType::Int4)
+                        | (AbapValue::Int8(_), AbapType::Int8)
+                        | (AbapValue::Float(_), AbapType::Float)
+                        | (AbapValue::Bool(_), AbapType::Bool)
+                        | (AbapValue::Str(_), AbapType::String)
+                        | (AbapValue::Date(_), AbapType::Date)
+                        | (AbapValue::Time(_), AbapType::Time) => v,
+                        (AbapValue::Int4(n), AbapType::Int8) => AbapValue::Int8(i64::from(*n)),
+                        _ => {
+                            let resolved = self.resolve_runtime_type(raw_ty);
+                            v.convert_to(&resolved)
+                                .map_err(|e| self.raise_value_error(e, loc))?
+                        }
+                    };
+                    stack.push(coerced);
+                    ip += 1;
+                }
+                Op::LoadInitial(ty_idx) => {
+                    let resolved = self.resolve_runtime_type(&chunk.types[*ty_idx as usize]);
+                    stack.push(AbapValue::initial_for(&resolved));
+                    ip += 1;
+                }
+                Op::CallBuiltin(bidx) => {
+                    let desc = &chunk.builtins[*bidx as usize];
+                    let argc = desc.arg_names.len();
+                    let base = stack.len().saturating_sub(argc);
+                    let res = eval_pure_builtin_parts(&desc.name, &desc.arg_names, &stack[base..])
+                        .map_err(|msg| {
+                            self.raise_system_exception("CX_SY_DYN_CALL_ERROR", msg, loc)
+                        })?;
+                    stack.truncate(base);
+                    stack.push(res);
+                    ip += 1;
+                }
+                Op::FormatTemplate(tidx) => {
+                    let desc = &chunk.templates[*tidx as usize];
+                    let base = stack.len().saturating_sub(desc.embed_count);
+                    let embeds = &stack[base..];
+                    let mut out = String::with_capacity(desc.static_len + desc.embed_count * 12);
+                    let mut ei = 0usize;
+                    for seg in &desc.segments {
+                        match seg {
+                            TemplateSegment::Text(t) => out.push_str(t),
+                            TemplateSegment::Embed {
+                                width,
+                                align,
+                                pad,
+                                case,
+                            } => {
+                                let raw_val = &embeds[ei];
+                                ei += 1;
+                                append_formatted_embed(
+                                    &mut out, raw_val, *width, *align, *pad, *case,
+                                );
+                            }
+                        }
+                    }
+                    stack.truncate(base);
+                    stack.push(AbapValue::Str(Rc::from(out)));
+                    ip += 1;
+                }
+                Op::TableLookupIndex {
+                    optional,
+                    miss_jump,
+                } => {
+                    let idx_val = stack.pop().unwrap_or(AbapValue::Int4(0));
+                    let tval = stack.pop().unwrap_or(AbapValue::Int4(0));
+                    let AbapValue::Table(rc_tab) = tval else {
+                        return Err(self.raise_system_exception(
+                            "CX_SY_MOVE_CAST_ERROR",
+                            "Table expression base is not an internal table",
+                            loc,
+                        ));
+                    };
+                    let idx = idx_val
+                        .to_i64()
+                        .map_err(|e| self.raise_value_error(e, loc))?;
+                    if let Some(row) = rc_tab.get_1based(idx) {
+                        stack.push(row.clone());
+                        ip += 1;
+                    } else if let Some(target) = miss_jump {
+                        ip = *target as usize;
+                    } else if *optional {
+                        stack.push(AbapValue::initial_for(&rc_tab.ty.row_type));
+                        ip += 1;
+                    } else {
+                        return Err(self.raise_system_exception(
+                            "CX_SY_ITAB_LINE_NOT_FOUND",
+                            "Table expression row not found",
+                            loc,
+                        ));
+                    }
+                }
+                Op::TableLookupKeys {
+                    desc_idx,
+                    miss_jump,
+                } => {
+                    let desc = &chunk.table_lookups[*desc_idx as usize];
+                    let klen = desc.keys.len();
+                    let kbase = stack.len().saturating_sub(klen);
+                    let t_idx = kbase.saturating_sub(1);
+                    let found_or_miss = {
+                        let AbapValue::Table(rc_tab) = &stack[t_idx] else {
+                            return Err(self.raise_system_exception(
+                                "CX_SY_MOVE_CAST_ERROR",
+                                "Table expression base is not an internal table",
+                                loc,
+                            ));
+                        };
+                        if let Some((_, row)) =
+                            rc_tab.find_by_key_slices(&desc.keys, &stack[kbase..])
+                        {
+                            Ok(Some(row.clone()))
+                        } else if miss_jump.is_some() {
+                            Ok(None)
+                        } else if desc.optional {
+                            Ok(Some(AbapValue::initial_for(&rc_tab.ty.row_type)))
+                        } else {
+                            Err(())
+                        }
+                    };
+                    stack.truncate(t_idx);
+                    match found_or_miss {
+                        Ok(Some(row)) => {
+                            stack.push(row);
+                            ip += 1;
+                        }
+                        Ok(None) => {
+                            ip = miss_jump.unwrap() as usize;
+                        }
+                        Err(()) => {
+                            return Err(self.raise_system_exception(
+                                "CX_SY_ITAB_LINE_NOT_FOUND",
+                                "Table expression row not found",
+                                loc,
+                            ));
+                        }
+                    }
+                }
+                Op::SaveSlot(slot) => {
+                    let prev = self.frames.last().unwrap().slots[*slot as usize].clone();
+                    saved_slots.push((*slot, prev));
+                    ip += 1;
+                }
+                Op::RestoreSlot(slot) => {
+                    if let Some((saved_slot, prev)) = saved_slots.pop() {
+                        debug_assert_eq!(saved_slot, *slot);
+                        self.frames.last_mut().unwrap().slots[saved_slot as usize] = prev;
+                    }
+                    ip += 1;
+                }
+                Op::NewTable(ty_idx) => {
+                    let resolved = self.resolve_runtime_type(&chunk.types[*ty_idx as usize]);
+                    let AbapType::Table(tt) = resolved else {
+                        return Err(self.raise_system_exception(
+                            "CX_SY_MOVE_CAST_ERROR",
+                            "Expected internal table type",
+                            loc,
+                        ));
+                    };
+                    stack.push(AbapValue::Table(Rc::new(ItabData::new(tt))));
+                    ip += 1;
+                }
+                Op::MakeStruct(didx) => {
+                    let desc = &chunk.struct_builds[*didx as usize];
+                    let AbapType::Struct(st) = &chunk.types[desc.ty_idx as usize] else {
+                        return Err(self.raise_system_exception(
+                            "CX_SY_MOVE_CAST_ERROR",
+                            "Expected structure type",
+                            loc,
+                        ));
+                    };
+                    let base = stack.len().saturating_sub(desc.field_indices.len());
+                    let mut fields: Vec<AbapValue> = st
+                        .fields
+                        .iter()
+                        .map(|f| AbapValue::initial_for(&f.ty))
+                        .collect();
+                    for (val_offset, &fidx) in desc.field_indices.iter().enumerate() {
+                        let raw =
+                            std::mem::replace(&mut stack[base + val_offset], AbapValue::Int4(0));
+                        let fty = &st.fields[fidx].ty;
+                        fields[fidx] =
+                            convert_fast(raw, fty).map_err(|e| self.raise_value_error(e, loc))?;
+                    }
+                    stack.truncate(base);
+                    stack.push(AbapValue::Struct(Box::new(StructValue {
+                        ty: Rc::clone(st),
+                        fields,
+                    })));
+                    ip += 1;
+                }
+                Op::TableAppendSlot { tab_slot, set_sy } => {
+                    let new_row = stack.pop().unwrap_or(AbapValue::Int4(0));
+                    let sidx = *tab_slot as usize;
+                    let tabix_res: Result<usize, Result<ValueError, ()>> = {
+                        let frame = self.frames.last_mut().unwrap();
+                        if let Some(AbapValue::Table(rc_tab)) = frame.slots[sidx].as_mut() {
+                            let tab_mut = Rc::make_mut(rc_tab);
+                            if let AbapValue::Table(src_lines) = &new_row
+                                && !matches!(tab_mut.ty.row_type, AbapType::Table(_))
+                            {
+                                let mut last_idx = tab_mut.len();
+                                let mut err = None;
+                                for r in &src_lines.rows {
+                                    match tab_mut.append(r.clone()) {
+                                        Ok(ti) => last_idx = ti,
+                                        Err(e) => {
+                                            err = Some(e);
+                                            break;
+                                        }
+                                    }
+                                }
+                                match err {
+                                    Some(e) => Err(Ok(e)),
+                                    None => Ok(last_idx),
+                                }
+                            } else {
+                                tab_mut.append(new_row).map_err(Ok)
+                            }
+                        } else {
+                            Err(Err(()))
+                        }
+                    };
+                    match tabix_res {
+                        Ok(tabix) => {
+                            if *set_sy {
+                                self.sy.tabix = tabix as i32;
+                                self.sy.subrc = 0;
+                            }
+                        }
+                        Err(Ok(e)) => return Err(self.raise_value_error(e, loc)),
+                        Err(Err(())) => {
+                            return Err(self.raise_system_exception(
+                                "CX_SY_MOVE_CAST_ERROR",
+                                "APPEND target is not an internal table",
+                                loc,
+                            ));
+                        }
+                    }
+                    ip += 1;
+                }
+                Op::TableIterNext {
+                    tab_slot,
+                    idx_slot,
+                    row_slot,
+                    index_into_slot,
+                    end_target,
+                } => {
+                    if self.fuel_left == 0 {
+                        if let Some(frame) = self.frames.last_mut() {
+                            frame.current_loc.clone_from(loc);
+                        }
+                        return self.consume_fuel(loc).map(|()| FlowOutcome::Normal);
+                    }
+                    self.fuel_left -= 1;
+
+                    let frame = self.frames.last_mut().unwrap();
+                    let cur_idx = match frame.slots[*idx_slot as usize] {
+                        Some(AbapValue::Int8(n)) => n as usize,
+                        Some(AbapValue::Int4(n)) => n as usize,
+                        _ => 0,
+                    };
+                    let next_row = match frame.slots[*tab_slot as usize].as_ref() {
+                        Some(AbapValue::Table(rc_tab)) => Ok(rc_tab.rows.get(cur_idx).cloned()),
+                        _ => Err(()),
+                    };
+                    match next_row {
+                        Ok(Some(row)) => {
+                            frame.slots[*idx_slot as usize] =
+                                Some(AbapValue::Int8((cur_idx + 1) as i64));
+                            frame.slots[*row_slot as usize] = Some(row);
+                            if let Some(is) = index_into_slot {
+                                frame.slots[*is as usize] =
+                                    Some(AbapValue::Int4((cur_idx + 1) as i32));
+                            }
+                            ip += 1;
+                        }
+                        Ok(None) => {
+                            ip = *end_target as usize;
+                        }
+                        Err(()) => {
+                            return Err(self.raise_system_exception(
+                                "CX_SY_MOVE_CAST_ERROR",
+                                "FOR ... IN requires an internal table",
+                                loc,
+                            ));
+                        }
+                    }
+                }
+                Op::CheckRowWhere {
+                    row_slot,
+                    cond_expr_idx,
+                    skip_target,
+                } => {
+                    let row = self.frames.last().unwrap().slots[*row_slot as usize]
+                        .clone()
+                        .unwrap_or(AbapValue::Int4(0));
+                    if self.eval_row_where_cond(&row, &chunk.exprs[*cond_expr_idx as usize], loc)? {
+                        ip += 1;
+                    } else {
+                        ip = *skip_target as usize;
+                    }
                 }
                 Op::Jump(target) => {
                     ip = *target as usize;
@@ -1570,7 +2139,13 @@ impl<'p> Vm<'p> {
                     ip += 1;
                 }
                 Op::LoopTick { bump_sy_index } => {
-                    self.consume_fuel(loc)?;
+                    if self.fuel_left == 0 {
+                        if let Some(frame) = self.frames.last_mut() {
+                            frame.current_loc.clone_from(loc);
+                        }
+                        return self.consume_fuel(loc).map(|()| FlowOutcome::Normal);
+                    }
+                    self.fuel_left -= 1;
                     if *bump_sy_index {
                         self.sy.index = self.sy.index.saturating_add(1);
                     }
@@ -1617,10 +2192,351 @@ impl<'p> Vm<'p> {
             && self.frames.len() == 1
             && let Some(last_loc) = chunk.locs.last()
         {
+            if let Some(frame) = self.frames.last_mut() {
+                frame.current_loc.clone_from(last_loc);
+            }
             self.record_debug_snapshot(last_loc, false, true);
         }
 
         Ok(FlowOutcome::Normal)
+    }
+
+    fn extract_field_owned(
+        &mut self,
+        bval: AbapValue,
+        field: &str,
+        loc: &SourceLoc,
+    ) -> Result<AbapValue, VmSignal> {
+        match bval {
+            AbapValue::Struct(mut s) => {
+                if let Some(idx) = s.ty.field_index(field) {
+                    Ok(std::mem::replace(&mut s.fields[idx], AbapValue::Int4(0)))
+                } else {
+                    Err(self.raise_system_exception(
+                        "CX_SY_DYN_CALL_ILLEGAL_TYPE",
+                        format!("Unknown structure component `{field}`"),
+                        loc,
+                    ))
+                }
+            }
+            AbapValue::ObjRef {
+                target: Some(id), ..
+            } => self.heap[id].attrs.get(field).cloned().ok_or_else(|| {
+                self.raise_system_exception(
+                    "CX_SY_DYN_CALL_ILLEGAL_TYPE",
+                    format!("Unknown object attribute `{field}`"),
+                    loc,
+                )
+            }),
+            AbapValue::ObjRef { target: None, .. } => Err(self.raise_system_exception(
+                "CX_SY_REF_IS_INITIAL",
+                format!("Dereferencing initial reference on `->{field}`"),
+                loc,
+            )),
+            AbapValue::DataRef {
+                target: Some(id), ..
+            } => {
+                let inner_val = self.heap[id]
+                    .attrs
+                    .get("__VAL")
+                    .cloned()
+                    .unwrap_or(AbapValue::Int4(0));
+                if field == "*" {
+                    Ok(inner_val)
+                } else {
+                    inner_val.field(field).cloned().ok_or_else(|| {
+                        self.raise_system_exception(
+                            "CX_SY_DYN_CALL_ILLEGAL_TYPE",
+                            format!("Unknown data reference component `{field}`"),
+                            loc,
+                        )
+                    })
+                }
+            }
+            AbapValue::DataRef { target: None, .. } => Err(self.raise_system_exception(
+                "CX_SY_REF_IS_INITIAL",
+                format!("Dereferencing initial data reference on `->{field}`"),
+                loc,
+            )),
+            _ => Err(self.raise_system_exception(
+                "CX_SY_MOVE_CAST_ERROR",
+                format!("Cannot access component `{field}` on scalar value"),
+                loc,
+            )),
+        }
+    }
+
+    fn store_slot(
+        &mut self,
+        slot: u16,
+        op: AssignOp,
+        inline_decl: bool,
+        rhs: AbapValue,
+        loc: &SourceLoc,
+    ) -> Result<(), VmSignal> {
+        let sidx = slot as usize;
+        if inline_decl && op == AssignOp::Assign {
+            self.frames.last_mut().unwrap().slots[sidx] = Some(rhs);
+            return Ok(());
+        }
+
+        // Fast-path compound integer assignment directly in-place!
+        if op != AssignOp::Assign {
+            if let Some(existing) = self.frames.last_mut().unwrap().slots[sidx].as_mut() {
+                match (op, &mut *existing, &rhs) {
+                    (AssignOp::AddAssign, AbapValue::Int4(a), AbapValue::Int4(b)) => {
+                        if let Some(sum) = a.checked_add(*b) {
+                            *a = sum;
+                            return Ok(());
+                        }
+                    }
+                    (AssignOp::SubAssign, AbapValue::Int4(a), AbapValue::Int4(b)) => {
+                        if let Some(diff) = a.checked_sub(*b) {
+                            *a = diff;
+                            return Ok(());
+                        }
+                    }
+                    (AssignOp::MulAssign, AbapValue::Int4(a), AbapValue::Int4(b)) => {
+                        if let Some(prod) = a.checked_mul(*b) {
+                            *a = prod;
+                            return Ok(());
+                        }
+                    }
+                    (AssignOp::AddAssign, AbapValue::Int8(a), AbapValue::Int8(b)) => {
+                        if let Some(sum) = a.checked_add(*b) {
+                            *a = sum;
+                            return Ok(());
+                        }
+                    }
+                    (AssignOp::AddAssign, AbapValue::Int8(a), AbapValue::Int4(b)) => {
+                        if let Some(sum) = a.checked_add(i64::from(*b)) {
+                            *a = sum;
+                            return Ok(());
+                        }
+                    }
+                    (AssignOp::SubAssign, AbapValue::Int8(a), AbapValue::Int8(b)) => {
+                        if let Some(diff) = a.checked_sub(*b) {
+                            *a = diff;
+                            return Ok(());
+                        }
+                    }
+                    (AssignOp::SubAssign, AbapValue::Int8(a), AbapValue::Int4(b)) => {
+                        if let Some(diff) = a.checked_sub(i64::from(*b)) {
+                            *a = diff;
+                            return Ok(());
+                        }
+                    }
+                    (AssignOp::MulAssign, AbapValue::Int8(a), AbapValue::Int8(b)) => {
+                        if let Some(prod) = a.checked_mul(*b) {
+                            *a = prod;
+                            return Ok(());
+                        }
+                    }
+                    (AssignOp::MulAssign, AbapValue::Int8(a), AbapValue::Int4(b)) => {
+                        if let Some(prod) = a.checked_mul(i64::from(*b)) {
+                            *a = prod;
+                            return Ok(());
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let cur = {
+                let frame = self.frames.last().unwrap();
+                if let Some(v) = frame.slots[sidx].as_ref() {
+                    v.clone()
+                } else {
+                    let name = frame.slot_names[sidx].clone();
+                    self.read_var_upper(&name, loc)?
+                }
+            };
+            let bin = match op {
+                AssignOp::AddAssign => BinOp::Add,
+                AssignOp::SubAssign => BinOp::Sub,
+                AssignOp::MulAssign => BinOp::Mul,
+                AssignOp::DivAssign => BinOp::Div,
+                AssignOp::ConcatAssign => BinOp::Concat,
+                AssignOp::Assign => unreachable!(),
+            };
+            let combined = self.eval_binary(bin, &cur, &rhs, loc)?;
+            return self.store_slot(slot, AssignOp::Assign, inline_decl, combined, loc);
+        }
+
+        // Fast-path plain assignment into an already-active local slot
+        if let Some(existing) = self.frames.last_mut().unwrap().slots[sidx].as_mut() {
+            match (&mut *existing, rhs) {
+                (AbapValue::Int4(d), AbapValue::Int4(v)) => {
+                    *d = v;
+                    return Ok(());
+                }
+                (AbapValue::Int8(d), AbapValue::Int8(v)) => {
+                    *d = v;
+                    return Ok(());
+                }
+                (AbapValue::Int8(d), AbapValue::Int4(v)) => {
+                    *d = i64::from(v);
+                    return Ok(());
+                }
+                (AbapValue::Float(d), AbapValue::Float(v)) => {
+                    *d = v;
+                    return Ok(());
+                }
+                (AbapValue::Bool(d), AbapValue::Bool(v)) => {
+                    *d = v;
+                    return Ok(());
+                }
+                (AbapValue::Str(d), AbapValue::Str(v)) => {
+                    *d = v;
+                    return Ok(());
+                }
+                (AbapValue::Date(d), AbapValue::Date(v)) => {
+                    *d = v;
+                    return Ok(());
+                }
+                (AbapValue::Time(d), AbapValue::Time(v)) => {
+                    *d = v;
+                    return Ok(());
+                }
+                (AbapValue::XString(d), AbapValue::XString(v)) => {
+                    *d = v;
+                    return Ok(());
+                }
+                (AbapValue::Packed(d), AbapValue::Packed(v))
+                    if d.len == v.len && d.decimals == v.decimals =>
+                {
+                    *d = v;
+                    return Ok(());
+                }
+                (AbapValue::Struct(d), AbapValue::Struct(v)) if Rc::ptr_eq(&d.ty, &v.ty) => {
+                    *d = v;
+                    return Ok(());
+                }
+                (existing_ref, val) => {
+                    let target_ty = existing_ref.abap_type();
+                    let coerced = val
+                        .convert_to(&target_ty)
+                        .map_err(|e| self.raise_value_error(e, loc))?;
+                    self.frames.last_mut().unwrap().slots[sidx] = Some(coerced);
+                    return Ok(());
+                }
+            }
+        }
+
+        // Slot not active yet -> fall back to full `write_place_direct` (checks `me` attr, static attr, or creates local)
+        let name = self.frames.last().unwrap().slot_names[sidx].clone();
+        self.write_place_direct(
+            &HirPlace::Ident {
+                name,
+                inline_decl,
+                is_final: false,
+            },
+            rhs,
+            loc,
+        )
+    }
+
+    fn store_slot_field(
+        &mut self,
+        slot: u16,
+        field: &str,
+        op: AssignOp,
+        rhs: AbapValue,
+        loc: &SourceLoc,
+    ) -> Result<(), VmSignal> {
+        let sidx = slot as usize;
+        // Fast path: active local slot holds a `StructValue`
+        let is_struct_slot = matches!(
+            self.frames.last().unwrap().slots[sidx],
+            Some(AbapValue::Struct(_))
+        );
+        if is_struct_slot {
+            let final_val = if op == AssignOp::Assign {
+                rhs
+            } else {
+                let cur = {
+                    let Some(AbapValue::Struct(sv)) =
+                        self.frames.last().unwrap().slots[sidx].as_ref()
+                    else {
+                        unreachable!()
+                    };
+                    sv.get(field).cloned().ok_or_else(|| {
+                        self.raise_system_exception(
+                            "CX_SY_DYN_CALL_ILLEGAL_TYPE",
+                            format!("Unknown structure field `{field}`"),
+                            loc,
+                        )
+                    })?
+                };
+                let bin = match op {
+                    AssignOp::AddAssign => BinOp::Add,
+                    AssignOp::SubAssign => BinOp::Sub,
+                    AssignOp::MulAssign => BinOp::Mul,
+                    AssignOp::DivAssign => BinOp::Div,
+                    AssignOp::ConcatAssign => BinOp::Concat,
+                    AssignOp::Assign => unreachable!(),
+                };
+                self.eval_binary(bin, &cur, &rhs, loc)?
+            };
+
+            let res: Result<(), Result<ValueError, ()>> = {
+                let Some(AbapValue::Struct(sv)) =
+                    self.frames.last_mut().unwrap().slots[sidx].as_mut()
+                else {
+                    unreachable!()
+                };
+                if let Some(fidx) = sv.ty.field_index(field) {
+                    let fslot = &mut sv.fields[fidx];
+                    match (&mut *fslot, final_val) {
+                        (AbapValue::Int4(d), AbapValue::Int4(v)) => *d = v,
+                        (AbapValue::Int8(d), AbapValue::Int8(v)) => *d = v,
+                        (AbapValue::Int8(d), AbapValue::Int4(v)) => *d = i64::from(v),
+                        (AbapValue::Float(d), AbapValue::Float(v)) => *d = v,
+                        (AbapValue::Bool(d), AbapValue::Bool(v)) => *d = v,
+                        (AbapValue::Str(d), AbapValue::Str(v)) => *d = v,
+                        (AbapValue::Date(d), AbapValue::Date(v)) => *d = v,
+                        (AbapValue::Time(d), AbapValue::Time(v)) => *d = v,
+                        (existing_ref, val) => {
+                            let fty = existing_ref.abap_type();
+                            match val.convert_to(&fty) {
+                                Ok(coerced) => *existing_ref = coerced,
+                                Err(e) => return Err(self.raise_value_error(e, loc)),
+                            }
+                        }
+                    }
+                    if sv.ty.fields.iter().any(|f| f.name.starts_with('%')) {
+                        sync_rap_struct_groups(sv, field);
+                    }
+                    Ok(())
+                } else {
+                    Err(Err(()))
+                }
+            };
+            return match res {
+                Ok(()) => Ok(()),
+                Err(Ok(e)) => Err(self.raise_value_error(e, loc)),
+                Err(Err(())) => Err(self.raise_system_exception(
+                    "CX_SY_DYN_CALL_ILLEGAL_TYPE",
+                    format!("Unknown structure field `{field}`"),
+                    loc,
+                )),
+            };
+        }
+
+        // Fallback if slot is `None` (e.g. instance/static attr) or non-struct
+        let name = self.frames.last().unwrap().slot_names[sidx].clone();
+        self.write_place(
+            &HirPlace::Field {
+                base: Box::new(HirPlace::Ident {
+                    name,
+                    inline_decl: false,
+                    is_final: false,
+                }),
+                field: field.to_string(),
+            },
+            op,
+            rhs,
+            loc,
+        )
     }
 
     fn record_debug_snapshot(
@@ -1653,15 +2569,13 @@ impl<'p> Vm<'p> {
 
         let mut variables = Vec::new();
         if let Some(frame) = self.frames.last() {
-            let mut names: Vec<&String> = frame
-                .locals
-                .keys()
-                .filter(|k| !k.starts_with("__") && k.as_str() != "OUT")
+            let mut entries: Vec<(&str, &AbapValue)> = frame
+                .iter_locals()
+                .filter(|(k, _)| !k.starts_with("__") && *k != "OUT")
                 .collect();
-            names.sort();
+            entries.sort_by_key(|(a, _)| *a);
 
-            for name in names {
-                let val = &frame.locals[name];
+            for (name, val) in entries {
                 variables.push((
                     name.to_ascii_lowercase(),
                     snapshot_abap_value(val, &lookup_heap, 0),
@@ -1717,14 +2631,15 @@ impl<'p> Vm<'p> {
                             .iter()
                             .any(|c| self.exception_matches(&class_name, c));
                         if matched {
-                            if let Some((var_name, _)) = &catch.into_var {
-                                self.frames.last_mut().unwrap().locals.insert(
-                                    var_name.clone(),
-                                    AbapValue::ObjRef {
-                                        class_name: class_name.clone(),
-                                        target: Some(obj_id),
-                                    },
-                                );
+                            let obj_val = AbapValue::ObjRef {
+                                class_name: class_name.clone(),
+                                target: Some(obj_id),
+                            };
+                            if let Some(slot) = catch.into_slot {
+                                self.frames.last_mut().unwrap().slots[slot as usize] =
+                                    Some(obj_val);
+                            } else if let Some((var_name, _)) = &catch.into_var {
+                                self.frames.last_mut().unwrap().set_local(var_name, obj_val);
                             }
                             return self.run_chunk(&catch.body);
                         }
@@ -1762,6 +2677,7 @@ impl<'p> Vm<'p> {
             let mut rewritten = desc.clone();
             rewritten.spec.is_group_member_loop = false;
             rewritten.spec.table = HirExpr::Var(members_var);
+            rewritten.table_slot = None;
             return self.exec_loop_at(&rewritten, loc);
         }
 
@@ -1777,7 +2693,13 @@ impl<'p> Vm<'p> {
             _ => None,
         };
 
-        let table_val = self.eval_expr(&desc.spec.table, None, loc)?;
+        let table_val = if let Some(tslot) = desc.table_slot
+            && let Some(v) = self.frames.last().unwrap().slots[tslot as usize].as_ref()
+        {
+            v.clone()
+        } else {
+            self.eval_expr(&desc.spec.table, None, loc)?
+        };
         let AbapValue::Table(initial_rc) = table_val else {
             return Err(self.raise_system_exception(
                 "CX_SY_MOVE_CAST_ERROR",
@@ -1811,7 +2733,13 @@ impl<'p> Vm<'p> {
                 self.consume_fuel(loc)?;
 
                 // Re-fetch row if direct variable (supports mutations via `<fs>`!)
-                let cur_row = if let Some(tvar) = &direct_table_var
+                let cur_row = if let Some(tslot) = desc.table_slot
+                    && let Some(AbapValue::Table(cur_t)) =
+                        self.frames.last().unwrap().slots[tslot as usize].as_ref()
+                    && let Some(r) = cur_t.get_1based(idx_1 as i64)
+                {
+                    r.clone()
+                } else if let Some(tvar) = &direct_table_var
                     && let Ok(AbapValue::Table(cur_t)) = self.read_var(tvar, loc)
                     && let Some(r) = cur_t.get_1based(idx_1 as i64)
                 {
@@ -1833,7 +2761,17 @@ impl<'p> Vm<'p> {
 
                 match &desc.spec.target {
                     LoopTarget::Into { place, .. } => {
-                        self.write_place(place, AssignOp::Assign, cur_row, loc)?;
+                        if let Some(islot) = desc.into_slot {
+                            self.store_slot(
+                                islot,
+                                AssignOp::Assign,
+                                desc.into_inline_decl,
+                                cur_row,
+                                loc,
+                            )?;
+                        } else {
+                            self.write_place(place, AssignOp::Assign, cur_row, loc)?;
+                        }
                     }
                     LoopTarget::Assigning { fs_name } => {
                         if let Some(tvar) = &direct_table_var {
@@ -1846,11 +2784,7 @@ impl<'p> Vm<'p> {
                             );
                         } else {
                             let tmp = format!("__FS_TMP_{fs_name}");
-                            self.frames
-                                .last_mut()
-                                .unwrap()
-                                .locals
-                                .insert(tmp.clone(), cur_row);
+                            self.frames.last_mut().unwrap().set_local(&tmp, cur_row);
                             self.frames
                                 .last_mut()
                                 .unwrap()
@@ -1939,8 +2873,7 @@ impl<'p> Vm<'p> {
                         self.frames
                             .last_mut()
                             .unwrap()
-                            .locals
-                            .insert(tmp.clone(), cur_row.clone());
+                            .set_local(&tmp, cur_row.clone());
                         self.frames
                             .last_mut()
                             .unwrap()
@@ -2031,8 +2964,7 @@ impl<'p> Vm<'p> {
                 self.frames
                     .last_mut()
                     .unwrap()
-                    .locals
-                    .insert(tmp.clone(), group_key_val);
+                    .set_local(&tmp, group_key_val);
                 self.frames
                     .last_mut()
                     .unwrap()
@@ -2046,8 +2978,8 @@ impl<'p> Vm<'p> {
             {
                 let mut mtab = ItabData::new(Rc::clone(&member_tt));
                 mtab.rows = members;
-                self.frames.last_mut().unwrap().locals.insert(
-                    format!("__GROUP_MEMBERS_{gname}"),
+                self.frames.last_mut().unwrap().set_local(
+                    &format!("__GROUP_MEMBERS_{gname}"),
                     AbapValue::Table(Rc::new(mtab)),
                 );
             }
@@ -2077,11 +3009,11 @@ impl<'p> Vm<'p> {
         let mut injected: Vec<(String, Option<AbapValue>)> = Vec::new();
         {
             let frame = self.frames.last_mut().unwrap();
-            let prev_tl = frame.locals.insert("TABLE_LINE".into(), row.clone());
+            let prev_tl = frame.set_local("TABLE_LINE", row.clone());
             injected.push(("TABLE_LINE".into(), prev_tl));
             if let AbapValue::Struct(s) = row {
                 for (f, fv) in s.ty.fields.iter().zip(&s.fields) {
-                    let prev = frame.locals.insert(f.name.clone(), fv.clone());
+                    let prev = frame.set_local(&f.name, fv.clone());
                     injected.push((f.name.clone(), prev));
                 }
             }
@@ -2092,11 +3024,7 @@ impl<'p> Vm<'p> {
         {
             let frame = self.frames.last_mut().unwrap();
             for (k, prev) in injected.into_iter().rev() {
-                if let Some(old) = prev {
-                    frame.locals.insert(k, old);
-                } else {
-                    frame.locals.remove(&k);
-                }
+                frame.restore_local(&k, prev);
             }
         }
 
@@ -2185,20 +3113,36 @@ impl<'p> Vm<'p> {
                 table,
                 assigning_fs,
             } => {
-                let cur_tab = self.read_place(table, loc)?;
-                let AbapValue::Table(mut rc_tab) = cur_tab else {
-                    return Err(self.raise_system_exception(
-                        "CX_SY_MOVE_CAST_ERROR",
-                        "APPEND target is not an internal table",
-                        loc,
-                    ));
+                let row_ty = match self.read_place(table, loc)? {
+                    AbapValue::Table(t) => t.ty.row_type.clone(),
+                    _ => {
+                        return Err(self.raise_system_exception(
+                            "CX_SY_MOVE_CAST_ERROR",
+                            "APPEND target is not an internal table",
+                            loc,
+                        ));
+                    }
                 };
-                let row_ty = rc_tab.ty.row_type.clone();
                 let new_row = if let Some(ve) = value {
                     self.eval_expr(ve, Some(&row_ty), loc)?
                 } else {
                     AbapValue::initial_for(&row_ty)
                 };
+                // Take owned table out of local slot when possible so `Rc::make_mut` mutates in-place (O(1))!
+                let taken_slot = self.try_take_local_table(table);
+                let mut rc_tab = if let Some((_, rc)) = &taken_slot {
+                    Rc::clone(rc)
+                } else {
+                    match self.read_place(table, loc)? {
+                        AbapValue::Table(rc) => rc,
+                        _ => unreachable!(),
+                    }
+                };
+                // Drop extra Rc in `taken_slot` so refcount is 1 when unaliased!
+                let slot_id = taken_slot.map(|(s, rc)| {
+                    drop(rc);
+                    s
+                });
                 let tab_mut = Rc::make_mut(&mut rc_tab);
                 let tabix = if let AbapValue::Table(src_lines) = &new_row
                     && !matches!(row_ty, AbapType::Table(_))
@@ -2217,7 +3161,12 @@ impl<'p> Vm<'p> {
                 };
                 self.sy.tabix = tabix as i32;
                 self.sy.subrc = 0;
-                self.write_place(table, AssignOp::Assign, AbapValue::Table(rc_tab), loc)?;
+                if let Some(s) = slot_id {
+                    self.frames.last_mut().unwrap().slots[s as usize] =
+                        Some(AbapValue::Table(rc_tab));
+                } else {
+                    self.write_place(table, AssignOp::Assign, AbapValue::Table(rc_tab), loc)?;
+                }
 
                 if let Some(fs_name) = assigning_fs
                     && let HirPlace::Ident { name: tvar, .. } = table
@@ -2238,25 +3187,40 @@ impl<'p> Vm<'p> {
                 table,
                 index,
             } => {
-                let cur_tab = self.read_place(table, loc)?;
-                let AbapValue::Table(mut rc_tab) = cur_tab else {
-                    return Err(self.raise_system_exception(
-                        "CX_SY_MOVE_CAST_ERROR",
-                        "INSERT target is not an internal table",
-                        loc,
-                    ));
+                let row_ty = match self.read_place(table, loc)? {
+                    AbapValue::Table(t) => t.ty.row_type.clone(),
+                    _ => {
+                        return Err(self.raise_system_exception(
+                            "CX_SY_MOVE_CAST_ERROR",
+                            "INSERT target is not an internal table",
+                            loc,
+                        ));
+                    }
                 };
-                let row_ty = rc_tab.ty.row_type.clone();
                 let new_row = self
                     .eval_expr(value, Some(&row_ty), loc)?
                     .convert_to(&row_ty)
                     .map_err(|e| self.raise_value_error(e, loc))?;
+                let pos_1_opt = if let Some(idx_e) = index {
+                    Some(
+                        self.eval_expr(idx_e, None, loc)?
+                            .to_i64()
+                            .map_err(|e| self.raise_value_error(e, loc))?,
+                    )
+                } else {
+                    None
+                };
+                let (slot_id, mut rc_tab) = if let Some((s, rc)) = self.try_take_local_table(table)
+                {
+                    (Some(s), rc)
+                } else {
+                    match self.read_place(table, loc)? {
+                        AbapValue::Table(rc) => (None, rc),
+                        _ => unreachable!(),
+                    }
+                };
                 let tab_mut = Rc::make_mut(&mut rc_tab);
-                if let Some(idx_e) = index {
-                    let pos_1 = self
-                        .eval_expr(idx_e, None, loc)?
-                        .to_i64()
-                        .map_err(|e| self.raise_value_error(e, loc))?;
+                if let Some(pos_1) = pos_1_opt {
                     if pos_1 < 1 || (pos_1 as usize) > tab_mut.len() + 1 {
                         self.sy.subrc = 4;
                     } else {
@@ -2278,7 +3242,12 @@ impl<'p> Vm<'p> {
                         }
                     }
                 }
-                self.write_place(table, AssignOp::Assign, AbapValue::Table(rc_tab), loc)?;
+                if let Some(s) = slot_id {
+                    self.frames.last_mut().unwrap().slots[s as usize] =
+                        Some(AbapValue::Table(rc_tab));
+                } else {
+                    self.write_place(table, AssignOp::Assign, AbapValue::Table(rc_tab), loc)?;
+                }
                 Ok(FlowOutcome::Normal)
             }
             HirStmtKind::ReadTable {
@@ -2638,11 +3607,11 @@ impl<'p> Vm<'p> {
                             .field_symbols
                             .insert(fs_name.to_string(), binding);
                     }
-                    let sub_chunk = crate::compiler::compile_stmts_in_loop(body_stmts, loc);
+                    let sub_chunk = self.compile_stmts_for_current_frame(body_stmts);
                     return self.run_chunk(&sub_chunk);
                 }
                 if !others_body.is_empty() {
-                    let sub_chunk = crate::compiler::compile_stmts_in_loop(others_body, loc);
+                    let sub_chunk = self.compile_stmts_for_current_frame(others_body);
                     return self.run_chunk(&sub_chunk);
                 }
                 Ok(FlowOutcome::Normal)
@@ -3627,12 +4596,7 @@ impl<'p> Vm<'p> {
                     } else {
                         raw
                     };
-                    let prev = self
-                        .frames
-                        .last_mut()
-                        .unwrap()
-                        .locals
-                        .insert(acc_name.clone(), coerced);
+                    let prev = self.frames.last_mut().unwrap().set_local(acc_name, coerced);
                     saved.push((acc_name.clone(), prev));
                 }
 
@@ -3642,7 +4606,7 @@ impl<'p> Vm<'p> {
                         let cur_ty = vm
                             .frames
                             .last()
-                            .and_then(|f| f.locals.get(acc_name))
+                            .and_then(|f| f.get_local(acc_name))
                             .map(AbapValue::abap_type);
                         let nv = vm.eval_expr(next_e, cur_ty.as_ref(), loc)?;
                         let coerced = if let Some(t) = cur_ty
@@ -3657,7 +4621,7 @@ impl<'p> Vm<'p> {
                     }
                     let frame = vm.frames.last_mut().unwrap();
                     for (k, v) in updates {
-                        frame.locals.insert(k, v);
+                        frame.set_local(&k, v);
                     }
                     Ok(())
                 });
@@ -3665,17 +4629,13 @@ impl<'p> Vm<'p> {
                 let final_val = self
                     .frames
                     .last()
-                    .and_then(|f| f.locals.get(&first_acc_name))
+                    .and_then(|f| f.get_local(&first_acc_name))
                     .cloned()
                     .unwrap_or(AbapValue::Int4(0));
 
                 let frame = self.frames.last_mut().unwrap();
                 for (k, prev) in saved.into_iter().rev() {
-                    if let Some(old) = prev {
-                        frame.locals.insert(k, old);
-                    } else {
-                        frame.locals.remove(&k);
-                    }
+                    frame.restore_local(&k, prev);
                 }
                 run_res?;
                 if let Some(t) = res_ty
@@ -3709,18 +4669,13 @@ impl<'p> Vm<'p> {
                 let mut saved = Vec::with_capacity(bindings.len());
                 for (vname, rhs) in bindings {
                     let val = self.eval_expr(rhs, None, loc)?;
-                    let prev = self
-                        .frames
-                        .last_mut()
-                        .unwrap()
-                        .locals
-                        .insert(vname.clone(), val);
+                    let prev = self.frames.last_mut().unwrap().set_local(vname, val);
                     saved.push((vname.clone(), prev));
                 }
                 let res = self.eval_expr(body, expected_ty, loc);
                 let frame = self.frames.last_mut().unwrap();
                 for (k, prev) in saved.into_iter().rev() {
-                    restore_local(&mut frame.locals, &k, prev);
+                    frame.restore_local(&k, prev);
                 }
                 res
             }
@@ -3941,10 +4896,10 @@ impl<'p> Vm<'p> {
                         loc,
                     ));
                 };
-                let prev_var = self.frames.last().unwrap().locals.get(var_name).cloned();
+                let prev_var = self.frames.last().unwrap().get_local(var_name).cloned();
                 let prev_idx = index_into
                     .as_ref()
-                    .and_then(|iv| self.frames.last().unwrap().locals.get(iv).cloned());
+                    .and_then(|iv| self.frames.last().unwrap().get_local(iv).cloned());
 
                 let mut loop_res = Ok(());
                 for (i, row) in rc_tab.rows.iter().enumerate() {
@@ -3964,11 +4919,9 @@ impl<'p> Vm<'p> {
                     }
                     {
                         let frame = self.frames.last_mut().unwrap();
-                        frame.locals.insert(var_name.clone(), row.clone());
+                        frame.set_local(var_name, row.clone());
                         if let Some(iv) = index_into {
-                            frame
-                                .locals
-                                .insert(iv.clone(), AbapValue::Int4((i + 1) as i32));
+                            frame.set_local(iv, AbapValue::Int4((i + 1) as i32));
                         }
                     }
                     if let Err(sig) = self.exec_for_clauses(clauses, depth + 1, loc, leaf) {
@@ -3978,9 +4931,9 @@ impl<'p> Vm<'p> {
                 }
 
                 let frame = self.frames.last_mut().unwrap();
-                restore_local(&mut frame.locals, var_name, prev_var);
+                frame.restore_local(var_name, prev_var);
                 if let Some(iv) = index_into {
-                    restore_local(&mut frame.locals, iv, prev_idx);
+                    frame.restore_local(iv, prev_idx);
                 }
                 loop_res
             }
@@ -3992,12 +4945,7 @@ impl<'p> Vm<'p> {
                 cond_expr,
             } => {
                 let init_v = self.eval_expr(init_expr, None, loc)?;
-                let prev_var = self
-                    .frames
-                    .last_mut()
-                    .unwrap()
-                    .locals
-                    .insert(var_name.clone(), init_v);
+                let prev_var = self.frames.last_mut().unwrap().set_local(var_name, init_v);
 
                 let mut loop_res = Ok(());
                 loop {
@@ -4032,24 +4980,18 @@ impl<'p> Vm<'p> {
                             .frames
                             .last()
                             .unwrap()
-                            .locals
-                            .get(var_name)
+                            .get_local(var_name)
                             .and_then(|v| v.to_i64().ok())
                             .unwrap_or(0);
                         AbapValue::Int8(cur + 1)
                     };
-                    self.frames
-                        .last_mut()
-                        .unwrap()
-                        .locals
-                        .insert(var_name.clone(), next_v);
+                    self.frames.last_mut().unwrap().set_local(var_name, next_v);
                 }
 
-                restore_local(
-                    &mut self.frames.last_mut().unwrap().locals,
-                    var_name,
-                    prev_var,
-                );
+                self.frames
+                    .last_mut()
+                    .unwrap()
+                    .restore_local(var_name, prev_var);
                 loop_res
             }
         }
@@ -4125,6 +5067,7 @@ impl<'p> Vm<'p> {
         }
     }
 
+    #[inline]
     fn eval_binary(
         &mut self,
         op: BinOp,
@@ -4132,6 +5075,164 @@ impl<'p> Vm<'p> {
         rhs: &AbapValue,
         loc: &SourceLoc,
     ) -> Result<AbapValue, VmSignal> {
+        // Fast path for pure integer arithmetic & comparisons (most frequent ops in tight loops).
+        match (lhs, rhs) {
+            (AbapValue::Int4(a), AbapValue::Int4(b)) => match op {
+                BinOp::Add => {
+                    return Ok(match a.checked_add(*b) {
+                        Some(v) => AbapValue::Int4(v),
+                        None => AbapValue::Int8(i64::from(*a) + i64::from(*b)),
+                    });
+                }
+                BinOp::Sub => {
+                    return Ok(match a.checked_sub(*b) {
+                        Some(v) => AbapValue::Int4(v),
+                        None => AbapValue::Int8(i64::from(*a) - i64::from(*b)),
+                    });
+                }
+                BinOp::Mul => {
+                    return Ok(match a.checked_mul(*b) {
+                        Some(v) => AbapValue::Int4(v),
+                        None => AbapValue::Int8(i64::from(*a) * i64::from(*b)),
+                    });
+                }
+                BinOp::IntDiv => {
+                    if *b == 0 {
+                        return Err(self.raise_value_error(ValueError::ZeroDivide, loc));
+                    }
+                    return Ok(AbapValue::Int8(i64::from(*a).div_euclid(i64::from(*b))));
+                }
+                BinOp::Mod => {
+                    if *b == 0 {
+                        return Err(self.raise_value_error(ValueError::ZeroDivide, loc));
+                    }
+                    return Ok(AbapValue::Int8(i64::from(*a).rem_euclid(i64::from(*b))));
+                }
+                BinOp::Eq => return Ok(AbapValue::Bool(a == b)),
+                BinOp::Ne => return Ok(AbapValue::Bool(a != b)),
+                BinOp::Lt => return Ok(AbapValue::Bool(a < b)),
+                BinOp::Le => return Ok(AbapValue::Bool(a <= b)),
+                BinOp::Gt => return Ok(AbapValue::Bool(a > b)),
+                BinOp::Ge => return Ok(AbapValue::Bool(a >= b)),
+                _ => {}
+            },
+            (AbapValue::Int8(a), AbapValue::Int8(b)) => match op {
+                BinOp::Add => {
+                    return a.checked_add(*b).map(AbapValue::Int8).ok_or_else(|| {
+                        self.raise_value_error(ValueError::ArithmeticOverflow, loc)
+                    });
+                }
+                BinOp::Sub => {
+                    return a.checked_sub(*b).map(AbapValue::Int8).ok_or_else(|| {
+                        self.raise_value_error(ValueError::ArithmeticOverflow, loc)
+                    });
+                }
+                BinOp::Mul => {
+                    return a.checked_mul(*b).map(AbapValue::Int8).ok_or_else(|| {
+                        self.raise_value_error(ValueError::ArithmeticOverflow, loc)
+                    });
+                }
+                BinOp::IntDiv => {
+                    if *b == 0 {
+                        return Err(self.raise_value_error(ValueError::ZeroDivide, loc));
+                    }
+                    return Ok(AbapValue::Int8(a.div_euclid(*b)));
+                }
+                BinOp::Mod => {
+                    if *b == 0 {
+                        return Err(self.raise_value_error(ValueError::ZeroDivide, loc));
+                    }
+                    return Ok(AbapValue::Int8(a.rem_euclid(*b)));
+                }
+                BinOp::Eq => return Ok(AbapValue::Bool(a == b)),
+                BinOp::Ne => return Ok(AbapValue::Bool(a != b)),
+                BinOp::Lt => return Ok(AbapValue::Bool(a < b)),
+                BinOp::Le => return Ok(AbapValue::Bool(a <= b)),
+                BinOp::Gt => return Ok(AbapValue::Bool(a > b)),
+                BinOp::Ge => return Ok(AbapValue::Bool(a >= b)),
+                _ => {}
+            },
+            (AbapValue::Int8(a), AbapValue::Int4(b)) => {
+                let b64 = i64::from(*b);
+                match op {
+                    BinOp::Add => {
+                        return a.checked_add(b64).map(AbapValue::Int8).ok_or_else(|| {
+                            self.raise_value_error(ValueError::ArithmeticOverflow, loc)
+                        });
+                    }
+                    BinOp::Sub => {
+                        return a.checked_sub(b64).map(AbapValue::Int8).ok_or_else(|| {
+                            self.raise_value_error(ValueError::ArithmeticOverflow, loc)
+                        });
+                    }
+                    BinOp::Mul => {
+                        return a.checked_mul(b64).map(AbapValue::Int8).ok_or_else(|| {
+                            self.raise_value_error(ValueError::ArithmeticOverflow, loc)
+                        });
+                    }
+                    BinOp::IntDiv => {
+                        if b64 == 0 {
+                            return Err(self.raise_value_error(ValueError::ZeroDivide, loc));
+                        }
+                        return Ok(AbapValue::Int8(a.div_euclid(b64)));
+                    }
+                    BinOp::Mod => {
+                        if b64 == 0 {
+                            return Err(self.raise_value_error(ValueError::ZeroDivide, loc));
+                        }
+                        return Ok(AbapValue::Int8(a.rem_euclid(b64)));
+                    }
+                    BinOp::Eq => return Ok(AbapValue::Bool(*a == b64)),
+                    BinOp::Ne => return Ok(AbapValue::Bool(*a != b64)),
+                    BinOp::Lt => return Ok(AbapValue::Bool(*a < b64)),
+                    BinOp::Le => return Ok(AbapValue::Bool(*a <= b64)),
+                    BinOp::Gt => return Ok(AbapValue::Bool(*a > b64)),
+                    BinOp::Ge => return Ok(AbapValue::Bool(*a >= b64)),
+                    _ => {}
+                }
+            }
+            (AbapValue::Int4(a), AbapValue::Int8(b)) => {
+                let a64 = i64::from(*a);
+                match op {
+                    BinOp::Add => {
+                        return a64.checked_add(*b).map(AbapValue::Int8).ok_or_else(|| {
+                            self.raise_value_error(ValueError::ArithmeticOverflow, loc)
+                        });
+                    }
+                    BinOp::Sub => {
+                        return a64.checked_sub(*b).map(AbapValue::Int8).ok_or_else(|| {
+                            self.raise_value_error(ValueError::ArithmeticOverflow, loc)
+                        });
+                    }
+                    BinOp::Mul => {
+                        return a64.checked_mul(*b).map(AbapValue::Int8).ok_or_else(|| {
+                            self.raise_value_error(ValueError::ArithmeticOverflow, loc)
+                        });
+                    }
+                    BinOp::IntDiv => {
+                        if *b == 0 {
+                            return Err(self.raise_value_error(ValueError::ZeroDivide, loc));
+                        }
+                        return Ok(AbapValue::Int8(a64.div_euclid(*b)));
+                    }
+                    BinOp::Mod => {
+                        if *b == 0 {
+                            return Err(self.raise_value_error(ValueError::ZeroDivide, loc));
+                        }
+                        return Ok(AbapValue::Int8(a64.rem_euclid(*b)));
+                    }
+                    BinOp::Eq => return Ok(AbapValue::Bool(a64 == *b)),
+                    BinOp::Ne => return Ok(AbapValue::Bool(a64 != *b)),
+                    BinOp::Lt => return Ok(AbapValue::Bool(a64 < *b)),
+                    BinOp::Le => return Ok(AbapValue::Bool(a64 <= *b)),
+                    BinOp::Gt => return Ok(AbapValue::Bool(a64 > *b)),
+                    BinOp::Ge => return Ok(AbapValue::Bool(a64 >= *b)),
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+
         match op {
             BinOp::Concat => Ok(AbapValue::Str(Rc::from(format!(
                 "{}{}",
@@ -4306,6 +5407,10 @@ impl<'p> Vm<'p> {
 
     fn read_var(&self, name: &str, loc: &SourceLoc) -> Result<AbapValue, VmSignal> {
         let up = name.to_ascii_uppercase();
+        self.read_var_upper(&up, loc)
+    }
+
+    fn read_var_upper(&self, up: &str, loc: &SourceLoc) -> Result<AbapValue, VmSignal> {
         if up == "SY" || up == "SYST" {
             return Ok(self.sy.to_struct_value());
         }
@@ -4313,7 +5418,7 @@ impl<'p> Vm<'p> {
 
         // Field-symbol `<FS>`
         if up.starts_with('<') {
-            let Some(binding) = frame.field_symbols.get(&up) else {
+            let Some(binding) = frame.field_symbols.get(up) else {
                 return Err(VmSignalKind::Fatal(RuntimeError {
                     exception_class: "CX_SY_ASSIGN_ERROR".into(),
                     message: format!("Field-symbol `{up}` is not assigned"),
@@ -4363,7 +5468,7 @@ impl<'p> Vm<'p> {
             };
         }
 
-        if let Some(v) = frame.locals.get(&up) {
+        if let Some(v) = frame.get_local(up) {
             return Ok(v.clone());
         }
         if up == "TRUE" {
@@ -4373,13 +5478,13 @@ impl<'p> Vm<'p> {
             return Ok(AbapValue::Bool(false));
         }
         if let Some(me_id) = frame.me
-            && let Some(v) = self.heap[me_id].attrs.get(&up)
+            && let Some(v) = self.heap[me_id].attrs.get(up)
         {
             return Ok(v.clone());
         }
         if let Some(v) = self
             .static_attrs
-            .get(&(frame.class_name.clone(), up.clone()))
+            .get(&(frame.class_name.clone(), up.to_string()))
         {
             return Ok(v.clone());
         }
@@ -4390,7 +5495,7 @@ impl<'p> Vm<'p> {
             .get(&frame.class_name)
             .and_then(|c| c.superclass.clone());
         while let Some(sup) = cur {
-            if let Some(v) = self.static_attrs.get(&(sup.clone(), up.clone())) {
+            if let Some(v) = self.static_attrs.get(&(sup.clone(), up.to_string())) {
                 return Ok(v.clone());
             }
             cur = self
@@ -4606,16 +5711,16 @@ impl<'p> Vm<'p> {
 
                 if *inline_decl {
                     // `DATA(lv_x) = ...` — note: in ABAP, Packed division `10 / 3` into `DATA(lv)` yields type depends on expression; preserve `val`'s type!
-                    self.frames.last_mut().unwrap().locals.insert(up, val);
+                    self.frames.last_mut().unwrap().set_local(&up, val);
                     return Ok(());
                 }
 
-                if let Some(existing) = self.frames.last().unwrap().locals.get(&up) {
+                if let Some(existing) = self.frames.last().unwrap().get_local(&up) {
                     let target_ty = existing.abap_type();
                     let coerced = val
                         .convert_to(&target_ty)
                         .map_err(|e| self.raise_value_error(e, loc))?;
-                    self.frames.last_mut().unwrap().locals.insert(up, coerced);
+                    self.frames.last_mut().unwrap().set_local(&up, coerced);
                     return Ok(());
                 }
 
@@ -4641,7 +5746,7 @@ impl<'p> Vm<'p> {
                 }
 
                 // Fallback: create local slot
-                self.frames.last_mut().unwrap().locals.insert(up, val);
+                self.frames.last_mut().unwrap().set_local(&up, val);
                 Ok(())
             }
             HirPlace::Attr { receiver, attr } => {
@@ -4770,7 +5875,7 @@ impl<'p> Vm<'p> {
         match place {
             HirPlace::Ident { name, .. } => {
                 let up = name.to_ascii_uppercase();
-                if self.frames.last().unwrap().locals.contains_key(&up) {
+                if self.frames.last().unwrap().contains_local(&up) {
                     return FsBinding::LocalVar(up);
                 }
                 if let Some(me_id) = self.frames.last().unwrap().me
@@ -4985,7 +6090,7 @@ impl<'p> Vm<'p> {
         match expr {
             HirExpr::Var(v) => {
                 let up = v.to_ascii_uppercase();
-                if self.frames.last().unwrap().locals.contains_key(&up) {
+                if self.frames.last().unwrap().contains_local(&up) {
                     return FsBinding::LocalVar(up);
                 }
             }
@@ -4997,8 +6102,7 @@ impl<'p> Vm<'p> {
                         .frames
                         .last()
                         .unwrap()
-                        .locals
-                        .get(&v.to_ascii_uppercase())
+                        .get_local(&v.to_ascii_uppercase())
                 {
                     return FsBinding::DataRefVal { obj_id: *id };
                 }
@@ -5009,9 +6113,43 @@ impl<'p> Vm<'p> {
         self.frames
             .last_mut()
             .unwrap()
-            .locals
-            .insert(tmp.clone(), evaluated.clone());
+            .set_local(&tmp, evaluated.clone());
         FsBinding::LocalVar(tmp)
+    }
+
+    fn try_take_local_table(&mut self, place: &HirPlace) -> Option<(u16, Rc<ItabData>)> {
+        let HirPlace::Ident { name, .. } = place else {
+            return None;
+        };
+        if name.starts_with('<') {
+            return None;
+        }
+        let up = name.to_ascii_uppercase();
+        let frame = self.frames.last_mut()?;
+        let slot = *frame.slot_map.get(&up)?;
+        if matches!(frame.slots[slot as usize], Some(AbapValue::Table(_))) {
+            let Some(AbapValue::Table(rc)) = frame.slots[slot as usize].take() else {
+                unreachable!()
+            };
+            Some((slot, rc))
+        } else {
+            None
+        }
+    }
+
+    fn compile_stmts_for_current_frame(&mut self, stmts: &[abap_cloud_hir::HirStmt]) -> Chunk {
+        let frame = self.frames.last_mut().unwrap();
+        let (chunk, new_names, new_map) = crate::compiler::compile_stmts_with_existing_slots(
+            stmts,
+            &frame.slot_names,
+            &frame.slot_map,
+        );
+        if new_names.len() > frame.slots.len() {
+            frame.slots.resize(new_names.len(), None);
+            frame.slot_names = Rc::new(new_names);
+            frame.slot_map = Rc::new(new_map);
+        }
+        chunk
     }
 
     fn infer_place_type(&self, place: &HirPlace) -> Option<AbapType> {
@@ -5023,7 +6161,7 @@ impl<'p> Vm<'p> {
                     return None;
                 }
                 let f = self.frames.last()?;
-                if let Some(v) = f.locals.get(name) {
+                if let Some(v) = f.get_local(name) {
                     return Some(v.abap_type());
                 }
                 if let Some(me_id) = f.me
@@ -5106,12 +6244,94 @@ fn is_truthy(v: &AbapValue) -> bool {
     }
 }
 
-fn restore_local(locals: &mut HashMap<String, AbapValue>, key: &str, prev: Option<AbapValue>) {
-    if let Some(old) = prev {
-        locals.insert(key.to_string(), old);
-    } else {
-        locals.remove(key);
+#[inline]
+fn convert_fast(val: AbapValue, target: &AbapType) -> Result<AbapValue, ValueError> {
+    match (&val, target) {
+        (AbapValue::Int4(_), AbapType::Int4)
+        | (AbapValue::Int8(_), AbapType::Int8)
+        | (AbapValue::Float(_), AbapType::Float)
+        | (AbapValue::Bool(_), AbapType::Bool)
+        | (AbapValue::Str(_), AbapType::String)
+        | (AbapValue::Date(_), AbapType::Date)
+        | (AbapValue::Time(_), AbapType::Time)
+        | (_, AbapType::Any) => Ok(val),
+        (AbapValue::Int4(n), AbapType::Int8) => Ok(AbapValue::Int8(i64::from(*n))),
+        _ => val.convert_to(target),
     }
+}
+
+fn append_formatted_embed(
+    out: &mut String,
+    val: &AbapValue,
+    width: Option<usize>,
+    align: TemplateAlign,
+    pad: char,
+    case: Option<TemplateCase>,
+) {
+    // Fast path for unformatted strings/ints without padding or case changes
+    if width.is_none() && case.is_none() {
+        match val {
+            AbapValue::Str(s) => {
+                out.push_str(s);
+                return;
+            }
+            AbapValue::Int4(n) => {
+                use std::fmt::Write as _;
+                let _ = write!(out, "{n}");
+                return;
+            }
+            AbapValue::Int8(n) => {
+                use std::fmt::Write as _;
+                let _ = write!(out, "{n}");
+                return;
+            }
+            _ => {}
+        }
+    }
+
+    let mut s = val.to_abap_string();
+    match case {
+        Some(TemplateCase::Upper) => s = s.to_uppercase(),
+        Some(TemplateCase::Lower) => s = s.to_lowercase(),
+        None => {}
+    }
+    if let Some(w) = width {
+        let char_len = if s.is_ascii() {
+            s.len()
+        } else {
+            s.chars().count()
+        };
+        if char_len < w {
+            let diff = w - char_len;
+            match align {
+                TemplateAlign::Left => {
+                    out.push_str(&s);
+                    for _ in 0..diff {
+                        out.push(pad);
+                    }
+                }
+                TemplateAlign::Right => {
+                    for _ in 0..diff {
+                        out.push(pad);
+                    }
+                    out.push_str(&s);
+                }
+                TemplateAlign::Center => {
+                    let left = diff / 2;
+                    let right = diff - left;
+                    for _ in 0..left {
+                        out.push(pad);
+                    }
+                    out.push_str(&s);
+                    for _ in 0..right {
+                        out.push(pad);
+                    }
+                }
+            }
+            return;
+        }
+    }
+    out.push_str(&s);
 }
 
 fn extract_dml_rows(val: &AbapValue, target_row_ty: &AbapType) -> Vec<StructValue> {
