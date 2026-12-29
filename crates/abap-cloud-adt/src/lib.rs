@@ -77,11 +77,15 @@ pub fn build_adt_router(state: AdtState) -> Router {
         )
         .route(
             "/sap/bc/adt/oo/classes/{name}/source/main",
-            get(handlers::clas_get_main).put(handlers::clas_put_main),
+            get(handlers::clas_get_main)
+                .put(handlers::clas_put_main)
+                .post(handlers::clas_post_main),
         )
         .route(
             "/sap/bc/adt/oo/classes/{name}/includes/{inc}",
-            get(handlers::clas_get_include).put(handlers::clas_put_include),
+            get(handlers::clas_get_include)
+                .put(handlers::clas_put_include)
+                .post(handlers::clas_post_include),
         )
         .route(
             "/sap/bc/adt/oo/classes/{name}/objectstructure",
@@ -101,7 +105,9 @@ pub fn build_adt_router(state: AdtState) -> Router {
         )
         .route(
             "/sap/bc/adt/oo/interfaces/{name}/source/main",
-            get(handlers::intf_get_main).put(handlers::intf_put_main),
+            get(handlers::intf_get_main)
+                .put(handlers::intf_put_main)
+                .post(handlers::intf_post_main),
         )
         .route(
             "/sap/bc/adt/oo/interfaces/{name}/objectstructure",
@@ -117,7 +123,9 @@ pub fn build_adt_router(state: AdtState) -> Router {
         )
         .route(
             "/sap/bc/adt/ddic/ddl/sources/{name}/source/main",
-            get(handlers::ddls_get_main).put(handlers::ddls_put_main),
+            get(handlers::ddls_get_main)
+                .put(handlers::ddls_put_main)
+                .post(handlers::ddls_post_main),
         )
         // 6. RAP Behavior Definitions (BDEF)
         .route(
@@ -132,7 +140,9 @@ pub fn build_adt_router(state: AdtState) -> Router {
         )
         .route(
             "/sap/bc/adt/bo/behaviordefinitions/{name}/source/main",
-            get(handlers::bdef_get_main).put(handlers::bdef_put_main),
+            get(handlers::bdef_get_main)
+                .put(handlers::bdef_put_main)
+                .post(handlers::bdef_post_main),
         )
         // 7. CDS Service Definitions (SRVD)
         .route("/sap/bc/adt/ddic/srvd/sources", post(handlers::srvd_create))
@@ -144,7 +154,9 @@ pub fn build_adt_router(state: AdtState) -> Router {
         )
         .route(
             "/sap/bc/adt/ddic/srvd/sources/{name}/source/main",
-            get(handlers::srvd_get_main).put(handlers::srvd_put_main),
+            get(handlers::srvd_get_main)
+                .put(handlers::srvd_put_main)
+                .post(handlers::srvd_post_main),
         )
         // 8. CDS Metadata Extensions (DDLX)
         .route("/sap/bc/adt/ddic/ddlx/sources", post(handlers::ddlx_create))
@@ -156,7 +168,9 @@ pub fn build_adt_router(state: AdtState) -> Router {
         )
         .route(
             "/sap/bc/adt/ddic/ddlx/sources/{name}/source/main",
-            get(handlers::ddlx_get_main).put(handlers::ddlx_put_main),
+            get(handlers::ddlx_get_main)
+                .put(handlers::ddlx_put_main)
+                .post(handlers::ddlx_post_main),
         )
         // 9. CDS Access Controls (DCLS)
         .route("/sap/bc/adt/acm/dcl/sources", post(handlers::dcls_create))
@@ -168,7 +182,9 @@ pub fn build_adt_router(state: AdtState) -> Router {
         )
         .route(
             "/sap/bc/adt/acm/dcl/sources/{name}/source/main",
-            get(handlers::dcls_get_main).put(handlers::dcls_put_main),
+            get(handlers::dcls_get_main)
+                .put(handlers::dcls_put_main)
+                .post(handlers::dcls_post_main),
         )
         // 10. Read-only /DMO/* DDIC tables
         .route(
@@ -177,10 +193,14 @@ pub fn build_adt_router(state: AdtState) -> Router {
         )
         .route(
             "/sap/bc/adt/ddic/tables/{name}/source/main",
-            get(handlers::ddic_table_get_main),
+            get(handlers::ddic_table_get_main).post(handlers::ddic_table_post_main),
         )
         // 11. Checkruns, Activation, ABAP Unit, Pretty Printer & Data Preview
         .route("/sap/bc/adt/checkruns", post(handlers::checkruns_handler))
+        .route(
+            "/sap/bc/adt/checkruns/reporters",
+            get(handlers::checkruns_reporters_handler),
+        )
         .route("/sap/bc/adt/activation", post(handlers::activation_handler))
         .route(
             "/sap/bc/adt/activation/inactiveobjects",
@@ -273,6 +293,32 @@ mod tests {
     async fn read_body(resp: axum::response::Response) -> String {
         let bytes = resp.into_body().collect().await.unwrap().to_bytes();
         String::from_utf8(bytes.to_vec()).unwrap()
+    }
+
+    async fn establish_session(app: &Router) -> String {
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/sap/bc/adt/core/http/sessions")
+                    .header("mysapsso2", "PLG_RT_TEST")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        resp.headers()
+            .get_all(header::SET_COOKIE)
+            .iter()
+            .next()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_owned()
     }
 
     #[tokio::test]
@@ -734,5 +780,170 @@ mod tests {
             .unwrap();
         assert_eq!(pp_get.status(), StatusCode::OK);
         assert!(read_body(pp_get).await.contains("keywordUpper"));
+    }
+
+    #[tokio::test]
+    async fn checkruns_reporters_and_ddl_source_action_check_work() {
+        let app = test_app();
+        let cookie = establish_session(&app).await;
+
+        // 1. Discovery advertises /sap/bc/adt/checkruns/reporters
+        let disc = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/sap/bc/adt/discovery")
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(disc.status(), StatusCode::OK);
+        assert!(
+            read_body(disc)
+                .await
+                .contains("/sap/bc/adt/checkruns/reporters")
+        );
+
+        // 2. GET /sap/bc/adt/checkruns/reporters includes DDLS* and all ABAP Cloud types
+        let rep = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/sap/bc/adt/checkruns/reporters")
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(rep.status(), StatusCode::OK);
+        assert!(
+            rep.headers()
+                .get(header::CONTENT_TYPE)
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .starts_with("application/vnd.sap.adt.reporters+xml")
+        );
+        let rep_xml = read_body(rep).await;
+        assert!(rep_xml.contains("<chkrun:supportedType>DDLS*</chkrun:supportedType>"));
+        assert!(rep_xml.contains("<chkrun:supportedType>BDEF*</chkrun:supportedType>"));
+        assert!(rep_xml.contains("<chkrun:supportedType>SRVD*</chkrun:supportedType>"));
+
+        // 3. Legacy SyntaxCheckService: POST /sap/bc/adt/ddic/ddl/sources/zi_demo_flight/source/main?_action=CHECK&TRANSPORT_URIS=X
+        let clean_check = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/sap/bc/adt/ddic/ddl/sources/zi_demo_flight/source/main?_action=CHECK&TRANSPORT_URIS=X")
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(clean_check.status(), StatusCode::OK);
+        assert!(
+            clean_check
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .contains("dataname=com.sap.adt.SyntaxCheckResult")
+        );
+        let clean_xml = read_body(clean_check).await;
+        assert!(
+            clean_xml.contains("<ERRORS_WITH_URI/>"),
+            "unexpected errors: {clean_xml}"
+        );
+
+        // 4. Legacy SyntaxCheckService with dirty SourceList containing an ABAP Cloud Gatekeeper violation on ZCL_DEMO_HELLO
+        let dirty_source_list = r#"<?xml version="1.0" encoding="utf-8"?>
+<asx:abap xmlns:asx="http://www.sap.com/abapxml" version="1.0">
+  <asx:values>
+    <DATA>
+      <item>
+        <IDENTIFIER>/sap/bc/adt/oo/classes/zcl_demo_hello/source/main</IDENTIFIER>
+        <SOURCE>
+          <item>CLASS zcl_demo_hello DEFINITION PUBLIC FINAL CREATE PUBLIC.</item>
+          <item>  PUBLIC SECTION.</item>
+          <item>    INTERFACES if_oo_adt_classrun.</item>
+          <item>ENDCLASS.</item>
+          <item>CLASS zcl_demo_hello IMPLEMENTATION.</item>
+          <item>  METHOD if_oo_adt_classrun~main.</item>
+          <item>    WRITE &apos;nope&apos;.</item>
+          <item>  ENDMETHOD.</item>
+          <item>ENDCLASS.</item>
+        </SOURCE>
+      </item>
+    </DATA>
+  </asx:values>
+</asx:abap>"#;
+        let dirty_check = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/sap/bc/adt/oo/classes/zcl_demo_hello/source/main?_action=CHECK&TRANSPORT_URIS=X")
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::from(dirty_source_list))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(dirty_check.status(), StatusCode::OK);
+        let dirty_xml = read_body(dirty_check).await;
+        assert!(
+            dirty_xml.contains("CLOUD_NO_WRITE"),
+            "expected dirty SourceList Gatekeeper error: {dirty_xml}"
+        );
+
+        // 5. Modern POST /sap/bc/adt/checkruns for DDLS with Base64 dirty artifact
+        let checkrun_ddls = r#"<?xml version="1.0" encoding="utf-8"?>
+<chkrun:checkObjectList xmlns:chkrun="http://www.sap.com/adt/checkrun" xmlns:adtcore="http://www.sap.com/adt/core">
+  <chkrun:checkObject adtcore:uri="/sap/bc/adt/ddic/ddl/sources/zi_demo_flight" chkrun:version="active">
+    <chkrun:artifacts>
+      <chkrun:artifact chkrun:contentType="text/plain; charset=utf-8" chkrun:uri="/sap/bc/adt/ddic/ddl/sources/zi_demo_flight/source/main">
+        <chkrun:content>ZGVmaW5lIHZpZXcgZW50aXR5IFpJX0RFTU9fRkxJR0hUIGFzIHNlbGVjdCBmcm9tIC9kbW8vZmxpZ2h0IHsga2V5IGNhcnJpZXJfaWQgYXMgQ2FycmllcklkIH0=</chkrun:content>
+      </chkrun:artifact>
+    </chkrun:artifacts>
+  </chkrun:checkObject>
+</chkrun:checkObjectList>"#;
+        let ddls_run = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/sap/bc/adt/checkruns")
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::from(checkrun_ddls))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ddls_run.status(), StatusCode::OK);
+        let ddls_run_xml = read_body(ddls_run).await;
+        assert!(
+            ddls_run_xml.contains("chkrun:status=\"processed\""),
+            "expected processed DDLS checkrun: {ddls_run_xml}"
+        );
+
+        // 6. Read-only /DMO/FLIGHT table source check also returns 200 (never 405)
+        let tabl_check = app
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/sap/bc/adt/ddic/tables/%2fdmo%2fflight/source/main?_action=CHECK&TRANSPORT_URIS=X")
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(tabl_check.status(), StatusCode::OK);
     }
 }

@@ -23,13 +23,14 @@ use crate::store::{
 };
 use crate::xml::{
     abapunit_result_xml, activation_xml, atc_background_run_status_xml, atc_customizing_xml,
-    atc_run_xml, atc_variants_xml, atc_worklist_xml, checkruns_xml, compatibility_graph_xml,
-    completion_proposals_xml, datapreview_xml, discovery_xml, dmo_table_ddl_source,
-    dmo_table_metadata_xml, elementinfo_xml, extract_all_xml_attrs, extract_xml_attr,
-    extract_xml_tag_text, http_session_xml, inactive_objects_xml, lock_result_xml,
-    nodestructure_dmo_tables_xml, nodestructure_objects_xml, nodestructure_packages_xml,
-    object_metadata_xml, objectstructure_xml, package_metadata_xml, prettyprinter_settings_xml,
-    quickfix_evaluation_xml, quickfix_mutation_xml, quicksearch_xml, transportchecks_xml,
+    atc_run_xml, atc_variants_xml, atc_worklist_xml, check_reporters_xml, checkruns_xml,
+    compatibility_graph_xml, completion_proposals_xml, datapreview_xml, discovery_xml,
+    dmo_table_ddl_source, dmo_table_metadata_xml, elementinfo_xml, extract_all_xml_attrs,
+    extract_xml_attr, extract_xml_tag_text, http_session_xml, inactive_objects_xml,
+    lock_result_xml, nodestructure_dmo_tables_xml, nodestructure_objects_xml,
+    nodestructure_packages_xml, object_metadata_xml, objectstructure_xml, package_metadata_xml,
+    prettyprinter_settings_xml, quickfix_evaluation_xml, quickfix_mutation_xml, quicksearch_xml,
+    syntax_check_result_xml, transportchecks_xml, xml_unescape,
 };
 
 /// Shared ADT server state.
@@ -664,6 +665,75 @@ pub async fn put_source_typed(
     }
 }
 
+/// `POST /sap/bc/adt/.../source/main?_action=CHECK&TRANSPORT_URIS=X` (legacy `SyntaxCheckService`).
+pub async fn post_source_action_typed(
+    state: &AdtState,
+    headers: &HeaderMap,
+    obj_type: AdtObjectType,
+    raw_name: &str,
+    include: IncludeKind,
+    params: &HashMap<String, String>,
+    body: Bytes,
+) -> Response {
+    let cookie_sid = extract_session_cookie(headers);
+    let name = decode_adt_name(raw_name);
+    let action = params
+        .get("_action")
+        .map(|s| s.to_ascii_uppercase())
+        .unwrap_or_default();
+
+    if action != "CHECK" {
+        return (
+            StatusCode::BAD_REQUEST,
+            format!("Unsupported ADT source action `{action}`."),
+        )
+            .into_response();
+    }
+
+    let body_str = String::from_utf8_lossy(&body).into_owned();
+    let dirty_entries = extract_source_list_entries(&body_str);
+    let source_uri = match include {
+        IncludeKind::Main => format!("{}/source/main", obj_type.object_uri(&name)),
+        IncludeKind::TestClasses => format!("{}/includes/testclasses", obj_type.object_uri(&name)),
+        IncludeKind::LocalsDef => format!("{}/includes/definitions", obj_type.object_uri(&name)),
+        IncludeKind::LocalsImp => {
+            format!("{}/includes/implementations", obj_type.object_uri(&name))
+        }
+    };
+
+    let found = state.store.with_session(cookie_sid.as_deref(), |session| {
+        let obj = session.get_object(obj_type, &name)?;
+        let prefix = format!("{}.", obj.name.to_ascii_lowercase());
+        let mut files = session.collect_source_files(true);
+        for (ident_uri, content) in &dirty_entries {
+            overlay_source_buffer(session, &mut files, ident_uri, content);
+        }
+        Some((session.csrf_token.clone(), files, prefix))
+    });
+
+    let Some((csrf, files, prefix)) = found else {
+        return (StatusCode::NOT_FOUND, format!("Object `{name}` not found.")).into_response();
+    };
+
+    let Ok(_permit) = state.exec_semaphore.clone().acquire_owned().await else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    let diags = tokio::task::spawn_blocking(move || {
+        let ws = lower_workspace(&files);
+        filter_diags_for_prefix(ws.diagnostics, Some(&prefix))
+    })
+    .await
+    .unwrap_or_default();
+
+    xml_response(
+        StatusCode::OK,
+        "application/vnd.sap.as+xml; charset=utf-8; dataname=com.sap.adt.SyntaxCheckResult",
+        syntax_check_result_xml(&source_uri, &diags),
+        &csrf,
+        None,
+    )
+}
+
 // Concrete thin route wrappers per ADT object type
 
 pub async fn clas_create(State(st): State<AdtState>, h: HeaderMap, b: Bytes) -> Response {
@@ -703,6 +773,15 @@ pub async fn clas_put_main(
 ) -> Response {
     put_source_typed(&st, &h, AdtObjectType::Clas, &n, IncludeKind::Main, b).await
 }
+pub async fn clas_post_main(
+    State(st): State<AdtState>,
+    h: HeaderMap,
+    Path(n): Path<String>,
+    Query(q): Query<HashMap<String, String>>,
+    b: Bytes,
+) -> Response {
+    post_source_action_typed(&st, &h, AdtObjectType::Clas, &n, IncludeKind::Main, &q, b).await
+}
 pub async fn clas_get_include(
     State(st): State<AdtState>,
     h: HeaderMap,
@@ -724,6 +803,18 @@ pub async fn clas_put_include(
         return (StatusCode::NOT_FOUND, format!("Unknown include `{inc}`.")).into_response();
     };
     put_source_typed(&st, &h, AdtObjectType::Clas, &n, kind, b).await
+}
+pub async fn clas_post_include(
+    State(st): State<AdtState>,
+    h: HeaderMap,
+    Path((n, inc)): Path<(String, String)>,
+    Query(q): Query<HashMap<String, String>>,
+    b: Bytes,
+) -> Response {
+    let Some(kind) = IncludeKind::from_adt_segment(&inc) else {
+        return (StatusCode::NOT_FOUND, format!("Unknown include `{inc}`.")).into_response();
+    };
+    post_source_action_typed(&st, &h, AdtObjectType::Clas, &n, kind, &q, b).await
 }
 
 // Explicit non-macro thin wrappers (zero extra proc-macro dependencies!)
@@ -764,6 +855,15 @@ pub async fn intf_put_main(
 ) -> Response {
     put_source_typed(&st, &h, AdtObjectType::Intf, &n, IncludeKind::Main, b).await
 }
+pub async fn intf_post_main(
+    State(st): State<AdtState>,
+    h: HeaderMap,
+    Path(n): Path<String>,
+    Query(q): Query<HashMap<String, String>>,
+    b: Bytes,
+) -> Response {
+    post_source_action_typed(&st, &h, AdtObjectType::Intf, &n, IncludeKind::Main, &q, b).await
+}
 
 pub async fn ddls_create(State(st): State<AdtState>, h: HeaderMap, b: Bytes) -> Response {
     create_object_typed(&st, &h, AdtObjectType::Ddls, b).await
@@ -801,6 +901,15 @@ pub async fn ddls_put_main(
     b: Bytes,
 ) -> Response {
     put_source_typed(&st, &h, AdtObjectType::Ddls, &n, IncludeKind::Main, b).await
+}
+pub async fn ddls_post_main(
+    State(st): State<AdtState>,
+    h: HeaderMap,
+    Path(n): Path<String>,
+    Query(q): Query<HashMap<String, String>>,
+    b: Bytes,
+) -> Response {
+    post_source_action_typed(&st, &h, AdtObjectType::Ddls, &n, IncludeKind::Main, &q, b).await
 }
 
 pub async fn bdef_create(State(st): State<AdtState>, h: HeaderMap, b: Bytes) -> Response {
@@ -840,6 +949,15 @@ pub async fn bdef_put_main(
 ) -> Response {
     put_source_typed(&st, &h, AdtObjectType::Bdef, &n, IncludeKind::Main, b).await
 }
+pub async fn bdef_post_main(
+    State(st): State<AdtState>,
+    h: HeaderMap,
+    Path(n): Path<String>,
+    Query(q): Query<HashMap<String, String>>,
+    b: Bytes,
+) -> Response {
+    post_source_action_typed(&st, &h, AdtObjectType::Bdef, &n, IncludeKind::Main, &q, b).await
+}
 
 pub async fn srvd_create(State(st): State<AdtState>, h: HeaderMap, b: Bytes) -> Response {
     create_object_typed(&st, &h, AdtObjectType::Srvd, b).await
@@ -877,6 +995,15 @@ pub async fn srvd_put_main(
     b: Bytes,
 ) -> Response {
     put_source_typed(&st, &h, AdtObjectType::Srvd, &n, IncludeKind::Main, b).await
+}
+pub async fn srvd_post_main(
+    State(st): State<AdtState>,
+    h: HeaderMap,
+    Path(n): Path<String>,
+    Query(q): Query<HashMap<String, String>>,
+    b: Bytes,
+) -> Response {
+    post_source_action_typed(&st, &h, AdtObjectType::Srvd, &n, IncludeKind::Main, &q, b).await
 }
 
 pub async fn ddlx_create(State(st): State<AdtState>, h: HeaderMap, b: Bytes) -> Response {
@@ -916,6 +1043,15 @@ pub async fn ddlx_put_main(
 ) -> Response {
     put_source_typed(&st, &h, AdtObjectType::Ddlx, &n, IncludeKind::Main, b).await
 }
+pub async fn ddlx_post_main(
+    State(st): State<AdtState>,
+    h: HeaderMap,
+    Path(n): Path<String>,
+    Query(q): Query<HashMap<String, String>>,
+    b: Bytes,
+) -> Response {
+    post_source_action_typed(&st, &h, AdtObjectType::Ddlx, &n, IncludeKind::Main, &q, b).await
+}
 
 pub async fn dcls_create(State(st): State<AdtState>, h: HeaderMap, b: Bytes) -> Response {
     create_object_typed(&st, &h, AdtObjectType::Dcls, b).await
@@ -953,6 +1089,15 @@ pub async fn dcls_put_main(
     b: Bytes,
 ) -> Response {
     put_source_typed(&st, &h, AdtObjectType::Dcls, &n, IncludeKind::Main, b).await
+}
+pub async fn dcls_post_main(
+    State(st): State<AdtState>,
+    h: HeaderMap,
+    Path(n): Path<String>,
+    Query(q): Query<HashMap<String, String>>,
+    b: Bytes,
+) -> Response {
+    post_source_action_typed(&st, &h, AdtObjectType::Dcls, &n, IncludeKind::Main, &q, b).await
 }
 
 /// Read-only `/DMO/*` DDIC tables metadata (`GET /sap/bc/adt/ddic/tables/{name}`)
@@ -996,9 +1141,60 @@ pub async fn ddic_table_get_main(
     )
 }
 
+/// Read-only `/DMO/*` DDIC tables syntax check (`POST /sap/bc/adt/ddic/tables/{name}/source/main?_action=CHECK`)
+pub async fn ddic_table_post_main(
+    State(state): State<AdtState>,
+    headers: HeaderMap,
+    Path(raw_name): Path<String>,
+    Query(params): Query<HashMap<String, String>>,
+) -> Response {
+    let cookie_sid = extract_session_cookie(&headers);
+    let (_, csrf) = state.store.ensure_session(None, cookie_sid.as_deref());
+    let action = params
+        .get("_action")
+        .map(|s| s.to_ascii_uppercase())
+        .unwrap_or_default();
+    if action != "CHECK" {
+        return (
+            StatusCode::BAD_REQUEST,
+            format!("Unsupported ADT table source action `{action}`."),
+        )
+            .into_response();
+    }
+    let name = decode_adt_name(&raw_name);
+    let Some(schema) = builtin_dmo_schemas().into_iter().find(|s| s.name == name) else {
+        return (StatusCode::NOT_FOUND, format!("Table `{name}` not found.")).into_response();
+    };
+    let encoded = schema.name.to_ascii_lowercase().replace('/', "%2f");
+    let source_uri = format!("/sap/bc/adt/ddic/tables/{encoded}/source/main");
+    xml_response(
+        StatusCode::OK,
+        "application/vnd.sap.as+xml; charset=utf-8; dataname=com.sap.adt.SyntaxCheckResult",
+        syntax_check_result_xml(&source_uri, &[]),
+        &csrf,
+        None,
+    )
+}
+
 // ---------------------------------------------------------------------------
 // 4. Checkruns, Activation, Pretty Printer, F9 ClassRun, ABAP Unit & Data Preview
 // ---------------------------------------------------------------------------
+
+/// `GET /sap/bc/adt/checkruns/reporters` — lists supported checkrun object types.
+pub async fn checkruns_reporters_handler(
+    State(state): State<AdtState>,
+    headers: HeaderMap,
+) -> Response {
+    let cookie_sid = extract_session_cookie(&headers);
+    let (_, csrf) = state.store.ensure_session(None, cookie_sid.as_deref());
+    xml_response(
+        StatusCode::OK,
+        "application/vnd.sap.adt.reporters+xml; charset=utf-8",
+        check_reporters_xml(),
+        &csrf,
+        None,
+    )
+}
 
 /// `POST /sap/bc/adt/checkruns` — runs `abap_cloud_hir::lower_workspace` + Gatekeeper v5.
 pub async fn checkruns_handler(
@@ -1010,17 +1206,18 @@ pub async fn checkruns_handler(
     let body_str = String::from_utf8_lossy(&body).into_owned();
     let triggering_uri = extract_xml_attr(&body_str, "uri")
         .unwrap_or_else(|| "/sap/bc/adt/oo/classes/zcl_demo_hello".to_owned());
+    let artifacts = extract_checkrun_artifacts(&body_str);
 
     let (csrf, files, target_file_prefix) =
         state.store.with_session(cookie_sid.as_deref(), |session| {
             let prefix = session
                 .find_by_uri(&triggering_uri)
                 .map(|o| format!("{}.", o.name.to_ascii_lowercase()));
-            (
-                session.csrf_token.clone(),
-                session.collect_source_files(true),
-                prefix,
-            )
+            let mut files = session.collect_source_files(true);
+            for (art_uri, content) in &artifacts {
+                overlay_source_buffer(session, &mut files, art_uri, content);
+            }
+            (session.csrf_token.clone(), files, prefix)
         });
 
     let Ok(_permit) = state.exec_semaphore.clone().acquire_owned().await else {
@@ -2065,12 +2262,210 @@ fn filter_diags_for_prefix(
     let Some(pref) = prefix else {
         return diags;
     };
-    let matching: Vec<CloudDiagnostic> = diags
-        .iter()
-        .filter(|d| d.loc.file.to_ascii_lowercase().starts_with(pref))
-        .cloned()
-        .collect();
-    if matching.is_empty() { diags } else { matching }
+    diags
+        .into_iter()
+        .filter(|d| d.loc.file.is_empty() || d.loc.file.to_ascii_lowercase().starts_with(pref))
+        .collect()
+}
+
+/// Overlay an unsaved source buffer (identified by its ADT URI) onto `files` for live syntax checking.
+fn overlay_source_buffer(
+    session: &crate::store::AdtSession,
+    files: &mut Vec<SourceFileInput>,
+    uri: &str,
+    content: &str,
+) {
+    if content.len() > crate::MAX_ADT_BODY_BYTES {
+        return;
+    }
+    let Some(obj) = session.find_by_uri(uri) else {
+        return;
+    };
+    let include = include_kind_from_uri(uri);
+    let aff_name = include.aff_filename(obj.obj_type, &obj.name);
+    if let Some(existing) = files
+        .iter_mut()
+        .find(|f| f.name.eq_ignore_ascii_case(&aff_name))
+    {
+        existing.content = content.to_owned();
+    } else {
+        files.push(SourceFileInput {
+            name: aff_name,
+            content: content.to_owned(),
+        });
+    }
+}
+
+fn include_kind_from_uri(uri: &str) -> IncludeKind {
+    let lower = uri.to_ascii_lowercase();
+    if let Some(idx) = lower.find("/includes/") {
+        let seg = lower[idx + "/includes/".len()..]
+            .split(['/', '?', '#'])
+            .next()
+            .unwrap_or_default();
+        if let Some(kind) = IncludeKind::from_adt_segment(seg) {
+            return kind;
+        }
+    }
+    IncludeKind::Main
+}
+
+/// Parse `<chkrun:artifact ... uri="..."><chkrun:content>BASE64</chkrun:content></chkrun:artifact>`
+/// entries from a `POST /sap/bc/adt/checkruns` request body.
+fn extract_checkrun_artifacts(xml: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let mut pos = 0;
+    while let Some(rel) = xml[pos..].find("artifact") {
+        let abs = pos + rel;
+        // Require opening tag `<artifact` or `<prefix:artifact`
+        let Some(tag_open) = xml[..abs].rfind('<') else {
+            pos = abs + 8;
+            continue;
+        };
+        let prefix_ok = xml[tag_open + 1..abs]
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == ':' || c == '_' || c == '-');
+        let after = abs + "artifact".len();
+        let next_ch = xml.as_bytes().get(after).copied();
+        if !prefix_ok || !matches!(next_ch, Some(b' ' | b'\t' | b'\n' | b'\r' | b'>')) {
+            pos = after;
+            continue;
+        }
+        let Some(open_end_rel) = xml[after..].find('>') else {
+            break;
+        };
+        let open_end = after + open_end_rel;
+        if xml.as_bytes().get(open_end.saturating_sub(1)) == Some(&b'/') {
+            pos = open_end + 1;
+            continue;
+        }
+        let open_tag = &xml[tag_open..=open_end];
+        let Some(uri) = extract_xml_attr(open_tag, "uri") else {
+            pos = open_end + 1;
+            continue;
+        };
+        // Find matching closing `artifact>` tag
+        let Some(close_rel) = xml[open_end + 1..].find("artifact>") else {
+            break;
+        };
+        let inner = &xml[open_end + 1..open_end + 1 + close_rel];
+        if let Some(b64) = extract_local_tag_text(inner, "content")
+            && let Some(decoded) = decode_base64_utf8(&b64)
+        {
+            out.push((uri, decoded));
+        }
+        pos = open_end + 1 + close_rel + "artifact>".len();
+    }
+    out
+}
+
+/// Extract inner text of `<tag>...</tag>` or `<prefix:tag>...</prefix:tag>`.
+fn extract_local_tag_text(xml: &str, local_name: &str) -> Option<String> {
+    let mut pos = 0;
+    while let Some(rel) = xml[pos..].find(local_name) {
+        let abs = pos + rel;
+        let tag_open = xml[..abs].rfind('<')?;
+        let prefix = &xml[tag_open + 1..abs];
+        let prefix_ok = !prefix.starts_with('/')
+            && prefix
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == ':' || c == '_' || c == '-');
+        let after = abs + local_name.len();
+        let next_ch = xml.as_bytes().get(after).copied();
+        if prefix_ok && matches!(next_ch, Some(b' ' | b'\t' | b'\n' | b'\r' | b'>')) {
+            let open_end = after + xml[after..].find('>')?;
+            if xml.as_bytes().get(open_end.saturating_sub(1)) == Some(&b'/') {
+                return Some(String::new());
+            }
+            let close_needle = format!("{local_name}>");
+            let mut cpos = open_end + 1;
+            while let Some(crel) = xml[cpos..].find(&close_needle) {
+                let cabs = cpos + crel;
+                if let Some(ctag) = xml[open_end + 1..cabs].rfind("</") {
+                    let body = &xml[open_end + 1..open_end + 1 + ctag];
+                    return Some(xml_unescape(body.trim()));
+                }
+                cpos = cabs + close_needle.len();
+            }
+        }
+        pos = after;
+    }
+    None
+}
+
+/// Parse `com.sap.adt.SourceList` (`<asx:abap>...<item><IDENTIFIER>uri</IDENTIFIER><SOURCE><item>line</item>...</SOURCE></item>...`).
+fn extract_source_list_entries(xml: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let mut pos = 0;
+    while let Some(id_rel) = xml[pos..].find("<IDENTIFIER>") {
+        let id_start = pos + id_rel + "<IDENTIFIER>".len();
+        let Some(id_end_rel) = xml[id_start..].find("</IDENTIFIER>") else {
+            break;
+        };
+        let ident = xml_unescape(xml[id_start..id_start + id_end_rel].trim());
+        let after_id = id_start + id_end_rel + "</IDENTIFIER>".len();
+        let Some(src_rel) = xml[after_id..].find("<SOURCE>") else {
+            pos = after_id;
+            continue;
+        };
+        let src_start = after_id + src_rel + "<SOURCE>".len();
+        let Some(src_end_rel) = xml[src_start..].find("</SOURCE>") else {
+            break;
+        };
+        let src_block = &xml[src_start..src_start + src_end_rel];
+        let mut lines = Vec::new();
+        let mut lpos = 0;
+        while let Some(item_rel) = src_block[lpos..].find("<item") {
+            let item_abs = lpos + item_rel;
+            let Some(gt_rel) = src_block[item_abs..].find('>') else {
+                break;
+            };
+            let open_end = item_abs + gt_rel;
+            if src_block.as_bytes().get(open_end.saturating_sub(1)) == Some(&b'/') {
+                lines.push(String::new());
+                lpos = open_end + 1;
+                continue;
+            }
+            let Some(close_rel) = src_block[open_end + 1..].find("</item>") else {
+                break;
+            };
+            lines.push(xml_unescape(
+                &src_block[open_end + 1..open_end + 1 + close_rel],
+            ));
+            lpos = open_end + 1 + close_rel + "</item>".len();
+        }
+        if !ident.is_empty() && !lines.is_empty() {
+            out.push((ident, lines.join("\n")));
+        }
+        pos = src_start + src_end_rel + "</SOURCE>".len();
+    }
+    out
+}
+
+/// Minimal RFC 4648 Base64 decoder (UTF-8 output, ignores ASCII whitespace).
+fn decode_base64_utf8(input: &str) -> Option<String> {
+    let mut bytes = Vec::with_capacity((input.len() * 3) / 4);
+    let mut buf: u32 = 0;
+    let mut bits: u8 = 0;
+    for b in input.bytes() {
+        let val = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            b'=' => break,
+            b' ' | b'\t' | b'\r' | b'\n' => continue,
+            _ => return None,
+        };
+        buf = (buf << 6) | u32::from(val);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            bytes.push(((buf >> bits) & 0xFF) as u8);
+        }
+    }
+    String::from_utf8(bytes).ok()
 }
 
 /// Extract the first table/view identifier after `FROM` in a simple freestyle SQL query.
