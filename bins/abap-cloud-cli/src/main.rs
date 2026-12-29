@@ -14,7 +14,7 @@ use crate::cli::{CheckFormat, Cli, Command, EXIT_ERR, TestFormat};
 use crate::remote::RemoteClient;
 
 fn main() -> ExitCode {
-    let cli = Cli::parse();
+    let cli = Cli::parse_from(cli::normalize_remote_args(std::env::args_os()));
     let quiet = cli.quiet;
 
     if let Some(remote_url) = cli.remote {
