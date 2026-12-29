@@ -8,6 +8,10 @@ use abap_cloud_vm::SqlDialect;
 use clap::{Parser, Subcommand, ValueEnum};
 
 pub const DEFAULT_REMOTE_MCP_URL: &str = "https://developers.sap.com/mcp/abap";
+pub const CLI_VERSION: &str = match option_env!("ABAP_CLOUD_CLI_VERSION") {
+    Some(v) if !v.is_empty() => v,
+    _ => env!("CARGO_PKG_VERSION"),
+};
 pub const EXIT_OK: u8 = 0;
 pub const EXIT_FAIL: u8 = 1;
 pub const EXIT_ERR: u8 = 2;
@@ -15,7 +19,7 @@ pub const EXIT_ERR: u8 = 2;
 #[derive(Debug, Parser)]
 #[command(
     name = "abap-cloud",
-    version,
+    version = CLI_VERSION,
     about = "ABAP Cloud Playground & Clean Core Lint CLI (SAP Developer License 3.2; /DMO/ sample data only; not a production ABAP runtime)"
 )]
 pub struct Cli {
