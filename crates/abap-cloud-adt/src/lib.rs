@@ -316,7 +316,10 @@ pub fn build_adt_router(state: AdtState) -> Router {
             post(handlers::datapreview_freestyle_handler),
         )
         // 13. Internal CAP cache-eviction hook (HMAC-SHA256 authenticated)
-        .route("/internal/adt/evict-user", post(handlers::evict_user_handler))
+        .route(
+            "/internal/adt/evict-user",
+            post(handlers::evict_user_handler),
+        )
         .layer(DefaultBodyLimit::max(MAX_ADT_BODY_BYTES))
         .with_state(state)
 }

@@ -748,7 +748,14 @@ pub async fn create_object_typed(
             let flush_gen = session.mark_dirty();
             (session.id.clone(), flush_gen, session.remote_debounce_ms)
         });
-        Ok((session.csrf_token.clone(), ct, xml, etag, location, flush_info))
+        Ok((
+            session.csrf_token.clone(),
+            ct,
+            xml,
+            etag,
+            location,
+            flush_info,
+        ))
     });
 
     match res {

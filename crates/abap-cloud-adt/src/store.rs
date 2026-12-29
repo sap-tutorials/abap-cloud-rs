@@ -17,9 +17,7 @@ use abap_cloud_hir::{
 use uuid::Uuid;
 
 use crate::hmac::sha256_hex;
-use crate::remote::{
-    RemoteCapBackend, RemoteCapConfig, RemoteFlushError, RemoteWorkspaceFile,
-};
+use crate::remote::{RemoteCapBackend, RemoteCapConfig, RemoteFlushError, RemoteWorkspaceFile};
 use crate::starter::{STARTER_FLIGHT_DDLS, STARTER_HELLO_CLASS_MAIN, STARTER_HELLO_CLASS_TESTS};
 
 pub const DEFAULT_SYSTEM_ID: &str = "PLG";
@@ -1074,7 +1072,8 @@ impl SessionStore {
             };
             for mut ev in evicted_for_user {
                 if let Some(snap) = snapshot_if_dirty(&mut ev) {
-                    let _ = remote.put_workspace(&snap.user_id, &snap.files, snap.expected_revision);
+                    let _ =
+                        remote.put_workspace(&snap.user_id, &snap.files, snap.expected_revision);
                 }
             }
             let fetch_res = Ok(remote.fetch_workspace(&uid));
@@ -1227,10 +1226,9 @@ impl SessionStore {
         let uid = snap.user_id.clone();
         let files = snap.files;
         let expected_rev = snap.expected_revision;
-        let res = tokio::task::spawn_blocking(move || {
-            remote.put_workspace(&uid, &files, expected_rev)
-        })
-        .await;
+        let res =
+            tokio::task::spawn_blocking(move || remote.put_workspace(&uid, &files, expected_rev))
+                .await;
 
         match res {
             Ok(Ok(new_rev)) => {
@@ -1471,7 +1469,10 @@ impl SessionStore {
 fn build_hydrated_session(
     sid: String,
     user_id: String,
-    fetch_res: Result<Result<crate::remote::RemoteWorkspaceFetchResponse, String>, tokio::task::JoinError>,
+    fetch_res: Result<
+        Result<crate::remote::RemoteWorkspaceFetchResponse, String>,
+        tokio::task::JoinError,
+    >,
 ) -> AdtSession {
     match fetch_res {
         Ok(Ok(resp)) if !resp.enabled => {

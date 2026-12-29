@@ -196,7 +196,10 @@ impl RemoteCapBackend {
         if !is_valid_user_id(user_id) {
             return Err(format!("invalid user_id `{user_id}`"));
         }
-        let url = format!("{}/internal/abap-workspace/{user_id}", self.base_url_trimmed);
+        let url = format!(
+            "{}/internal/abap-workspace/{user_id}",
+            self.base_url_trimmed
+        );
         let pathname = extract_url_pathname(&url);
         let ts = now_unix_secs();
         let sig = sign_service_request(&self.config.api_key, "GET", pathname, ts, b"");
@@ -236,7 +239,10 @@ impl RemoteCapBackend {
                 "invalid user_id `{user_id}`"
             )));
         }
-        let url = format!("{}/internal/abap-workspace/{user_id}", self.base_url_trimmed);
+        let url = format!(
+            "{}/internal/abap-workspace/{user_id}",
+            self.base_url_trimmed
+        );
         let pathname = extract_url_pathname(&url);
         let payload = RemoteWorkspacePutRequest {
             files,
@@ -308,9 +314,7 @@ impl RemoteCapBackend {
 /// Extract the pathname portion (without query string or fragment) from an HTTP(S) URL.
 #[must_use]
 fn extract_url_pathname(url: &str) -> &str {
-    let after_scheme = url
-        .find("://")
-        .map_or(url, |idx| &url[idx + 3..]);
+    let after_scheme = url.find("://").map_or(url, |idx| &url[idx + 3..]);
     let path_and_more = after_scheme
         .find('/')
         .map_or("/", |idx| &after_scheme[idx..]);

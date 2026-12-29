@@ -136,10 +136,7 @@ async fn mock_cap_put(
         return (code, Json(json!({ "error": "forced_error" }))).into_response();
     }
 
-    let current_rev = data
-        .workspaces
-        .get(&user_id)
-        .map_or(0, |ws| ws.revision);
+    let current_rev = data.workspaces.get(&user_id).map_or(0, |ws| ws.revision);
     if let Some(exp) = req.expected_revision
         && exp != current_rev
     {
@@ -292,14 +289,27 @@ async fn day1_create_edit_activate_and_day2_hydrate_restores_active_inactive_and
     // 2. Write main source + locals_def + locals_imp + testclasses includes and ACTIVATE
     let active_main_src = "CLASS zcl_persist_test DEFINITION PUBLIC FINAL CREATE PUBLIC.\n  PUBLIC SECTION.\n    INTERFACES if_oo_adt_classrun.\nENDCLASS.\nCLASS zcl_persist_test IMPLEMENTATION.\n  METHOD if_oo_adt_classrun~main.\n    out->write( `Active V1` ).\n  ENDMETHOD.\nENDCLASS.\n";
     let locals_def_src = "CLASS lcl_helper DEFINITION FINAL.\n  PUBLIC SECTION.\n    CLASS-METHODS val RETURNING VALUE(rv) TYPE i.\nENDCLASS.\n";
-    let locals_imp_src = "CLASS lcl_helper IMPLEMENTATION.\n  METHOD val.\n    rv = 42.\n  ENDMETHOD.\nENDCLASS.\n";
+    let locals_imp_src =
+        "CLASS lcl_helper IMPLEMENTATION.\n  METHOD val.\n    rv = 42.\n  ENDMETHOD.\nENDCLASS.\n";
     let active_test_src = "CLASS ltcl_persist DEFINITION FINAL FOR TESTING DURATION SHORT RISK LEVEL HARMLESS.\n  PRIVATE SECTION.\n    METHODS t1 FOR TESTING.\nENDCLASS.\nCLASS ltcl_persist IMPLEMENTATION.\n  METHOD t1.\n    cl_abap_unit_assert=>assert_equals( act = 1 exp = 1 ).\n  ENDMETHOD.\nENDCLASS.\n";
 
     for (uri, src) in [
-        ("/sap/bc/adt/oo/classes/zcl_persist_test/source/main", active_main_src),
-        ("/sap/bc/adt/oo/classes/zcl_persist_test/includes/definitions", locals_def_src),
-        ("/sap/bc/adt/oo/classes/zcl_persist_test/includes/implementations", locals_imp_src),
-        ("/sap/bc/adt/oo/classes/zcl_persist_test/includes/testclasses", active_test_src),
+        (
+            "/sap/bc/adt/oo/classes/zcl_persist_test/source/main",
+            active_main_src,
+        ),
+        (
+            "/sap/bc/adt/oo/classes/zcl_persist_test/includes/definitions",
+            locals_def_src,
+        ),
+        (
+            "/sap/bc/adt/oo/classes/zcl_persist_test/includes/implementations",
+            locals_imp_src,
+        ),
+        (
+            "/sap/bc/adt/oo/classes/zcl_persist_test/includes/testclasses",
+            active_test_src,
+        ),
     ] {
         let r = app
             .clone()
@@ -615,7 +625,10 @@ async fn evict_user_drops_dirty_session_without_overwriting_cap_and_rejects_bad_
                 .method(Method::POST)
                 .uri("/internal/adt/evict-user")
                 .header(HEADER_AUTH_TS, now_unix_secs().to_string())
-                .header(HEADER_AUTH_SIG, "0000000000000000000000000000000000000000000000000000000000000000")
+                .header(
+                    HEADER_AUTH_SIG,
+                    "0000000000000000000000000000000000000000000000000000000000000000",
+                )
                 .body(Body::from(evict_body.clone()))
                 .unwrap(),
         )
