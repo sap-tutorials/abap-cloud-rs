@@ -176,6 +176,7 @@ impl InMemoryDb {
                 ("070002", "FlyHigh Corporate", "Munich", "DE"),
                 ("070003", "Pacific Gateways", "San Francisco", "US"),
                 ("070004", "Merlion Voyages", "Singapore", "SG"),
+                ("070042", "Alpine Escapes", "Zurich", "CH"),
             ];
             let dst = &mut tables.get_mut("/DMO/AGENCY").unwrap().rows;
             for (aid, name, city, cc) in rows {
@@ -193,6 +194,7 @@ impl InMemoryDb {
                 ("000004", "Lukas", "Meyer", "Munich", "DE"),
                 ("000005", "Mei", "Tanaka", "Tokyo", "JP"),
                 ("000006", "Oliver", "Wright", "London", "GB"),
+                ("000015", "Elena", "Richter", "Heidelberg", "DE"),
             ];
             let dst = &mut tables.get_mut("/DMO/CUSTOMER").unwrap().rows;
             for (cid, first, last, city, cc) in rows {

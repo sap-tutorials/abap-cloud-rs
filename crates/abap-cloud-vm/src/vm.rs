@@ -368,10 +368,20 @@ impl<'p> Vm<'p> {
         run_unit_tests: bool,
         max_trace_steps: usize,
     ) -> DebugSessionTrace {
+        self.execute_with_trace_and_entrypoint(None, run_unit_tests, max_trace_steps)
+    }
+
+    /// Execute a specific (or default) `if_oo_adt_classrun` entrypoint while recording a debugger trace.
+    pub fn execute_with_trace_and_entrypoint(
+        &mut self,
+        entry_class: Option<&str>,
+        run_unit_tests: bool,
+        max_trace_steps: usize,
+    ) -> DebugSessionTrace {
         self.debug_recorder = Some(DebugRecorder::new(
             max_trace_steps.clamp(10, HARD_MAX_TRACE_STEPS),
         ));
-        let execution = self.execute(run_unit_tests);
+        let execution = self.execute_with_entrypoint(entry_class, run_unit_tests);
         let rec = self
             .debug_recorder
             .take()
@@ -471,10 +481,22 @@ impl<'p> Vm<'p> {
 
     /// Execute the workspace's `if_oo_adt_classrun~main` entrypoint (and optionally `FOR TESTING` classes).
     pub fn execute(&mut self, run_unit_tests: bool) -> ExecutionResult {
+        self.execute_with_entrypoint(None, run_unit_tests)
+    }
+
+    /// Execute a specific (or default) `if_oo_adt_classrun~main` entrypoint (and optionally `FOR TESTING` classes).
+    pub fn execute_with_entrypoint(
+        &mut self,
+        entry_class: Option<&str>,
+        run_unit_tests: bool,
+    ) -> ExecutionResult {
         let mut runtime_error = None;
         let mut unit_tests = Vec::new();
 
-        if let Some(entry_cls) = &self.program.entrypoint_class.clone()
+        let resolved = entry_class
+            .map(|c| c.to_ascii_uppercase())
+            .or_else(|| self.program.entrypoint_class.clone());
+        if let Some(entry_cls) = &resolved
             && let Err(sig) = self.run_adt_classrun(entry_cls)
         {
             runtime_error = Some(self.signal_to_runtime_error(sig));

@@ -3764,6 +3764,8 @@ CLASS LHC_TRAVEL IMPLEMENTATION.
     ENDIF.
 
     LOOP AT travels INTO DATA(travel).
+      APPEND VALUE #( %tky        = travel-%tky
+                      %state_area = 'VALIDATE_CUSTOMER' ) TO reported-travel.
       IF travel-CustomerID IS INITIAL.
         APPEND VALUE #( %tky = travel-%tky ) TO failed-travel.
         APPEND VALUE #( %tky = travel-%tky
@@ -3791,6 +3793,8 @@ CLASS LHC_TRAVEL IMPLEMENTATION.
       RESULT DATA(travels).
 
     LOOP AT travels INTO DATA(travel).
+      APPEND VALUE #( %tky        = travel-%tky
+                      %state_area = 'VALIDATE_DATES' ) TO reported-travel.
       IF travel-BeginDate IS INITIAL.
         APPEND VALUE #( %tky = travel-%tky ) TO failed-travel.
         APPEND VALUE #( %tky = travel-%tky
@@ -4233,6 +4237,27 @@ ENDCLASS.
         let disc_json: serde_json::Value = serde_json::from_str(&disc_res.response.body).unwrap();
         assert_eq!(disc_json["bookingFee"], 30.0, "disc_json: {disc_json}");
 
+        // 5b. Negative parameterized bound action `deductDiscount` (150%):
+        //     Verify Base→Projection `%ELEMENT-TotalPrice` maps by field NAME (not position -> endDate)!
+        let bad_disc = vm.handle_odata_request(
+            None,
+            &HttpRequestData {
+                method: "POST".into(),
+                path: format!("/odata/v4/ZRAP100_UI_TRAVEL_SOL/Travel('{new_id}')/deductDiscount"),
+                body: serde_json::json!({ "discount_percent": 150 }).to_string(),
+                ..HttpRequestData::default()
+            },
+            JsonKeyMode::CamelCase,
+        );
+        assert_eq!(bad_disc.response.status, 400, "{}", bad_disc.response.body);
+        let bad_disc_json: serde_json::Value =
+            serde_json::from_str(&bad_disc.response.body).unwrap();
+        let bad_disc_details = bad_disc_json["error"]["details"].as_array().unwrap();
+        assert!(
+            bad_disc_details.iter().any(|d| d["target"] == "totalPrice"),
+            "expected %element-TotalPrice to map to totalPrice through projection BDEF, got: {bad_disc_details:?}"
+        );
+
         // 6. Ex 7 Dynamic Instance Feature Control: Open ('O') vs Accepted ('A')!
         let proj_bdef = prog.bdefs.get("ZRAP100_C_TRAVELTP_SOL").unwrap().clone();
         let proj_eb = &proj_bdef.entities[0];
@@ -4515,5 +4540,118 @@ ENDCLASS.
         );
         assert!(inv9.ok, "inv9: {inv9:?}");
         assert_eq!(inv9.returning, Some(serde_json::json!("NOT_FOUND")));
+
+        // 8b. Multi-class activeFile entrypoint selection (`resolve_entrypoint`)!
+        assert_eq!(
+            prog9.resolve_entrypoint(None, Some("zrap100_cl_eml_sol.clas.abap")),
+            Some("ZRAP100_CL_EML_SOL".into())
+        );
+        assert_eq!(
+            prog9.resolve_entrypoint(None, Some("zcl_rap100_gen_data_sol.clas.abap")),
+            Some("ZCL_RAP100_GEN_DATA_SOL".into())
+        );
+
+        // 9. Cross-run EML draft persistence (Ex 9.4 CREATE draft with CustomerID='15'/AgencyID='070042'
+        //    in VM run 1 -> persisted in ZRAP100_DTRAVSOL -> Ex 9.6 EXECUTE Activate in fresh VM run 2)!
+        let mut cross_files = ex9_files;
+        cross_files.push(SourceFileInput {
+            name: "zcl_rap100_cross_draft.clas.abap".into(),
+            content: r#"
+CLASS zcl_rap100_cross_draft DEFINITION PUBLIC FINAL CREATE PUBLIC.
+  PUBLIC SECTION.
+    INTERFACES if_oo_adt_classrun.
+    CLASS-METHODS create_draft RETURNING VALUE(rv_id) TYPE /dmo/travel_id.
+    CLASS-METHODS activate_draft IMPORTING iv_id TYPE /dmo/travel_id RETURNING VALUE(rv_ok) TYPE abap_bool.
+ENDCLASS.
+CLASS zcl_rap100_cross_draft IMPLEMENTATION.
+  METHOD if_oo_adt_classrun~main.
+    out->write( 'cross-run helper' ).
+  ENDMETHOD.
+  METHOD create_draft.
+    MODIFY ENTITIES OF ZRAP100_R_TRAVELTP_SOL
+      ENTITY Travel
+        CREATE FIELDS ( CustomerID AgencyID BeginDate EndDate Description )
+        WITH VALUE #( ( %cid = 'd1' %is_draft = if_abap_behv=>mk-on
+                        CustomerID = '15' AgencyID = '070042'
+                        BeginDate = cl_abap_context_info=>get_system_date( ) + 5
+                        EndDate   = cl_abap_context_info=>get_system_date( ) + 15
+                        Description = 'Cross-Run EML Draft' ) )
+      MAPPED DATA(m) FAILED DATA(f).
+    COMMIT ENTITIES RESPONSE OF ZRAP100_R_TRAVELTP_SOL FAILED DATA(fc) REPORTED DATA(rc).
+    rv_id = m-travel[ 1 ]-TravelID.
+  ENDMETHOD.
+  METHOD activate_draft.
+    MODIFY ENTITIES OF ZRAP100_R_TRAVELTP_SOL
+      ENTITY Travel
+        EXECUTE Activate FROM VALUE #( ( %cid = 'act1' %key-TravelID = iv_id ) )
+      MAPPED DATA(m) FAILED DATA(f) REPORTED DATA(r).
+    COMMIT ENTITIES RESPONSE OF ZRAP100_R_TRAVELTP_SOL FAILED DATA(fc) REPORTED DATA(rc).
+    IF f IS INITIAL AND fc IS INITIAL.
+      rv_ok = abap_true.
+    ENDIF.
+  ENDMETHOD.
+ENDCLASS.
+"#
+            .into(),
+        });
+        let ws_cross = lower_workspace(&cross_files);
+        assert!(!ws_cross.has_errors(), "{:?}", ws_cross.diagnostics);
+        let prog_cross = compile_workspace(&ws_cross);
+
+        // Run 1: seed active table + create draft
+        let mut vm_run1 = Vm::new(&prog_cross, VmConfig::default());
+        let _ = vm_run1.execute_with_entrypoint(Some("ZCL_RAP100_GEN_DATA_SOL"), false);
+        let cr = vm_run1.invoke_script_method(
+            "ZCL_RAP100_CROSS_DRAFT",
+            "CREATE_DRAFT",
+            &std::collections::HashMap::new(),
+            JsonKeyMode::CamelCase,
+        );
+        assert!(cr.ok, "create_draft failed: {cr:?}");
+        let created_draft_id = cr.returning.unwrap().as_str().unwrap().to_string();
+        let active_rows = vm_run1
+            .export_table_rows_json("ZRAP100_ATRAVSOL", JsonKeyMode::Upper)
+            .unwrap();
+        let draft_rows = vm_run1
+            .export_table_rows_json("ZRAP100_DTRAVSOL", JsonKeyMode::Upper)
+            .unwrap();
+        assert_eq!(
+            draft_rows.len(),
+            1,
+            "draft row persisted to ZRAP100_DTRAVSOL"
+        );
+
+        // Run 2 (brand-new stateless VM loaded with sessionTables): EXECUTE Activate hydrates draft!
+        let mut vm_run2 = Vm::new(&prog_cross, VmConfig::default());
+        let mut session = std::collections::HashMap::new();
+        session.insert("ZRAP100_ATRAVSOL".into(), active_rows);
+        session.insert("ZRAP100_DTRAVSOL".into(), draft_rows);
+        vm_run2.load_table_rows(&session);
+        let mut act_params = std::collections::HashMap::new();
+        act_params.insert("IV_ID".into(), serde_json::json!(created_draft_id));
+        let ar = vm_run2.invoke_script_method(
+            "ZCL_RAP100_CROSS_DRAFT",
+            "ACTIVATE_DRAFT",
+            &act_params,
+            JsonKeyMode::CamelCase,
+        );
+        assert!(ar.ok, "activate_draft failed: {ar:?}");
+        assert_eq!(ar.returning, Some(serde_json::json!(true)));
+        let after_active = vm_run2
+            .export_table_rows_json("ZRAP100_ATRAVSOL", JsonKeyMode::Upper)
+            .unwrap();
+        let after_drafts = vm_run2
+            .export_table_rows_json("ZRAP100_DTRAVSOL", JsonKeyMode::Upper)
+            .unwrap();
+        assert_eq!(
+            after_active.len(),
+            7,
+            "activated draft promoted to active table"
+        );
+        assert_eq!(
+            after_drafts.len(),
+            0,
+            "draft table cleared after activation"
+        );
     }
 }
