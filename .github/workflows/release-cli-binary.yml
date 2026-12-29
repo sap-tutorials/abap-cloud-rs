@@ -55,7 +55,24 @@ jobs:
         with:
           key: cli-${{ matrix.target }}
 
+      - name: Resolve release version
+        id: meta
+        shell: bash
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="${{ inputs.tag }}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          if ! echo "$TAG" | grep -qE '^abap-cloud-cli/v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'; then
+            echo "::error::Tag must match abap-cloud-cli/v<semver>, got '$TAG'"
+            exit 1
+          fi
+          echo "version=${TAG#abap-cloud-cli/v}" >> "$GITHUB_OUTPUT"
+
       - name: Build abap-cloud (${{ matrix.target }})
+        env:
+          ABAP_CLOUD_CLI_VERSION: ${{ steps.meta.outputs.version }}
         run: cargo build --release --target ${{ matrix.target }} --bin abap-cloud
 
       - name: Smoke-test native binary
@@ -63,8 +80,14 @@ jobs:
         shell: bash
         env:
           MSYS_NO_PATHCONV: "1"
+          EXPECTED_VERSION: ${{ steps.meta.outputs.version }}
         run: |
-          "target/${{ matrix.target }}/release/abap-cloud${{ matrix.ext }}" --version
+          ACTUAL="$("target/${{ matrix.target }}/release/abap-cloud${{ matrix.ext }}" --version)"
+          echo "$ACTUAL"
+          if [ "$ACTUAL" != "abap-cloud ${EXPECTED_VERSION}" ]; then
+            echo "::error::Expected 'abap-cloud ${EXPECTED_VERSION}', got '${ACTUAL}'"
+            exit 1
+          fi
           "target/${{ matrix.target }}/release/abap-cloud${{ matrix.ext }}" schemas /DMO/TRAVEL >/dev/null
 
       - name: Stage artifact
