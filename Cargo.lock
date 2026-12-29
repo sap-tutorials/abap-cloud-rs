@@ -11,10 +11,12 @@ dependencies = [
  "abap-cloud-vm",
  "axum",
  "http-body-util",
+ "rustls",
  "serde",
  "serde_json",
  "tokio",
  "tower",
+ "ureq",
  "uuid",
 ]
 

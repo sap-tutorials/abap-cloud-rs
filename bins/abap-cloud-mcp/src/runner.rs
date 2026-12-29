@@ -5,7 +5,9 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
 
-use abap_cloud_adt::{AdtState, SessionStore};
+use abap_cloud_adt::{
+    AdtState, DEFAULT_DEBOUNCE_MS, DEFAULT_MAX_SESSIONS_PER_USER, RemoteCapConfig, SessionStore,
+};
 use clap::Args;
 use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -65,6 +67,23 @@ pub struct McpServerArgs {
     /// Enable the SAP ADT HTTP/XML emulator (`/sap/bc/adt/*`) for `SAPSE.adt-vscode`.
     #[arg(long, env = "ABAP_ADT_ENABLED", default_value_t = true, action = clap::ArgAction::Set)]
     pub enable_adt: bool,
+
+    /// Remote CAP workspace persistence base URL (optional; active in `--stateless` mode when
+    /// paired with `ABAP_WORKSPACE_API_KEY`).
+    #[arg(long, env = "ABAP_WORKSPACE_API_URL")]
+    pub workspace_api_url: Option<String>,
+
+    /// Shared HMAC-SHA256 secret for CAP workspace persistence and AppRouter user-header signing.
+    #[arg(long, env = "ABAP_WORKSPACE_API_KEY", hide_env_values = true)]
+    pub workspace_api_key: Option<String>,
+
+    /// Debounce delay in milliseconds before flushing dirty ADT workspaces to CAP.
+    #[arg(long, env = "ABAP_WORKSPACE_DEBOUNCE_MS", default_value_t = DEFAULT_DEBOUNCE_MS)]
+    pub workspace_debounce_ms: u64,
+
+    /// Maximum concurrent in-RAM ADT sessions per authenticated user.
+    #[arg(long, env = "ABAP_ADT_MAX_SESSIONS_PER_USER", default_value_t = DEFAULT_MAX_SESSIONS_PER_USER)]
+    pub adt_max_sessions_per_user: usize,
 }
 
 /// Start the ABAP Cloud Playground MCP server in `--stdio` or Streamable HTTP mode.
@@ -151,7 +170,39 @@ pub async fn run_mcp_server(cli: McpServerArgs) -> ExitCode {
     };
 
     let adt_state = if cli.enable_adt {
-        let adt_store = if cli.stateless {
+        let remote_cfg = if cli.stateless {
+            let api_url = cli
+                .workspace_api_url
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let api_key = cli
+                .workspace_api_key
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            match (api_url, api_key) {
+                (Some(url), Some(key)) => Some(RemoteCapConfig {
+                    base_url: url.to_owned(),
+                    api_key: key.to_owned(),
+                    debounce_ms: cli.workspace_debounce_ms,
+                    max_sessions_per_user: cli.adt_max_sessions_per_user.max(1),
+                }),
+                (Some(_), None) | (None, Some(_)) => {
+                    eprintln!(
+                        "warning: both ABAP_WORKSPACE_API_URL and ABAP_WORKSPACE_API_KEY must be set for remote CAP persistence; falling back to ephemeral ADT sessions."
+                    );
+                    None
+                }
+                (None, None) => None,
+            }
+        } else {
+            None
+        };
+
+        let adt_store = if let Some(cfg) = remote_cfg {
+            SessionStore::remote(cfg)
+        } else if cli.stateless {
             SessionStore::ephemeral()
         } else if let Some(dir) = workspace_dir {
             match SessionStore::local(dir) {
@@ -171,10 +222,18 @@ pub async fn run_mcp_server(cli: McpServerArgs) -> ExitCode {
 
     eprintln!("abap-cloud-mcp listening on http://{addr}/mcp (and /mcp/abap)");
     eprintln!("  mode:           {}", state.mode_label());
-    if adt_state.is_some() {
+    if let Some(ref st) = adt_state {
         eprintln!(
             "  ADT endpoint:   http://{addr}/sap/bc/adt/discovery (note: SAPSE.adt-vscode requires HTTPS proxy or CF TLS route)"
         );
+        if let Some(remote) = st.store.remote_backend() {
+            eprintln!(
+                "  ADT persistence: remote CAP ({}, debounce={}ms, max_sessions_per_user={})",
+                remote.config().base_url,
+                remote.config().debounce_ms,
+                remote.max_sessions_per_user()
+            );
+        }
     }
     if let Some(root) = state.runtime.workspace.root_display() {
         eprintln!("  workspace:      {root}");

@@ -14,9 +14,11 @@ abap-cloud-hir = { path = "../abap-cloud-hir", version = "0.1.0" }
 abap-cloud-vm = { path = "../abap-cloud-vm", version = "0.1.0" }
 abap-cloud-value = { path = "../abap-cloud-value", version = "0.1.0" }
 axum.workspace = true
+rustls.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
+ureq.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]

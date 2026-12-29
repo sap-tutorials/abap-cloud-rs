@@ -7,7 +7,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use abap_cloud_hir::{
@@ -16,6 +16,8 @@ use abap_cloud_hir::{
 };
 use uuid::Uuid;
 
+use crate::hmac::sha256_hex;
+use crate::remote::{RemoteCapBackend, RemoteCapConfig, RemoteFlushError, RemoteWorkspaceFile};
 use crate::starter::{STARTER_FLIGHT_DDLS, STARTER_HELLO_CLASS_MAIN, STARTER_HELLO_CLASS_TESTS};
 
 pub const DEFAULT_SYSTEM_ID: &str = "PLG";
@@ -420,12 +422,24 @@ pub struct AdtSession {
     pub atc_worklists: HashMap<String, Vec<AtcStoredFinding>>,
     pub pretty_printer_indentation: bool,
     pub pretty_printer_style: String,
+    /// Authenticated BTP user ID when backed by remote CAP persistence (`None` for anonymous/local).
+    pub user_id: Option<String>,
+    /// Last known optimistic-concurrency revision stored in CAP.
+    pub remote_revision: Option<i64>,
+    /// SHA-256 hex digest of the last serialized workspace payload flushed to (or hydrated from) CAP.
+    pub last_flushed_sha256: Option<String>,
+    /// Whether the session has unsaved mutations pending flush to CAP.
+    pub dirty: bool,
+    /// Monotonically increasing counter for coalescing debounced write-behind flushes.
+    pub flush_generation: u64,
+    /// Optional per-session debounce override returned by CAP `limits.debounceMs`.
+    pub remote_debounce_ms: Option<u64>,
 }
 
 impl AdtSession {
     #[must_use]
-    pub fn new_seeded(id: String) -> Self {
-        let mut s = Self {
+    pub fn new_empty(id: String) -> Self {
+        Self {
             id,
             csrf_token: format!("ADT_CSRF_{}", Uuid::new_v4().simple()),
             last_touched: Instant::now(),
@@ -433,7 +447,18 @@ impl AdtSession {
             atc_worklists: HashMap::new(),
             pretty_printer_indentation: true,
             pretty_printer_style: "keywordUpper".to_owned(),
-        };
+            user_id: None,
+            remote_revision: None,
+            last_flushed_sha256: None,
+            dirty: false,
+            flush_generation: 0,
+            remote_debounce_ms: None,
+        }
+    }
+
+    #[must_use]
+    pub fn new_seeded(id: String) -> Self {
+        let mut s = Self::new_empty(id);
 
         let mut hello = AdtObject::new(
             AdtObjectType::Clas,
@@ -455,6 +480,200 @@ impl AdtSession {
         s.insert_object(flight_view);
 
         s
+    }
+
+    /// Hydrate an `AdtSession` from AFF files returned by CAP, preserving active/inactive buffers
+    /// and class includes while enforcing sandbox ceilings and `CLOUD_SAP_NAMESPACE`.
+    #[must_use]
+    pub fn from_remote_files(
+        id: String,
+        user_id: String,
+        revision: Option<i64>,
+        files: &[RemoteWorkspaceFile],
+        remote_debounce_ms: Option<u64>,
+    ) -> Self {
+        let mut session = Self::new_empty(id);
+        session.user_id = Some(user_id);
+        session.remote_revision = revision;
+        session.remote_debounce_ms = remote_debounce_ms;
+
+        let mut loaded_files = 0usize;
+        let mut loaded_bytes = 0usize;
+
+        // Pass 1: main object files
+        for file in files {
+            let Some((obj_type, name, IncludeKind::Main)) = parse_aff_filename(&file.name) else {
+                continue;
+            };
+            if validate_object_name(&name).is_err() {
+                eprintln!(
+                    "[abap-cloud-adt] skipping remote file `{}` outside allowed namespace",
+                    file.name
+                );
+                continue;
+            }
+            if loaded_files + 1 > MAX_WORKSPACE_FILES
+                || loaded_bytes + file.content.len() > MAX_WORKSPACE_SOURCE_BYTES
+            {
+                eprintln!(
+                    "[abap-cloud-adt] skipping remote file `{}`: workspace sandbox ceiling reached",
+                    file.name
+                );
+                continue;
+            }
+            let (active_main, inactive_main) = if file.inactive == Some(true) {
+                let active = file
+                    .active_content
+                    .clone()
+                    .unwrap_or_else(|| file.content.clone());
+                (active, Some(file.content.clone()))
+            } else {
+                (file.content.clone(), None)
+            };
+            let mut obj = AdtObject::new(
+                obj_type,
+                &name,
+                DEFAULT_PACKAGE,
+                &format!("{} {name}", obj_type.type_label()),
+                active_main,
+            );
+            obj.inactive_main = inactive_main;
+            session.insert_object(obj);
+            loaded_files += 1;
+            loaded_bytes += file.content.len();
+        }
+
+        // Pass 2: class includes (.clas.testclasses.abap, .clas.locals_def.abap, .clas.locals_imp.abap)
+        for file in files {
+            let Some((AdtObjectType::Clas, name, kind)) = parse_aff_filename(&file.name) else {
+                continue;
+            };
+            if kind == IncludeKind::Main {
+                continue;
+            }
+            if loaded_files + 1 > MAX_WORKSPACE_FILES
+                || loaded_bytes + file.content.len() > MAX_WORKSPACE_SOURCE_BYTES
+            {
+                eprintln!(
+                    "[abap-cloud-adt] skipping remote include `{}`: workspace sandbox ceiling reached",
+                    file.name
+                );
+                continue;
+            }
+            let Some(obj) = session.get_object_mut(AdtObjectType::Clas, &name) else {
+                continue;
+            };
+            let (active_val, inactive_val) = if file.inactive == Some(true) {
+                (file.active_content.clone(), Some(file.content.clone()))
+            } else {
+                (Some(file.content.clone()), None)
+            };
+            match kind {
+                IncludeKind::TestClasses => {
+                    obj.active_testclasses = active_val;
+                    obj.inactive_testclasses = inactive_val;
+                }
+                IncludeKind::LocalsDef => {
+                    obj.active_locals_def = active_val;
+                    obj.inactive_locals_def = inactive_val;
+                }
+                IncludeKind::LocalsImp => {
+                    obj.active_locals_imp = active_val;
+                    obj.inactive_locals_imp = inactive_val;
+                }
+                IncludeKind::Main => {}
+            }
+            loaded_files += 1;
+            loaded_bytes += file.content.len();
+        }
+
+        let (_, digest) = session.remote_files_and_hash();
+        session.last_flushed_sha256 = Some(digest);
+        session.dirty = false;
+        session
+    }
+
+    /// Mark the session dirty and increment its debounced flush generation counter.
+    pub fn mark_dirty(&mut self) -> u64 {
+        self.dirty = true;
+        self.flush_generation = self.flush_generation.wrapping_add(1);
+        self.flush_generation
+    }
+
+    /// Serialize all workspace objects (and class includes) into deterministic CAP wire files,
+    /// preserving active and inactive buffers.
+    #[must_use]
+    pub fn serialize_remote_files(&self) -> Vec<RemoteWorkspaceFile> {
+        let mut files = Vec::new();
+        for obj in self.objects.values() {
+            let main_name = IncludeKind::Main.aff_filename(obj.obj_type, &obj.name);
+            if let Some(ref inact) = obj.inactive_main {
+                files.push(RemoteWorkspaceFile {
+                    name: main_name,
+                    content: inact.clone(),
+                    active_content: Some(obj.active_main.clone()),
+                    inactive: Some(true),
+                });
+            } else {
+                files.push(RemoteWorkspaceFile {
+                    name: main_name,
+                    content: obj.active_main.clone(),
+                    active_content: None,
+                    inactive: None,
+                });
+            }
+
+            if obj.obj_type == AdtObjectType::Clas {
+                let includes = [
+                    (
+                        IncludeKind::LocalsDef,
+                        &obj.active_locals_def,
+                        &obj.inactive_locals_def,
+                    ),
+                    (
+                        IncludeKind::LocalsImp,
+                        &obj.active_locals_imp,
+                        &obj.inactive_locals_imp,
+                    ),
+                    (
+                        IncludeKind::TestClasses,
+                        &obj.active_testclasses,
+                        &obj.inactive_testclasses,
+                    ),
+                ];
+                for (kind, active_opt, inactive_opt) in includes {
+                    let inc_name = kind.aff_filename(obj.obj_type, &obj.name);
+                    if let Some(inact) = inactive_opt {
+                        files.push(RemoteWorkspaceFile {
+                            name: inc_name,
+                            content: inact.clone(),
+                            active_content: active_opt.clone(),
+                            inactive: Some(true),
+                        });
+                    } else if let Some(act) = active_opt
+                        && !act.trim().is_empty()
+                    {
+                        files.push(RemoteWorkspaceFile {
+                            name: inc_name,
+                            content: act.clone(),
+                            active_content: None,
+                            inactive: None,
+                        });
+                    }
+                }
+            }
+        }
+        files.sort_by(|a, b| a.name.cmp(&b.name));
+        files
+    }
+
+    /// Serialize workspace files and compute their deterministic SHA-256 hex digest.
+    #[must_use]
+    pub fn remote_files_and_hash(&self) -> (Vec<RemoteWorkspaceFile>, String) {
+        let files = self.serialize_remote_files();
+        let json_bytes = serde_json::to_vec(&files).unwrap_or_default();
+        let digest = sha256_hex(&json_bytes);
+        (files, digest)
     }
 
     pub fn insert_object(&mut self, obj: AdtObject) {
@@ -558,11 +777,49 @@ pub fn validate_object_name(name: &str) -> Result<String, String> {
     Ok(up)
 }
 
-/// Thread-safe ADT session manager supporting both ephemeral cloud sessions and optional local AFF directory persistence.
+#[derive(Debug, Clone)]
+struct IssuedTicket {
+    session_id: String,
+    user_id: Option<String>,
+    issued_at: Instant,
+}
+
+struct FlushSnapshot {
+    sid: String,
+    user_id: String,
+    files: Vec<RemoteWorkspaceFile>,
+    sha256: String,
+    expected_revision: Option<i64>,
+    generation: u64,
+}
+
+fn snapshot_if_dirty(session: &mut AdtSession) -> Option<FlushSnapshot> {
+    if !session.dirty {
+        return None;
+    }
+    let user_id = session.user_id.clone()?;
+    let (files, sha256) = session.remote_files_and_hash();
+    if session.last_flushed_sha256.as_deref() == Some(sha256.as_str()) {
+        session.dirty = false;
+        return None;
+    }
+    Some(FlushSnapshot {
+        sid: session.id.clone(),
+        user_id,
+        files,
+        sha256,
+        expected_revision: session.remote_revision,
+        generation: session.flush_generation,
+    })
+}
+
+/// Thread-safe ADT session manager supporting ephemeral cloud sessions, local AFF directory
+/// persistence, and optional remote CAP per-user workspace persistence.
 pub struct SessionStore {
     local_dir: Option<PathBuf>,
+    remote: Option<Arc<RemoteCapBackend>>,
     sessions: Mutex<HashMap<String, AdtSession>>,
-    tickets: Mutex<HashMap<String, (String, Instant)>>,
+    tickets: Mutex<HashMap<String, IssuedTicket>>,
 }
 
 impl SessionStore {
@@ -571,6 +828,7 @@ impl SessionStore {
     pub fn ephemeral() -> Self {
         Self {
             local_dir: None,
+            remote: None,
             sessions: Mutex::new(HashMap::new()),
             tickets: Mutex::new(HashMap::new()),
         }
@@ -594,9 +852,22 @@ impl SessionStore {
         })?;
         Ok(Self {
             local_dir: Some(canon),
+            remote: None,
             sessions: Mutex::new(HashMap::new()),
             tickets: Mutex::new(HashMap::new()),
         })
+    }
+
+    /// Remote CAP workspace persistence mode — authenticated users hydrate/flush via CAP while
+    /// anonymous sessions remain isolated ephemeral sandboxes.
+    #[must_use]
+    pub fn remote(cfg: RemoteCapConfig) -> Self {
+        Self {
+            local_dir: None,
+            remote: Some(Arc::new(RemoteCapBackend::new(cfg))),
+            sessions: Mutex::new(HashMap::new()),
+            tickets: Mutex::new(HashMap::new()),
+        }
     }
 
     #[must_use]
@@ -604,9 +875,45 @@ impl SessionStore {
         self.local_dir.is_some()
     }
 
-    /// Issue a short-lived single-use reentrance ticket bound to a fresh session ID.
+    #[must_use]
+    pub fn is_remote(&self) -> bool {
+        self.remote.is_some()
+    }
+
+    #[must_use]
+    pub fn remote_backend(&self) -> Option<&Arc<RemoteCapBackend>> {
+        self.remote.as_ref()
+    }
+
+    /// Total number of in-memory ADT sessions currently held.
+    #[must_use]
+    pub fn session_count(&self) -> usize {
+        self.sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len()
+    }
+
+    /// Number of in-memory ADT sessions currently held for a specific `user_id`.
+    #[must_use]
+    pub fn session_count_for_user(&self, user_id: &str) -> usize {
+        self.sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .values()
+            .filter(|s| s.user_id.as_deref() == Some(user_id))
+            .count()
+    }
+
+    /// Issue a short-lived single-use anonymous reentrance ticket bound to a fresh session ID.
     #[must_use]
     pub fn issue_reentrance_ticket(&self) -> String {
+        self.issue_reentrance_ticket_for_user(None)
+    }
+
+    /// Issue a short-lived single-use reentrance ticket optionally bound to an authenticated `user_id`.
+    #[must_use]
+    pub fn issue_reentrance_ticket_for_user(&self, user_id: Option<String>) -> String {
         let ticket = format!("PLG_RT_{}", Uuid::new_v4().simple());
         let session_id = format!("PLG_{}", Uuid::new_v4().simple());
         let now = Instant::now();
@@ -615,52 +922,175 @@ impl SessionStore {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         // Prune stale tickets older than 5 minutes.
-        tickets.retain(|_, (_, ts)| now.duration_since(*ts) < Duration::from_secs(300));
+        tickets.retain(|_, t| now.duration_since(t.issued_at) < Duration::from_secs(300));
         if tickets.len() >= MAX_EPHEMERAL_SESSIONS * 2 {
             tickets.clear();
         }
-        tickets.insert(ticket.clone(), (session_id, now));
+        tickets.insert(
+            ticket.clone(),
+            IssuedTicket {
+                session_id,
+                user_id,
+                issued_at: now,
+            },
+        );
         ticket
     }
 
-    /// Resolve a `mysapsso2` ticket or existing session cookie to a session ID, creating the session if needed.
+    /// Resolve a `mysapsso2` ticket or existing session cookie to a session ID, creating and
+    /// hydrating the session asynchronously (without holding `sessions` across network I/O).
+    pub async fn ensure_session_async(
+        &self,
+        ticket: Option<&str>,
+        cookie_sid: Option<&str>,
+    ) -> (String, String) {
+        // 1. Check existing cookie session and collect any idle-TTL expired sessions.
+        let (existing, expired) = {
+            let mut sessions = self
+                .sessions
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let expired = self.evict_expired_locked(&mut sessions);
+            let existing = if let Some(sid) = cookie_sid
+                && let Some(s) = sessions.get_mut(sid)
+            {
+                s.last_touched = Instant::now();
+                Some((s.id.clone(), s.csrf_token.clone()))
+            } else {
+                None
+            };
+            (existing, expired)
+        };
+
+        self.flush_evicted_sessions_async(expired).await;
+        if let Some(hit) = existing {
+            return hit;
+        }
+
+        // 2. Redeem reentrance ticket (if present) or synthesize a session ID.
+        let (sid, user_id) = self.resolve_new_session_id(ticket, cookie_sid);
+
+        // 3. Authenticated remote session: enforce per-user cap, flush evicted, hydrate outside lock.
+        if let (Some(uid), Some(remote)) = (user_id, self.remote.clone()) {
+            let evicted_for_user = {
+                let mut sessions = self
+                    .sessions
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                self.evict_excess_user_sessions_locked(
+                    &mut sessions,
+                    &uid,
+                    remote.max_sessions_per_user(),
+                )
+            };
+            // Flush evicted sessions for this user BEFORE hydrating so CAP has their latest state.
+            self.flush_evicted_sessions_async(evicted_for_user).await;
+
+            let uid_fetch = uid.clone();
+            let remote_fetch = Arc::clone(&remote);
+            let fetch_res =
+                tokio::task::spawn_blocking(move || remote_fetch.fetch_workspace(&uid_fetch)).await;
+
+            let session = build_hydrated_session(sid.clone(), uid, fetch_res);
+            let csrf = session.csrf_token.clone();
+            let overflow = {
+                let mut sessions = self
+                    .sessions
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let overflow = self.evict_expired_locked(&mut sessions);
+                sessions.insert(sid.clone(), session);
+                overflow
+            };
+            self.flush_evicted_sessions_async(overflow).await;
+            return (sid, csrf);
+        }
+
+        // 4. Local or anonymous ephemeral session.
+        let session = if let Some(ref dir) = self.local_dir {
+            load_local_workspace_session(sid.clone(), dir)
+        } else {
+            AdtSession::new_seeded(sid.clone())
+        };
+        let csrf = session.csrf_token.clone();
+        let overflow = {
+            let mut sessions = self
+                .sessions
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let overflow = self.evict_expired_locked(&mut sessions);
+            sessions.insert(sid.clone(), session);
+            overflow
+        };
+        self.flush_evicted_sessions_async(overflow).await;
+        (sid, csrf)
+    }
+
+    /// Synchronous session resolution (for non-async callers and existing cookie hits).
+    /// Network I/O (if any) never holds the `sessions` mutex.
     #[must_use]
     pub fn ensure_session(
         &self,
         ticket: Option<&str>,
         cookie_sid: Option<&str>,
     ) -> (String, String) {
-        // 1. Prefer existing cookie session ID if valid.
-        let mut sessions = self
-            .sessions
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        self.evict_expired_locked(&mut sessions);
-
-        if let Some(sid) = cookie_sid
-            && let Some(s) = sessions.get_mut(sid)
-        {
-            s.last_touched = Instant::now();
-            return (s.id.clone(), s.csrf_token.clone());
-        }
-
-        // 2. Otherwise exchange reentrance ticket (or synthesize a session for direct clients).
-        let sid = if let Some(t) = ticket {
-            let mut tickets = self
-                .tickets
+        let (existing, expired) = {
+            let mut sessions = self
+                .sessions
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            tickets
-                .remove(t)
-                .map(|(id, _)| id)
-                .unwrap_or_else(|| format!("PLG_{}", Uuid::new_v4().simple()))
-        } else if let Some(c) = cookie_sid
-            && !c.is_empty()
-        {
-            c.to_owned()
-        } else {
-            format!("PLG_{}", Uuid::new_v4().simple())
+            let expired = self.evict_expired_locked(&mut sessions);
+            let existing = if let Some(sid) = cookie_sid
+                && let Some(s) = sessions.get_mut(sid)
+            {
+                s.last_touched = Instant::now();
+                Some((s.id.clone(), s.csrf_token.clone()))
+            } else {
+                None
+            };
+            (existing, expired)
         };
+
+        self.spawn_or_run_evicted_flushes(expired);
+        if let Some(hit) = existing {
+            return hit;
+        }
+
+        let (sid, user_id) = self.resolve_new_session_id(ticket, cookie_sid);
+
+        if let (Some(uid), Some(remote)) = (user_id, self.remote.clone()) {
+            let evicted_for_user = {
+                let mut sessions = self
+                    .sessions
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                self.evict_excess_user_sessions_locked(
+                    &mut sessions,
+                    &uid,
+                    remote.max_sessions_per_user(),
+                )
+            };
+            for mut ev in evicted_for_user {
+                if let Some(snap) = snapshot_if_dirty(&mut ev) {
+                    let _ =
+                        remote.put_workspace(&snap.user_id, &snap.files, snap.expected_revision);
+                }
+            }
+            let fetch_res = Ok(remote.fetch_workspace(&uid));
+            let session = build_hydrated_session(sid.clone(), uid, fetch_res);
+            let csrf = session.csrf_token.clone();
+            let overflow = {
+                let mut sessions = self
+                    .sessions
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let overflow = self.evict_expired_locked(&mut sessions);
+                sessions.insert(sid.clone(), session);
+                overflow
+            };
+            self.spawn_or_run_evicted_flushes(overflow);
+            return (sid, csrf);
+        }
 
         let session = if let Some(ref dir) = self.local_dir {
             load_local_workspace_session(sid.clone(), dir)
@@ -668,8 +1098,40 @@ impl SessionStore {
             AdtSession::new_seeded(sid.clone())
         };
         let csrf = session.csrf_token.clone();
-        sessions.insert(sid.clone(), session);
+        let overflow = {
+            let mut sessions = self
+                .sessions
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let overflow = self.evict_expired_locked(&mut sessions);
+            sessions.insert(sid.clone(), session);
+            overflow
+        };
+        self.spawn_or_run_evicted_flushes(overflow);
         (sid, csrf)
+    }
+
+    fn resolve_new_session_id(
+        &self,
+        ticket: Option<&str>,
+        cookie_sid: Option<&str>,
+    ) -> (String, Option<String>) {
+        if let Some(t) = ticket {
+            let mut tickets = self
+                .tickets
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(issued) = tickets.remove(t) {
+                return (issued.session_id, issued.user_id);
+            }
+            return (format!("PLG_{}", Uuid::new_v4().simple()), None);
+        }
+        if let Some(c) = cookie_sid
+            && !c.is_empty()
+        {
+            return (c.to_owned(), None);
+        }
+        (format!("PLG_{}", Uuid::new_v4().simple()), None)
     }
 
     /// Execute a closure with mutable access to the caller's session (auto-creating if needed).
@@ -691,41 +1153,367 @@ impl SessionStore {
         result
     }
 
+    /// Schedule a debounced write-behind flush for `sid` if its `flush_generation` still matches
+    /// after the debounce window elapses.
+    pub fn schedule_debounced_flush(
+        self: &Arc<Self>,
+        sid: String,
+        expected_generation: u64,
+        debounce_override_ms: Option<u64>,
+    ) {
+        let Some(ref remote) = self.remote else {
+            return;
+        };
+        let delay = debounce_override_ms
+            .map(|ms| Duration::from_millis(ms.min(60_000)))
+            .unwrap_or_else(|| remote.debounce_duration());
+        let store = Arc::clone(self);
+        tokio::spawn(async move {
+            tokio::time::sleep(delay).await;
+            store
+                .flush_if_generation_matches(&sid, expected_generation)
+                .await;
+        });
+    }
+
+    /// Flush `sid` to CAP only if it still exists, is dirty, and matches `expected_generation`.
+    pub async fn flush_if_generation_matches(&self, sid: &str, expected_generation: u64) {
+        if self.remote.is_none() {
+            return;
+        }
+        let snap = {
+            let mut sessions = self
+                .sessions
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let Some(session) = sessions.get_mut(sid) else {
+                return;
+            };
+            if session.flush_generation != expected_generation {
+                return;
+            }
+            snapshot_if_dirty(session)
+        };
+        if let Some(snap) = snap {
+            self.execute_flush_snapshot(snap).await;
+        }
+    }
+
+    /// Flush `sid` to CAP immediately (used on activation and explicit flushes).
+    pub async fn flush_session_now(&self, sid: &str) {
+        if self.remote.is_none() {
+            return;
+        }
+        let snap = {
+            let mut sessions = self
+                .sessions
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let Some(session) = sessions.get_mut(sid) else {
+                return;
+            };
+            snapshot_if_dirty(session)
+        };
+        if let Some(snap) = snap {
+            self.execute_flush_snapshot(snap).await;
+        }
+    }
+
+    async fn execute_flush_snapshot(&self, snap: FlushSnapshot) {
+        let Some(remote) = self.remote.clone() else {
+            return;
+        };
+        let uid = snap.user_id.clone();
+        let files = snap.files;
+        let expected_rev = snap.expected_revision;
+        let res =
+            tokio::task::spawn_blocking(move || remote.put_workspace(&uid, &files, expected_rev))
+                .await;
+
+        match res {
+            Ok(Ok(new_rev)) => {
+                let mut sessions = self
+                    .sessions
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if let Some(session) = sessions.get_mut(&snap.sid) {
+                    session.remote_revision = Some(new_rev);
+                    session.last_flushed_sha256 = Some(snap.sha256);
+                    if session.flush_generation == snap.generation {
+                        session.dirty = false;
+                    }
+                }
+            }
+            Ok(Err(RemoteFlushError::Conflict(_) | RemoteFlushError::Rejected { .. })) => {
+                // Already logged in RemoteCapBackend::put_workspace; fail open.
+            }
+            Ok(Err(RemoteFlushError::Transport(err))) => {
+                eprintln!(
+                    "[abap-cloud-adt] remote workspace flush failed for user {}: {err}",
+                    snap.user_id
+                );
+            }
+            Err(join_err) => {
+                eprintln!(
+                    "[abap-cloud-adt] remote workspace flush task failed for user {}: {join_err}",
+                    snap.user_id
+                );
+            }
+        }
+    }
+
+    /// End a session and immediately flush any dirty remote workspace state to CAP.
+    pub async fn end_session_async(&self, sid: &str) {
+        let removed = {
+            let mut sessions = self
+                .sessions
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            sessions.remove(sid)
+        };
+        if let Some(session) = removed {
+            self.flush_evicted_sessions_async(vec![session]).await;
+        }
+    }
+
+    /// Synchronously end a session (spawning a background flush on Tokio if needed).
     pub fn end_session(&self, sid: &str) {
+        let removed = {
+            let mut sessions = self
+                .sessions
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            sessions.remove(sid)
+        };
+        if let Some(session) = removed {
+            self.spawn_or_run_evicted_flushes(vec![session]);
+        }
+    }
+
+    /// Immediately drop all in-RAM sessions belonging to `user_id` **without** flushing
+    /// stale buffers back to CAP (invoked by `POST /internal/adt/evict-user`).
+    #[must_use]
+    pub fn evict_user_sessions_without_flush(&self, user_id: &str) -> usize {
         let mut sessions = self
             .sessions
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        sessions.remove(sid);
+        let before = sessions.len();
+        sessions.retain(|_, s| s.user_id.as_deref() != Some(user_id));
+        before - sessions.len()
     }
 
-    fn evict_expired_locked(&self, sessions: &mut HashMap<String, AdtSession>) {
+    /// Evict all sessions idle for at least `ttl` and flush any dirty remote sessions via `spawn_blocking`.
+    pub async fn evict_idle_sessions_now(&self, ttl: Duration) -> usize {
+        let evicted = {
+            let mut sessions = self
+                .sessions
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let now = Instant::now();
+            let keys: Vec<String> = sessions
+                .iter()
+                .filter(|(_, s)| now.duration_since(s.last_touched) >= ttl)
+                .map(|(k, _)| k.clone())
+                .collect();
+            let mut out = Vec::with_capacity(keys.len());
+            for k in keys {
+                if let Some(s) = sessions.remove(&k) {
+                    out.push(s);
+                }
+            }
+            out
+        };
+        let count = evicted.len();
+        self.flush_evicted_sessions_async(evicted).await;
+        count
+    }
+
+    async fn flush_evicted_sessions_async(&self, evicted: Vec<AdtSession>) {
+        let Some(remote) = self.remote.clone() else {
+            return;
+        };
+        for mut session in evicted {
+            let Some(snap) = snapshot_if_dirty(&mut session) else {
+                continue;
+            };
+            let remote_clone = Arc::clone(&remote);
+            let uid = snap.user_id.clone();
+            let files = snap.files;
+            let expected_rev = snap.expected_revision;
+            let res = tokio::task::spawn_blocking(move || {
+                remote_clone.put_workspace(&uid, &files, expected_rev)
+            })
+            .await;
+            match res {
+                Ok(Ok(_))
+                | Ok(Err(RemoteFlushError::Conflict(_) | RemoteFlushError::Rejected { .. })) => {}
+                Ok(Err(RemoteFlushError::Transport(err))) => {
+                    eprintln!(
+                        "[abap-cloud-adt] evicted session flush failed for user {}: {err}",
+                        snap.user_id
+                    );
+                }
+                Err(join_err) => {
+                    eprintln!(
+                        "[abap-cloud-adt] evicted session flush task failed for user {}: {join_err}",
+                        snap.user_id
+                    );
+                }
+            }
+        }
+    }
+
+    fn spawn_or_run_evicted_flushes(&self, evicted: Vec<AdtSession>) {
+        let Some(remote) = self.remote.clone() else {
+            return;
+        };
+        let mut snaps = Vec::new();
+        for mut session in evicted {
+            if let Some(snap) = snapshot_if_dirty(&mut session) {
+                snaps.push(snap);
+            }
+        }
+        if snaps.is_empty() {
+            return;
+        }
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn_blocking(move || {
+                for snap in snaps {
+                    if let Err(RemoteFlushError::Transport(err)) =
+                        remote.put_workspace(&snap.user_id, &snap.files, snap.expected_revision)
+                    {
+                        eprintln!(
+                            "[abap-cloud-adt] background evicted flush failed for user {}: {err}",
+                            snap.user_id
+                        );
+                    }
+                }
+            });
+        } else {
+            for snap in snaps {
+                if let Err(RemoteFlushError::Transport(err)) =
+                    remote.put_workspace(&snap.user_id, &snap.files, snap.expected_revision)
+                {
+                    eprintln!(
+                        "[abap-cloud-adt] sync evicted flush failed for user {}: {err}",
+                        snap.user_id
+                    );
+                }
+            }
+        }
+    }
+
+    fn evict_expired_locked(&self, sessions: &mut HashMap<String, AdtSession>) -> Vec<AdtSession> {
         let now = Instant::now();
-        sessions.retain(|_, s| now.duration_since(s.last_touched) < SESSION_IDLE_TTL);
+        let expired_keys: Vec<String> = sessions
+            .iter()
+            .filter(|(_, s)| now.duration_since(s.last_touched) >= SESSION_IDLE_TTL)
+            .map(|(k, _)| k.clone())
+            .collect();
+        let mut evicted = Vec::with_capacity(expired_keys.len());
+        for k in expired_keys {
+            if let Some(s) = sessions.remove(&k) {
+                evicted.push(s);
+            }
+        }
         while sessions.len() >= MAX_EPHEMERAL_SESSIONS {
             if let Some(oldest_key) = sessions
                 .iter()
                 .min_by_key(|(_, s)| s.last_touched)
                 .map(|(k, _)| k.clone())
             {
-                sessions.remove(&oldest_key);
+                if let Some(s) = sessions.remove(&oldest_key) {
+                    evicted.push(s);
+                }
             } else {
                 break;
             }
+        }
+        evicted
+    }
+
+    fn evict_excess_user_sessions_locked(
+        &self,
+        sessions: &mut HashMap<String, AdtSession>,
+        user_id: &str,
+        max_per_user: usize,
+    ) -> Vec<AdtSession> {
+        let cap = max_per_user.max(1);
+        let mut evicted = Vec::new();
+        loop {
+            let mut oldest: Option<(String, Instant)> = None;
+            let mut count = 0usize;
+            for (k, s) in sessions.iter() {
+                if s.user_id.as_deref() == Some(user_id) {
+                    count += 1;
+                    if oldest.as_ref().is_none_or(|(_, ts)| s.last_touched < *ts) {
+                        oldest = Some((k.clone(), s.last_touched));
+                    }
+                }
+            }
+            if count < cap {
+                break;
+            }
+            let Some((oldest_key, _)) = oldest else {
+                break;
+            };
+            if let Some(s) = sessions.remove(&oldest_key) {
+                evicted.push(s);
+            }
+        }
+        evicted
+    }
+}
+
+fn build_hydrated_session(
+    sid: String,
+    user_id: String,
+    fetch_res: Result<
+        Result<crate::remote::RemoteWorkspaceFetchResponse, String>,
+        tokio::task::JoinError,
+    >,
+) -> AdtSession {
+    match fetch_res {
+        Ok(Ok(resp)) if !resp.enabled => {
+            // CAP persistence disabled via feature flag: fall back to anonymous ephemeral session.
+            AdtSession::new_seeded(sid)
+        }
+        Ok(Ok(resp)) if resp.exists => {
+            let files = resp.files.unwrap_or_default();
+            let debounce_override = resp.limits.and_then(|l| l.debounce_ms);
+            AdtSession::from_remote_files(sid, user_id, resp.revision, &files, debounce_override)
+        }
+        Ok(Ok(resp)) => {
+            let mut s = AdtSession::new_seeded(sid);
+            s.user_id = Some(user_id);
+            s.remote_revision = Some(0);
+            s.remote_debounce_ms = resp.limits.and_then(|l| l.debounce_ms);
+            s
+        }
+        Ok(Err(err)) => {
+            eprintln!(
+                "[abap-cloud-adt] remote workspace fetch failed for user {user_id}: {err}; seeding starter workspace"
+            );
+            let mut s = AdtSession::new_seeded(sid);
+            s.user_id = Some(user_id);
+            s.remote_revision = Some(0);
+            s
+        }
+        Err(join_err) => {
+            eprintln!(
+                "[abap-cloud-adt] remote workspace fetch task failed for user {user_id}: {join_err}; seeding starter workspace"
+            );
+            let mut s = AdtSession::new_seeded(sid);
+            s.user_id = Some(user_id);
+            s.remote_revision = Some(0);
+            s
         }
     }
 }
 
 fn load_local_workspace_session(sid: String, dir: &Path) -> AdtSession {
-    let mut session = AdtSession {
-        id: sid,
-        csrf_token: format!("ADT_CSRF_{}", Uuid::new_v4().simple()),
-        last_touched: Instant::now(),
-        objects: BTreeMap::new(),
-        atc_worklists: HashMap::new(),
-        pretty_printer_indentation: true,
-        pretty_printer_style: "keywordUpper".to_owned(),
-    };
+    let mut session = AdtSession::new_empty(sid);
 
     let Ok(entries) = fs::read_dir(dir) else {
         return AdtSession::new_seeded(session.id);

@@ -159,17 +159,26 @@ fn decode_adt_name(raw: &str) -> String {
 /// `GET /sap/bc/adt/core/http/reentranceticket?redirect-url=http://localhost:<port>/adt/redirect`
 pub async fn reentranceticket_handler(
     State(state): State<AdtState>,
+    headers: HeaderMap,
     Query(params): Query<HashMap<String, String>>,
 ) -> Response {
-    let ticket = state.store.issue_reentrance_ticket();
+    if let Some(redir) = params.get("redirect-url")
+        && !is_valid_adt_loopback_redirect(redir)
+    {
+        return (
+            StatusCode::BAD_REQUEST,
+            "Invalid redirect-url: only http://localhost:<port>/adt/redirect is permitted.",
+        )
+            .into_response();
+    }
+
+    let user_id = state
+        .store
+        .remote_backend()
+        .and_then(|remote| crate::hmac::verify_user_headers(remote.api_key(), &headers));
+    let ticket = state.store.issue_reentrance_ticket_for_user(user_id);
+
     if let Some(redir) = params.get("redirect-url") {
-        if !is_valid_adt_loopback_redirect(redir) {
-            return (
-                StatusCode::BAD_REQUEST,
-                "Invalid redirect-url: only http://localhost:<port>/adt/redirect is permitted.",
-            )
-                .into_response();
-        }
         let sep = if redir.contains('?') { '&' } else { '?' };
         let location = format!("{redir}{sep}reentrance-ticket={ticket}");
         let mut resp = StatusCode::FOUND.into_response();
@@ -190,7 +199,10 @@ pub async fn reentranceticket_handler(
 pub async fn sessions_get_handler(State(state): State<AdtState>, headers: HeaderMap) -> Response {
     let ticket = headers.get("mysapsso2").and_then(|v| v.to_str().ok());
     let cookie_sid = extract_session_cookie(&headers);
-    let (sid, csrf) = state.store.ensure_session(ticket, cookie_sid.as_deref());
+    let (sid, csrf) = state
+        .store
+        .ensure_session_async(ticket, cookie_sid.as_deref())
+        .await;
 
     let xml = http_session_xml(&sid);
     let mut resp = xml_response(
@@ -218,14 +230,14 @@ pub async fn sessions_delete_handler(
     State(state): State<AdtState>,
     Path(id): Path<String>,
 ) -> Response {
-    state.store.end_session(&id);
+    state.store.end_session_async(&id).await;
     StatusCode::OK.into_response()
 }
 
 /// `GET /sap/public/bc/icf/logoff`
 pub async fn logoff_handler(State(state): State<AdtState>, headers: HeaderMap) -> Response {
     if let Some(sid) = extract_session_cookie(&headers) {
-        state.store.end_session(&sid);
+        state.store.end_session_async(&sid).await;
     }
     (
         StatusCode::OK,
@@ -233,6 +245,57 @@ pub async fn logoff_handler(State(state): State<AdtState>, headers: HeaderMap) -
         "logged off",
     )
         .into_response()
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct EvictUserPayload {
+    user_id: String,
+}
+
+/// `POST /internal/adt/evict-user` — HMAC-protected internal cache eviction called by CAP.
+/// Drops all in-RAM sessions for `userId` immediately **without** flushing stale buffers back.
+pub async fn evict_user_handler(
+    State(state): State<AdtState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let Some(remote) = state.store.remote_backend() else {
+        return (
+            StatusCode::UNAUTHORIZED,
+            axum::Json(json!({ "error": "remote_persistence_not_configured" })),
+        )
+            .into_response();
+    };
+    if !crate::hmac::verify_service_request(
+        remote.api_key(),
+        "POST",
+        "/internal/adt/evict-user",
+        &headers,
+        &body,
+    ) {
+        return (
+            StatusCode::UNAUTHORIZED,
+            axum::Json(json!({ "error": "invalid_signature" })),
+        )
+            .into_response();
+    }
+
+    let payload = match serde_json::from_slice::<EvictUserPayload>(&body) {
+        Ok(p) if !p.user_id.trim().is_empty() => p,
+        _ => {
+            return (
+                StatusCode::BAD_REQUEST,
+                axum::Json(json!({ "error": "invalid_request", "message": "userId is required" })),
+            )
+                .into_response();
+        }
+    };
+
+    let evicted = state
+        .store
+        .evict_user_sessions_without_flush(payload.user_id.trim());
+    (StatusCode::OK, axum::Json(json!({ "evicted": evicted }))).into_response()
 }
 
 /// `GET /sap/bc/adt/core/http/systeminformation`
@@ -681,11 +744,27 @@ pub async fn create_object_typed(
         let etag = obj.etag();
         let location = obj.uri();
         session.insert_object(obj);
-        Ok((session.csrf_token.clone(), ct, xml, etag, location))
+        let flush_info = session.user_id.is_some().then(|| {
+            let flush_gen = session.mark_dirty();
+            (session.id.clone(), flush_gen, session.remote_debounce_ms)
+        });
+        Ok((
+            session.csrf_token.clone(),
+            ct,
+            xml,
+            etag,
+            location,
+            flush_info,
+        ))
     });
 
     match res {
-        Ok((csrf, ct, xml, etag, location)) => {
+        Ok((csrf, ct, xml, etag, location, flush_info)) => {
+            if let Some((sid, flush_gen, debounce_ms)) = flush_info {
+                state
+                    .store
+                    .schedule_debounced_flush(sid, flush_gen, debounce_ms);
+            }
             let mut resp = xml_response(StatusCode::CREATED, ct, xml, &csrf, Some(&etag));
             if let Ok(loc) = HeaderValue::from_str(&location) {
                 resp.headers_mut().insert(header::LOCATION, loc);
@@ -772,10 +851,23 @@ pub async fn delete_object_typed(
     let name = decode_adt_name(raw_name);
     let removed = state.store.with_session(cookie_sid.as_deref(), |session| {
         let csrf = session.csrf_token.clone();
-        session.remove_object(obj_type, &name).map(|_| csrf)
+        session.remove_object(obj_type, &name).map(|_| {
+            let flush_info = session.user_id.is_some().then(|| {
+                let flush_gen = session.mark_dirty();
+                (session.id.clone(), flush_gen, session.remote_debounce_ms)
+            });
+            (csrf, flush_info)
+        })
     });
     match removed {
-        Some(csrf) => plain_response(StatusCode::OK, String::new(), &csrf, None),
+        Some((csrf, flush_info)) => {
+            if let Some((sid, flush_gen, debounce_ms)) = flush_info {
+                state
+                    .store
+                    .schedule_debounced_flush(sid, flush_gen, debounce_ms);
+            }
+            plain_response(StatusCode::OK, String::new(), &csrf, None)
+        }
         None => (StatusCode::NOT_FOUND, format!("Object `{name}` not found.")).into_response(),
     }
 }
@@ -832,11 +924,23 @@ pub async fn put_source_typed(
             return Err((StatusCode::NOT_FOUND, format!("Object `{name}` not found.")));
         };
         obj.write_include(include, content);
-        Ok((csrf, obj.etag()))
+        let etag = obj.etag();
+        let flush_info = session.user_id.is_some().then(|| {
+            let flush_gen = session.mark_dirty();
+            (session.id.clone(), flush_gen, session.remote_debounce_ms)
+        });
+        Ok((csrf, etag, flush_info))
     });
 
     match res {
-        Ok((csrf, etag)) => plain_response(StatusCode::OK, String::new(), &csrf, Some(&etag)),
+        Ok((csrf, etag, flush_info)) => {
+            if let Some((sid, flush_gen, debounce_ms)) = flush_info {
+                state
+                    .store
+                    .schedule_debounced_flush(sid, flush_gen, debounce_ms);
+            }
+            plain_response(StatusCode::OK, String::new(), &csrf, Some(&etag))
+        }
         Err((status, msg)) => (status, msg).into_response(),
     }
 }
@@ -1466,7 +1570,7 @@ pub async fn activation_handler(
 
     let has_errors = diags.iter().any(|d| d.severity == Severity::Error);
     if !has_errors {
-        state.store.with_session(cookie_sid.as_deref(), |session| {
+        let sid_to_flush = state.store.with_session(cookie_sid.as_deref(), |session| {
             if uris.is_empty() {
                 for obj in session.objects.values_mut() {
                     obj.promote_to_active();
@@ -1478,7 +1582,16 @@ pub async fn activation_handler(
                     }
                 }
             }
+            if session.user_id.is_some() {
+                session.mark_dirty();
+                Some(session.id.clone())
+            } else {
+                None
+            }
         });
+        if let Some(sid) = sid_to_flush {
+            state.store.flush_session_now(&sid).await;
+        }
     }
 
     xml_response(
@@ -2243,11 +2356,21 @@ pub async fn quickfixes_mutation_handler(
     .unwrap_or_default();
 
     // Update the session's inactive buffer with the patched source.
-    state.store.with_session(cookie_sid.as_deref(), |session| {
+    let flush_info = state.store.with_session(cookie_sid.as_deref(), |session| {
         if let Some(obj) = session.find_by_uri_mut(&base_uri) {
             obj.write_include(IncludeKind::Main, patched.clone());
+            if session.user_id.is_some() {
+                let flush_gen = session.mark_dirty();
+                return Some((session.id.clone(), flush_gen, session.remote_debounce_ms));
+            }
         }
+        None
     });
+    if let Some((sid, flush_gen, debounce_ms)) = flush_info {
+        state
+            .store
+            .schedule_debounced_flush(sid, flush_gen, debounce_ms);
+    }
 
     xml_response(
         StatusCode::OK,
