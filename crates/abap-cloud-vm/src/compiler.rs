@@ -577,8 +577,14 @@ impl<'a> MethodSlotTable<'a> {
         match expr {
             HirExpr::Template(parts) => {
                 for p in parts {
-                    if let HirTemplatePart::Embed { expr: e, .. } = p {
+                    if let HirTemplatePart::Embed {
+                        expr: e, country, ..
+                    } = p
+                    {
                         self.collect_expr(e);
+                        if let Some(c_expr) = country {
+                            self.collect_expr(c_expr);
+                        }
                     }
                 }
             }
@@ -1155,14 +1161,33 @@ impl<'s, 'a> ChunkBuilder<'s, 'a> {
                             align,
                             pad,
                             case,
+                            date,
+                            time,
+                            timestamp,
+                            number,
+                            xsd,
+                            country,
                         } => {
                             self.emit_expr(inner, loc);
                             embed_count += 1;
+                            let has_country = if let Some(c_expr) = country {
+                                self.emit_expr(c_expr, loc);
+                                embed_count += 1;
+                                true
+                            } else {
+                                false
+                            };
                             segments.push(TemplateSegment::Embed {
                                 width: *width,
                                 align: *align,
                                 pad: *pad,
                                 case: *case,
+                                date: *date,
+                                time: *time,
+                                timestamp: *timestamp,
+                                number: *number,
+                                xsd: *xsd,
+                                has_country,
                             });
                         }
                     }

@@ -8,7 +8,8 @@ use abap_cloud_hir::{
     AssignOp, BinOp, CallReceiver, DbDmlKind, DeleteSelector, ExecutionMode, HirCallArg, HirExpr,
     HirForClause, HirPlace, HirStmtKind, HirTemplatePart, HirValueRow, LoopTarget, ParamKind,
     QueryPlan, ReadTarget, SelectIntoTarget, SelectItem, SourceLoc, SqlSource, SqlSourceKind,
-    TableLookup, TemplateAlign, TemplateCase, UnaryOp,
+    TableLookup, TemplateAlign, TemplateCase, TemplateDateFormat, TemplateNumberFormat,
+    TemplateTimeFormat, TemplateTimestampFormat, UnaryOp,
 };
 use abap_cloud_value::{
     AbapType, AbapValue, HeapId, ItabData, PackedDecimal, SortSpec, StructField, StructType,
@@ -1846,11 +1847,36 @@ impl<'p> Vm<'p> {
                                 align,
                                 pad,
                                 case,
+                                date,
+                                time,
+                                timestamp,
+                                number,
+                                xsd,
+                                has_country,
                             } => {
                                 let raw_val = &embeds[ei];
                                 ei += 1;
+                                let country_val = if *has_country {
+                                    let c = embeds[ei].to_abap_string().trim().to_ascii_uppercase();
+                                    ei += 1;
+                                    Some(c)
+                                } else {
+                                    None
+                                };
                                 append_formatted_embed(
-                                    &mut out, raw_val, *width, *align, *pad, *case,
+                                    &mut out,
+                                    raw_val,
+                                    *width,
+                                    *align,
+                                    *pad,
+                                    *case,
+                                    *date,
+                                    *time,
+                                    *timestamp,
+                                    *number,
+                                    *xsd,
+                                    country_val.as_deref(),
+                                    &self.sy.langu,
                                 );
                             }
                         }
@@ -4057,12 +4083,42 @@ impl<'p> Vm<'p> {
                             align,
                             pad,
                             case,
+                            date,
+                            time,
+                            timestamp,
+                            number,
+                            xsd,
+                            country,
                         } => {
-                            let mut s = self.eval_expr(inner, None, loc)?.to_abap_string();
-                            match case {
-                                Some(TemplateCase::Upper) => s = s.to_uppercase(),
-                                Some(TemplateCase::Lower) => s = s.to_lowercase(),
-                                None => {}
+                            let val = self.eval_expr(inner, None, loc)?;
+                            let country_val = if let Some(c_expr) = country {
+                                Some(
+                                    self.eval_expr(c_expr, None, loc)?
+                                        .to_abap_string()
+                                        .trim()
+                                        .to_ascii_uppercase(),
+                                )
+                            } else {
+                                None
+                            };
+                            let mut s = format_template_value(
+                                &val,
+                                *date,
+                                *time,
+                                *timestamp,
+                                *number,
+                                *xsd,
+                                country_val.as_deref(),
+                                &self.sy.langu,
+                            );
+                            let ignore_case =
+                                *xsd == Some(true) && matches!(val, AbapValue::XString(_));
+                            if !ignore_case {
+                                match case {
+                                    Some(TemplateCase::Upper) => s = s.to_uppercase(),
+                                    Some(TemplateCase::Lower) => s = s.to_lowercase(),
+                                    None => {}
+                                }
                             }
                             if let Some(w) = width {
                                 let char_len = s.chars().count();
@@ -6260,6 +6316,7 @@ fn convert_fast(val: AbapValue, target: &AbapType) -> Result<AbapValue, ValueErr
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn append_formatted_embed(
     out: &mut String,
     val: &AbapValue,
@@ -6267,9 +6324,23 @@ fn append_formatted_embed(
     align: TemplateAlign,
     pad: char,
     case: Option<TemplateCase>,
+    date: Option<TemplateDateFormat>,
+    time: Option<TemplateTimeFormat>,
+    timestamp: Option<TemplateTimestampFormat>,
+    number: Option<TemplateNumberFormat>,
+    xsd: Option<bool>,
+    country: Option<&str>,
+    sy_langu: &str,
 ) {
-    // Fast path for unformatted strings/ints without padding or case changes
-    if width.is_none() && case.is_none() {
+    let has_fmt_opts = date.is_some()
+        || time.is_some()
+        || timestamp.is_some()
+        || number.is_some()
+        || xsd.is_some()
+        || country.is_some();
+
+    // Fast path for unformatted strings/ints without padding, case, or locale/XSD options
+    if !has_fmt_opts && width.is_none() && case.is_none() {
         match val {
             AbapValue::Str(s) => {
                 out.push_str(s);
@@ -6289,11 +6360,18 @@ fn append_formatted_embed(
         }
     }
 
-    let mut s = val.to_abap_string();
-    match case {
-        Some(TemplateCase::Upper) => s = s.to_uppercase(),
-        Some(TemplateCase::Lower) => s = s.to_lowercase(),
-        None => {}
+    let mut s = if has_fmt_opts {
+        format_template_value(val, date, time, timestamp, number, xsd, country, sy_langu)
+    } else {
+        val.to_abap_string()
+    };
+    let ignore_case = xsd == Some(true) && matches!(val, AbapValue::XString(_));
+    if !ignore_case {
+        match case {
+            Some(TemplateCase::Upper) => s = s.to_uppercase(),
+            Some(TemplateCase::Lower) => s = s.to_lowercase(),
+            None => {}
+        }
     }
     if let Some(w) = width {
         let char_len = if s.is_ascii() {
@@ -6483,4 +6561,332 @@ fn sync_rap_struct_groups(sv: &mut StructValue, written_field: &str) {
             }
         }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn format_template_value(
+    val: &AbapValue,
+    date: Option<TemplateDateFormat>,
+    time: Option<TemplateTimeFormat>,
+    timestamp: Option<TemplateTimestampFormat>,
+    number: Option<TemplateNumberFormat>,
+    xsd: Option<bool>,
+    country: Option<&str>,
+    sy_langu: &str,
+) -> String {
+    if xsd == Some(true) {
+        return format_xsd_value(val);
+    }
+
+    match val {
+        AbapValue::Date(d) => {
+            if let Some(fmt) = date {
+                format_date_bytes(d, fmt, country, sy_langu)
+            } else if country.is_some() {
+                format_date_bytes(d, TemplateDateFormat::Environment, country, sy_langu)
+            } else {
+                val.to_abap_string()
+            }
+        }
+        AbapValue::Time(t) => {
+            if let Some(fmt) = time {
+                format_time_bytes(t, fmt, country)
+            } else if country.is_some() {
+                format_time_bytes(t, TemplateTimeFormat::Environment, country)
+            } else {
+                val.to_abap_string()
+            }
+        }
+        AbapValue::Int4(_) | AbapValue::Int8(_) | AbapValue::Packed(_) | AbapValue::Float(_) => {
+            let raw = val.to_abap_string();
+            if let Some(ts_fmt) = timestamp {
+                format_timestamp_str(&raw, ts_fmt, country, sy_langu)
+            } else if matches!(
+                number,
+                Some(TemplateNumberFormat::User | TemplateNumberFormat::Environment)
+            ) || (number.is_none() && country.is_some())
+            {
+                format_number_str(&raw, country, sy_langu)
+            } else {
+                raw
+            }
+        }
+        AbapValue::Str(_) | AbapValue::Char { .. } => {
+            let raw = val.to_abap_string();
+            if let Some(ts_fmt) = timestamp {
+                format_timestamp_str(&raw, ts_fmt, country, sy_langu)
+            } else if country.is_some() && parse_timestamp_parts(&raw).is_some() {
+                format_timestamp_str(
+                    &raw,
+                    TemplateTimestampFormat::Environment,
+                    country,
+                    sy_langu,
+                )
+            } else {
+                raw
+            }
+        }
+        _ => val.to_abap_string(),
+    }
+}
+
+fn format_xsd_value(val: &AbapValue) -> String {
+    match val {
+        AbapValue::Bool(b) => if *b { "true" } else { "false" }.to_string(),
+        AbapValue::Date(d) => {
+            let raw = std::str::from_utf8(d).unwrap_or("00000000");
+            format!("{}-{}-{}", &raw[0..4], &raw[4..6], &raw[6..8])
+        }
+        AbapValue::Time(t) => {
+            let raw = std::str::from_utf8(t).unwrap_or("000000");
+            format!("{}:{}:{}", &raw[0..2], &raw[2..4], &raw[4..6])
+        }
+        AbapValue::XString(bytes) => encode_base64(bytes),
+        _ => val.to_abap_string(),
+    }
+}
+
+fn format_date_bytes(
+    d: &[u8; 8],
+    fmt: TemplateDateFormat,
+    country: Option<&str>,
+    sy_langu: &str,
+) -> String {
+    let raw = std::str::from_utf8(d).unwrap_or("00000000");
+    let (y, m, day) = (&raw[0..4], &raw[4..6], &raw[6..8]);
+    match fmt {
+        TemplateDateFormat::Raw => raw.to_string(),
+        TemplateDateFormat::Iso => format!("{y}-{m}-{day}"),
+        TemplateDateFormat::User | TemplateDateFormat::Environment => {
+            format_date_locale(y, m, day, country, sy_langu)
+        }
+    }
+}
+
+fn format_date_locale(
+    y: &str,
+    m: &str,
+    day: &str,
+    country: Option<&str>,
+    sy_langu: &str,
+) -> String {
+    if let Some(cty) = country.filter(|c| !c.is_empty()) {
+        return match cty {
+            "DE" | "AT" | "CH" | "NL" | "NO" | "FI" | "PL" | "CZ" | "SK" | "RU" | "TR" | "DK" => {
+                format!("{day}.{m}.{y}")
+            }
+            "US" => format!("{m}/{day}/{y}"),
+            "GB" | "FR" | "ES" | "IT" | "PT" | "AU" | "NZ" | "IE" | "IN" | "BR" | "MX" | "AR"
+            | "BE" => format!("{day}/{m}/{y}"),
+            "JP" | "CN" | "KR" | "TW" | "HU" => format!("{y}/{m}/{day}"),
+            "CA" | "SE" | "LT" | "ZA" => format!("{y}-{m}-{day}"),
+            _ => format_date_by_langu(y, m, day, sy_langu),
+        };
+    }
+    format_date_by_langu(y, m, day, sy_langu)
+}
+
+fn format_date_by_langu(y: &str, m: &str, day: &str, sy_langu: &str) -> String {
+    match sy_langu.trim().to_ascii_uppercase().as_str() {
+        "D" => format!("{day}.{m}.{y}"),
+        "J" => format!("{y}/{m}/{day}"),
+        "F" | "S" | "I" | "P" => format!("{day}/{m}/{y}"),
+        _ => format!("{m}/{day}/{y}"),
+    }
+}
+
+fn format_time_bytes(t: &[u8; 6], fmt: TemplateTimeFormat, country: Option<&str>) -> String {
+    let raw = std::str::from_utf8(t).unwrap_or("000000");
+    let (hh, mm, ss) = (&raw[0..2], &raw[2..4], &raw[4..6]);
+    match fmt {
+        TemplateTimeFormat::Raw => raw.to_string(),
+        TemplateTimeFormat::Iso => format!("{hh}:{mm}:{ss}"),
+        TemplateTimeFormat::User | TemplateTimeFormat::Environment => {
+            if country == Some("US") {
+                format_time_12h(hh, mm, ss, None, '.')
+            } else {
+                format!("{hh}:{mm}:{ss}")
+            }
+        }
+    }
+}
+
+fn format_time_12h(hh: &str, mm: &str, ss: &str, frac: Option<&str>, dec_sep: char) -> String {
+    let h: u32 = hh.parse().unwrap_or(0);
+    let (h12, meridiem) = match h {
+        0 => (12, "AM"),
+        1..=11 => (h, "AM"),
+        12 => (12, "PM"),
+        _ => (h.saturating_sub(12), "PM"),
+    };
+    if let Some(f) = frac {
+        format!("{h12:02}:{mm}:{ss}{dec_sep}{f} {meridiem}")
+    } else {
+        format!("{h12:02}:{mm}:{ss} {meridiem}")
+    }
+}
+
+fn number_separators(country: Option<&str>, sy_langu: &str) -> (char, char) {
+    let euro_comma = match country.filter(|c| !c.is_empty()) {
+        Some(
+            "DE" | "AT" | "CH" | "FR" | "ES" | "IT" | "PT" | "NL" | "BE" | "DK" | "NO" | "FI"
+            | "SE" | "PL" | "CZ" | "SK" | "RU" | "TR" | "BR" | "AR",
+        ) => true,
+        Some(_) => false,
+        None => matches!(
+            sy_langu.trim().to_ascii_uppercase().as_str(),
+            "D" | "F" | "S" | "I" | "P"
+        ),
+    };
+    if euro_comma { ('.', ',') } else { (',', '.') }
+}
+
+fn format_number_str(raw: &str, country: Option<&str>, sy_langu: &str) -> String {
+    let (thousands_sep, dec_sep) = number_separators(country, sy_langu);
+    let (sign, rest) = if let Some(r) = raw.strip_prefix('-') {
+        ("-", r)
+    } else {
+        ("", raw)
+    };
+    let (int_part, frac_part) = match rest.split_once('.') {
+        Some((i, f)) => (i, Some(f)),
+        None => (rest, None),
+    };
+    if !int_part.bytes().all(|b| b.is_ascii_digit()) {
+        return raw.to_string();
+    }
+    let mut grouped = String::with_capacity(int_part.len() + int_part.len() / 3);
+    for (idx, ch) in int_part.chars().enumerate() {
+        let rem = int_part.len() - idx;
+        if idx > 0 && rem % 3 == 0 {
+            grouped.push(thousands_sep);
+        }
+        grouped.push(ch);
+    }
+    match frac_part {
+        Some(f) => format!("{sign}{grouped}{dec_sep}{f}"),
+        None => format!("{sign}{grouped}"),
+    }
+}
+
+struct TimestampParts<'a> {
+    y: &'a str,
+    m: &'a str,
+    d: &'a str,
+    hh: &'a str,
+    mm: &'a str,
+    ss: &'a str,
+    frac: Option<&'a str>,
+}
+
+fn parse_timestamp_parts(raw: &str) -> Option<TimestampParts<'_>> {
+    let s = raw.trim();
+    let b = s.as_bytes();
+    // ISO or space-separated: YYYY-MM-DD[T| ]HH:MM:SS[(.|,)frac]
+    if b.len() >= 19
+        && b[4] == b'-'
+        && b[7] == b'-'
+        && (b[10] == b'T' || b[10] == b' ')
+        && b[13] == b':'
+        && b[16] == b':'
+    {
+        let frac = if b.len() > 20 && (b[19] == b'.' || b[19] == b',') {
+            Some(&s[20..])
+        } else {
+            None
+        };
+        return Some(TimestampParts {
+            y: &s[0..4],
+            m: &s[5..7],
+            d: &s[8..10],
+            hh: &s[11..13],
+            mm: &s[14..16],
+            ss: &s[17..19],
+            frac,
+        });
+    }
+    // Packed timestamp: YYYYMMDDHHMMSS[(.|,)frac]
+    if b.len() >= 14 && b[..14].iter().all(u8::is_ascii_digit) {
+        let frac = if b.len() > 15 && (b[14] == b'.' || b[14] == b',') {
+            Some(&s[15..])
+        } else {
+            None
+        };
+        return Some(TimestampParts {
+            y: &s[0..4],
+            m: &s[4..6],
+            d: &s[6..8],
+            hh: &s[8..10],
+            mm: &s[10..12],
+            ss: &s[12..14],
+            frac,
+        });
+    }
+    None
+}
+
+fn format_timestamp_str(
+    raw: &str,
+    fmt: TemplateTimestampFormat,
+    country: Option<&str>,
+    sy_langu: &str,
+) -> String {
+    let Some(p) = parse_timestamp_parts(raw) else {
+        return raw.to_string();
+    };
+    match fmt {
+        TemplateTimestampFormat::Space => match p.frac {
+            Some(f) => format!("{}-{}-{} {}:{}:{}.{f}", p.y, p.m, p.d, p.hh, p.mm, p.ss),
+            None => format!("{}-{}-{} {}:{}:{}", p.y, p.m, p.d, p.hh, p.mm, p.ss),
+        },
+        TemplateTimestampFormat::Iso => match p.frac {
+            Some(f) => format!("{}-{}-{}T{}:{}:{},{f}", p.y, p.m, p.d, p.hh, p.mm, p.ss),
+            None => format!("{}-{}-{}T{}:{}:{}", p.y, p.m, p.d, p.hh, p.mm, p.ss),
+        },
+        TemplateTimestampFormat::User | TemplateTimestampFormat::Environment => {
+            let date_part = format_date_locale(p.y, p.m, p.d, country, sy_langu);
+            let (_, dec_sep) = number_separators(country, sy_langu);
+            if country == Some("US") {
+                let time_part = format_time_12h(p.hh, p.mm, p.ss, p.frac, dec_sep);
+                format!("{date_part} {time_part}")
+            } else {
+                match p.frac {
+                    Some(f) => format!("{date_part} {}:{}:{}{dec_sep}{f}", p.hh, p.mm, p.ss),
+                    None => format!("{date_part} {}:{}:{}", p.hh, p.mm, p.ss),
+                }
+            }
+        }
+    }
+}
+
+fn encode_base64(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = u32::from(chunk[0]);
+        let b1 = if chunk.len() > 1 {
+            u32::from(chunk[1])
+        } else {
+            0
+        };
+        let b2 = if chunk.len() > 2 {
+            u32::from(chunk[2])
+        } else {
+            0
+        };
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((triple >> 18) & 0x3F) as usize] as char);
+        out.push(TABLE[((triple >> 12) & 0x3F) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((triple >> 6) & 0x3F) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(triple & 0x3F) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
 }

@@ -101,6 +101,89 @@ out->write( |Hello ABAP Cloud! { lv_padded }| ).
     }
 
     #[test]
+    fn g01b_template_date_time_xsd_timestamp_country_and_number_options() {
+        let res = eval_ok(
+            r#"
+FINAL(lv_departure)   = D`20271231`.
+FINAL(lv_boarding)    = T`1253`.
+FINAL(lv_morning)     = T`080509`.
+FINAL(lv_fare)        = P`1849.50`.
+DATA lv_active        TYPE b VALUE true.
+DATA lv_inactive      TYPE xsdboolean VALUE abap_false.
+FINAL(lv_is_longhaul) = lv_active AND lv_fare >= P`500.00`.
+FINAL(lv_ts)          = utclong_current( ).
+FINAL(lv_bytes)       = cl_abap_conv_codepage=>create_out( )->convert( `Hi` ).
+
+" Default (predefined RAW) formats remain locale-independent
+out->write( |Raw={ lv_departure }/{ lv_boarding }/{ lv_is_longhaul }/{ lv_inactive }| ).
+
+" DATE formatting options
+out->write( |Date={ lv_departure DATE = RAW }\|{ lv_departure DATE = ISO }\|{ lv_departure DATE = USER }\|{ lv_departure DATE = ENVIRONMENT }| ).
+
+" TIME formatting options
+out->write( |Time={ lv_boarding TIME = RAW }\|{ lv_boarding TIME = ISO }\|{ lv_boarding TIME = USER }\|{ lv_boarding TIME = ENVIRONMENT }| ).
+
+" XSD = YES / NO (Boolean, Date, Time, XString + CASE interaction)
+out->write( |Xsd={ lv_is_longhaul XSD = YES }\|{ lv_inactive XSD = YES }\|{ lv_is_longhaul XSD = NO }\|{ lv_is_longhaul XSD = YES CASE = UPPER }| ).
+out->write( |XsdDT={ lv_departure XSD = YES }\|{ lv_boarding XSD = YES }\|{ lv_bytes XSD = YES CASE = LOWER }| ).
+
+" COUNTRY overrides for Date, Time, Number
+out->write( |CtyDE={ lv_departure COUNTRY = 'DE ' }\|{ lv_boarding COUNTRY = 'DE' }\|{ lv_fare COUNTRY = 'DE' }| ).
+out->write( |CtyUS={ lv_departure COUNTRY = 'US' }\|{ lv_boarding COUNTRY = 'US' }\|{ lv_morning COUNTRY = 'US' }\|{ lv_fare NUMBER = USER }| ).
+out->write( |CtyJP={ lv_departure COUNTRY = 'JP' }\|{ lv_departure COUNTRY = 'GB' }| ).
+
+" TIMESTAMP formatting options
+out->write( |Ts={ lv_ts TIMESTAMP = SPACE }\|{ lv_ts TIMESTAMP = ISO }\|{ lv_ts TIMESTAMP = USER }| ).
+out->write( |TsCty={ lv_ts TIMESTAMP = ENVIRONMENT COUNTRY = 'DE' }\|{ lv_ts COUNTRY = 'US' }| ).
+"#,
+        );
+        let text = res.console.plain_text();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines[0], "Raw=20271231/125300/X/");
+        assert_eq!(lines[1], "Date=20271231|2027-12-31|12/31/2027|12/31/2027");
+        assert_eq!(lines[2], "Time=125300|12:53:00|12:53:00|12:53:00");
+        assert_eq!(lines[3], "Xsd=true|false|X|TRUE");
+        assert_eq!(lines[4], "XsdDT=2027-12-31|12:53:00|SGk=");
+        assert_eq!(lines[5], "CtyDE=31.12.2027|12:53:00|1.849,50");
+        assert_eq!(
+            lines[6],
+            "CtyUS=12/31/2027|12:53:00 PM|08:05:09 AM|1,849.50"
+        );
+        assert_eq!(lines[7], "CtyJP=2027/12/31|31/12/2027");
+        assert_eq!(
+            lines[8],
+            "Ts=2026-12-27 12:00:00.0000000|2026-12-27T12:00:00,0000000|12/27/2026 12:00:00.0000000"
+        );
+        assert_eq!(
+            lines[9],
+            "TsCty=27.12.2026 12:00:00,0000000|12/27/2026 12:00:00.0000000 PM"
+        );
+    }
+
+    #[test]
+    fn g01c_template_user_format_respects_sy_langu_from_runtime_context() {
+        let ws = lower_workspace(&[SourceFileInput {
+            name: "langu.abap".into(),
+            content: r#"
+FINAL(lv_d) = D`20271231`.
+FINAL(lv_p) = P`12345.67`.
+out->write( |{ lv_d DATE = USER }\|{ lv_p NUMBER = USER }\|{ lv_d COUNTRY = '' }| ).
+"#
+            .into(),
+        }]);
+        assert!(!ws.has_errors(), "{:?}", ws.diagnostics);
+        let prog = compile_workspace(&ws);
+        let ctx = RuntimeContext {
+            langu: Some("D".into()),
+            ..RuntimeContext::default()
+        };
+        let mut vm = Vm::with_context(&prog, VmConfig::default(), &ctx);
+        let exec = vm.execute(false);
+        assert!(exec.runtime_error.is_none(), "{:?}", exec.runtime_error);
+        assert_eq!(exec.console.plain_text(), "31.12.2027|12.345,67|31.12.2027");
+    }
+
+    #[test]
     fn g02_strict_adt_classrun_and_chained_write() {
         let res = eval_ok(
             r#"

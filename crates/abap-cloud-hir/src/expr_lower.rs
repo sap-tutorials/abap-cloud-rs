@@ -9,7 +9,8 @@ use kirigami_parser::abap::SyntaxToken;
 
 use crate::model::{
     BinOp, CallReceiver, CompatibleTarget, HirCallArg, HirExpr, HirForClause, HirPlace,
-    HirTemplatePart, HirValueRow, TableLookup, TemplateAlign, TemplateCase, UnaryOp,
+    HirTemplatePart, HirValueRow, TableLookup, TemplateAlign, TemplateCase, TemplateDateFormat,
+    TemplateNumberFormat, TemplateTimeFormat, TemplateTimestampFormat, UnaryOp,
 };
 use crate::types_lower::{TypeScope, kw_at, parse_type_spec_tokens, read_qualified_name};
 
@@ -1432,8 +1433,15 @@ impl<'a, 's> ExprParser<'a, 's> {
             let mut align = TemplateAlign::Left;
             let mut pad = ' ';
             let mut case = None;
+            let mut date = None;
+            let mut time = None;
+            let mut timestamp = None;
+            let mut number = None;
+            let mut xsd = None;
+            let mut country = None;
 
-            // Optional embedded formatting options before closing segment (`WIDTH = 10 ALIGN = RIGHT PAD = '0' CASE = UPPER`)
+            // Optional embedded formatting options before closing segment
+            // (`WIDTH = 10 ALIGN = RIGHT PAD = '0' CASE = UPPER DATE = ISO TIME = ISO TIMESTAMP = ISO NUMBER = USER XSD = YES COUNTRY = 'DE'`)
             while !self.is_eof()
                 && !matches!(
                     self.peek().map(SyntaxToken::kind),
@@ -1467,6 +1475,49 @@ impl<'a, 's> ExprParser<'a, 's> {
                             _ => None,
                         };
                     }
+                } else if self.eat_kw("DATE") && self.eat_eq() {
+                    if let Some(t) = self.bump() {
+                        date = Some(match t.text().to_ascii_uppercase().as_str() {
+                            "ISO" => TemplateDateFormat::Iso,
+                            "USER" => TemplateDateFormat::User,
+                            "ENVIRONMENT" => TemplateDateFormat::Environment,
+                            _ => TemplateDateFormat::Raw,
+                        });
+                    }
+                } else if self.eat_kw("TIME") && self.eat_eq() {
+                    if let Some(t) = self.bump() {
+                        time = Some(match t.text().to_ascii_uppercase().as_str() {
+                            "ISO" => TemplateTimeFormat::Iso,
+                            "USER" => TemplateTimeFormat::User,
+                            "ENVIRONMENT" => TemplateTimeFormat::Environment,
+                            _ => TemplateTimeFormat::Raw,
+                        });
+                    }
+                } else if self.eat_kw("TIMESTAMP") && self.eat_eq() {
+                    if let Some(t) = self.bump() {
+                        timestamp = Some(match t.text().to_ascii_uppercase().as_str() {
+                            "ISO" => TemplateTimestampFormat::Iso,
+                            "USER" => TemplateTimestampFormat::User,
+                            "ENVIRONMENT" => TemplateTimestampFormat::Environment,
+                            _ => TemplateTimestampFormat::Space,
+                        });
+                    }
+                } else if self.eat_kw("NUMBER") && self.eat_eq() {
+                    if let Some(t) = self.bump() {
+                        number = Some(match t.text().to_ascii_uppercase().as_str() {
+                            "USER" => TemplateNumberFormat::User,
+                            "ENVIRONMENT" => TemplateNumberFormat::Environment,
+                            _ => TemplateNumberFormat::Raw,
+                        });
+                    }
+                } else if self.eat_kw("XSD") && self.eat_eq() {
+                    if let Some(t) = self.bump() {
+                        xsd = Some(t.text().eq_ignore_ascii_case("YES"));
+                    }
+                } else if self.eat_kw("COUNTRY") && self.eat_eq() {
+                    if let Ok(c_expr) = self.parse_expr() {
+                        country = Some(Box::new(c_expr));
+                    }
                 } else {
                     // Skip unfamiliar formatting option token gracefully
                     self.pos += 1;
@@ -1479,6 +1530,12 @@ impl<'a, 's> ExprParser<'a, 's> {
                 align,
                 pad,
                 case,
+                date,
+                time,
+                timestamp,
+                number,
+                xsd,
+                country,
             });
 
             let Some(seg) = self.bump() else {
