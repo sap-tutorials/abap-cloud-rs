@@ -1208,6 +1208,32 @@ mod tests {
             "expected objectstructure atom:link on class metadata: {cls_xml}"
         );
 
+        let os = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/sap/bc/adt/oo/classes/zcl_demo_hello/objectstructure")
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(os.status(), StatusCode::OK);
+        let os_xml = read_body(os).await;
+        assert!(
+            os_xml.contains("xml:base=\"/sap/bc/adt/oo/classes/zcl_demo_hello/source/main\""),
+            "expected source/main xml:base to prevent source/source/main double resolution: {os_xml}"
+        );
+        assert!(
+            os_xml.contains("href=\"#start="),
+            "expected fragment-relative href on objectstructure links: {os_xml}"
+        );
+        assert!(
+            !os_xml.contains("href=\"source/main#start="),
+            "relative source/main href breaks Eclipse RND outline merge: {os_xml}"
+        );
+
         // 5. Pretty printer settings uses Eclipse ADT's canonical ppsettings media type + StatusMessage on PUT
         let pp_get = app
             .clone()

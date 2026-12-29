@@ -1466,7 +1466,7 @@ pub fn elementinfo_xml(info: &HoverInfo, symbol_name: &str) -> String {
 /// `GET /sap/bc/adt/oo/classes/{name}/objectstructure` (`application/vnd.sap.adt.objectstructure.v2+xml`).
 #[must_use]
 pub fn objectstructure_xml(obj: &AdtObject, symbols: &[DocumentSymbol]) -> String {
-    let base_uri = format!("{}/", obj.uri());
+    let base_uri = format!("{}/source/main", obj.uri());
     let mut children = String::new();
     for sym in symbols {
         // Skip root class/interface entry itself so children represent components.
@@ -1494,11 +1494,11 @@ pub fn objectstructure_xml(obj: &AdtObject, symbols: &[DocumentSymbol]) -> Strin
         let col = sym.col.saturating_sub(1);
         let end_col = col + sym.name.len() as u32;
         children.push_str(&format!(
-            r#"  <abapsource:objectStructureElement adtcore:type="{elem_type}" adtcore:name="{}" visibility="public"{is_const} description="{}">
-    <atom:link href="source/main#start={line},{col};end={line},{end_col}" rel="http://www.sap.com/adt/relations/source/definitionIdentifier"/>
-    <atom:link href="source/main#start={line},{col};end={line},{end_col}" rel="http://www.sap.com/adt/relations/source/definitionBlock"/>
+            r##"  <abapsource:objectStructureElement adtcore:type="{elem_type}" adtcore:name="{}" visibility="public"{is_const} description="{}">
+    <atom:link href="#start={line},{col};end={line},{end_col}" rel="http://www.sap.com/adt/relations/source/definitionIdentifier"/>
+    <atom:link href="#start={line},{col};end={line},{end_col}" rel="http://www.sap.com/adt/relations/source/definitionBlock"/>
   </abapsource:objectStructureElement>
-"#,
+"##,
             xml_escape(&sym.name.to_ascii_uppercase()),
             xml_escape(desc),
         ));
