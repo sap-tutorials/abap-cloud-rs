@@ -86,6 +86,23 @@ pub struct PostgresBackend {
     table_order: Vec<String>,
 }
 
+/// Open a direct PostgreSQL client from an explicit `postgres://...` URI or `"vcap"` (`VCAP_SERVICES`).
+#[cfg(feature = "postgres")]
+pub fn open_postgres_client(spec: &str) -> Result<postgres::Client, String> {
+    let uri = if spec.eq_ignore_ascii_case("vcap") {
+        let vcap = std::env::var("VCAP_SERVICES").map_err(|_| {
+            "VCAP_SERVICES environment variable is not set (required for `--postgres vcap`)"
+                .to_string()
+        })?;
+        parse_vcap_postgres_uri(&vcap)?
+    } else {
+        spec.to_string()
+    };
+
+    postgres::Client::connect(&uri, postgres::NoTls)
+        .map_err(|e| format!("PostgreSQL connection failed: {e}"))
+}
+
 #[cfg(feature = "postgres")]
 impl PostgresBackend {
     pub fn connect(
@@ -93,18 +110,7 @@ impl PostgresBackend {
         tables: &[ExternalTableDef],
         initial_data: &HashMap<String, Vec<serde_json::Value>>,
     ) -> Result<Self, String> {
-        let uri = if spec.eq_ignore_ascii_case("vcap") {
-            let vcap = std::env::var("VCAP_SERVICES").map_err(|_| {
-                "VCAP_SERVICES environment variable is not set (required for `--postgres vcap`)"
-                    .to_string()
-            })?;
-            parse_vcap_postgres_uri(&vcap)?
-        } else {
-            spec.to_string()
-        };
-
-        let mut client = postgres::Client::connect(&uri, postgres::NoTls)
-            .map_err(|e| format!("PostgreSQL connection failed: {e}"))?;
+        let mut client = open_postgres_client(spec)?;
 
         let mut meta_map = HashMap::new();
         let mut table_order = Vec::with_capacity(tables.len());
@@ -271,11 +277,19 @@ fn exec_pg_delta_tx(
     for (schema, delta) in pairs {
         let compiled = compile_dml_delta_to_sql(schema, delta, SqlDialect::Postgres);
         for stmt_spec in compiled {
-            let boxed: Vec<Box<dyn postgres::types::ToSql + Sync>> =
-                stmt_spec.params.iter().map(sql_param_to_pg).collect();
+            let stmt = tx
+                .prepare(&stmt_spec.sql)
+                .map_err(|e| format!("PostgreSQL prepare `{}` failed: {e}", stmt_spec.sql))?;
+            let param_types = stmt.params();
+            let boxed: Vec<Box<dyn postgres::types::ToSql + Sync>> = stmt_spec
+                .params
+                .iter()
+                .enumerate()
+                .map(|(i, p)| sql_param_to_pg(p, param_types.get(i)))
+                .collect::<Result<_, _>>()?;
             let refs: Vec<&(dyn postgres::types::ToSql + Sync)> =
                 boxed.iter().map(Box::as_ref).collect();
-            tx.execute(&stmt_spec.sql, &refs)
+            tx.execute(&stmt, &refs)
                 .map_err(|e| format!("PostgreSQL execute `{}` failed: {e}", stmt_spec.sql))?;
         }
     }
@@ -285,15 +299,217 @@ fn exec_pg_delta_tx(
     Ok(())
 }
 
+/// Exact PostgreSQL binary wire encoder for `NUMERIC` (base-10000 digits, zero extra crates).
 #[cfg(feature = "postgres")]
-fn sql_param_to_pg(p: &SqlParam) -> Box<dyn postgres::types::ToSql + Sync> {
-    match p {
-        SqlParam::Null => Box::new(Option::<String>::None),
-        SqlParam::Int(i) => Box::new(*i),
-        SqlParam::Float(f) => Box::new(*f),
-        SqlParam::Text(s) => Box::new(s.clone()),
-        SqlParam::Bool(b) => Box::new(*b),
-        SqlParam::Blob(b) => Box::new(b.clone()),
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PgNumeric {
+    weight: i16,
+    sign: u16,
+    dscale: i16,
+    digits: Vec<i16>,
+}
+
+#[cfg(feature = "postgres")]
+impl PgNumeric {
+    fn parse(raw: &str) -> Result<Self, String> {
+        let s = raw.trim();
+        let (negative, unsigned) = if let Some(rest) = s.strip_prefix('-') {
+            (true, rest)
+        } else if let Some(rest) = s.strip_prefix('+') {
+            (false, rest)
+        } else {
+            (false, s)
+        };
+        let (int_raw, frac_raw) = unsigned.split_once('.').unwrap_or((unsigned, ""));
+        if !int_raw.bytes().all(|b| b.is_ascii_digit())
+            || !frac_raw.bytes().all(|b| b.is_ascii_digit())
+            || (int_raw.is_empty() && frac_raw.is_empty())
+        {
+            return Err(format!("invalid PostgreSQL NUMERIC literal `{raw}`"));
+        }
+
+        let dscale = i16::try_from(frac_raw.len())
+            .map_err(|_| format!("NUMERIC scale too large in `{raw}`"))?;
+        let int_trimmed = int_raw.trim_start_matches('0');
+        let frac_trimmed = frac_raw.trim_end_matches('0');
+
+        if int_trimmed.is_empty() && frac_trimmed.is_empty() {
+            return Ok(Self {
+                weight: 0,
+                sign: 0x0000,
+                dscale,
+                digits: Vec::new(),
+            });
+        }
+
+        let mut digits: Vec<i16> = Vec::new();
+        let mut weight: i16 = 0;
+
+        if !int_trimmed.is_empty() {
+            let pad = (4 - (int_trimmed.len() % 4)) % 4;
+            let mut padded = String::with_capacity(pad + int_trimmed.len());
+            for _ in 0..pad {
+                padded.push('0');
+            }
+            padded.push_str(int_trimmed);
+            let int_groups = padded.len() / 4;
+            weight = i16::try_from(int_groups - 1)
+                .map_err(|_| format!("NUMERIC integer part too large in `{raw}`"))?;
+            for chunk in padded.as_bytes().chunks(4) {
+                let d: i16 = std::str::from_utf8(chunk)
+                    .ok()
+                    .and_then(|c| c.parse().ok())
+                    .ok_or_else(|| format!("invalid NUMERIC digit in `{raw}`"))?;
+                digits.push(d);
+            }
+        }
+
+        if !frac_trimmed.is_empty() {
+            let pad = (4 - (frac_trimmed.len() % 4)) % 4;
+            let mut padded = String::with_capacity(frac_trimmed.len() + pad);
+            padded.push_str(frac_trimmed);
+            for _ in 0..pad {
+                padded.push('0');
+            }
+            if int_trimmed.is_empty() {
+                weight = -1;
+            }
+            for chunk in padded.as_bytes().chunks(4) {
+                let d: i16 = std::str::from_utf8(chunk)
+                    .ok()
+                    .and_then(|c| c.parse().ok())
+                    .ok_or_else(|| format!("invalid NUMERIC digit in `{raw}`"))?;
+                if digits.is_empty() && d == 0 {
+                    weight -= 1;
+                } else {
+                    digits.push(d);
+                }
+            }
+        }
+
+        while digits.last() == Some(&0) {
+            digits.pop();
+        }
+
+        Ok(Self {
+            weight,
+            sign: if negative && !digits.is_empty() {
+                0x4000
+            } else {
+                0x0000
+            },
+            dscale,
+            digits,
+        })
+    }
+
+    fn encode_binary(&self, out: &mut Vec<u8>) {
+        let ndigits = self.digits.len() as i16;
+        out.extend_from_slice(&ndigits.to_be_bytes());
+        out.extend_from_slice(&self.weight.to_be_bytes());
+        out.extend_from_slice(&self.sign.to_be_bytes());
+        out.extend_from_slice(&self.dscale.to_be_bytes());
+        for d in &self.digits {
+            out.extend_from_slice(&d.to_be_bytes());
+        }
+    }
+}
+
+#[cfg(feature = "postgres")]
+impl postgres::types::ToSql for PgNumeric {
+    fn to_sql(
+        &self,
+        _ty: &postgres::types::Type,
+        out: &mut postgres::types::private::BytesMut,
+    ) -> Result<postgres::types::IsNull, Box<dyn std::error::Error + Sync + Send>> {
+        let mut buf = Vec::with_capacity(8 + self.digits.len() * 2);
+        self.encode_binary(&mut buf);
+        out.extend_from_slice(&buf);
+        Ok(postgres::types::IsNull::No)
+    }
+
+    fn accepts(ty: &postgres::types::Type) -> bool {
+        *ty == postgres::types::Type::NUMERIC
+    }
+
+    postgres::types::to_sql_checked!();
+}
+
+#[cfg(feature = "postgres")]
+fn sql_param_to_pg(
+    p: &SqlParam,
+    target: Option<&postgres::types::Type>,
+) -> Result<Box<dyn postgres::types::ToSql + Sync>, String> {
+    use postgres::types::Type;
+    match target {
+        Some(t) if *t == Type::INT4 => match p {
+            SqlParam::Null => Ok(Box::new(Option::<i32>::None)),
+            SqlParam::Int(i) => Ok(Box::new(
+                i32::try_from(*i).map_err(|_| format!("INT4 overflow for `{i}`"))?,
+            )),
+            SqlParam::Float(f) => Ok(Box::new(*f as i32)),
+            SqlParam::Bool(b) => Ok(Box::new(i32::from(*b))),
+            SqlParam::Text(s) => Ok(Box::new(
+                s.trim()
+                    .parse::<i32>()
+                    .map_err(|e| format!("invalid INT4 `{s}`: {e}"))?,
+            )),
+            SqlParam::Blob(_) => Err("cannot bind BLOB to PostgreSQL INT4".into()),
+        },
+        Some(t) if *t == Type::INT8 => match p {
+            SqlParam::Null => Ok(Box::new(Option::<i64>::None)),
+            SqlParam::Int(i) => Ok(Box::new(*i)),
+            SqlParam::Float(f) => Ok(Box::new(*f as i64)),
+            SqlParam::Bool(b) => Ok(Box::new(i64::from(*b))),
+            SqlParam::Text(s) => Ok(Box::new(
+                s.trim()
+                    .parse::<i64>()
+                    .map_err(|e| format!("invalid INT8 `{s}`: {e}"))?,
+            )),
+            SqlParam::Blob(_) => Err("cannot bind BLOB to PostgreSQL INT8".into()),
+        },
+        Some(t) if *t == Type::FLOAT8 => match p {
+            SqlParam::Null => Ok(Box::new(Option::<f64>::None)),
+            SqlParam::Float(f) => Ok(Box::new(*f)),
+            SqlParam::Int(i) => Ok(Box::new(*i as f64)),
+            SqlParam::Text(s) => Ok(Box::new(
+                s.trim()
+                    .parse::<f64>()
+                    .map_err(|e| format!("invalid FLOAT8 `{s}`: {e}"))?,
+            )),
+            SqlParam::Bool(b) => Ok(Box::new(if *b { 1.0_f64 } else { 0.0_f64 })),
+            SqlParam::Blob(_) => Err("cannot bind BLOB to PostgreSQL FLOAT8".into()),
+        },
+        Some(t) if *t == Type::BOOL => match p {
+            SqlParam::Null => Ok(Box::new(Option::<bool>::None)),
+            SqlParam::Bool(b) => Ok(Box::new(*b)),
+            SqlParam::Int(i) => Ok(Box::new(*i != 0)),
+            SqlParam::Text(s) => Ok(Box::new(s == "X" || s.eq_ignore_ascii_case("true"))),
+            SqlParam::Float(f) => Ok(Box::new(*f != 0.0)),
+            SqlParam::Blob(_) => Err("cannot bind BLOB to PostgreSQL BOOL".into()),
+        },
+        Some(t) if *t == Type::BYTEA => match p {
+            SqlParam::Null => Ok(Box::new(Option::<Vec<u8>>::None)),
+            SqlParam::Blob(b) => Ok(Box::new(b.clone())),
+            SqlParam::Text(s) => Ok(Box::new(s.as_bytes().to_vec())),
+            other => Err(format!("cannot bind `{other:?}` to PostgreSQL BYTEA")),
+        },
+        Some(t) if *t == Type::NUMERIC => match p {
+            SqlParam::Null => Ok(Box::new(Option::<PgNumeric>::None)),
+            SqlParam::Int(i) => Ok(Box::new(PgNumeric::parse(&i.to_string())?)),
+            SqlParam::Float(f) => Ok(Box::new(PgNumeric::parse(&f.to_string())?)),
+            SqlParam::Text(s) => Ok(Box::new(PgNumeric::parse(s)?)),
+            SqlParam::Bool(b) => Ok(Box::new(PgNumeric::parse(if *b { "1" } else { "0" })?)),
+            SqlParam::Blob(_) => Err("cannot bind BLOB to PostgreSQL NUMERIC".into()),
+        },
+        _ => match p {
+            SqlParam::Null => Ok(Box::new(Option::<String>::None)),
+            SqlParam::Text(s) => Ok(Box::new(s.clone())),
+            SqlParam::Int(i) => Ok(Box::new(i.to_string())),
+            SqlParam::Float(f) => Ok(Box::new(f.to_string())),
+            SqlParam::Bool(b) => Ok(Box::new(if *b { "true" } else { "false" }.to_string())),
+            SqlParam::Blob(b) => Ok(Box::new(String::from_utf8_lossy(b).into_owned())),
+        },
     }
 }
 
@@ -320,15 +536,11 @@ fn pg_col_to_json(row: &postgres::Row, idx: usize, kind: PgColKind) -> serde_jso
             .ok()
             .flatten()
             .map_or(serde_json::Value::Null, serde_json::Value::Bool),
-        PgColKind::Packed => row.try_get::<_, Option<String>>(idx).ok().flatten().map_or(
-            serde_json::Value::Null,
-            |s| {
-                s.parse::<f64>()
-                    .ok()
-                    .and_then(serde_json::Number::from_f64)
-                    .map_or(serde_json::Value::String(s), serde_json::Value::Number)
-            },
-        ),
+        PgColKind::Packed => row
+            .try_get::<_, Option<String>>(idx)
+            .ok()
+            .flatten()
+            .map_or(serde_json::Value::Null, crate::storage::decimal_str_to_json),
         PgColKind::Text => row
             .try_get::<_, Option<String>>(idx)
             .ok()
@@ -372,6 +584,56 @@ mod tests {
         assert_eq!(
             parse_vcap_postgres_uri(&vcap).unwrap(),
             "postgres://user:placeholder@pg.internal:5432/appdb"
+        );
+    }
+
+    #[cfg(feature = "postgres")]
+    #[test]
+    fn encodes_postgres_numeric_binary_format_exactly() {
+        let zero = PgNumeric::parse("0.00").unwrap();
+        assert_eq!(zero.digits, Vec::<i16>::new());
+        assert_eq!(zero.dscale, 2);
+        assert_eq!(zero.sign, 0x0000);
+
+        let price = PgNumeric::parse("19.99").unwrap();
+        assert_eq!(price.weight, 0);
+        assert_eq!(price.sign, 0x0000);
+        assert_eq!(price.dscale, 2);
+        assert_eq!(price.digits, vec![19, 9900]);
+
+        let tiny = PgNumeric::parse("0.00005").unwrap();
+        assert_eq!(tiny.weight, -2);
+        assert_eq!(tiny.dscale, 5);
+        assert_eq!(tiny.digits, vec![5000]);
+
+        let high_prec = PgNumeric::parse("-12345678901234.5678").unwrap();
+        assert_eq!(high_prec.weight, 3);
+        assert_eq!(high_prec.sign, 0x4000);
+        assert_eq!(high_prec.dscale, 4);
+        assert_eq!(high_prec.digits, vec![12, 3456, 7890, 1234, 5678]);
+
+        let mut wire = Vec::new();
+        high_prec.encode_binary(&mut wire);
+        assert_eq!(wire.len(), 8 + 5 * 2);
+        assert_eq!(i16::from_be_bytes([wire[0], wire[1]]), 5);
+        assert_eq!(i16::from_be_bytes([wire[2], wire[3]]), 3);
+        assert_eq!(u16::from_be_bytes([wire[4], wire[5]]), 0x4000);
+        assert_eq!(i16::from_be_bytes([wire[6], wire[7]]), 4);
+    }
+
+    #[test]
+    fn decimal_str_to_json_preserves_high_precision() {
+        assert_eq!(
+            crate::storage::decimal_str_to_json("19.99".into()),
+            serde_json::json!(19.99)
+        );
+        assert_eq!(
+            crate::storage::decimal_str_to_json("1234567890123.45".into()),
+            serde_json::json!(1_234_567_890_123.45)
+        );
+        assert_eq!(
+            crate::storage::decimal_str_to_json("12345678901234.5678".into()),
+            serde_json::json!("12345678901234.5678")
         );
     }
 }

@@ -9,9 +9,23 @@ publish = false
 authors.workspace = true
 repository.workspace = true
 
+[lib]
+name = "abap_cloud_serve"
+path = "src/lib.rs"
+
 [[bin]]
 name = "abap-cloud-serve"
 path = "src/main.rs"
+
+[[test]]
+name = "hana_live"
+path = "tests/hana_live.rs"
+required-features = ["hana"]
+
+[[test]]
+name = "postgres_live"
+path = "tests/postgres_live.rs"
+required-features = ["postgres"]
 
 [features]
 default = []

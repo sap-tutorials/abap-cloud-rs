@@ -52,13 +52,11 @@ pub struct ServerMeta {
 pub struct RunningServer {
     pub addr: SocketAddr,
     pub meta: ServerMeta,
-    #[cfg_attr(not(test), allow(dead_code))]
     shutdown: Arc<AtomicBool>,
     accept_handle: Option<thread::JoinHandle<()>>,
 }
 
 impl RunningServer {
-    #[cfg(test)]
     pub fn stop(mut self) {
         self.shutdown.store(true, Ordering::SeqCst);
         // Poke the listener so accept() wakes up immediately.

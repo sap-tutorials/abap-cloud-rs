@@ -98,6 +98,72 @@ pub fn parse_vcap_hana_credentials(vcap_json: &str) -> Result<VcapHanaCredential
     })
 }
 
+/// Ensure bare `hdbsqls://` URLs without an explicit TLS certificate option default to
+/// Mozilla's root certificates (required by `hdbconnect` for `hdbsqls://`).
+#[cfg_attr(not(any(feature = "hana", test)), allow(dead_code))]
+#[must_use]
+pub fn normalize_hana_url(spec: &str) -> String {
+    let trimmed = spec.trim();
+    if trimmed.len() >= 10 && trimmed[..10].eq_ignore_ascii_case("hdbsqls://") {
+        let lower = trimmed.to_ascii_lowercase();
+        let has_tls_opt = [
+            "tls_certificate_dir",
+            "tls_certificate_env",
+            "tls_certificate_direct",
+            "use_mozillas_root_certificates",
+            "insecure_omit_server_certificate_check",
+        ]
+        .iter()
+        .any(|opt| lower.contains(opt));
+        if !has_tls_opt {
+            let sep = if trimmed.contains('?') { '&' } else { '?' };
+            return format!("{trimmed}{sep}use_mozillas_root_certificates");
+        }
+    }
+    trimmed.to_string()
+}
+
+/// Open a direct SAP HANA connection from an explicit `hdbsql[s]://...` URL or `"vcap"` (`VCAP_SERVICES`).
+#[cfg(feature = "hana")]
+pub fn open_hana_connection(spec: &str) -> Result<hdbconnect::Connection, String> {
+    let mut target_schema: Option<String> = None;
+
+    let conn = if spec.eq_ignore_ascii_case("vcap") {
+        let vcap = std::env::var("VCAP_SERVICES").map_err(|_| {
+            "VCAP_SERVICES environment variable is not set (required for `--hana vcap`)".to_string()
+        })?;
+        let creds = parse_vcap_hana_credentials(&vcap)?;
+        target_schema = creds.schema.clone();
+        let mut builder = hdbconnect::ConnectParams::builder();
+        builder
+            .hostname(&creds.host)
+            .port(creds.port)
+            .dbuser(&creds.user)
+            .password(&creds.password);
+        if let Some(cert) = &creds.certificate {
+            builder.tls_with(hdbconnect::ServerCerts::Direct(cert.clone()));
+        } else if creds.port == 443 {
+            builder.tls_with(hdbconnect::ServerCerts::RootCertificates);
+        }
+        let params = builder
+            .build()
+            .map_err(|e| format!("Invalid SAP HANA VCAP ConnectParams: {e}"))?;
+        hdbconnect::Connection::new(params)
+            .map_err(|e| format!("SAP HANA Cloud connection failed: {e}"))?
+    } else {
+        let normalized = normalize_hana_url(spec);
+        hdbconnect::Connection::new(normalized)
+            .map_err(|e| format!("SAP HANA connection failed: {e}"))?
+    };
+
+    if let Some(schema_name) = &target_schema {
+        conn.dml(format!("SET SCHEMA {}", quote_ident(schema_name)))
+            .map_err(|e| format!("SAP HANA SET SCHEMA `{schema_name}` failed: {e}"))?;
+    }
+
+    Ok(conn)
+}
+
 #[cfg(feature = "hana")]
 struct HanaTableMeta {
     table_name: String,
@@ -119,40 +185,7 @@ impl HanaBackend {
         tables: &[ExternalTableDef],
         initial_data: &HashMap<String, Vec<serde_json::Value>>,
     ) -> Result<Self, String> {
-        let mut target_schema: Option<String> = None;
-
-        let mut conn = if spec.eq_ignore_ascii_case("vcap") {
-            let vcap = std::env::var("VCAP_SERVICES").map_err(|_| {
-                "VCAP_SERVICES environment variable is not set (required for `--hana vcap`)"
-                    .to_string()
-            })?;
-            let creds = parse_vcap_hana_credentials(&vcap)?;
-            target_schema = creds.schema.clone();
-            let mut builder = hdbconnect::ConnectParams::builder();
-            builder
-                .hostname(&creds.host)
-                .port(creds.port)
-                .dbuser(&creds.user)
-                .password(&creds.password);
-            if let Some(cert) = &creds.certificate {
-                builder.tls_with(hdbconnect::ServerCerts::Direct(cert.clone()));
-            } else if creds.port == 443 {
-                builder.tls_with(hdbconnect::ServerCerts::RootCertificates);
-            }
-            let params = builder
-                .build()
-                .map_err(|e| format!("Invalid SAP HANA VCAP ConnectParams: {e}"))?;
-            hdbconnect::Connection::new(params)
-                .map_err(|e| format!("SAP HANA Cloud connection failed: {e}"))?
-        } else {
-            hdbconnect::Connection::new(spec)
-                .map_err(|e| format!("SAP HANA connection failed: {e}"))?
-        };
-
-        if let Some(schema_name) = &target_schema {
-            conn.dml(format!("SET SCHEMA {}", quote_ident(schema_name)))
-                .map_err(|e| format!("SAP HANA SET SCHEMA `{schema_name}` failed: {e}"))?;
-        }
+        let mut conn = open_hana_connection(spec)?;
 
         let mut meta_map = HashMap::new();
         let mut table_order = Vec::with_capacity(tables.len());
@@ -331,8 +364,17 @@ fn exec_hana_delta_tx(
                 let mut prep = conn
                     .prepare(&stmt_spec.sql)
                     .map_err(|e| format!("SAP HANA prepare `{}` failed: {e}", stmt_spec.sql))?;
-                let hdb_params: Vec<hdbconnect::HdbValue<'static>> =
-                    stmt_spec.params.iter().map(sql_param_to_hdb).collect();
+                let descriptors = prep.parameter_descriptors();
+                let in_types: Vec<hdbconnect::TypeId> = descriptors
+                    .iter_in()
+                    .map(hdbconnect::ParameterDescriptor::type_id)
+                    .collect();
+                let hdb_params: Vec<hdbconnect::HdbValue<'static>> = stmt_spec
+                    .params
+                    .iter()
+                    .enumerate()
+                    .map(|(i, p)| sql_param_to_hdb(p, in_types.get(i).copied()))
+                    .collect();
                 prep.execute_row(hdb_params)
                     .map_err(|e| format!("SAP HANA execute `{}` failed: {e}", stmt_spec.sql))?;
             }
@@ -350,14 +392,44 @@ fn exec_hana_delta_tx(
 }
 
 #[cfg(feature = "hana")]
-fn sql_param_to_hdb(p: &SqlParam) -> hdbconnect::HdbValue<'static> {
-    use hdbconnect::HdbValue;
+fn sql_param_to_hdb(
+    p: &SqlParam,
+    target: Option<hdbconnect::TypeId>,
+) -> hdbconnect::HdbValue<'static> {
+    use hdbconnect::{HdbValue, TypeId};
     match p {
         SqlParam::Null => HdbValue::NULL,
-        SqlParam::Int(i) => HdbValue::BIGINT(*i),
-        SqlParam::Float(f) => HdbValue::DOUBLE(*f),
+        SqlParam::Int(i) => {
+            match target {
+                Some(TypeId::TINYINT) => u8::try_from(*i)
+                    .map_or_else(|_| HdbValue::STRING(i.to_string()), HdbValue::TINYINT),
+                Some(TypeId::SMALLINT) => i16::try_from(*i)
+                    .map_or_else(|_| HdbValue::STRING(i.to_string()), HdbValue::SMALLINT),
+                Some(TypeId::INT) => i32::try_from(*i)
+                    .map_or_else(|_| HdbValue::STRING(i.to_string()), HdbValue::INT),
+                Some(TypeId::BIGINT) | None => HdbValue::BIGINT(*i),
+                Some(TypeId::DOUBLE) => HdbValue::DOUBLE(*i as f64),
+                Some(TypeId::REAL) => HdbValue::REAL(*i as f32),
+                Some(TypeId::BOOLEAN) => HdbValue::BOOLEAN(*i != 0),
+                // Covers DECIMAL/FIXED8/FIXED12/FIXED16 and NVARCHAR/VARCHAR losslessly.
+                Some(_) => HdbValue::STRING(i.to_string()),
+            }
+        }
+        SqlParam::Float(f) => match target {
+            Some(TypeId::DOUBLE) | None => HdbValue::DOUBLE(*f),
+            Some(TypeId::REAL) => HdbValue::REAL(*f as f32),
+            // Send exact shortest decimal string for HANA DECIMAL/FIXED* columns so
+            // HANA parses exact scale without binary-float truncation.
+            Some(_) => HdbValue::STRING(f.to_string()),
+        },
         SqlParam::Text(s) => HdbValue::STRING(s.clone()),
-        SqlParam::Bool(b) => HdbValue::BOOLEAN(*b),
+        SqlParam::Bool(b) => match target {
+            Some(
+                TypeId::BOOLEAN | TypeId::TINYINT | TypeId::SMALLINT | TypeId::INT | TypeId::BIGINT,
+            )
+            | None => HdbValue::BOOLEAN(*b),
+            Some(_) => HdbValue::STRING(if *b { "true" } else { "false" }.into()),
+        },
         SqlParam::Blob(b) => HdbValue::BINARY(b.clone()),
     }
 }
@@ -386,13 +458,7 @@ fn hdb_value_to_json(val: hdbconnect::HdbValue<'static>, is_bool: bool) -> serde
         HdbValue::BIGINT(n) => serde_json::json!(n),
         HdbValue::REAL(f) => serde_json::json!(f64::from(f)),
         HdbValue::DOUBLE(f) => serde_json::json!(f),
-        HdbValue::DECIMAL(d) => {
-            let s = d.to_string();
-            s.parse::<f64>()
-                .ok()
-                .and_then(serde_json::Number::from_f64)
-                .map_or(serde_json::Value::String(s), serde_json::Value::Number)
-        }
+        HdbValue::DECIMAL(d) => crate::storage::decimal_str_to_json(d.to_string()),
         HdbValue::STRING(s) => serde_json::Value::String(s),
         other => serde_json::Value::String(format!("{other}")),
     }
@@ -442,5 +508,51 @@ mod tests {
         assert_eq!(creds.user, "HDI_RT_USER");
         assert_eq!(creds.schema.as_deref(), Some("APP_SCHEMA"));
         assert!(creds.certificate.is_some());
+    }
+
+    #[test]
+    fn normalizes_bare_hdbsqls_url_with_default_root_certs() {
+        assert_eq!(
+            normalize_hana_url("hdbsqls://user:pass@host.hanacloud.ondemand.com:443"),
+            "hdbsqls://user:pass@host.hanacloud.ondemand.com:443?use_mozillas_root_certificates"
+        );
+        assert_eq!(
+            normalize_hana_url("hdbsqls://user:pass@host:443?currentschema=APP"),
+            "hdbsqls://user:pass@host:443?currentschema=APP&use_mozillas_root_certificates"
+        );
+        assert_eq!(
+            normalize_hana_url("hdbsqls://user:pass@host:443?tls_certificate_dir=/certs"),
+            "hdbsqls://user:pass@host:443?tls_certificate_dir=/certs"
+        );
+        assert_eq!(
+            normalize_hana_url("hdbsql://user:pass@localhost:39017"),
+            "hdbsql://user:pass@localhost:39017"
+        );
+    }
+
+    #[cfg(feature = "hana")]
+    #[test]
+    fn maps_sql_params_to_matching_hana_type_ids() {
+        use hdbconnect::{HdbValue, TypeId};
+        assert!(matches!(
+            sql_param_to_hdb(&SqlParam::Int(42), Some(TypeId::INT)),
+            HdbValue::INT(42)
+        ));
+        assert!(matches!(
+            sql_param_to_hdb(&SqlParam::Int(42), Some(TypeId::BIGINT)),
+            HdbValue::BIGINT(42)
+        ));
+        assert!(matches!(
+            sql_param_to_hdb(&SqlParam::Float(19.99), Some(TypeId::FIXED8)),
+            HdbValue::STRING(ref s) if s == "19.99"
+        ));
+        assert!(matches!(
+            sql_param_to_hdb(&SqlParam::Int(100), Some(TypeId::DECIMAL)),
+            HdbValue::STRING(ref s) if s == "100"
+        ));
+        assert!(matches!(
+            sql_param_to_hdb(&SqlParam::Float(1.5), Some(TypeId::DOUBLE)),
+            HdbValue::DOUBLE(f) if (f - 1.5).abs() < f64::EPSILON
+        ));
     }
 }

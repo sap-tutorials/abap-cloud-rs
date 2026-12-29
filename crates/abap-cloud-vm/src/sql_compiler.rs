@@ -310,8 +310,8 @@ fn abap_type_to_sql_ddl(ty: &AbapType, dialect: SqlDialect) -> String {
         }
         (AbapType::Char(n) | AbapType::Numc(n), SqlDialect::Hana) => format!("NVARCHAR({n})"),
         (AbapType::Char(n) | AbapType::Numc(n), SqlDialect::Postgres) => format!("VARCHAR({n})"),
-        (AbapType::Date, SqlDialect::Hana) => "NVARCHAR(8)".into(),
-        (AbapType::Time, SqlDialect::Hana) => "NVARCHAR(6)".into(),
+        (AbapType::Date, SqlDialect::Hana) => "NVARCHAR(10)".into(),
+        (AbapType::Time, SqlDialect::Hana) => "NVARCHAR(8)".into(),
         (AbapType::XString, SqlDialect::Postgres) => "BYTEA".into(),
         (AbapType::XString, SqlDialect::Hana) => "VARBINARY(5000)".into(),
         (AbapType::XString, SqlDialect::Sqlite) => "BLOB".into(),
