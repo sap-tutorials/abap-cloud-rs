@@ -12,7 +12,7 @@ on:
       - "abap-cloud-mcp/v*"
 
 permissions:
-  contents: write
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
@@ -73,6 +73,10 @@ jobs:
     name: Publish GitHub Release
     needs: build
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
     steps:
       - uses: actions/checkout@v4
 
@@ -103,6 +107,13 @@ jobs:
           ls -lh
           cat SHA256SUMS.txt
 
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@v4
+        with:
+          subject-path: |
+            release-dist/abap-cloud-mcp-*
+            release-dist/SHA256SUMS.txt
+
       - name: Publish GitHub Release
         working-directory: release-dist
         env:
@@ -114,5 +125,5 @@ jobs:
           else
             gh release create "$TAG" * \
               --title "abap-cloud-mcp ${TAG#abap-cloud-mcp/}" \
-              --notes "Prebuilt pure-Rust \`abap-cloud-mcp\` binaries (Linux x64 static musl for Cloud Foundry & Linux, macOS Apple Silicon, Windows x64). Surface-compatible with \`SAPSE.adt-vscode\`. Verify downloads against \`SHA256SUMS.txt\`."
+              --notes "Prebuilt pure-Rust \`abap-cloud-mcp\` binaries (Linux x64 static musl for Cloud Foundry & Linux, macOS Apple Silicon, Windows x64). Surface-compatible with \`SAPSE.adt-vscode\`. Verify downloads against \`SHA256SUMS.txt\` or via \`gh attestation verify <binary> -R sap-tutorials/abap-cloud-rs\`."
           fi
