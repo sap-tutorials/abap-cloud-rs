@@ -1911,6 +1911,19 @@ impl Vm<'_> {
 
 // ─── JSON <-> `AbapValue` Conversion Helpers ──────────────────────────────────
 
+fn decimal_fits_f64_losslessly(s: &str) -> bool {
+    let unsigned = s.trim().trim_start_matches(['+', '-']);
+    let (int_part, frac_part) = unsigned.split_once('.').unwrap_or((unsigned, ""));
+    let int_trimmed = int_part.trim_start_matches('0');
+    let frac_trimmed = frac_part.trim_end_matches('0');
+    let sig_digits = if int_trimmed.is_empty() {
+        frac_trimmed.trim_start_matches('0').len()
+    } else {
+        int_trimmed.len() + frac_trimmed.len()
+    };
+    sig_digits <= 15
+}
+
 pub(crate) fn abap_to_json_value(
     val: &AbapValue,
     pretty_mode: &str,
@@ -1923,10 +1936,14 @@ pub(crate) fn abap_to_json_value(
             .map_or(serde_json::Value::Null, serde_json::Value::Number),
         AbapValue::Packed(p) => {
             let s = p.to_string();
-            s.parse::<f64>()
-                .ok()
-                .and_then(serde_json::Number::from_f64)
-                .map_or(serde_json::Value::String(s), serde_json::Value::Number)
+            if decimal_fits_f64_losslessly(&s) {
+                s.parse::<f64>()
+                    .ok()
+                    .and_then(serde_json::Number::from_f64)
+                    .map_or(serde_json::Value::String(s), serde_json::Value::Number)
+            } else {
+                serde_json::Value::String(s)
+            }
         }
         AbapValue::Bool(b) => serde_json::Value::Bool(*b),
         AbapValue::Date(d) => {

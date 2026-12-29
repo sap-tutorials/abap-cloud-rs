@@ -1,20 +1,13 @@
 //! `abap-cloud-serve` — Lightweight pure-Rust ABAP Cloud HTTP microservice runtime.
 
-mod outbound;
-mod server;
-mod storage;
-mod storage_hana;
-mod storage_postgres;
-
 use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
 use abap_cloud_hir::{ExternalTableDef, SourceFileInput};
+use abap_cloud_serve::server::{ServeConfig, start_server};
 use clap::Parser;
-
-use crate::server::{ServeConfig, start_server};
 
 #[derive(Parser)]
 #[command(

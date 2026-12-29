@@ -276,6 +276,36 @@ npm --prefix npm/cap-abap-cloud test
 cds compile examples/cap-abap-bookshop/srv/bookshop-service.cds --to json
 ```
 
+### Opt-In Live SAP HANA Cloud & PostgreSQL Integration Tests
+
+`bins/abap-cloud-serve/tests/hana_live.rs` and `bins/abap-cloud-serve/tests/postgres_live.rs` stay offline and skip automatically during default `cargo test` runs unless an explicit database environment variable is provided. Each test creates uniquely named temporary tables (`ZLT...`) and drops them automatically on scope exit.
+
+| Environment Variable | Target Test Suite | Description |
+|---|---|---|
+| `HANA_TEST_URL` | `hana_live` (`--features hana`) | Explicit SAP HANA / HANA Cloud connection URL (e.g. `hdbsqls://<user>:<pass>@<host>:443`, defaulting bare `hdbsqls://` URLs to Mozilla root CAs, or `hdbsql://...` for local HANA Express). |
+| `POSTGRES_TEST_URL` | `postgres_live` (`--features postgres`) | Explicit PostgreSQL URI (e.g. `postgres://<user>:<pass>@127.0.0.1:5432/<db>`). |
+| `VCAP_SERVICES` | `hana_live` / `postgres_live` | SAP BTP Cloud Foundry / Kyma `VCAP_SERVICES` JSON containing a `hana` / `hana-cloud` / `hanatrial` (HDI container) or `postgresql-db` binding; used as fallback when `HANA_TEST_URL` / `POSTGRES_TEST_URL` is unset. |
+
+```bash
+# Live SAP HANA Cloud integration tests (explicit URL)
+HANA_TEST_URL="hdbsqls://<user>:<pass>@<host>:443" \
+  cargo test -p abap-cloud-serve --features hana --test hana_live -- --nocapture
+
+# Live SAP HANA Cloud integration tests (BTP HDI container via VCAP_SERVICES)
+VCAP_SERVICES='<btp-vcap-services-json>' \
+  cargo test -p abap-cloud-serve --features hana --test hana_live -- --nocapture
+
+# Live PostgreSQL integration tests
+POSTGRES_TEST_URL="postgres://<user>:<pass>@127.0.0.1:5432/<db>" \
+  cargo test -p abap-cloud-serve --features postgres --test postgres_live -- --nocapture
+```
+
+Both suites verify:
+- Auto-provisioning DDL (`CREATE COLUMN TABLE` on HANA / `CREATE TABLE` on PostgreSQL) with `NVARCHAR`/`VARCHAR`, `DECIMAL`/`NUMERIC`, `INTEGER`/`BIGINT`, `BOOLEAN`, and composite `PRIMARY KEY` (verified against `SYS.TABLES`/`SYS.TABLE_COLUMNS`/`SYS.CONSTRAINTS` and `information_schema`)
+- Exact `TYPE p` decimal (including >15-digit `PackedDecimal`), `TYPE d` (`Date`), `TYPE t` (`Time`), and `abap_bool` round-trips across server restarts
+- Multi-table transactional `TableDelta` rollback on database `CHECK` constraint errors
+- Live OData V4 (`SRVD` + Managed RAP determinations/validations/bound actions + `DCL` + `$expand` + `$batch`) persistence across server restarts
+
 ---
 
 ## 5. Roadmap Status

@@ -523,3 +523,28 @@ fn json_field_ci<'a>(v: &'a serde_json::Value, key: &str) -> Option<&'a serde_js
         .find(|(k, _)| k.eq_ignore_ascii_case(key))
         .map(|(_, val)| val)
 }
+
+/// Convert a decimal string to a JSON number when it fits losslessly in IEEE-754 `f64`
+/// (<= 15 significant digits), or preserve it as an exact JSON string otherwise.
+#[cfg_attr(
+    not(any(feature = "hana", feature = "postgres", test)),
+    allow(dead_code)
+)]
+pub(crate) fn decimal_str_to_json(s: String) -> serde_json::Value {
+    let unsigned = s.trim().trim_start_matches(['+', '-']);
+    let (int_part, frac_part) = unsigned.split_once('.').unwrap_or((unsigned, ""));
+    let int_trimmed = int_part.trim_start_matches('0');
+    let frac_trimmed = frac_part.trim_end_matches('0');
+    let sig_digits = if int_trimmed.is_empty() {
+        frac_trimmed.trim_start_matches('0').len()
+    } else {
+        int_trimmed.len() + frac_trimmed.len()
+    };
+    if sig_digits <= 15
+        && let Ok(f) = s.trim().parse::<f64>()
+        && let Some(num) = serde_json::Number::from_f64(f)
+    {
+        return serde_json::Value::Number(num);
+    }
+    serde_json::Value::String(s)
+}
