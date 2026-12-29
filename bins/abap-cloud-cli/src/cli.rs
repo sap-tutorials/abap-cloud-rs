@@ -1,5 +1,6 @@
 //! Command-line argument definitions (`clap`) and standardized exit codes.
 
+use std::ffi::OsString;
 use std::path::PathBuf;
 
 use abap_cloud_mcp::McpServerArgs;
@@ -272,4 +273,180 @@ pub enum Command {
     },
     /// Start the ADT-compatible ABAP Cloud Playground MCP server (`--stdio` or Streamable HTTP).
     Mcp(McpServerArgs),
+}
+
+/// Normalize `--remote` before handing `argv` to `clap`.
+///
+/// With `num_args = 0..=1`, `clap` greedily consumes the following token as `--remote`'s
+/// optional `<URL>`, which breaks invocations like `abap-cloud --remote preview /DMO/TRAVEL`
+/// (`preview` is parsed as the URL and `/DMO/TRAVEL` fails as an unrecognized subcommand)
+/// and `abap-cloud check --remote ./src` (`./src` is parsed as the URL).
+///
+/// Rewriting bare `--remote` to `--remote=<URL>` (consuming the next token only when it
+/// has a URI scheme `scheme://...`, otherwise injecting [`DEFAULT_REMOTE_MCP_URL`]) lets
+/// every natural flag style work:
+/// - `abap-cloud --remote preview /DMO/TRAVEL`
+/// - `abap-cloud --remote http://localhost:2236/mcp check ./src`
+/// - `abap-cloud --remote=http://localhost:2236/mcp check ./src`
+/// - `abap-cloud preview /DMO/TRAVEL --remote`
+/// - `abap-cloud check --remote ./src`
+#[must_use]
+pub fn normalize_remote_args<I, T>(args: I) -> Vec<OsString>
+where
+    I: IntoIterator<Item = T>,
+    T: Into<OsString>,
+{
+    let raw: Vec<OsString> = args.into_iter().map(Into::into).collect();
+    let mut out = Vec::with_capacity(raw.len());
+    let mut i = 0;
+    let mut after_double_dash = false;
+
+    while i < raw.len() {
+        let arg = &raw[i];
+        if after_double_dash {
+            out.push(arg.clone());
+            i += 1;
+            continue;
+        }
+        if arg == "--" {
+            after_double_dash = true;
+            out.push(arg.clone());
+            i += 1;
+            continue;
+        }
+        let prev_is_token = i > 0 && raw[i - 1] == "--token";
+        if arg == "--remote" && !prev_is_token {
+            if let Some(next) = raw.get(i + 1)
+                && let Some(next_str) = next.to_str()
+                && looks_like_remote_url(next_str)
+            {
+                let mut combined = OsString::from("--remote=");
+                combined.push(next);
+                out.push(combined);
+                i += 2;
+                continue;
+            }
+            out.push(OsString::from(format!("--remote={DEFAULT_REMOTE_MCP_URL}")));
+            i += 1;
+            continue;
+        }
+        out.push(arg.clone());
+        i += 1;
+    }
+
+    out
+}
+
+fn looks_like_remote_url(s: &str) -> bool {
+    matches!(
+        s.find("://"),
+        Some(idx)
+            if idx > 0
+                && s[..idx]
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(args: &[&str]) -> Cli {
+        Cli::parse_from(normalize_remote_args(args))
+    }
+
+    #[test]
+    fn bare_remote_before_subcommand_uses_default_url() {
+        let cli = parse(&[
+            "abap-cloud",
+            "--remote",
+            "preview",
+            "/DMO/TRAVEL",
+            "--max-rows",
+            "5",
+        ]);
+        assert_eq!(cli.remote.as_deref(), Some(DEFAULT_REMOTE_MCP_URL));
+        match cli.command {
+            Command::Preview {
+                entity, max_rows, ..
+            } => {
+                assert_eq!(entity, "/DMO/TRAVEL");
+                assert_eq!(max_rows, 5);
+            }
+            other => panic!("expected Preview, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn remote_with_space_separated_url_before_subcommand() {
+        let cli = parse(&[
+            "abap-cloud",
+            "--remote",
+            "http://localhost:2236/mcp",
+            "--token",
+            "secret",
+            "check",
+            "./src",
+        ]);
+        assert_eq!(cli.remote.as_deref(), Some("http://localhost:2236/mcp"));
+        assert_eq!(cli.token.as_deref(), Some("secret"));
+        match cli.command {
+            Command::Check { paths, .. } => assert_eq!(paths, vec![PathBuf::from("./src")]),
+            other => panic!("expected Check, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn remote_with_equals_url_before_subcommand() {
+        let cli = parse(&[
+            "abap-cloud",
+            "--remote=https://example.org/mcp",
+            "schemas",
+            "/DMO/TRAVEL",
+        ]);
+        assert_eq!(cli.remote.as_deref(), Some("https://example.org/mcp"));
+        match cli.command {
+            Command::Schemas { entity, .. } => assert_eq!(entity.as_deref(), Some("/DMO/TRAVEL")),
+            other => panic!("expected Schemas, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn bare_remote_after_subcommand_or_before_path_does_not_swallow_path() {
+        let trailing = parse(&["abap-cloud", "preview", "/DMO/TRAVEL", "--remote"]);
+        assert_eq!(trailing.remote.as_deref(), Some(DEFAULT_REMOTE_MCP_URL));
+
+        let mid = parse(&["abap-cloud", "check", "--remote", "./src"]);
+        assert_eq!(mid.remote.as_deref(), Some(DEFAULT_REMOTE_MCP_URL));
+        match mid.command {
+            Command::Check { paths, .. } => assert_eq!(paths, vec![PathBuf::from("./src")]),
+            other => panic!("expected Check, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn remote_after_double_dash_or_token_value_is_untouched() {
+        let after_dd = normalize_remote_args(["abap-cloud", "check", "--", "--remote"]);
+        assert_eq!(
+            after_dd,
+            vec![
+                OsString::from("abap-cloud"),
+                OsString::from("check"),
+                OsString::from("--"),
+                OsString::from("--remote"),
+            ]
+        );
+
+        let as_token = normalize_remote_args(["abap-cloud", "--token", "--remote", "schemas"]);
+        assert_eq!(
+            as_token,
+            vec![
+                OsString::from("abap-cloud"),
+                OsString::from("--token"),
+                OsString::from("--remote"),
+                OsString::from("schemas"),
+            ]
+        );
+    }
 }
