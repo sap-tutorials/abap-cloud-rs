@@ -75,7 +75,9 @@ pub fn builtin_type_by_name(up: &str) -> Option<AbapType> {
         "SYUNAME" | "ABP_CREATION_USER" | "ABP_LOCINST_LASTCHANGE_USER" | "ABP_LASTCHANGE_USER" => {
             Some(AbapType::Char(12))
         }
-        "B" | "BOOL" | "BOOLEAN" | "ABAP_BOOL" | "ABAP_BOOLEAN" | "XSDBOOL" => Some(AbapType::Bool),
+        "B" | "BOOL" | "BOOLEAN" | "ABAP_BOOL" | "ABAP_BOOLEAN" | "XSDBOOL" | "XSDBOOLEAN" => {
+            Some(AbapType::Bool)
+        }
         "XSTRING" | "X" | "SYSUUID_X16" | "/DMO/ATTACHMENT" => Some(AbapType::XString),
         "SYSUUID_C32" => Some(AbapType::Char(32)),
         "SYSUUID_C36" => Some(AbapType::Char(36)),

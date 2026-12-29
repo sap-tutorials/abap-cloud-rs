@@ -7,7 +7,8 @@ use std::rc::Rc;
 use abap_cloud_hir::{
     AssignOp, BinOp, CdsViewDef, DclRoleDef, DdicTableSchema, ExecutionMode, HirAttrDecl, HirExpr,
     HirLoopAt, HirMethodSig, HirPlace, HirSelect, HirStmtKind, RapBdef, ServiceDefinition,
-    SourceLoc, TemplateAlign, TemplateCase, UnaryOp,
+    SourceLoc, TemplateAlign, TemplateCase, TemplateDateFormat, TemplateNumberFormat,
+    TemplateTimeFormat, TemplateTimestampFormat, UnaryOp,
 };
 use abap_cloud_value::{AbapType, AbapValue};
 
@@ -157,6 +158,12 @@ pub enum TemplateSegment {
         align: TemplateAlign,
         pad: char,
         case: Option<TemplateCase>,
+        date: Option<TemplateDateFormat>,
+        time: Option<TemplateTimeFormat>,
+        timestamp: Option<TemplateTimestampFormat>,
+        number: Option<TemplateNumberFormat>,
+        xsd: Option<bool>,
+        has_country: bool,
     },
 }
 

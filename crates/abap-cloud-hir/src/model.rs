@@ -439,6 +439,37 @@ pub enum TemplateCase {
     Lower,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TemplateDateFormat {
+    Raw,
+    Iso,
+    User,
+    Environment,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TemplateTimeFormat {
+    Raw,
+    Iso,
+    User,
+    Environment,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TemplateTimestampFormat {
+    Space,
+    Iso,
+    User,
+    Environment,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TemplateNumberFormat {
+    Raw,
+    User,
+    Environment,
+}
+
 #[derive(Debug, Clone)]
 pub enum HirTemplatePart {
     Text(String),
@@ -448,6 +479,12 @@ pub enum HirTemplatePart {
         align: TemplateAlign,
         pad: char,
         case: Option<TemplateCase>,
+        date: Option<TemplateDateFormat>,
+        time: Option<TemplateTimeFormat>,
+        timestamp: Option<TemplateTimestampFormat>,
+        number: Option<TemplateNumberFormat>,
+        xsd: Option<bool>,
+        country: Option<Box<HirExpr>>,
     },
 }
 
