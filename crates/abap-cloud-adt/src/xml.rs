@@ -72,7 +72,7 @@ pub fn extract_xml_tag_text(xml: &str, tag: &str) -> Option<String> {
 }
 
 #[must_use]
-fn xml_unescape(s: &str) -> String {
+pub fn xml_unescape(s: &str) -> String {
     s.replace("&quot;", "\"")
         .replace("&apos;", "'")
         .replace("&lt;", "<")
@@ -199,6 +199,10 @@ pub fn discovery_xml() -> String {
       <adtcomp:templateLinks>
         <adtcomp:templateLink rel="http://www.sap.com/adt/categories/check/relations/reporters" template="/sap/bc/adt/checkruns{?reporters}"/>
       </adtcomp:templateLinks>
+    </app:collection>
+    <app:collection href="/sap/bc/adt/checkruns/reporters">
+      <atom:title>Check Reporters</atom:title>
+      <atom:category term="reporters" scheme="http://www.sap.com/adt/categories/check"/>
     </app:collection>
     <app:collection href="/sap/bc/adt/cts/transportchecks">
       <atom:title>Transport Checks</atom:title>
@@ -780,11 +784,85 @@ pub fn lock_result_xml(lock_handle: &str) -> String {
     )
 }
 
+/// `GET /sap/bc/adt/checkruns/reporters` response XML (`application/vnd.sap.adt.reporters+xml`).
+///
+/// Advertises all ABAP Cloud object types handled by `POST /sap/bc/adt/checkruns` so
+/// `SAPSE.adt-vscode` uses modern `checkruns` for CDS (`DDLS`, `DDLX`, `DCLS`, `SRVD`),
+/// RAP (`BDEF`), and DDIC (`TABL`) in addition to `CLAS` and `INTF`.
+#[must_use]
+pub fn check_reporters_xml() -> String {
+    r#"<?xml version="1.0" encoding="utf-8"?>
+<chkrun:checkReporters xmlns:chkrun="http://www.sap.com/adt/checkrun">
+  <chkrun:reporter chkrun:name="abapCheckRun">
+    <chkrun:supportedType>CLAS*</chkrun:supportedType>
+    <chkrun:supportedType>INTF*</chkrun:supportedType>
+    <chkrun:supportedType>DDLS*</chkrun:supportedType>
+    <chkrun:supportedType>BDEF*</chkrun:supportedType>
+    <chkrun:supportedType>SRVD*</chkrun:supportedType>
+    <chkrun:supportedType>DDLX*</chkrun:supportedType>
+    <chkrun:supportedType>DCLS*</chkrun:supportedType>
+    <chkrun:supportedType>TABL*</chkrun:supportedType>
+    <chkrun:supportedType>PROG*</chkrun:supportedType>
+  </chkrun:reporter>
+</chkrun:checkReporters>"#
+        .to_owned()
+}
+
+/// `POST /sap/bc/adt/.../source/main?_action=CHECK` response XML
+/// (`application/vnd.sap.as+xml; charset=utf-8; dataname=com.sap.adt.SyntaxCheckResult`).
+#[must_use]
+pub fn syntax_check_result_xml(source_uri: &str, diagnostics: &[CloudDiagnostic]) -> String {
+    let mut errors = String::new();
+    let mut warnings = String::new();
+    for d in diagnostics {
+        let item = format!(
+            "        <item>\n          <LINE>{}</LINE>\n          <COL>{}</COL>\n          <MESSAGE>[{}] {}</MESSAGE>\n          <URI>{}</URI>\n          <MSGNUMBER>{}</MSGNUMBER>\n        </item>\n",
+            d.loc.line.max(1),
+            d.loc.column.saturating_sub(1),
+            xml_escape(&d.code),
+            xml_escape(&d.message),
+            xml_escape(source_uri),
+            xml_escape(&d.code),
+        );
+        match d.severity {
+            Severity::Error => errors.push_str(&item),
+            Severity::Warning | Severity::Info => warnings.push_str(&item),
+        }
+    }
+    let errors_block = if errors.is_empty() {
+        "      <ERRORS_WITH_URI/>".to_owned()
+    } else {
+        format!("      <ERRORS_WITH_URI>\n{errors}      </ERRORS_WITH_URI>")
+    };
+    let warnings_block = if warnings.is_empty() {
+        "      <WARNINGS_WITH_URI/>".to_owned()
+    } else {
+        format!("      <WARNINGS_WITH_URI>\n{warnings}      </WARNINGS_WITH_URI>")
+    };
+    format!(
+        r#"<?xml version="1.0" encoding="utf-8"?>
+<asx:abap xmlns:asx="http://www.sap.com/abapxml" version="1.0">
+  <asx:values>
+    <DATA>
+{errors_block}
+{warnings_block}
+    </DATA>
+  </asx:values>
+</asx:abap>"#
+    )
+}
+
 /// `POST /sap/bc/adt/checkruns` response XML (`application/vnd.sap.adt.checkmessages+xml`).
 #[must_use]
 pub fn checkruns_xml(triggering_uri: &str, diagnostics: &[CloudDiagnostic]) -> String {
     let mut msgs = String::new();
     let has_errors = diagnostics.iter().any(|d| d.severity == Severity::Error);
+    let trimmed = triggering_uri.trim_end_matches('/');
+    let msg_base_uri = if trimmed.contains("/source/") || trimmed.contains("/includes/") {
+        trimmed.to_owned()
+    } else {
+        format!("{trimmed}/source/main")
+    };
     for d in diagnostics {
         let sev = match d.severity {
             Severity::Error => "E",
@@ -792,8 +870,7 @@ pub fn checkruns_xml(triggering_uri: &str, diagnostics: &[CloudDiagnostic]) -> S
             Severity::Info => "I",
         };
         let uri_with_pos = format!(
-            "{}#start={},{}",
-            triggering_uri.trim_end_matches('/'),
+            "{msg_base_uri}#start={},{}",
             d.loc.line.max(1),
             d.loc.column.saturating_sub(1)
         );
