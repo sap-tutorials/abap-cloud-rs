@@ -4654,4 +4654,193 @@ ENDCLASS.
             "draft table cleared after activation"
         );
     }
+
+    #[test]
+    fn vm_flat_bytecode_lowers_hot_exprs_and_uses_indexed_slots() {
+        let fixtures = [
+            (
+                "arith_loop.abap",
+                "ZCL_BENCH_ARITH",
+                include_str!("../benches/fixtures/arith_loop.abap"),
+            ),
+            (
+                "string_templates.abap",
+                "ZCL_BENCH_TEMPLATES",
+                include_str!("../benches/fixtures/string_templates.abap"),
+            ),
+            (
+                "loop_hashed_lookup.abap",
+                "ZCL_BENCH_HASHED",
+                include_str!("../benches/fixtures/loop_hashed_lookup.abap"),
+            ),
+            (
+                "reduce_value_for.abap",
+                "ZCL_BENCH_COMPREHENSION",
+                include_str!("../benches/fixtures/reduce_value_for.abap"),
+            ),
+        ];
+
+        fn scan_chunk(chunk: &Chunk, fname: &str, flags: &mut [bool; 11]) {
+            for op in &chunk.code {
+                assert!(
+                    !matches!(op, Op::EvalExpr(_)),
+                    "expected zero Op::EvalExpr in hot benchmark `{fname}`, got {op:?}"
+                );
+                match op {
+                    Op::LoadSlot(_) => flags[0] = true,
+                    Op::StoreSlot { .. } => flags[1] = true,
+                    Op::LoadSyField(_) => flags[2] = true,
+                    Op::LoadSlotField { .. } => flags[3] = true,
+                    Op::StoreSlotField { .. } => flags[4] = true,
+                    Op::CallBuiltin(_) => flags[5] = true,
+                    Op::FormatTemplate(_) => flags[6] = true,
+                    Op::TableLookupKeys { .. } => flags[7] = true,
+                    Op::TableIterNext { .. } => flags[8] = true,
+                    Op::MakeStruct(_) => flags[9] = true,
+                    Op::TableAppendSlot { .. } => flags[10] = true,
+                    _ => {}
+                }
+            }
+            for lp in &chunk.loops {
+                scan_chunk(&lp.body, fname, flags);
+            }
+        }
+
+        let mut flags = [false; 11];
+        for (fname, cls, src) in fixtures {
+            let ws = lower_workspace(&[SourceFileInput {
+                name: fname.into(),
+                content: src.into(),
+            }]);
+            assert!(!ws.has_errors(), "{fname}: {:?}", ws.diagnostics);
+            let prog = compile_workspace(&ws);
+            let m = &prog.classes[cls].methods["RUN"];
+            assert!(
+                !m.local_names.is_empty(),
+                "{fname}: expected indexed local slots"
+            );
+            scan_chunk(&m.chunk, fname, &mut flags);
+        }
+        let [
+            saw_load_slot,
+            saw_store_slot,
+            saw_sy_field,
+            saw_slot_field,
+            saw_store_slot_field,
+            saw_builtin,
+            saw_template,
+            saw_table_keys,
+            saw_table_iter,
+            saw_make_struct,
+            saw_table_append,
+        ] = flags;
+        assert!(saw_load_slot && saw_store_slot && saw_sy_field);
+        assert!(saw_slot_field && saw_store_slot_field);
+        assert!(saw_builtin && saw_template && saw_table_keys);
+        assert!(saw_table_iter && saw_make_struct && saw_table_append);
+    }
+
+    #[test]
+    fn vm_short_circuit_and_or_skip_rhs_side_effects() {
+        let res = eval_ok(
+            r#"
+DATA lv_zero TYPE i VALUE 0.
+DATA lv_and  TYPE abap_bool VALUE abap_false.
+DATA lv_or   TYPE abap_bool VALUE abap_false.
+IF lv_zero <> 0 AND 10 / lv_zero > 1.
+  lv_and = abap_true.
+ENDIF.
+IF lv_zero = 0 OR 10 / lv_zero > 1.
+  lv_or = abap_true.
+ENDIF.
+FINAL(lv_expr_and) = xsdbool( lv_zero <> 0 AND 10 / lv_zero > 1 ).
+FINAL(lv_expr_or)  = xsdbool( lv_zero = 0 OR 10 / lv_zero > 1 ).
+out->write( |{ lv_and }/{ lv_or }/{ lv_expr_and }/{ lv_expr_or }| ).
+"#,
+        );
+        assert_eq!(res.console.plain_text(), "/X//X");
+    }
+
+    #[test]
+    fn vm_save_restore_slot_unwinds_cleanly_on_exception() {
+        let res = eval_ok(
+            r#"
+DATA lv_i TYPE i VALUE 99.
+DATA lv_caught TYPE abap_bool VALUE abap_false.
+TRY.
+    DATA(lv_r) = REDUCE i(
+      INIT lv_acc = 0
+      FOR lv_i = 0 UNTIL lv_i > 3
+      NEXT lv_acc = lv_acc + 10 / lv_i ).
+  CATCH cx_sy_zerodivide.
+    lv_caught = abap_true.
+ENDTRY.
+out->write( |caught={ lv_caught } lv_i={ lv_i }| ).
+"#,
+        );
+        assert_eq!(res.console.plain_text(), "caught=X lv_i=99");
+    }
+
+    #[test]
+    fn d03_debugger_inspects_slotted_locals_templates_and_reduce_without_synthetics() {
+        let ws = lower_workspace(&[SourceFileInput {
+            name: "dbg_slots.abap".into(),
+            content: r#"
+DATA lv_a TYPE i VALUE 10.
+DATA lv_b TYPE i VALUE 0.
+DO 3 TIMES.
+  lv_b = lv_b + COND i( WHEN sy-index MOD 2 = 1 THEN sy-index * 2 ELSE sy-index ).
+ENDDO.
+DATA(lv_msg) = |sum={ lv_b WIDTH = 3 ALIGN = RIGHT PAD = '0' }|.
+DATA(lv_red) = REDUCE i( INIT s = 0 FOR i = 1 UNTIL i > 4 NEXT s = s + i ).
+out->write( |{ lv_msg } red={ lv_red }| ).
+"#
+            .into(),
+        }]);
+        assert!(!ws.has_errors(), "{:?}", ws.diagnostics);
+        let prog = compile_workspace(&ws);
+        let mut vm = Vm::new(&prog, VmConfig::default());
+        let trace = vm.execute_with_trace(false, 200);
+        assert!(trace.execution.runtime_error.is_none());
+        assert_eq!(trace.execution.console.plain_text(), "sum=010 red=10");
+        assert!(!trace.steps.is_empty());
+
+        // Synthetic slots (`__DO_LIM_*`, `__SW_*`, etc.) must never appear in debugger snapshots.
+        for step in &trace.steps {
+            for (vname, _) in &step.variables {
+                assert!(
+                    !vname.starts_with("__"),
+                    "synthetic slot `{vname}` leaked into debugger snapshot"
+                );
+            }
+        }
+
+        // First step (at `DATA lv_a`) should not yet expose `lv_msg` or `lv_red`.
+        let first_vars: Vec<&str> = trace.steps[0]
+            .variables
+            .iter()
+            .map(|(n, _)| n.as_str())
+            .collect();
+        assert!(!first_vars.contains(&"lv_msg"));
+        assert!(!first_vars.contains(&"lv_red"));
+
+        // Final post-method snapshot must show all final slotted variable values accurately.
+        let last = trace.steps.last().unwrap();
+        let find_scalar = |name: &str| -> Option<String> {
+            last.variables.iter().find_map(|(n, v)| {
+                if n == name {
+                    match v {
+                        DebugValueView::Scalar { value, .. } => Some(value.clone()),
+                        _ => None,
+                    }
+                } else {
+                    None
+                }
+            })
+        };
+        assert_eq!(find_scalar("lv_a").as_deref(), Some("10"));
+        assert_eq!(find_scalar("lv_b").as_deref(), Some("10"));
+        assert_eq!(find_scalar("lv_msg").as_deref(), Some("sum=010"));
+        assert_eq!(find_scalar("lv_red").as_deref(), Some("10"));
+    }
 }

@@ -2,44 +2,123 @@
 
 use std::collections::HashMap;
 use std::fmt::Write as _;
+use std::rc::Rc;
 
 use abap_cloud_hir::{
     AssignOp, BinOp, CdsViewDef, DclRoleDef, DdicTableSchema, ExecutionMode, HirAttrDecl, HirExpr,
     HirLoopAt, HirMethodSig, HirPlace, HirSelect, HirStmtKind, RapBdef, ServiceDefinition,
-    SourceLoc, UnaryOp,
+    SourceLoc, TemplateAlign, TemplateCase, UnaryOp,
 };
 use abap_cloud_value::{AbapType, AbapValue};
+
+use crate::stdlib::SyField;
 
 /// Compact bytecode instruction executed by the fuel-capped VM.
 #[derive(Debug, Clone)]
 pub enum Op {
     /// Push constant `constants[idx]` onto the operand stack.
     LoadConst(u32),
-    /// Evaluate expression descriptor `exprs[idx]` and push result onto the stack.
+    /// Push local variable `slots[slot]` onto the stack (falls back to `read_var` if slot is `None`).
+    LoadSlot(u16),
+    /// Push non-slotted/dynamic variable `names[name_idx]` (uppercase) via `read_var`.
+    LoadVar(u32),
+    /// Push `sy-<field>` directly onto the stack without string hashing or uppercasing.
+    LoadSyField(SyField),
+    /// Pop base value, push component `names[field_idx]`.
+    LoadField(u32),
+    /// Borrow `slots[slot]` in-place and push only component `names[field_idx]` (avoids cloning whole structs).
+    LoadSlotField { slot: u16, field_idx: u32 },
+    /// Evaluate fallback HIR expression descriptor `exprs[idx]` and push result onto the stack.
     EvalExpr(u32),
     /// Pop top of stack and discard.
     Pop,
-    /// Declare local variable `(name, ty_idx, has_init_on_stack, is_readonly)`.
-    DeclareLocal {
-        name: String,
+    /// Declare/initialize local variable slot `(slot, ty_idx, has_init_on_stack, is_readonly)`.
+    DeclareLocalSlot {
+        slot: u16,
         ty_idx: u32,
         has_init: bool,
         is_readonly: bool,
     },
-    /// Declare local field-symbol `(name, ty_idx)`.
-    DeclareFs { name: String, ty_idx: u32 },
+    /// Declare local field-symbol `(names[name_idx], ty_idx)`.
+    DeclareFs { name_idx: u32, ty_idx: u32 },
+    /// Pop value from stack and store/apply `op` into local variable `slots[slot]`.
+    StoreSlot {
+        slot: u16,
+        op: AssignOp,
+        inline_decl: bool,
+    },
+    /// Pop value from stack and mutate component `names[field_idx]` of struct in `slots[slot]` in-place.
+    StoreSlotField {
+        slot: u16,
+        field_idx: u32,
+        op: AssignOp,
+    },
+    /// Clear local variable `slots[slot]` to its ABAP `INITIAL` value in-place.
+    ClearSlot(u16),
     /// Pop value from stack and store/apply `op` into `places[place_idx]`.
     StorePlace { place_idx: u32, op: AssignOp },
     /// Clear `places[place_idx]` to its ABAP `INITIAL` value.
     ClearPlace(u32),
-    /// `ASSIGN places[place_idx] TO <fs_name>`.
-    AssignFs { fs_name: String, place_idx: u32 },
-    /// `UNASSIGN <fs_name>`.
-    UnassignFs(String),
+    /// `ASSIGN places[place_idx] TO <names[fs_name_idx]>`.
+    AssignFs { fs_name_idx: u32, place_idx: u32 },
+    /// `UNASSIGN <names[fs_name_idx]>`.
+    UnassignFs(u32),
     /// Apply binary operator to top 2 stack values.
     Binary(BinOp),
     /// Apply unary operator to top stack value.
     Unary(UnaryOp),
+    /// Normalize top stack value to `AbapValue::Bool(is_truthy(v))`.
+    ToBool,
+    /// Pop value and push `AbapValue::Bool(v.is_initial() ^ negated)`.
+    IsInitial { negated: bool },
+    /// Pop value and push `AbapValue::Bool(v.is_bound() ^ negated)`.
+    IsBound { negated: bool },
+    /// Push `AbapValue::Bool(is_assigned(names[fs_name_idx]) ^ negated)`.
+    IsAssigned { fs_name_idx: u32, negated: bool },
+    /// Pop `high`, `low`, `val` and push `AbapValue::Bool((val >= low && val <= high) ^ negated)`.
+    Between { negated: bool },
+    /// Pop value, convert to resolved `types[ty_idx]`, push result.
+    ConvertTo(u32),
+    /// Push `AbapValue::initial_for(&resolved(types[ty_idx]))`.
+    LoadInitial(u32),
+    /// Call pure ABAP built-in `builtins[idx]` consuming top `arg_names.len()` stack values.
+    CallBuiltin(u32),
+    /// Format ABAP string template `templates[idx]` consuming top `embed_count` stack values.
+    FormatTemplate(u32),
+    /// Table index lookup: pop `index` and `table`. On miss, jump to `miss_jump` if `Some`, push initial if `optional`, or raise `CX_SY_ITAB_LINE_NOT_FOUND`.
+    TableLookupIndex {
+        optional: bool,
+        miss_jump: Option<u32>,
+    },
+    /// Table key lookup using `table_lookups[desc_idx]`: pop `keys.len()` values and `table`.
+    TableLookupKeys {
+        desc_idx: u32,
+        miss_jump: Option<u32>,
+    },
+    /// Save current `Option<AbapValue>` of `slots[slot]` onto the chunk's lexical save stack.
+    SaveSlot(u16),
+    /// Restore previously saved `Option<AbapValue>` of `slots[slot]`.
+    RestoreSlot(u16),
+    /// Push a fresh empty internal table for `types[ty_idx]`.
+    NewTable(u32),
+    /// Pop `field_count` values and push a `StructValue` using `struct_builds[desc_idx]`.
+    MakeStruct(u32),
+    /// Pop row from stack and append into internal table in `slots[tab_slot]` in-place (COW-safe).
+    TableAppendSlot { tab_slot: u16, set_sy: bool },
+    /// Advance `FOR wa IN lt` iterator: consume fuel, check `idx < tab.len()`, store row into `row_slot` (and optional 1-based index into `index_into_slot`), increment `idx`, or jump to `end_target`.
+    TableIterNext {
+        tab_slot: u16,
+        idx_slot: u16,
+        row_slot: u16,
+        index_into_slot: Option<u16>,
+        end_target: u32,
+    },
+    /// Evaluate fallback `WHERE` expression `exprs[cond_expr_idx]` against row in `slots[row_slot]`; jump to `skip_target` if false.
+    CheckRowWhere {
+        row_slot: u16,
+        cond_expr_idx: u32,
+        skip_target: u32,
+    },
     /// Unconditional jump to instruction index `target`.
     Jump(u32),
     /// Pop condition; jump to `target` if falsy.
@@ -60,8 +139,44 @@ pub enum Op {
     ExecLoopAt(u32),
     /// Execute ABAP SQL `SELECT` descriptor `selects[idx]`.
     ExecSelect(u32),
-    /// Execute high-level statement descriptor `stmt_ops[idx]` (`APPEND`, `READ TABLE`, `SORT`, `RAISE`, `ASSERT`, DB DML, string stmts).
+    /// Execute high-level statement descriptor `stmts[idx]` (`APPEND`, `READ TABLE`, `SORT`, `RAISE`, `ASSERT`, DB DML, string stmts).
     ExecStmt(u32),
+}
+
+#[derive(Debug, Clone)]
+pub struct BuiltinCallDescriptor {
+    pub name: String,
+    pub arg_names: Vec<Option<String>>,
+}
+
+#[derive(Debug, Clone)]
+pub enum TemplateSegment {
+    Text(String),
+    Embed {
+        width: Option<usize>,
+        align: TemplateAlign,
+        pad: char,
+        case: Option<TemplateCase>,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub struct TemplateDescriptor {
+    pub segments: Vec<TemplateSegment>,
+    pub embed_count: usize,
+    pub static_len: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct TableLookupDescriptor {
+    pub keys: Vec<String>,
+    pub optional: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct StructBuildDescriptor {
+    pub ty_idx: u32,
+    pub field_indices: Vec<usize>,
 }
 
 #[derive(Debug, Clone)]
@@ -75,12 +190,16 @@ pub struct TryDescriptor {
 pub struct CatchDescriptor {
     pub exception_classes: Vec<String>,
     pub into_var: Option<(String, bool)>,
+    pub into_slot: Option<u16>,
     pub body: Chunk,
 }
 
 #[derive(Debug, Clone)]
 pub struct LoopAtDescriptor {
     pub spec: HirLoopAt,
+    pub table_slot: Option<u16>,
+    pub into_slot: Option<u16>,
+    pub into_inline_decl: bool,
     pub body: Chunk,
 }
 
@@ -95,9 +214,14 @@ pub struct Chunk {
     pub code: Vec<Op>,
     pub locs: Vec<SourceLoc>,
     pub constants: Vec<AbapValue>,
+    pub names: Vec<String>,
     pub types: Vec<AbapType>,
     pub exprs: Vec<HirExpr>,
     pub places: Vec<HirPlace>,
+    pub builtins: Vec<BuiltinCallDescriptor>,
+    pub templates: Vec<TemplateDescriptor>,
+    pub table_lookups: Vec<TableLookupDescriptor>,
+    pub struct_builds: Vec<StructBuildDescriptor>,
     pub tries: Vec<TryDescriptor>,
     pub loops: Vec<LoopAtDescriptor>,
     pub selects: Vec<SelectDescriptor>,
@@ -117,9 +241,14 @@ impl Chunk {
             code: Vec::new(),
             locs: Vec::new(),
             constants: Vec::new(),
+            names: Vec::new(),
             types: Vec::new(),
             exprs: Vec::new(),
             places: Vec::new(),
+            builtins: Vec::new(),
+            templates: Vec::new(),
+            table_lookups: Vec::new(),
+            struct_builds: Vec::new(),
             tries: Vec::new(),
             loops: Vec::new(),
             selects: Vec::new(),
@@ -140,6 +269,10 @@ pub struct CompiledMethod {
     pub sig: HirMethodSig,
     pub chunk: Chunk,
     pub loc: SourceLoc,
+    /// Uppercase local variable names indexed by slot ID (`0..local_names.len()`).
+    pub local_names: Rc<Vec<String>>,
+    /// Uppercase local variable name -> slot ID lookup table.
+    pub local_slots: Rc<HashMap<String, u16>>,
 }
 
 #[derive(Debug, Clone)]

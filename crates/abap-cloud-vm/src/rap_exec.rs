@@ -1724,10 +1724,10 @@ impl Vm<'_> {
 
         {
             let frame = self.frames.last_mut().unwrap();
-            frame.locals.insert(res_slot.clone(), result_val.clone());
-            frame.locals.insert(map_slot.clone(), mapped.clone());
-            frame.locals.insert(fail_slot.clone(), failed.clone());
-            frame.locals.insert(rep_slot.clone(), reported.clone());
+            frame.set_local(&res_slot, result_val.clone());
+            frame.set_local(&map_slot, mapped.clone());
+            frame.set_local(&fail_slot, failed.clone());
+            frame.set_local(&rep_slot, reported.clone());
         }
 
         if let Some(rp) = res_param_name {
@@ -1748,16 +1748,16 @@ impl Vm<'_> {
 
         {
             let frame = self.frames.last_mut().unwrap();
-            if let Some(v) = frame.locals.remove(&res_slot) {
+            if let Some(v) = frame.remove_local(&res_slot) {
                 result_val = v;
             }
-            if let Some(v) = frame.locals.remove(&map_slot) {
+            if let Some(v) = frame.remove_local(&map_slot) {
                 *mapped = v;
             }
-            if let Some(v) = frame.locals.remove(&fail_slot) {
+            if let Some(v) = frame.remove_local(&fail_slot) {
                 *failed = v;
             }
-            if let Some(v) = frame.locals.remove(&rep_slot) {
+            if let Some(v) = frame.remove_local(&rep_slot) {
                 *reported = v;
             }
         }
@@ -1794,9 +1794,9 @@ impl Vm<'_> {
 
         {
             let frame = self.frames.last_mut().unwrap();
-            frame.locals.insert(map_slot.clone(), mapped.clone());
-            frame.locals.insert(fail_slot.clone(), failed.clone());
-            frame.locals.insert(rep_slot.clone(), reported.clone());
+            frame.set_local(&map_slot, mapped.clone());
+            frame.set_local(&fail_slot, failed.clone());
+            frame.set_local(&rep_slot, reported.clone());
         }
 
         let call_args = vec![
@@ -1824,13 +1824,13 @@ impl Vm<'_> {
 
         {
             let frame = self.frames.last_mut().unwrap();
-            if let Some(v) = frame.locals.remove(&map_slot) {
+            if let Some(v) = frame.remove_local(&map_slot) {
                 *mapped = v;
             }
-            if let Some(v) = frame.locals.remove(&fail_slot) {
+            if let Some(v) = frame.remove_local(&fail_slot) {
                 *failed = v;
             }
-            if let Some(v) = frame.locals.remove(&rep_slot) {
+            if let Some(v) = frame.remove_local(&rep_slot) {
                 *reported = v;
             }
         }
@@ -1862,9 +1862,9 @@ impl Vm<'_> {
         let rep_slot = format!("{tmp_prefix}_REP");
         {
             let frame = self.frames.last_mut().unwrap();
-            frame.locals.insert(map_slot.clone(), mapped.clone());
-            frame.locals.insert(fail_slot.clone(), failed.clone());
-            frame.locals.insert(rep_slot.clone(), reported.clone());
+            frame.set_local(&map_slot, mapped.clone());
+            frame.set_local(&fail_slot, failed.clone());
+            frame.set_local(&rep_slot, reported.clone());
         }
         let call_args = vec![
             HirCallArg {
@@ -1890,13 +1890,13 @@ impl Vm<'_> {
 
         {
             let frame = self.frames.last_mut().unwrap();
-            if let Some(v) = frame.locals.remove(&map_slot) {
+            if let Some(v) = frame.remove_local(&map_slot) {
                 *mapped = v;
             }
-            if let Some(v) = frame.locals.remove(&fail_slot) {
+            if let Some(v) = frame.remove_local(&fail_slot) {
                 *failed = v;
             }
-            if let Some(v) = frame.locals.remove(&rep_slot) {
+            if let Some(v) = frame.remove_local(&rep_slot) {
                 *reported = v;
             }
         }
@@ -1961,15 +1961,13 @@ impl Vm<'_> {
         }
         {
             let frame = self.frames.last_mut().unwrap();
-            frame
-                .locals
-                .insert(res_slot.clone(), AbapValue::initial_for(&res_ty));
-            frame.locals.insert(
-                fail_slot.clone(),
+            frame.set_local(&res_slot, AbapValue::initial_for(&res_ty));
+            frame.set_local(
+                &fail_slot,
                 AbapValue::initial_for(&AbapType::Struct(Rc::clone(&bdef.failed_response_type))),
             );
-            frame.locals.insert(
-                rep_slot.clone(),
+            frame.set_local(
+                &rep_slot,
                 AbapValue::initial_for(&AbapType::Struct(Rc::clone(&bdef.reported_response_type))),
             );
         }
@@ -2007,10 +2005,10 @@ impl Vm<'_> {
         let result_val = self
             .frames
             .last_mut()
-            .and_then(|f| f.locals.remove(&res_slot));
+            .and_then(|f| f.remove_local(&res_slot));
         if let Some(f) = self.frames.last_mut() {
-            f.locals.remove(&fail_slot);
-            f.locals.remove(&rep_slot);
+            f.remove_local(&fail_slot);
+            f.remove_local(&rep_slot);
         }
         if need_host_frame {
             self.frames.pop();

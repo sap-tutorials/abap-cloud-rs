@@ -555,7 +555,7 @@ impl Vm<'_> {
         let mut changing = HashMap::new();
         if let Some(frame) = popped_frame {
             for (pname, kind, slot_name) in out_params {
-                if let Some(val) = frame.locals.get(&slot_name) {
+                if let Some(val) = frame.get_local(&slot_name) {
                     let jv = abap_to_json_value(val, ui2_mode, false);
                     let key = format_json_key(&pname, ui2_mode);
                     match kind {

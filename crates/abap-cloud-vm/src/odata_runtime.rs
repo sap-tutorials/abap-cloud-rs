@@ -2035,22 +2035,20 @@ impl Vm<'_> {
 
         if let Some(frame) = &popped {
             let mod_failed = frame
-                .locals
-                .get("__ODATA_FAILED")
+                .get_local("__ODATA_FAILED")
                 .is_some_and(rap_response_non_empty);
             let cmt_failed = frame
-                .locals
-                .get("__ODATA_COMMIT_FAILED")
+                .get_local("__ODATA_COMMIT_FAILED")
                 .is_some_and(rap_response_non_empty);
             if mod_failed || cmt_failed {
                 if commit_active {
                     self.exec_eml_rollback();
                 }
                 let mut details = Vec::new();
-                if let Some(r) = frame.locals.get("__ODATA_REPORTED") {
+                if let Some(r) = frame.get_local("__ODATA_REPORTED") {
                     collect_rap_reported_details(r, &disp, ui2, &mut details);
                 }
-                if let Some(r) = frame.locals.get("__ODATA_COMMIT_REPORTED") {
+                if let Some(r) = frame.get_local("__ODATA_COMMIT_REPORTED") {
                     collect_rap_reported_details(r, &disp, ui2, &mut details);
                 }
                 let primary = details
@@ -2080,7 +2078,7 @@ impl Vm<'_> {
         let target_keys: Vec<(String, String)> = if let Some(kk) = known_keys {
             kk.to_vec()
         } else if let Some(frame) = &popped
-            && let Some(mapped_v) = frame.locals.get("__ODATA_MAPPED")
+            && let Some(mapped_v) = frame.get_local("__ODATA_MAPPED")
         {
             extract_first_mapped_keys(
                 mapped_v,

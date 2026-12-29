@@ -260,7 +260,7 @@ Endpoints exposed:
 
 ---
 
-## 4. Verification Commands
+## 4. Verification & Micro-Benchmark Commands
 
 ```bash
 # Full Rust workspace tests & clippy (0 warnings)
@@ -274,6 +274,10 @@ npm --prefix npm/cap-abap-cloud test
 
 # Verify against real CAP CSN output (`@sap/cds-dk`)
 cds compile examples/cap-abap-bookshop/srv/bookshop-service.cds --to json
+
+# Run reproducible VM micro-benchmark suite (native & WASM, shared ABAP fixtures)
+cargo bench -p abap-cloud-vm --bench vm_microbench -- --warmup 5 --iters 40
+node scripts/bench-wasm.mjs --warmup 5 --iters 25
 ```
 
 ### Opt-In Live SAP HANA Cloud & PostgreSQL Integration Tests
@@ -305,6 +309,21 @@ Both suites verify:
 - Exact `TYPE p` decimal (including >15-digit `PackedDecimal`), `TYPE d` (`Date`), `TYPE t` (`Time`), and `abap_bool` round-trips across server restarts
 - Multi-table transactional `TableDelta` rollback on database `CHECK` constraint errors
 - Live OData V4 (`SRVD` + Managed RAP determinations/validations/bound actions + `DCL` + `$expand` + `$batch`) persistence across server restarts
+
+### VM Bytecode & Indexed Local Slot Benchmarks (`#16`)
+
+`crates/abap-cloud-vm/src/compiler.rs` & `vm.rs` lower hot `HirExpr` nodes (`Literal`, `Var`, `Field`/`sy-*`, `Binary` including short-circuit `AND`/`OR`, `Unary`, `IsInitial`/`IsBound`/`IsAssigned`/`Between`, `Cond`/`Switch`/`Conv`, pure built-ins, string templates, `TableExpr` lookups, `LET`, and `REDUCE`/`VALUE ... FOR` comprehensions) into flat stack bytecode operating on method-scoped indexed local variable slots (`Vec<Option<AbapValue>>`, `Op::LoadSlot(u16)` / `Op::StoreSlot` / `Op::LoadSlotField` / `Op::StoreSlotField`) with in-place COW-safe table mutations.
+
+Shared fixtures live under `crates/abap-cloud-vm/benches/fixtures/` (`arith_loop.abap`, `string_templates.abap`, `loop_hashed_lookup.abap`, `reduce_value_for.abap`). Measurements below compare `origin/main` (`755fae0`, HIR-walking `Op::EvalExpr` + `HashMap<String, AbapValue>` locals) against the flat-bytecode + indexed-slot VM on the same host (Native: `x86_64-unknown-linux-gnu` release `opt-level = 3`, 40 runs; WASM: Node.js `v26.5.0`, `wasm-release` `opt-level = z`, 25 runs):
+
+| Benchmark | Native Before (median) | Native After (median) | Native Speedup | WASM Before (median) | WASM After (median) | WASM Speedup |
+|---|---:|---:|---:|---:|---:|---:|
+| **`arith_loop`** (`DO 5000`, `COND`, `abs`, `MOD`/`DIV`) | `4.781 ms` | **`1.624 ms`** | **2.94×** | `9.281 ms` | **`2.359 ms`** | **3.93×** |
+| **`string_templates`** (`DO 2000`, `SWITCH`, `\|...\|` width/pad, `to_upper`, `strlen`) | `2.154 ms` | **`0.764 ms`** | **2.82×** | `4.681 ms` | **`1.650 ms`** | **2.84×** |
+| **`loop_hashed_lookup`** (1,500 rows `APPEND` + `LOOP AT` + `HASHED TABLE` lookup) | `93.212 ms` | **`1.325 ms`** | **70.35×** | `92.442 ms` | **`3.032 ms`** | **30.49×** |
+| **`reduce_value_for`** (`VALUE tt( FOR 1..1500 )` + `REDUCE ... FOR ... WHERE`) | `2.229 ms` | **`0.911 ms`** | **2.45×** | `7.809 ms` | **`1.482 ms`** | **5.27×** |
+
+*(Note: `loop_hashed_lookup` benefits both from flat bytecode + indexed local/struct-field slots and from eliminating $O(n^2)$ `Rc::make_mut` full-table clones during `APPEND`/`INSERT` into unaliased local table slots.)*
 
 ---
 
