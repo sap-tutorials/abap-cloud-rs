@@ -21,7 +21,15 @@ When `abap-cloud-mcp` is deployed to BTP Cloud Foundry (`mta/abap-cloud-mcp/mta.
 5. Run **`ABAP: Add Destination as Folder to Workspace...`** and select **`Open with Default Browser`** when prompted for logon.
 6. Expand **`System Library` → `ZPLAYGROUND` → `Source Code Library` → `Classes` → `ZCL_DEMO_HELLO`**, open `zcl_demo_hello.clas.abap`, edit, save, and press **`F9`** (Run ABAP Application) or run ABAP Unit tests!
 
-Each browser logon automatically provisions an isolated, ephemeral in-memory sandbox pre-seeded with `ZCL_DEMO_HELLO` (with ABAP Unit tests) and `ZI_DEMO_FLIGHT` over `/DMO/FLIGHT` + `/DMO/CARRIER` (30-minute idle TTL).
+Each anonymous browser logon automatically provisions an isolated, ephemeral in-memory sandbox pre-seeded with `ZCL_DEMO_HELLO` (with ABAP Unit tests) and `ZI_DEMO_FLIGHT` over `/DMO/FLIGHT` + `/DMO/CARRIER` (30-minute idle TTL).
+
+### Option 1b: Persistent Authenticated VS Code Mode (via CAP / `developers.sap.com`)
+
+When `abap-cloud-mcp` runs in `--stateless` mode with both `ABAP_WORKSPACE_API_URL` and `ABAP_WORKSPACE_API_KEY` configured (alongside optional `ABAP_WORKSPACE_DEBOUNCE_MS`, default `4000`, and `ABAP_ADT_MAX_SESSIONS_PER_USER`, default `2`), authenticated users logging on through the `developers.sap.com` AppRouter get **per-user persistent ABAP Cloud workspaces** stored in SAP HANA via CAP:
+
+- **Authenticated logon**: AppRouter signs `X-Abap-User-Id`, `X-Abap-User-Ts`, and `X-Abap-User-Sig` (HMAC-SHA256, ±300s replay window) on `GET /sap/bc/adt/core/http/reentranceticket`. Missing or invalid headers fail open to an anonymous ephemeral sandbox.
+- **Hydration & write-behind**: Redeeming a user-bound ticket hydrates all AFF objects (including active/inactive buffers and class includes `.clas.testclasses.abap`, `.clas.locals_def.abap`, `.clas.locals_imp.abap`) from CAP `GET /internal/abap-workspace/{userId}`. Edits (`PUT`, create, delete, quick fixes) flush via debounced SHA-256-deduplicated write-behind, while activation (`POST /sap/bc/adt/activation`), session close/logoff, per-user cap eviction, and idle-TTL eviction flush immediately.
+- **Cross-client coherence**: CAP can invalidate cached in-RAM ADT sessions without overwriting newer web-playground edits via HMAC-authenticated `POST /internal/adt/evict-user`.
 
 ### Option 2: Local Workspace Mode (Synced to Local AFF Files)
 

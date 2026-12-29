@@ -29,6 +29,13 @@ modules:
       ABAP_MCP_HOST: "0.0.0.0"
       ABAP_MCP_MAX_CONCURRENT: "8"
       ABAP_MCP_RATE_LIMIT_RPM: "120"
+      # Optional per-user persistent ADT workspaces via CAP (sap-tutorials/tutorials-ims#3664):
+      # Set ABAP_WORKSPACE_API_URL in your target space's .mtaext and inject the shared HMAC
+      # secret ABAP_WORKSPACE_API_KEY via `cf set-env` / BTP Credential Store (never hardcode!).
+      # When either URL or key is unset, ADT sessions stay 100% ephemeral (fail-open).
+      # ABAP_WORKSPACE_API_URL: "https://<tutorials-srv-cf-host>"
+      ABAP_WORKSPACE_DEBOUNCE_MS: "4000"
+      ABAP_ADT_MAX_SESSIONS_PER_USER: "2"
     provides:
       - name: srv-mcp-abap-api
         properties:

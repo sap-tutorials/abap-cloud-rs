@@ -4,6 +4,8 @@
 //! Mounts `/sap/bc/adt/...` and `/sap/public/bc/icf/logoff` onto any Axum `Router`.
 
 pub mod handlers;
+pub mod hmac;
+pub mod remote;
 pub mod starter;
 pub mod store;
 pub mod xml;
@@ -13,6 +15,10 @@ use axum::extract::DefaultBodyLimit;
 use axum::routing::{delete, get, post};
 
 pub use handlers::AdtState;
+pub use remote::{
+    DEFAULT_DEBOUNCE_MS, DEFAULT_MAX_SESSIONS_PER_USER, RemoteCapBackend, RemoteCapConfig,
+    RemoteFlushError, RemoteWorkspaceFetchResponse, RemoteWorkspaceFile, RemoteWorkspaceLimits,
+};
 pub use store::{AdtObject, AdtObjectType, AdtSession, IncludeKind, SessionStore};
 
 /// Maximum HTTP request body size accepted by ADT endpoints (512 KiB).
@@ -309,6 +315,8 @@ pub fn build_adt_router(state: AdtState) -> Router {
             "/sap/bc/adt/datapreview/freestyle",
             post(handlers::datapreview_freestyle_handler),
         )
+        // 13. Internal CAP cache-eviction hook (HMAC-SHA256 authenticated)
+        .route("/internal/adt/evict-user", post(handlers::evict_user_handler))
         .layer(DefaultBodyLimit::max(MAX_ADT_BODY_BYTES))
         .with_state(state)
 }
