@@ -57,6 +57,7 @@ pub struct HirInterface {
     pub name: String,
     pub methods: Vec<HirMethodSig>,
     pub constants: Vec<HirAttrDecl>,
+    pub aliases: HashMap<String, String>,
     pub types: HashMap<String, AbapType>,
 }
 
@@ -75,9 +76,11 @@ pub struct HirClass {
     pub superclass: Option<String>,
     pub interfaces: Vec<String>,
     pub friends: Vec<String>,
+    pub aliases: HashMap<String, String>,
     pub create_visibility: Visibility,
     pub is_for_testing: bool,
     pub is_abstract: bool,
+    pub is_final: bool,
     pub attributes: Vec<HirAttrDecl>,
     pub methods: Vec<HirMethod>,
     pub types: HashMap<String, AbapType>,
@@ -143,11 +146,15 @@ pub struct HirMethodSig {
     pub name: String,
     pub is_static: bool,
     pub is_abstract: bool,
+    pub is_final: bool,
+    pub is_redefinition: bool,
     pub is_for_testing: bool,
     pub visibility: Visibility,
     pub params: Vec<HirParam>,
     pub raising: Vec<String>,
     pub rap_handler: Option<RapHandlerKind>,
+    /// `(event_name, source_class_or_interface)` for `METHODS m FOR EVENT <evt> OF <cls>`.
+    pub event_handler: Option<(String, String)>,
 }
 
 #[derive(Debug, Clone)]
@@ -181,12 +188,20 @@ pub struct HirStmt {
 }
 
 #[derive(Debug, Clone)]
+pub struct CaseTypeArm {
+    pub class_name: String,
+    pub into_var: Option<(String, bool)>,
+    pub body: Vec<HirStmt>,
+}
+
+#[derive(Debug, Clone)]
 pub enum HirStmtKind {
     Declare {
         name: String,
         ty: AbapType,
         init: Option<HirExpr>,
         is_readonly: bool,
+        is_static_local: bool,
     },
     DeclareFieldSymbol {
         name: String,
@@ -225,9 +240,15 @@ pub enum HirStmtKind {
         arms: Vec<(CompatibleTarget, Option<String>, Vec<HirStmt>)>,
         others_body: Vec<HirStmt>,
     },
+    CaseTypeOf {
+        operand: HirExpr,
+        arms: Vec<CaseTypeArm>,
+        others_body: Vec<HirStmt>,
+    },
     CreateData {
         target: HirPlace,
         type_spec: Option<AbapType>,
+        handle: Option<HirExpr>,
     },
     CallTransformation {
         name: String,
@@ -260,6 +281,57 @@ pub enum HirStmtKind {
         class_name: Option<String>,
         args: Vec<HirCallArg>,
         instance: Option<HirExpr>,
+        is_resumable: bool,
+    },
+    Retry,
+    Resume,
+    RaiseEvent {
+        event_name: String,
+        args: Vec<HirCallArg>,
+    },
+    SetHandler {
+        handlers: Vec<(CallReceiver, String)>,
+        target: Option<HirExpr>,
+        all_instances: bool,
+        activation: Option<HirExpr>,
+    },
+    Shift {
+        target: HirPlace,
+        places: Option<HirExpr>,
+        right: bool,
+        circular: bool,
+        deleting_leading: Option<HirExpr>,
+        deleting_trailing: Option<HirExpr>,
+        up_to: Option<HirExpr>,
+    },
+    Translate {
+        target: HirPlace,
+        to_upper: bool,
+    },
+    Find {
+        all_occurrences: bool,
+        is_regex: bool,
+        ignoring_case: bool,
+        pattern: HirExpr,
+        source: HirExpr,
+        match_offset: Option<HirPlace>,
+        match_length: Option<HirPlace>,
+        match_count: Option<HirPlace>,
+    },
+    GetTimeStamp {
+        target: HirPlace,
+    },
+    ConvertTimeStamp {
+        timestamp: HirExpr,
+        time_zone: HirExpr,
+        into_date: Option<HirPlace>,
+        into_time: Option<HirPlace>,
+    },
+    ConvertDateToTimeStamp {
+        date: HirExpr,
+        time: Option<HirExpr>,
+        into_timestamp: HirPlace,
+        time_zone: HirExpr,
     },
     Append {
         value: Option<HirExpr>,
@@ -593,6 +665,15 @@ pub enum HirExpr {
         fs_name: String,
         negated: bool,
     },
+    IsSupplied {
+        param_name: String,
+        negated: bool,
+    },
+    IsInstanceOf {
+        expr: Box<HirExpr>,
+        class_name: String,
+        negated: bool,
+    },
     Between {
         expr: Box<HirExpr>,
         low: Box<HirExpr>,
@@ -619,6 +700,11 @@ pub enum HirExpr {
         args: Vec<HirCallArg>,
     },
     ConstructorConv {
+        type_spec: Option<AbapType>,
+        type_name: Option<String>,
+        expr: Box<HirExpr>,
+    },
+    ConstructorExact {
         type_spec: Option<AbapType>,
         type_name: Option<String>,
         expr: Box<HirExpr>,

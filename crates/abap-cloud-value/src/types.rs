@@ -69,6 +69,10 @@ impl TableType {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AbapType {
+    /// `int1` (unsigned 8-bit integer `0..=255`)
+    Int1,
+    /// `int2` (signed 16-bit integer `-32768..=32767`)
+    Int2,
     /// `i` (32-bit signed integer)
     Int4,
     /// `int8` (64-bit signed integer)
@@ -95,6 +99,8 @@ pub enum AbapType {
     Bool,
     /// `xstring` (variable-length byte string)
     XString,
+    /// `x LENGTH len` (fixed-length right-zero-padded byte field)
+    Hex(usize),
     /// Structured type (`TYPES BEGIN OF ... END OF ...`)
     Struct(Rc<StructType>),
     /// ABAP 2611+ Polymorphic Structure (`TYPES ty TYPE ANY STRUCTURE CONTAINING c1 TYPE i ...` or `ANY STRUCTURE`)
@@ -115,6 +121,8 @@ impl AbapType {
     #[must_use]
     pub fn label(&self) -> String {
         match self {
+            Self::Int1 => "int1".into(),
+            Self::Int2 => "int2".into(),
             Self::Int4 => "i".into(),
             Self::Int8 => "int8".into(),
             Self::Float => "f".into(),
@@ -128,6 +136,7 @@ impl AbapType {
             Self::Time => "t".into(),
             Self::Bool => "b".into(),
             Self::XString => "xstring".into(),
+            Self::Hex(n) => format!("x({n})"),
             Self::Struct(s) => s.name.clone().unwrap_or_else(|| "structure".into()),
             Self::PolymorphicStruct(s) => {
                 if s.fields.is_empty() {
@@ -150,7 +159,9 @@ impl AbapType {
     pub const fn is_numeric(&self) -> bool {
         matches!(
             self,
-            Self::Int4
+            Self::Int1
+                | Self::Int2
+                | Self::Int4
                 | Self::Int8
                 | Self::Float
                 | Self::DecFloat16

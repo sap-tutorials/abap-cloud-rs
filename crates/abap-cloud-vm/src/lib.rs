@@ -4947,7 +4947,7 @@ DATA lv_neg TYPE decfloat34 VALUE '-2.5'.
 FINAL(lv_abs) = abs( lv_neg ).
 FINAL(lv_floor) = floor( lv_neg ).
 FINAL(lv_ceil) = ceil( lv_neg ).
-FINAL(lv_round_even) = round( val = decfloat34`2.5` dec = 0 mode = 3 ).
+FINAL(lv_round_even) = round( val = decfloat34`2.5` dec = 0 mode = cl_abap_math=>round_half_even ).
 
 FINAL(lo_d16) = cl_abap_typedescr=>describe_by_data( lv_third16 ).
 FINAL(lo_d34) = cl_abap_typedescr=>describe_by_data( lv_sum ).
@@ -5293,6 +5293,318 @@ out->write( |sub={ lv_s1 }/{ lv_s2 }/{ lv_s3 } bit={ lv_and }/{ lv_or }/{ lv_xor
         assert_eq!(
             res.console.plain_text(),
             "sub=ABAP/2611/CLOUD bit=0000/FFFF/0000/0FF0/0F enum=O comp=P01:250/4 key=ACB/200/4"
+        );
+    }
+
+    #[test]
+    fn tier1_instance_of_case_type_of_is_supplied_aliases_like_exact_and_final_guards() {
+        // 1. Runtime test: IS INSTANCE OF, CASE TYPE OF ... INTO, IS SUPPLIED, ALIASES, LIKE, EXACT
+        let res = eval_ok(
+            r#"
+INTERFACE lif_greeter.
+  METHODS say_hi IMPORTING iv_name TYPE string OPTIONAL RETURNING VALUE(rv_txt) TYPE string.
+ENDINTERFACE.
+
+CLASS lcl_animal DEFINITION CREATE PUBLIC.
+  PUBLIC SECTION.
+    METHODS sound RETURNING VALUE(rv_s) TYPE string.
+ENDCLASS.
+CLASS lcl_animal IMPLEMENTATION.
+  METHOD sound.
+    rv_s = '...'.
+  ENDMETHOD.
+ENDCLASS.
+
+CLASS lcl_dog DEFINITION INHERITING FROM lcl_animal CREATE PUBLIC.
+  PUBLIC SECTION.
+    INTERFACES lif_greeter.
+    ALIASES greet FOR lif_greeter~say_hi.
+    METHODS sound REDEFINITION.
+    METHODS bark RETURNING VALUE(rv_s) TYPE string.
+ENDCLASS.
+CLASS lcl_dog IMPLEMENTATION.
+  METHOD sound.
+    rv_s = 'woof'.
+  ENDMETHOD.
+  METHOD bark.
+    rv_s = 'WOOF!'.
+  ENDMETHOD.
+  METHOD lif_greeter~say_hi.
+    IF iv_name IS SUPPLIED.
+      rv_txt = |Hi { iv_name }|.
+    ELSE.
+      rv_txt = 'Hi anon'.
+    ENDIF.
+  ENDMETHOD.
+ENDCLASS.
+
+DATA lo_a TYPE REF TO lcl_animal.
+lo_a = NEW lcl_dog( ).
+FINAL(lv_is_dog) = xsdbool( lo_a IS INSTANCE OF lcl_dog ).
+FINAL(lv_is_intf) = xsdbool( lo_a IS INSTANCE OF lif_greeter ).
+
+DATA lv_case_res TYPE string.
+CASE TYPE OF lo_a.
+  WHEN TYPE lcl_dog INTO FINAL(lo_d).
+    lv_case_res = lo_d->bark( ) && '|' && lo_d->greet( ) && '|' && lo_d->greet( iv_name = 'Rex' ).
+  WHEN OTHERS.
+    lv_case_res = 'other'.
+ENDCASE.
+
+" LIKE declarations
+DATA lv_orig TYPE p LENGTH 8 DECIMALS 2 VALUE '12.50'.
+DATA lv_copy LIKE lv_orig VALUE '3.50'.
+DATA lt_nums LIKE STANDARD TABLE OF lv_orig.
+APPEND lv_orig TO lt_nums.
+DATA ls_line LIKE LINE OF lt_nums.
+ls_line = lt_nums[ 1 ] + lv_copy.
+
+" EXACT lossless conversion: succeeds on exact integer, raises CX_SY_CONVERSION_ROUNDING on loss
+DATA lv_exact_ok TYPE i.
+lv_exact_ok = EXACT i( p`14.00` ).
+DATA lv_exact_err TYPE abap_bool VALUE abap_false.
+TRY.
+    DATA(lv_bad) = EXACT i( p`14.25` ).
+  CATCH cx_sy_conversion_rounding.
+    lv_exact_err = abap_true.
+ENDTRY.
+
+out->write( |inst={ lv_is_dog }/{ lv_is_intf } case={ lv_case_res } like={ ls_line } ex={ lv_exact_ok }/{ lv_exact_err }| ).
+"#,
+        );
+        assert_eq!(
+            res.console.plain_text(),
+            "inst=X/X case=WOOF!|Hi anon|Hi Rex like=16.00 ex=14/X"
+        );
+
+        // 2. Static checks: FINAL class inheritance, FINAL method redefinition, missing REDEFINITION
+        let bad_ws = lower_workspace(&[SourceFileInput {
+            name: "zcl_final_bad.clas.abap".into(),
+            content: r#"
+CLASS lcl_sealed DEFINITION FINAL.
+ENDCLASS.
+CLASS lcl_sealed IMPLEMENTATION.
+ENDCLASS.
+CLASS lcl_illegal_sub DEFINITION INHERITING FROM lcl_sealed.
+ENDCLASS.
+CLASS lcl_illegal_sub IMPLEMENTATION.
+ENDCLASS.
+
+CLASS lcl_parent DEFINITION.
+  PUBLIC SECTION.
+    METHODS locked FINAL.
+    METHODS overridable.
+ENDCLASS.
+CLASS lcl_parent IMPLEMENTATION.
+  METHOD locked.
+  ENDMETHOD.
+  METHOD overridable.
+  ENDMETHOD.
+ENDCLASS.
+
+CLASS lcl_child DEFINITION INHERITING FROM lcl_parent.
+  PUBLIC SECTION.
+    METHODS locked REDEFINITION.
+    METHODS overridable.
+ENDCLASS.
+CLASS lcl_child IMPLEMENTATION.
+  METHOD locked.
+  ENDMETHOD.
+  METHOD overridable.
+  ENDMETHOD.
+ENDCLASS.
+"#
+            .into(),
+        }]);
+        let codes: Vec<&str> = bad_ws.diagnostics.iter().map(|d| d.code.as_str()).collect();
+        assert!(codes.contains(&"OO_FINAL_CLASS"), "codes: {codes:?}");
+        assert!(codes.contains(&"OO_FINAL_METHOD"), "codes: {codes:?}");
+        assert!(
+            codes.contains(&"OO_MISSING_REDEFINITION"),
+            "codes: {codes:?}"
+        );
+    }
+
+    #[test]
+    fn tier2_shift_translate_find_events_statics_hex_int1_int2_timestamps_and_retry() {
+        let res = eval_ok(
+            r#"
+" 1. SHIFT, TRANSLATE, FIND statements
+DATA lv_s TYPE string VALUE '00042'.
+SHIFT lv_s LEFT DELETING LEADING '0'.
+DATA lv_up TYPE string VALUE 'hello'.
+TRANSLATE lv_up TO UPPER CASE.
+DATA lv_off TYPE i.
+DATA lv_len TYPE i.
+DATA lv_cnt TYPE i.
+FIND ALL OCCURRENCES OF PCRE `\d+` IN 'a12b345c' MATCH OFFSET lv_off MATCH LENGTH lv_len MATCH COUNT lv_cnt.
+
+" 2. ABAP OO EVENTS + SET HANDLER + RAISE EVENT + ACTIVATION
+CLASS lcl_counter DEFINITION CREATE PUBLIC.
+  PUBLIC SECTION.
+    EVENTS changed EXPORTING VALUE(ev_val) TYPE i.
+    METHODS bump IMPORTING iv_n TYPE i.
+    CLASS-METHODS next_id RETURNING VALUE(rv_id) TYPE i.
+ENDCLASS.
+CLASS lcl_counter IMPLEMENTATION.
+  METHOD bump.
+    RAISE EVENT changed EXPORTING ev_val = iv_n.
+  ENDMETHOD.
+  METHOD next_id.
+    STATICS sv_seq TYPE i VALUE 10.
+    sv_seq += 1.
+    rv_id = sv_seq.
+  ENDMETHOD.
+ENDCLASS.
+
+CLASS lcl_listener DEFINITION CREATE PUBLIC.
+  PUBLIC SECTION.
+    DATA mv_sum TYPE i VALUE 0.
+    METHODS on_changed FOR EVENT changed OF lcl_counter IMPORTING ev_val.
+ENDCLASS.
+CLASS lcl_listener IMPLEMENTATION.
+  METHOD on_changed.
+    mv_sum += ev_val.
+  ENDMETHOD.
+ENDCLASS.
+
+FINAL(lo_c) = NEW lcl_counter( ).
+FINAL(lo_l) = NEW lcl_listener( ).
+SET HANDLER lo_l->on_changed FOR lo_c.
+lo_c->bump( 5 ).
+lo_c->bump( 7 ).
+SET HANDLER lo_l->on_changed FOR lo_c ACTIVATION abap_false.
+lo_c->bump( 100 ).
+
+" 3. STATICS persistence across method calls
+FINAL(lv_id1) = lcl_counter=>next_id( ).
+FINAL(lv_id2) = lcl_counter=>next_id( ).
+
+" 4. Fixed-length TYPE x LENGTH 2 + INT1/INT2 overflow bounds
+DATA lv_hex TYPE x LENGTH 2 VALUE 'AB'.
+DATA lv_i1 TYPE int1 VALUE 255.
+DATA lv_i1_ovf TYPE abap_bool VALUE abap_false.
+TRY.
+    lv_i1 = 256.
+  CATCH cx_sy_arithmetic_overflow.
+    lv_i1_ovf = abap_true.
+ENDTRY.
+DATA lv_i2_ovf TYPE abap_bool VALUE abap_false.
+TRY.
+    DATA lv_i2 TYPE int2.
+    lv_i2 = 40000.
+  CATCH cx_sy_arithmetic_overflow.
+    lv_i2_ovf = abap_true.
+ENDTRY.
+
+" 5. GET TIME STAMP + CONVERT TIME STAMP / CONVERT DATE
+DATA lv_ts TYPE string.
+GET TIME STAMP FIELD lv_ts.
+DATA lv_d TYPE d.
+DATA lv_t TYPE t.
+CONVERT TIME STAMP '20261230233000' TIME ZONE 'CET' INTO DATE lv_d TIME lv_t.
+DATA lv_rt_ts TYPE string.
+CONVERT DATE lv_d TIME lv_t INTO TIME STAMP lv_rt_ts TIME ZONE 'CET'.
+
+" 6. RETRY inside CATCH block
+DATA lv_try_count TYPE i VALUE 0.
+TRY.
+    lv_try_count += 1.
+    IF lv_try_count < 3.
+      RAISE EXCEPTION TYPE cx_sy_zerodivide.
+    ENDIF.
+  CATCH cx_sy_zerodivide.
+    RETRY.
+ENDTRY.
+
+out->write( |str={ lv_s }/{ lv_up }/{ lv_off }:{ lv_len }:{ lv_cnt } evt={ lo_l->mv_sum } stat={ lv_id1 }/{ lv_id2 } hex={ lv_hex } ovf={ lv_i1_ovf }/{ lv_i2_ovf } tz={ lv_d }:{ lv_t }:{ lv_rt_ts } retry={ lv_try_count }| ).
+"#,
+        );
+        assert_eq!(
+            res.console.plain_text(),
+            "str=42/HELLO/4:3:2 evt=12 stat=11/12 hex=AB00 ovf=X/X tz=20261231:003000:20261230233000 retry=3"
+        );
+    }
+
+    #[test]
+    fn tier3_undeclared_var_unknown_method_and_released_cloud_stdlib_classes() {
+        // 1. Static compile-time detection of undeclared variables & unknown methods in untaken branches!
+        let bad_ws = lower_workspace(&[SourceFileInput {
+            name: "zcl_t3_bad.clas.abap".into(),
+            content: r#"
+CLASS lcl_svc DEFINITION CREATE PUBLIC.
+  PUBLIC SECTION.
+    METHODS ping RETURNING VALUE(rv_ok) TYPE abap_bool.
+ENDCLASS.
+CLASS lcl_svc IMPLEMENTATION.
+  METHOD ping.
+    rv_ok = abap_true.
+  ENDMETHOD.
+ENDCLASS.
+
+CLASS zcl_t3_bad DEFINITION PUBLIC FINAL CREATE PUBLIC.
+  PUBLIC SECTION.
+    INTERFACES if_oo_adt_classrun.
+ENDCLASS.
+CLASS zcl_t3_bad IMPLEMENTATION.
+  METHOD if_oo_adt_classrun~main.
+    FINAL(lo_s) = NEW lcl_svc( ).
+    IF 1 = 2.
+      lv_never_declared = 42.
+      out->write( lv_also_missing ).
+      lo_s->does_not_exist( ).
+    ENDIF.
+  ENDMETHOD.
+ENDCLASS.
+"#
+            .into(),
+        }]);
+        let codes: Vec<&str> = bad_ws.diagnostics.iter().map(|d| d.code.as_str()).collect();
+        assert_eq!(
+            bad_ws
+                .diagnostics
+                .iter()
+                .filter(|d| d.code == "SEMANTIC_UNDECLARED_VAR")
+                .count(),
+            2,
+            "expected 2 SEMANTIC_UNDECLARED_VAR diagnostics: {:?}",
+            bad_ws.diagnostics
+        );
+        assert!(
+            codes.contains(&"OO_UNKNOWN_METHOD"),
+            "expected OO_UNKNOWN_METHOD in {codes:?}"
+        );
+
+        // 2. Released ABAP Cloud stdlib: CL_ABAP_MATH, CL_ABAP_FORMAT + escape, XCO_CP,
+        //    CL_ABAP_STRING_UTILITIES, and CL_ABAP_TABLEDESCR=>CREATE + CREATE DATA ... TYPE HANDLE!
+        let res = eval_ok(
+            r#"
+FINAL(lv_r_even) = round( val = decfloat34`2.5` dec = 0 mode = cl_abap_math=>round_half_even ).
+FINAL(lv_r_up)   = round( val = decfloat34`2.5` dec = 0 mode = cl_abap_math=>round_half_up ).
+FINAL(lv_url)    = escape( val = 'a b&c' format = cl_abap_format=>e_url ).
+FINAL(lv_json_e) = escape( val = 'hi "you"' format = cl_abap_format=>e_json_string ).
+FINAL(lv_xco_s)  = xco_cp=>string( 'abap' )->to_upper_case( )->append( '_CLOUD' )->value.
+FINAL(lv_xco_d)  = xco_cp=>sy->date( )->year.
+
+DATA lv_pad TYPE string VALUE 'trim   '.
+cl_abap_string_utilities=>del_trailing_blanks( CHANGING str = lv_pad ).
+
+" Dynamic RTTI table creation via `CL_ABAP_TABLEDESCR=>CREATE` + `CREATE DATA ... TYPE HANDLE`
+DATA lv_sample TYPE string.
+FINAL(lo_elem) = cl_abap_typedescr=>describe_by_data( lv_sample ).
+FINAL(lo_tabd) = cl_abap_tabledescr=>create( p_line_type = lo_elem ).
+DATA lr_dyn TYPE REF TO data.
+CREATE DATA lr_dyn TYPE HANDLE lo_tabd.
+FIELD-SYMBOLS <lt_dyn> TYPE STANDARD TABLE.
+ASSIGN lr_dyn->* TO <lt_dyn>.
+APPEND 'dynamic_row' TO <lt_dyn>.
+
+out->write( |rnd={ lv_r_even }/{ lv_r_up } url={ lv_url } je={ lv_json_e } xco={ lv_xco_s }:{ lv_xco_d } util=[{ lv_pad }] dyn={ lines( <lt_dyn> ) }| ).
+"#,
+        );
+        assert_eq!(
+            res.console.plain_text(),
+            "rnd=2/3 url=a%20b%26c je=hi \\\"you\\\" xco=ABAP_CLOUD:2026 util=[trim] dyn=1"
         );
     }
 }

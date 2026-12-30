@@ -1120,6 +1120,11 @@ fn infer_expr_type(expr: &HirExpr, ws: &HirWorkspace, env: &MethodEnv) -> AbapTy
             type_spec,
             type_name,
             ..
+        }
+        | HirExpr::ConstructorExact {
+            type_spec,
+            type_name,
+            ..
         } => resolve_named_or_spec(type_spec.as_ref(), type_name.as_deref(), env)
             .unwrap_or(AbapType::Any),
         HirExpr::ConstructorFilter {
@@ -1187,6 +1192,8 @@ fn infer_expr_type(expr: &HirExpr, ws: &HirWorkspace, env: &MethodEnv) -> AbapTy
         HirExpr::IsInitial { .. }
         | HirExpr::IsBound { .. }
         | HirExpr::IsAssigned { .. }
+        | HirExpr::IsSupplied { .. }
+        | HirExpr::IsInstanceOf { .. }
         | HirExpr::IsCompatibleWith { .. }
         | HirExpr::Between { .. } => AbapType::Bool,
         HirExpr::ConstructorRef {

@@ -101,6 +101,44 @@ impl Vm<'_> {
             ("CL_ABAP_CHAR_UTILITIES", "HORIZONTAL_TAB") => Some(AbapValue::Str(Rc::from("\t"))),
             ("CL_ABAP_CHAR_UTILITIES", "FORM_FEED") => Some(AbapValue::Str(Rc::from("\x0c"))),
             ("CL_ABAP_CHAR_UTILITIES", "BACKSPACE") => Some(AbapValue::Str(Rc::from("\x08"))),
+            // `CL_ABAP_MATH=>ROUND_*` & numeric limits
+            ("CL_ABAP_MATH", "ROUND_UP") => Some(AbapValue::Int4(0)),
+            ("CL_ABAP_MATH", "ROUND_HALF_UP") => Some(AbapValue::Int4(1)),
+            ("CL_ABAP_MATH", "ROUND_HALF_EVEN") => Some(AbapValue::Int4(2)),
+            ("CL_ABAP_MATH", "ROUND_HALF_DOWN") => Some(AbapValue::Int4(3)),
+            ("CL_ABAP_MATH", "ROUND_DOWN") => Some(AbapValue::Int4(4)),
+            ("CL_ABAP_MATH", "ROUND_CEILING") => Some(AbapValue::Int4(5)),
+            ("CL_ABAP_MATH", "ROUND_FLOOR") => Some(AbapValue::Int4(6)),
+            ("CL_ABAP_MATH", "MAX_INT4") => Some(AbapValue::Int4(i32::MAX)),
+            ("CL_ABAP_MATH", "MIN_INT4") => Some(AbapValue::Int4(i32::MIN)),
+            ("CL_ABAP_MATH", "MAX_DECFLOAT16") => abap_cloud_value::DecFloat::parse_str(
+                "9.999999999999999E+384",
+                abap_cloud_value::DecFloatKind::DecFloat16,
+            )
+            .ok()
+            .map(AbapValue::DecFloat),
+            ("CL_ABAP_MATH", "MAX_DECFLOAT34") => abap_cloud_value::DecFloat::parse_str(
+                "9.999999999999999999999999999999999E+6144",
+                abap_cloud_value::DecFloatKind::DecFloat34,
+            )
+            .ok()
+            .map(AbapValue::DecFloat),
+            // `CL_ABAP_FORMAT=>E_*` escaping format constants
+            ("CL_ABAP_FORMAT", "E_XML_TEXT") => Some(AbapValue::Int4(0)),
+            ("CL_ABAP_FORMAT", "E_XML_ATTR") => Some(AbapValue::Int4(1)),
+            ("CL_ABAP_FORMAT", "E_HTML_TEXT") => Some(AbapValue::Int4(4)),
+            ("CL_ABAP_FORMAT", "E_HTML_ATTR") => Some(AbapValue::Int4(5)),
+            ("CL_ABAP_FORMAT", "E_URL") => Some(AbapValue::Int4(12)),
+            ("CL_ABAP_FORMAT", "E_JSON_STRING") => Some(AbapValue::Int4(24)),
+            ("CL_ABAP_FORMAT", "E_REGEX_EQ") => Some(AbapValue::Int4(32)),
+            // `XCO_CP=>SY` fluent system helper
+            ("XCO_CP", "SY") => {
+                let id = self.alloc_stdlib_object("XCO_CP_SY", HashMap::new());
+                Some(AbapValue::ObjRef {
+                    class_name: "XCO_CP_SY".into(),
+                    target: Some(id),
+                })
+            }
             ("XCO_CP_JSON", "DATA") => {
                 let id = self.alloc_stdlib_object("XCO_CP_JSON_DATA_FACTORY", HashMap::new());
                 Some(AbapValue::ObjRef {
@@ -387,6 +425,10 @@ impl Vm<'_> {
                 Some(self.invoke_osql_test_env(me_id, m_up, args, loc))
             }
             "CL_NUMBERRANGE_RUNTIME" => Some(self.invoke_number_range_runtime(m_up, args, loc)),
+            "XCO_CP" | "XCO_CP_SY" | "XCO_CP_STRING" | "XCO_CP_DATE" => {
+                Some(self.invoke_xco_cp(me_id, dyn_up, m_up, args, loc))
+            }
+            "CL_ABAP_STRING_UTILITIES" => Some(self.invoke_string_utilities(m_up, args, loc)),
             _ => None,
         }
     }
@@ -652,6 +694,43 @@ impl Vm<'_> {
         loc: &SourceLoc,
     ) -> Result<AbapValue, VmSignal> {
         match m_up {
+            "CREATE" if dyn_up == "CL_ABAP_TABLEDESCR" => {
+                let mut line_ty = AbapType::String;
+                let mut kind = TableKind::Standard;
+                let mut unique = false;
+                for a in args {
+                    let pname = a.name.as_deref().unwrap_or("P_LINE_TYPE");
+                    if pname == "P_LINE_TYPE" {
+                        if let AbapValue::ObjRef {
+                            target: Some(id), ..
+                        } = self.eval_expr(&a.expr, None, loc)?
+                            && let Some(t) = self.rtti_types.get(&id)
+                        {
+                            line_ty = t.clone();
+                        }
+                    } else if pname == "P_TABLE_KIND" {
+                        let k = self.eval_expr(&a.expr, None, loc)?.to_abap_string();
+                        if k.eq_ignore_ascii_case("O") || k.eq_ignore_ascii_case("SORTED") {
+                            kind = TableKind::Sorted;
+                        } else if k.eq_ignore_ascii_case("H") || k.eq_ignore_ascii_case("HASHED") {
+                            kind = TableKind::Hashed;
+                        }
+                    } else if pname == "P_UNIQUE" {
+                        unique = self
+                            .eval_expr(&a.expr, None, loc)?
+                            .to_abap_string()
+                            .eq_ignore_ascii_case("X");
+                    }
+                }
+                let tab_ty = AbapType::Table(Rc::new(TableType {
+                    kind,
+                    row_type: line_ty,
+                    key_fields: Vec::new(),
+                    unique,
+                    secondary_keys: Vec::new(),
+                }));
+                Ok(self.alloc_rtti_for_type(&tab_ty))
+            }
             "DESCRIBE_BY_DATA" => {
                 let val = if let Some(first) = args.first() {
                     self.eval_expr(&first.expr, None, loc)?
@@ -725,6 +804,22 @@ impl Vm<'_> {
     fn alloc_rtti_for_type(&mut self, ty: &AbapType) -> AbapValue {
         let mut attrs = HashMap::new();
         let (descr_cls, kind, type_kind, length, decimals, abs_name) = match ty {
+            AbapType::Int1 => (
+                "CL_ABAP_ELEMDESCR",
+                "E",
+                "b",
+                1,
+                0,
+                "\\TYPE=INT1".to_string(),
+            ),
+            AbapType::Int2 => (
+                "CL_ABAP_ELEMDESCR",
+                "E",
+                "s",
+                2,
+                0,
+                "\\TYPE=INT2".to_string(),
+            ),
             AbapType::Int4 => ("CL_ABAP_ELEMDESCR", "E", "I", 4, 0, "\\TYPE=I".to_string()),
             AbapType::Int8 => (
                 "CL_ABAP_ELEMDESCR",
@@ -774,6 +869,14 @@ impl Vm<'_> {
                 0,
                 0,
                 "\\TYPE=XSTRING".to_string(),
+            ),
+            AbapType::Hex(n) => (
+                "CL_ABAP_ELEMDESCR",
+                "E",
+                "X",
+                *n as i32,
+                0,
+                "\\TYPE=X".to_string(),
             ),
             AbapType::Char(n) => (
                 "CL_ABAP_ELEMDESCR",
@@ -897,9 +1000,206 @@ impl Vm<'_> {
         attrs.insert("ABSOLUTE_NAME".into(), AbapValue::Str(Rc::from(abs_name)));
 
         let id = self.alloc_stdlib_object(descr_cls, attrs);
+        self.rtti_types.insert(id, ty.clone());
         AbapValue::ObjRef {
             class_name: descr_cls.into(),
             target: Some(id),
+        }
+    }
+
+    // ─── 3b. `XCO_CP` (`STRING` & `SY`) and `CL_ABAP_STRING_UTILITIES` ────────
+
+    fn invoke_xco_cp(
+        &mut self,
+        me_id: Option<HeapId>,
+        dyn_up: &str,
+        m_up: &str,
+        args: &[HirCallArg],
+        loc: &SourceLoc,
+    ) -> Result<AbapValue, VmSignal> {
+        let make_xco_str = |vm: &mut Self, s: String| {
+            let mut attrs = HashMap::new();
+            attrs.insert("VALUE".into(), AbapValue::Str(Rc::from(s)));
+            let id = vm.alloc_stdlib_object("XCO_CP_STRING", attrs);
+            AbapValue::ObjRef {
+                class_name: "XCO_CP_STRING".into(),
+                target: Some(id),
+            }
+        };
+        let cur_str = |vm: &Self| -> String {
+            me_id
+                .and_then(|id| vm.get_stdlib_attr(id, "VALUE"))
+                .map_or_else(String::new, |v| v.to_abap_string())
+        };
+
+        match (dyn_up, m_up) {
+            ("XCO_CP", "STRING") => {
+                let s = args
+                    .first()
+                    .map(|a| self.eval_expr(&a.expr, None, loc))
+                    .transpose()?
+                    .map_or_else(String::new, |v| v.to_abap_string());
+                Ok(make_xco_str(self, s))
+            }
+            ("XCO_CP_SY", "DATE") => {
+                let mut attrs = HashMap::new();
+                let d = self.sy.datum.clone();
+                attrs.insert(
+                    "YEAR".into(),
+                    AbapValue::Str(Rc::from(&d[0..4.min(d.len())])),
+                );
+                attrs.insert(
+                    "MONTH".into(),
+                    AbapValue::Str(Rc::from(&d[4.min(d.len())..6.min(d.len())])),
+                );
+                attrs.insert(
+                    "DAY".into(),
+                    AbapValue::Str(Rc::from(&d[6.min(d.len())..8.min(d.len())])),
+                );
+                attrs.insert("VALUE".into(), AbapValue::Str(Rc::from(d)));
+                let id = self.alloc_stdlib_object("XCO_CP_DATE", attrs);
+                Ok(AbapValue::ObjRef {
+                    class_name: "XCO_CP_DATE".into(),
+                    target: Some(id),
+                })
+            }
+            ("XCO_CP_SY", "TIME") => Ok(AbapValue::Str(Rc::from(self.sy.uzeit.clone()))),
+            ("XCO_CP_DATE", "AS") => {
+                let raw = cur_str(self);
+                let iso = if raw.len() >= 8 {
+                    format!("{}-{}-{}", &raw[0..4], &raw[4..6], &raw[6..8])
+                } else {
+                    raw
+                };
+                Ok(AbapValue::Str(Rc::from(iso)))
+            }
+            ("XCO_CP_STRING", "TO_UPPER_CASE") => {
+                let s = cur_str(self).to_uppercase();
+                Ok(make_xco_str(self, s))
+            }
+            ("XCO_CP_STRING", "TO_LOWER_CASE") => {
+                let s = cur_str(self).to_lowercase();
+                Ok(make_xco_str(self, s))
+            }
+            ("XCO_CP_STRING", "REVERSE") => {
+                let s: String = cur_str(self).chars().rev().collect();
+                Ok(make_xco_str(self, s))
+            }
+            ("XCO_CP_STRING", "PREPEND") => {
+                let pref = args
+                    .first()
+                    .map(|a| self.eval_expr(&a.expr, None, loc))
+                    .transpose()?
+                    .map_or_else(String::new, |v| v.to_abap_string());
+                let s = format!("{pref}{}", cur_str(self));
+                Ok(make_xco_str(self, s))
+            }
+            ("XCO_CP_STRING", "APPEND") => {
+                let suf = args
+                    .first()
+                    .map(|a| self.eval_expr(&a.expr, None, loc))
+                    .transpose()?
+                    .map_or_else(String::new, |v| v.to_abap_string());
+                let s = format!("{}{suf}", cur_str(self));
+                Ok(make_xco_str(self, s))
+            }
+            ("XCO_CP_STRING", "FROM") => {
+                let off = args
+                    .first()
+                    .map(|a| self.eval_expr(&a.expr, None, loc))
+                    .transpose()?
+                    .and_then(|v| v.to_i64().ok())
+                    .unwrap_or(1)
+                    .max(1) as usize;
+                let s: String = cur_str(self).chars().skip(off - 1).collect();
+                Ok(make_xco_str(self, s))
+            }
+            ("XCO_CP_STRING", "TO") => {
+                let len = args
+                    .first()
+                    .map(|a| self.eval_expr(&a.expr, None, loc))
+                    .transpose()?
+                    .and_then(|v| v.to_i64().ok())
+                    .unwrap_or(0)
+                    .max(0) as usize;
+                let s: String = cur_str(self).chars().take(len).collect();
+                Ok(make_xco_str(self, s))
+            }
+            ("XCO_CP_STRING", "SPLIT") => {
+                let sep = args
+                    .first()
+                    .map(|a| self.eval_expr(&a.expr, None, loc))
+                    .transpose()?
+                    .map_or_else(String::new, |v| v.to_abap_string());
+                let rows: Vec<AbapValue> = cur_str(self)
+                    .split(&sep)
+                    .map(|p| AbapValue::Str(Rc::from(p)))
+                    .collect();
+                let tt = Rc::new(TableType {
+                    kind: TableKind::Standard,
+                    row_type: AbapType::String,
+                    key_fields: Vec::new(),
+                    unique: false,
+                    secondary_keys: Vec::new(),
+                });
+                Ok(AbapValue::Table(Rc::new(ItabData::from_rows(tt, rows))))
+            }
+            _ => Ok(AbapValue::Str(Rc::from(cur_str(self)))),
+        }
+    }
+
+    fn invoke_string_utilities(
+        &mut self,
+        m_up: &str,
+        args: &[HirCallArg],
+        loc: &SourceLoc,
+    ) -> Result<AbapValue, VmSignal> {
+        match m_up {
+            "DEL_TRAILING_BLANKS" => {
+                for a in args {
+                    if let Some(tp) = &a.target_place {
+                        let cur = self.read_place(tp, loc)?.to_abap_string();
+                        let trimmed = cur.trim_end_matches(' ').to_string();
+                        self.write_place(
+                            tp,
+                            AssignOp::Assign,
+                            AbapValue::Str(Rc::from(trimmed)),
+                            loc,
+                        )?;
+                    }
+                }
+                Ok(AbapValue::Int4(0))
+            }
+            "C2STR_PRESERVING_TRAILING_POS" => {
+                let mut src_s = String::new();
+                let mut dst_place = None;
+                for a in args {
+                    if let Some(tp) = &a.target_place {
+                        dst_place = Some(tp.clone());
+                    } else if a
+                        .name
+                        .as_deref()
+                        .is_none_or(|n| n.eq_ignore_ascii_case("SOURCE"))
+                    {
+                        let v = self.eval_expr(&a.expr, None, loc)?;
+                        src_s = match v {
+                            AbapValue::Char { value, len } => {
+                                let mut s = value;
+                                while s.chars().count() < len {
+                                    s.push(' ');
+                                }
+                                s
+                            }
+                            other => other.to_abap_string(),
+                        };
+                    }
+                }
+                if let Some(dp) = dst_place {
+                    self.write_place(&dp, AssignOp::Assign, AbapValue::Str(Rc::from(src_s)), loc)?;
+                }
+                Ok(AbapValue::Int4(0))
+            }
+            _ => Ok(AbapValue::Int4(0)),
         }
     }
 
@@ -2192,6 +2492,8 @@ fn rtti_component_table_type() -> Rc<TableType> {
 
 fn elem_type_kind_len_dec(ty: &AbapType) -> (&'static str, i32, i32) {
     match ty {
+        AbapType::Int1 => ("b", 1, 0),
+        AbapType::Int2 => ("s", 2, 0),
         AbapType::Int4 => ("I", 4, 0),
         AbapType::Int8 => ("8", 8, 0),
         AbapType::Float => ("F", 8, 0),
@@ -2204,6 +2506,7 @@ fn elem_type_kind_len_dec(ty: &AbapType) -> (&'static str, i32, i32) {
         AbapType::Time => ("T", 6, 0),
         AbapType::Bool => ("C", 1, 0),
         AbapType::XString => ("y", 0, 0),
+        AbapType::Hex(n) => ("X", *n as i32, 0),
         AbapType::Struct(_) | AbapType::PolymorphicStruct(_) | AbapType::NamedDataType(_) => {
             ("u", 0, 0)
         }

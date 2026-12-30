@@ -814,7 +814,7 @@ async fn debounced_flush_coalesces_edits_and_upstream_errors_fail_open() {
     // Rapid burst of 3 PUT edits -> debounced flush coalesces into a single PUT!
     for i in 1..=3 {
         let src = format!(
-            "CLASS zcl_demo_hello DEFINITION PUBLIC FINAL CREATE PUBLIC.\n  PUBLIC SECTION.\n    INTERFACES if_oo_adt_classrun.\nENDCLASS.\nCLASS zcl_demo_hello IMPLEMENTATION.\n  METHOD if_oo_adt_classrun~main.\n    out->write( `Burst {i}` ).\n  ENDMETHOD.\nENDCLASS.\n"
+            "CLASS zcl_demo_hello DEFINITION PUBLIC FINAL CREATE PUBLIC.\n  PUBLIC SECTION.\n    INTERFACES if_oo_adt_classrun.\n    CLASS-METHODS greet IMPORTING iv_name TYPE string RETURNING VALUE(rv_result) TYPE string.\nENDCLASS.\nCLASS zcl_demo_hello IMPLEMENTATION.\n  METHOD greet.\n    rv_result = |Hello, {{ iv_name }}!|.\n  ENDMETHOD.\n  METHOD if_oo_adt_classrun~main.\n    out->write( `Burst {i}` ).\n  ENDMETHOD.\nENDCLASS.\n"
         );
         let r = app
             .clone()

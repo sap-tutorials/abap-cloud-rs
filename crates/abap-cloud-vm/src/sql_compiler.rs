@@ -287,8 +287,8 @@ pub fn compile_create_table_ddl(schema: &DdicTableSchema, dialect: SqlDialect) -
 
 fn abap_type_to_sql_ddl(ty: &AbapType, dialect: SqlDialect) -> String {
     match (ty, dialect) {
-        (AbapType::Int4, SqlDialect::Sqlite) => "INTEGER".into(),
-        (AbapType::Int4, _) => "INTEGER".into(),
+        (AbapType::Int1 | AbapType::Int2 | AbapType::Int4, SqlDialect::Sqlite) => "INTEGER".into(),
+        (AbapType::Int1 | AbapType::Int2 | AbapType::Int4, _) => "INTEGER".into(),
         (AbapType::Int8, SqlDialect::Sqlite) => "INTEGER".into(),
         (AbapType::Int8, _) => "BIGINT".into(),
         (AbapType::Float, SqlDialect::Sqlite) => "REAL".into(),
@@ -315,9 +315,9 @@ fn abap_type_to_sql_ddl(ty: &AbapType, dialect: SqlDialect) -> String {
         (AbapType::Char(n) | AbapType::Numc(n), SqlDialect::Postgres) => format!("VARCHAR({n})"),
         (AbapType::Date, SqlDialect::Hana) => "NVARCHAR(10)".into(),
         (AbapType::Time, SqlDialect::Hana) => "NVARCHAR(8)".into(),
-        (AbapType::XString, SqlDialect::Postgres) => "BYTEA".into(),
-        (AbapType::XString, SqlDialect::Hana) => "VARBINARY(5000)".into(),
-        (AbapType::XString, SqlDialect::Sqlite) => "BLOB".into(),
+        (AbapType::XString | AbapType::Hex(_), SqlDialect::Postgres) => "BYTEA".into(),
+        (AbapType::XString | AbapType::Hex(_), SqlDialect::Hana) => "VARBINARY(5000)".into(),
+        (AbapType::XString | AbapType::Hex(_), SqlDialect::Sqlite) => "BLOB".into(),
         (_, SqlDialect::Hana) => "NVARCHAR(5000)".into(),
         (_, _) => "TEXT".into(),
     }
