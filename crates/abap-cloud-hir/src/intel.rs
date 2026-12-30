@@ -7,10 +7,10 @@
 use std::collections::HashMap;
 use std::rc::Rc;
 
+use abap_cloud_syntax::SourceText;
+use abap_cloud_syntax::abap::SyntaxKind as AK;
+use abap_cloud_syntax::cds::SyntaxKind as CK;
 use abap_cloud_value::{AbapType, StructField, StructType};
-use abap_syntax::SourceText;
-use kirigami_parser::abap::SyntaxKind as AK;
-use kirigami_parser::cds::SyntaxKind as CK;
 use rowan::NodeOrToken;
 use serde::{Deserialize, Serialize};
 
@@ -116,7 +116,7 @@ pub fn highlight_source(file_name: &str, content: &str) -> Vec<HighlightSpan> {
 }
 
 fn highlight_abap_tree(src: &SourceText, u16_map: &Utf16Map) -> Vec<HighlightSpan> {
-    let parse = kirigami_parser::abap::parse(src);
+    let parse = abap_cloud_syntax::abap::parse(src);
     let root = parse.syntax();
     let mut spans = Vec::new();
 
@@ -163,7 +163,7 @@ fn highlight_abap_tree(src: &SourceText, u16_map: &Utf16Map) -> Vec<HighlightSpa
     spans
 }
 
-fn classify_abap_ident(tok: &kirigami_parser::abap::SyntaxToken) -> HighlightKind {
+fn classify_abap_ident(tok: &abap_cloud_syntax::abap::SyntaxToken) -> HighlightKind {
     let txt = tok.text();
     if txt.starts_with('<') && txt.ends_with('>') {
         return HighlightKind::VariableSpecial;
@@ -223,8 +223,8 @@ fn classify_abap_ident(tok: &kirigami_parser::abap::SyntaxToken) -> HighlightKin
 }
 
 fn prev_non_trivia_token(
-    tok: &kirigami_parser::abap::SyntaxToken,
-) -> Option<kirigami_parser::abap::SyntaxToken> {
+    tok: &abap_cloud_syntax::abap::SyntaxToken,
+) -> Option<abap_cloud_syntax::abap::SyntaxToken> {
     let mut cur = tok.prev_token();
     while let Some(t) = cur {
         if !t.kind().is_trivia() {
@@ -237,10 +237,10 @@ fn prev_non_trivia_token(
 
 fn highlight_cds_tree(
     src: &SourceText,
-    dialect: abap_syntax::cds::Dialect,
+    dialect: abap_cloud_syntax::cds::Dialect,
     u16_map: &Utf16Map,
 ) -> Vec<HighlightSpan> {
-    let parse = kirigami_parser::cds::parse(src, dialect);
+    let parse = abap_cloud_syntax::cds::parse(src, dialect);
     let root = parse.syntax();
     let mut spans = Vec::new();
 
@@ -283,7 +283,7 @@ fn highlight_cds_tree(
     spans
 }
 
-fn classify_cds_ident(tok: &kirigami_parser::cds::SyntaxToken) -> HighlightKind {
+fn classify_cds_ident(tok: &abap_cloud_syntax::cds::SyntaxToken) -> HighlightKind {
     for anc in tok.parent_ancestors() {
         match anc.kind() {
             CK::AnnotationName | CK::Annotation => return HighlightKind::Annotation,

@@ -1,11 +1,11 @@
 //! ABAP Cloud (`abap_for_cloud_development`, Language Version 5) Gatekeeper.
 //!
-//! Inspects the lossless `kirigami-parser` CST and rejects classic R/3 statements
+//! Inspects the lossless `abap-cloud-syntax` CST and rejects classic R/3 statements
 //! with educational Cloud-migration explanations and 1-click Quick Fixes.
 
-use abap_syntax::{LineIndex, Span};
-use kirigami_parser::abap::SyntaxKind as K;
-use kirigami_parser::abap::ast::{AstNode, SourceFile, Statement};
+use abap_cloud_syntax::abap::SyntaxKind as K;
+use abap_cloud_syntax::abap::ast::{AstNode, SourceFile, Statement};
+use abap_cloud_syntax::{LineIndex, Span};
 
 use crate::diagnostics::{CloudDiagnostic, QuickFix, Severity, SourceLoc, Utf16Map};
 

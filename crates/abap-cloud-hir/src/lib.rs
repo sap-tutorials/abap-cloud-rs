@@ -284,7 +284,7 @@ out->
 
     #[test]
     fn acds_extension_detects_all_cds_dialects_and_sniffs_plain_acds() {
-        use abap_syntax::cds::Dialect;
+        use abap_cloud_syntax::cds::Dialect;
         assert_eq!(
             detect_cds_dialect("zi_travel.ddls.acds"),
             Some(Dialect::Ddls)

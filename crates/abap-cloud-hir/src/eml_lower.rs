@@ -1,7 +1,7 @@
 //! ABAP Entity Manipulation Language (`MODIFY / READ / COMMIT / ROLLBACK ENTITIES`) lowerer.
 
-use kirigami_parser::abap::SyntaxKind as K;
-use kirigami_parser::abap::SyntaxToken;
+use abap_cloud_syntax::abap::SyntaxKind as K;
+use abap_cloud_syntax::abap::SyntaxToken;
 
 use crate::expr_lower::ExprParser;
 use crate::model::{HirExpr, HirPlace};

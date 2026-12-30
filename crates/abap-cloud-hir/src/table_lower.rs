@@ -8,8 +8,8 @@
 use std::collections::HashMap;
 use std::rc::Rc;
 
+use abap_cloud_syntax::{LineIndex, SourceText, Span};
 use abap_cloud_value::{AbapType, StructField, StructType};
-use abap_syntax::{LineIndex, SourceText, Span};
 
 use crate::diagnostics::{CloudDiagnostic, Severity, SourceLoc, Utf16Map};
 use crate::dmo_schema::DdicTableSchema;

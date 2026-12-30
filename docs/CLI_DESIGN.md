@@ -88,8 +88,8 @@ bins/
 1. **`lint_file(file_name: &str, content: &str) -> Vec<CloudDiagnostic>`**
    - Extracts the single-file parse + Gatekeeper loop already in `crates/abap-cloud-hir/src/lower.rs`:
      - DDIC table files (`is_ddic_table_file`): syntax & `CLOUD_SAP_NAMESPACE` checks.
-     - CDS dialects (`detect_cds_dialect_with_content`): `kirigami_parser::cds::parse` (`CDS_SYNTAX_ERROR`) + DDLS `CLOUD_SAP_NAMESPACE` check.
-     - ABAP sources: `kirigami_parser::abap::parse` (`SYNTAX_ERROR`) + `check_abap_cloud_rules`.
+     - CDS dialects (`detect_cds_dialect_with_content`): `abap_cloud_syntax::cds::parse` (`CDS_SYNTAX_ERROR`) + DDLS `CLOUD_SAP_NAMESPACE` check.
+     - ABAP sources: `abap_cloud_syntax::abap::parse` (`SYNTAX_ERROR`) + `check_abap_cloud_rules`.
    - Zero workspace file-count or 256 KiB cap because no HIR lowering or VM execution occurs.
 
 2. **`apply_quick_fixes(content: &str, diagnostics: &[CloudDiagnostic], filter_codes: &[String]) -> (String, Vec<AppliedQuickFix>)`**

@@ -1,0 +1,16 @@
+[package]
+name = "abap-cloud-syntax"
+description = "Clean-room lossless lexers and error-tolerant rowan CST parsers for ABAP Cloud (LV5) and the ABAP CDS dialect family (DDLS, DDLX, DCL, BDEF, SRVD)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license-file.workspace = true
+publish = false
+authors.workspace = true
+repository.workspace = true
+
+[dependencies]
+rowan.workspace = true
+
+[lints]
+workspace = true

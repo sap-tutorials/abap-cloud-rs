@@ -1,6 +1,6 @@
 //! RAP Behavior Definition (`BDEF`) lowerer and Derived BDEF Type synthesizer.
 //!
-//! Parses `.bdef.asbdef` / `.bdef` sources (`kirigami_parser::cds::Dialect::Bdef`) and
+//! Parses `.bdef.asbdef` / `.bdef` sources (`abap_cloud_syntax::cds::Dialect::Bdef`) and
 //! registers all RAP `TABLE FOR ...` / `STRUCTURE FOR ...` / `RESPONSE FOR ...` types
 //! into `HirWorkspace::global_types` so ABAP code, EML, hover, and autocomplete see
 //! `%cid`, `%tky`, `%control`, `mapped`, `failed`, and `reported` natively!
@@ -8,11 +8,11 @@
 use std::collections::HashMap;
 use std::rc::Rc;
 
+use abap_cloud_syntax::cds::SyntaxKind as K;
+use abap_cloud_syntax::cds::SyntaxNode;
+use abap_cloud_syntax::cds::ast::{AstNode, Definition, Stmt};
+use abap_cloud_syntax::{LineIndex, SourceText, Span};
 use abap_cloud_value::{AbapType, StructField, StructType, TableKind, TableType};
-use abap_syntax::{LineIndex, SourceText, Span};
-use kirigami_parser::cds::SyntaxKind as K;
-use kirigami_parser::cds::SyntaxNode;
-use kirigami_parser::cds::ast::{AstNode, Definition, Stmt};
 use rowan::NodeOrToken;
 
 use crate::diagnostics::{CloudDiagnostic, Severity, SourceLoc, Utf16Map};
@@ -34,8 +34,8 @@ pub fn lower_bdef_files(
     for (file_name, src) in bdef_sources {
         let u16_map = Utf16Map::new(src.text());
         let li = LineIndex::new(src.text());
-        let parse = kirigami_parser::cds::parse(src, abap_syntax::cds::Dialect::Bdef);
-        let Some(sf) = kirigami_parser::cds::ast::SourceFile::cast(parse.syntax()) else {
+        let parse = abap_cloud_syntax::cds::parse(src, abap_cloud_syntax::cds::Dialect::Bdef);
+        let Some(sf) = abap_cloud_syntax::cds::ast::SourceFile::cast(parse.syntax()) else {
             continue;
         };
 
@@ -160,7 +160,7 @@ fn link_projection_to_base_bdef(
 }
 
 fn lower_single_bdef(
-    sf: &kirigami_parser::cds::ast::SourceFile,
+    sf: &abap_cloud_syntax::cds::ast::SourceFile,
     cds_views: &[CdsViewDef],
     global_types: &mut HashMap<String, AbapType>,
     loc: SourceLoc,

@@ -45,7 +45,7 @@ Every execution path (WASM, Web IDE, and internal CLI test harness) enforces **c
 
 ## Capabilities
 
-- **Lossless Lexer & CST Parser (`vendor/abap-syntax`, `vendor/kirigami-parser`)** — MIT-licensed, error-tolerant `rowan` syntax trees for ABAP and all 5 CDS dialects (`DDLS`, `DDLX`, `DCL`, `BDEF`, `SRVD`).
+- **Lossless Lexer & CST Parser (`crates/abap-cloud-syntax`)** — Clean-room SAP-authored, error-tolerant `rowan` syntax trees for ABAP Cloud (`abap_for_cloud_development`) and all 5 CDS dialects (`DDLS`, `DDLX`, `DCL`, `BDEF`, `SRVD`).
 - **ABAP Cloud Gatekeeper & Dual-Mode HIR (`crates/abap-cloud-hir`)**:
   - **Scratchpad Mode** (zero-shift source spans, implicit `out`) + **Strict ADT Class Mode** (`if_oo_adt_classrun`) + 1-click **Expand to ADT Class**.
   - Rejects classic R/3 statements (`WRITE`, `PERFORM`, `MOVE`, `REPORT`, `TABLES`, `OCCURS`, `EXEC SQL`) with educational diagnostics and **1-click Quick Fixes**, and rejects declarations in SAP-reserved namespaces (`CLOUD_SAP_NAMESPACE`).
@@ -133,9 +133,7 @@ Under the SAP Developer License Agreement:
   - Using the tools, APIs, or outputs for artificial intelligence model training or text/data mining (Section 3).
 
 ### Third-Party FOSS Components
-Vendored parser crates under `vendor/abap-syntax/` and `vendor/kirigami-parser/` are third-party Free and Open Source Software (FOSS) components (Copyright 2026 Nils Lutz), licensed under the **MIT License** — see [`LICENSES/MIT.txt`](LICENSES/MIT.txt) and [`REUSE.toml`](REUSE.toml). Per Section 4 of the SAP Developer License Agreement, their MIT license terms continue to govern those vendored crates.
-
-Full copyright notices and license texts for all vendored and compiled third-party Rust dependencies are collected in [`THIRD_PARTY_LICENSES.txt`](THIRD_PARTY_LICENSES.txt) (and [`npm/abap-cloud-wasm/THIRD_PARTY_LICENSES.txt`](npm/abap-cloud-wasm/THIRD_PARTY_LICENSES.txt) for the npm WASM package; regenerate with `node scripts/generate-third-party-licenses.mjs`), and are distributed alongside all npm and GitHub Release artifacts.
+Full copyright notices and license texts for all compiled third-party Rust dependencies are collected in [`THIRD_PARTY_LICENSES.txt`](THIRD_PARTY_LICENSES.txt) (and [`npm/abap-cloud-wasm/THIRD_PARTY_LICENSES.txt`](npm/abap-cloud-wasm/THIRD_PARTY_LICENSES.txt) for the npm WASM package; regenerate with `node scripts/generate-third-party-licenses.mjs`), and are distributed alongside all npm and GitHub Release artifacts. Per Section 4 of the SAP Developer License Agreement, those third-party FOSS crates remain governed by their respective licenses.
 
 ### Community Acknowledgments
-An informal thank-you to **Lars Hvam** for his pioneering work on [abaplint](https://github.com/abaplint/abaplint) and his long-standing contributions to the ABAP open-source community, which helped shape modern open ABAP tooling and conventions across the ecosystem, and to **Nils Lutz** for creating and open-sourcing `abap-syntax` and `kirigami-parser`.
+An informal thank-you to **Lars Hvam** for his pioneering work on [abaplint](https://github.com/abaplint/abaplint) and his long-standing contributions to the ABAP open-source community, which helped shape modern open ABAP tooling and conventions across the ecosystem.
