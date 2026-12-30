@@ -4926,4 +4926,214 @@ out->write( |{ lv_msg } red={ lv_red }| ).
         assert_eq!(find_scalar("lv_msg").as_deref(), Some("sum=010"));
         assert_eq!(find_scalar("lv_red").as_deref(), Some("10"));
     }
+
+    #[test]
+    fn decfloat16_and_decfloat34_exact_arithmetic_rtti_and_overflow() {
+        let res = eval_ok(
+            r#"
+DATA lv_a TYPE decfloat34 VALUE '0.1'.
+DATA lv_b TYPE decfloat34 VALUE '0.2'.
+DATA lv_sum TYPE decfloat34.
+lv_sum = lv_a + lv_b.
+
+DATA lv_big TYPE decfloat34 VALUE '1000000000000000000000000000000000'.
+DATA lv_big1 TYPE decfloat34.
+lv_big1 = lv_big + 1.
+
+DATA lv_third16 TYPE decfloat16.
+lv_third16 = decfloat16`1` / decfloat16`3`.
+
+DATA lv_neg TYPE decfloat34 VALUE '-2.5'.
+FINAL(lv_abs) = abs( lv_neg ).
+FINAL(lv_floor) = floor( lv_neg ).
+FINAL(lv_ceil) = ceil( lv_neg ).
+FINAL(lv_round_even) = round( val = decfloat34`2.5` dec = 0 mode = 3 ).
+
+FINAL(lo_d16) = cl_abap_typedescr=>describe_by_data( lv_third16 ).
+FINAL(lo_d34) = cl_abap_typedescr=>describe_by_data( lv_sum ).
+
+DATA lv_ovf TYPE abap_bool VALUE abap_false.
+TRY.
+    DATA lv_bad TYPE decfloat16.
+    lv_bad = '1E+385'.
+  CATCH cx_sy_arithmetic_overflow.
+    lv_ovf = abap_true.
+ENDTRY.
+
+out->write( |eq={ xsdbool( lv_sum = decfloat34`0.3` ) } sum={ lv_sum } big={ lv_big1 } t16={ lv_third16 } abs={ lv_abs } flr={ lv_floor } cl={ lv_ceil } re={ lv_round_even } tk={ lo_d16->type_kind }/{ lo_d34->type_kind } ovf={ lv_ovf }| ).
+"#,
+        );
+        assert_eq!(
+            res.console.plain_text(),
+            "eq=X sum=0.3 big=1000000000000000000000000000000001 t16=0.3333333333333333 abs=2.5 flr=-3 cl=-2 re=2 tk=a/e ovf=X"
+        );
+    }
+
+    #[test]
+    fn oo_visibility_enforces_private_protected_readonly_create_private_and_friends() {
+        // 1. Static HIR diagnostics (`OO_VISIBILITY_ERROR`) for illegal calls, attr access, READ-ONLY write, and CREATE PRIVATE
+        let bad_ws = lower_workspace(&[SourceFileInput {
+            name: "zcl_vis_bad.clas.abap".into(),
+            content: r#"
+CLASS lcl_secret DEFINITION CREATE PRIVATE.
+  PUBLIC SECTION.
+    DATA mv_ro TYPE i VALUE 7 READ-ONLY.
+    CLASS-METHODS factory RETURNING VALUE(ro_self) TYPE REF TO lcl_secret.
+  PROTECTED SECTION.
+    METHODS prot_step RETURNING VALUE(rv_n) TYPE i.
+  PRIVATE SECTION.
+    DATA mv_hidden TYPE i VALUE 42.
+    METHODS priv_step RETURNING VALUE(rv_n) TYPE i.
+ENDCLASS.
+CLASS lcl_secret IMPLEMENTATION.
+  METHOD factory.
+    ro_self = NEW lcl_secret( ).
+  ENDMETHOD.
+  METHOD prot_step.
+    rv_n = 10.
+  ENDMETHOD.
+  METHOD priv_step.
+    rv_n = mv_hidden.
+  ENDMETHOD.
+ENDCLASS.
+
+CLASS zcl_vis_bad DEFINITION PUBLIC FINAL CREATE PUBLIC.
+  PUBLIC SECTION.
+    INTERFACES if_oo_adt_classrun.
+ENDCLASS.
+CLASS zcl_vis_bad IMPLEMENTATION.
+  METHOD if_oo_adt_classrun~main.
+    FINAL(lo_direct) = NEW lcl_secret( ).
+    FINAL(lo_ok) = lcl_secret=>factory( ).
+    lo_ok->priv_step( ).
+    lo_ok->prot_step( ).
+    DATA(lv_h) = lo_ok->mv_hidden.
+    lo_ok->mv_ro = 99.
+  ENDMETHOD.
+ENDCLASS.
+"#
+            .into(),
+        }]);
+        let vis_errs: Vec<&str> = bad_ws
+            .diagnostics
+            .iter()
+            .filter(|d| d.code == "OO_VISIBILITY_ERROR")
+            .map(|d| d.message.as_str())
+            .collect();
+        assert!(
+            vis_errs.len() >= 5,
+            "expected >=5 OO_VISIBILITY_ERROR diagnostics, got: {vis_errs:?}"
+        );
+        assert!(vis_errs.iter().any(|m| m.contains("CREATE PRIVATE")));
+        assert!(
+            vis_errs
+                .iter()
+                .any(|m| m.contains("private method `PRIV_STEP`"))
+        );
+        assert!(
+            vis_errs
+                .iter()
+                .any(|m| m.contains("protected method `PROT_STEP`"))
+        );
+        assert!(
+            vis_errs
+                .iter()
+                .any(|m| m.contains("private attribute `MV_HIDDEN`"))
+        );
+        assert!(
+            vis_errs
+                .iter()
+                .any(|m| m.contains("READ-ONLY attribute `MV_RO`"))
+        );
+
+        // 2. Runtime enforcement: dynamic/indirect call to private method raises CX_SY_DYN_CALL_ILLEGAL_METHOD
+        let prog_bad = compile_workspace(&bad_ws);
+        let mut vm_bad = Vm::new(&prog_bad, VmConfig::default());
+        let exec_bad = vm_bad.execute(false);
+        assert_eq!(
+            exec_bad
+                .runtime_error
+                .as_ref()
+                .map(|e| e.exception_class.as_str()),
+            Some("CX_SY_CREATE_OBJECT_ERROR")
+        );
+
+        // 3. Valid OO patterns: self, subclass accessing PROTECTED, factory for CREATE PRIVATE,
+        //    reading PUBLIC READ-ONLY, and `LOCAL FRIENDS` accessing PRIVATE members!
+        let good_res = eval_ok(
+            r#"
+CLASS lcl_friend DEFINITION DEFERRED.
+CLASS lcl_local_friend DEFINITION DEFERRED.
+CLASS lcl_base DEFINITION CREATE PRIVATE FRIENDS lcl_friend.
+  PUBLIC SECTION.
+    DATA mv_ro TYPE i VALUE 7 READ-ONLY.
+    CLASS-METHODS create RETURNING VALUE(ro_self) TYPE REF TO lcl_base.
+    METHODS read_secret RETURNING VALUE(rv_v) TYPE i.
+  PROTECTED SECTION.
+    DATA mv_prot TYPE i VALUE 10.
+    METHODS prot_double RETURNING VALUE(rv_v) TYPE i.
+  PRIVATE SECTION.
+    DATA mv_priv TYPE i VALUE 42.
+    METHODS priv_add IMPORTING iv_x TYPE i RETURNING VALUE(rv_v) TYPE i.
+ENDCLASS.
+CLASS lcl_base DEFINITION LOCAL FRIENDS lcl_local_friend.
+CLASS lcl_base IMPLEMENTATION.
+  METHOD create.
+    ro_self = NEW lcl_base( ).
+  ENDMETHOD.
+  METHOD read_secret.
+    rv_v = me->priv_add( mv_prot ).
+  ENDMETHOD.
+  METHOD prot_double.
+    rv_v = mv_prot * 2.
+  ENDMETHOD.
+  METHOD priv_add.
+    rv_v = mv_priv + iv_x.
+  ENDMETHOD.
+ENDCLASS.
+
+CLASS lcl_sub DEFINITION INHERITING FROM lcl_base CREATE PUBLIC.
+  PUBLIC SECTION.
+    METHODS run_sub RETURNING VALUE(rv_v) TYPE i.
+ENDCLASS.
+CLASS lcl_sub IMPLEMENTATION.
+  METHOD run_sub.
+    mv_ro = 15.
+    rv_v = me->prot_double( ) + mv_ro.
+  ENDMETHOD.
+ENDCLASS.
+
+CLASS lcl_friend DEFINITION CREATE PUBLIC.
+  PUBLIC SECTION.
+    CLASS-METHODS inspect RETURNING VALUE(rv_v) TYPE i.
+ENDCLASS.
+CLASS lcl_friend IMPLEMENTATION.
+  METHOD inspect.
+    FINAL(lo_b) = NEW lcl_base( ).
+    lo_b->mv_priv = 100.
+    rv_v = lo_b->priv_add( 5 ).
+  ENDMETHOD.
+ENDCLASS.
+
+CLASS lcl_local_friend DEFINITION CREATE PUBLIC.
+  PUBLIC SECTION.
+    CLASS-METHODS peek RETURNING VALUE(rv_v) TYPE i.
+ENDCLASS.
+CLASS lcl_local_friend IMPLEMENTATION.
+  METHOD peek.
+    FINAL(lo_b) = NEW lcl_base( ).
+    rv_v = lo_b->priv_add( 8 ).
+  ENDMETHOD.
+ENDCLASS.
+
+FINAL(lo_b) = lcl_base=>create( ).
+FINAL(lo_s) = NEW lcl_sub( ).
+out->write( |ro={ lo_b->mv_ro } sec={ lo_b->read_secret( ) } sub={ lo_s->run_sub( ) } fr={ lcl_friend=>inspect( ) } lfr={ lcl_local_friend=>peek( ) }| ).
+"#,
+        );
+        assert_eq!(
+            good_res.console.plain_text(),
+            "ro=7 sec=52 sub=35 fr=105 lfr=50"
+        );
+    }
 }

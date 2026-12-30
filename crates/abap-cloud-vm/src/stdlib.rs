@@ -738,6 +738,7 @@ pub fn eval_pure_builtin_parts(
             Some(AbapValue::Int4(n)) => Ok(AbapValue::Int4(n.abs())),
             Some(AbapValue::Int8(n)) => Ok(AbapValue::Int8(n.abs())),
             Some(AbapValue::Float(n)) => Ok(AbapValue::Float(n.abs())),
+            Some(AbapValue::DecFloat(d)) => Ok(AbapValue::DecFloat(d.abs())),
             Some(AbapValue::Packed(p)) => {
                 let mut cp = *p;
                 cp.raw = cp.raw.abs();
@@ -748,48 +749,71 @@ pub fn eval_pure_builtin_parts(
         },
         "SIGN" => {
             let v = get_arg("VAL").cloned().unwrap_or_else(first);
-            let f = v.to_f64().unwrap_or(0.0);
-            let s = if f > 0.0 {
-                1
-            } else if f < 0.0 {
-                -1
-            } else {
-                0
+            let s = match v {
+                AbapValue::DecFloat(d) => d.coeff.signum() as i32,
+                _ => {
+                    let f = v.to_f64().unwrap_or(0.0);
+                    if f > 0.0 {
+                        1
+                    } else if f < 0.0 {
+                        -1
+                    } else {
+                        0
+                    }
+                }
             };
             Ok(AbapValue::Int4(s))
         }
-        "CEIL" => {
-            let f = get_arg("VAL")
-                .cloned()
-                .unwrap_or_else(first)
-                .to_f64()
-                .unwrap_or(0.0);
-            Ok(AbapValue::Int8(f.ceil() as i64))
-        }
-        "FLOOR" => {
-            let f = get_arg("VAL")
-                .cloned()
-                .unwrap_or_else(first)
-                .to_f64()
-                .unwrap_or(0.0);
-            Ok(AbapValue::Int8(f.floor() as i64))
-        }
-        "TRUNC" => {
-            let f = get_arg("VAL")
-                .cloned()
-                .unwrap_or_else(first)
-                .to_f64()
-                .unwrap_or(0.0);
-            Ok(AbapValue::Int8(f.trunc() as i64))
-        }
-        "FRAC" => {
-            let f = get_arg("VAL")
-                .cloned()
-                .unwrap_or_else(first)
-                .to_f64()
-                .unwrap_or(0.0);
-            Ok(AbapValue::Float(f.fract()))
-        }
+        "CEIL" => match get_arg("VAL").or_else(first_ref) {
+            Some(AbapValue::DecFloat(d)) => {
+                Ok(AbapValue::DecFloat(d.ceil().map_err(|e| e.to_string())?))
+            }
+            _ => {
+                let f = get_arg("VAL")
+                    .cloned()
+                    .unwrap_or_else(first)
+                    .to_f64()
+                    .unwrap_or(0.0);
+                Ok(AbapValue::Int8(f.ceil() as i64))
+            }
+        },
+        "FLOOR" => match get_arg("VAL").or_else(first_ref) {
+            Some(AbapValue::DecFloat(d)) => {
+                Ok(AbapValue::DecFloat(d.floor().map_err(|e| e.to_string())?))
+            }
+            _ => {
+                let f = get_arg("VAL")
+                    .cloned()
+                    .unwrap_or_else(first)
+                    .to_f64()
+                    .unwrap_or(0.0);
+                Ok(AbapValue::Int8(f.floor() as i64))
+            }
+        },
+        "TRUNC" => match get_arg("VAL").or_else(first_ref) {
+            Some(AbapValue::DecFloat(d)) => Ok(AbapValue::DecFloat(d.trunc())),
+            _ => {
+                let f = get_arg("VAL")
+                    .cloned()
+                    .unwrap_or_else(first)
+                    .to_f64()
+                    .unwrap_or(0.0);
+                Ok(AbapValue::Int8(f.trunc() as i64))
+            }
+        },
+        "FRAC" => match get_arg("VAL").or_else(first_ref) {
+            Some(AbapValue::DecFloat(d)) => {
+                Ok(AbapValue::DecFloat(d.frac().map_err(|e| e.to_string())?))
+            }
+            _ => {
+                let f = get_arg("VAL")
+                    .cloned()
+                    .unwrap_or_else(first)
+                    .to_f64()
+                    .unwrap_or(0.0);
+                Ok(AbapValue::Float(f.fract()))
+            }
+        },
         "SQRT" => {
             let f = get_arg("VAL")
                 .cloned()
@@ -809,10 +833,16 @@ pub fn eval_pure_builtin_parts(
         }
         "ROUND" => {
             let val = get_arg("VAL").cloned().unwrap_or_else(first);
-            let dec = get_arg("DEC")
-                .and_then(|v| v.to_i64().ok())
-                .unwrap_or(0)
-                .clamp(0, 14) as u8;
+            let dec_raw = get_arg("DEC").and_then(|v| v.to_i64().ok()).unwrap_or(0);
+            let mode = get_arg("MODE").and_then(|v| v.to_i64().ok()).unwrap_or(2); // ABAP default `ROUND_HALF_UP` (commercial half-away)
+            if let AbapValue::DecFloat(d) = val {
+                let half_even = mode == 3; // `CL_ABAP_MATH=>ROUND_HALF_EVEN`
+                let r = d
+                    .round_dec(dec_raw as i32, half_even)
+                    .map_err(|e| e.to_string())?;
+                return Ok(AbapValue::DecFloat(r));
+            }
+            let dec = dec_raw.clamp(0, 14) as u8;
             let pd = val.to_packed(16, 14).map_err(|e| e.to_string())?;
             let rounded = pd.rescale(16, dec).map_err(|e| e.to_string())?;
             let _ = (div_round_half_away, pow10, PackedDecimal::zero);

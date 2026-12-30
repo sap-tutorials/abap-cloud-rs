@@ -19,6 +19,7 @@ pub mod sql_lower;
 pub mod srvd_dcl_lower;
 pub mod table_lower;
 pub mod types_lower;
+pub mod visibility;
 
 pub use ddlx_lower::{
     EntityUiMetadata, LargeObjectDef, UiActionAnnotation, UiFacetDef, UiFieldAnnotation,

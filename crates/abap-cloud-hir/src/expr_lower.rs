@@ -5,7 +5,9 @@ use std::rc::Rc;
 
 use abap_cloud_syntax::abap::SyntaxKind as K;
 use abap_cloud_syntax::abap::SyntaxToken;
-use abap_cloud_value::{AbapType, AbapValue, PackedDecimal, TableKind, TableType};
+use abap_cloud_value::{
+    AbapType, AbapValue, DecFloat, DecFloatKind, PackedDecimal, TableKind, TableType,
+};
 
 use crate::model::{
     BinOp, CallReceiver, CompatibleTarget, HirCallArg, HirExpr, HirForClause, HirPlace,
@@ -1907,11 +1909,17 @@ pub fn parse_typed_literal_value(
             .parse::<i64>()
             .map(AbapValue::Int8)
             .map_err(|_| format!("invalid `int8` literal `{content_raw}`")),
-        "F" | "FLTP" | "DECFLOAT16" | "DECFLOAT34" => content_raw
+        "F" | "FLTP" => content_raw
             .trim()
             .parse::<f64>()
             .map(AbapValue::Float)
             .map_err(|_| format!("invalid float typed literal `{content_raw}`")),
+        "DECFLOAT16" => DecFloat::parse_str(content_raw.trim(), DecFloatKind::DecFloat16)
+            .map(AbapValue::DecFloat)
+            .map_err(|e| e.to_string()),
+        "DECFLOAT34" => DecFloat::parse_str(content_raw.trim(), DecFloatKind::DecFloat34)
+            .map(AbapValue::DecFloat)
+            .map_err(|e| e.to_string()),
         "P" | "DEC" | "CURR" | "QUAN" => {
             let trimmed = content_raw.trim();
             let dec = trimmed

@@ -972,7 +972,9 @@ pub fn parse_cds_type_ref(raw: &str) -> AbapType {
     match head {
         "INT1" | "INT2" | "INT4" => AbapType::Int4,
         "INT8" => AbapType::Int8,
-        "FLTP" | "DECFLOAT16" | "DECFLOAT34" => AbapType::Float,
+        "FLTP" => AbapType::Float,
+        "DECFLOAT16" => AbapType::DecFloat16,
+        "DECFLOAT34" => AbapType::DecFloat34,
         "DEC" | "CURR" | "QUAN" => {
             let digits = nums.first().copied().unwrap_or(15);
             let dec = nums.get(1).copied().unwrap_or(2) as u8;

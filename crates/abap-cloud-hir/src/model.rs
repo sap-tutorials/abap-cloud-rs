@@ -60,11 +60,22 @@ pub struct HirInterface {
     pub types: HashMap<String, AbapType>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Visibility {
+    #[default]
+    Public,
+    Protected,
+    Private,
+}
+
 #[derive(Debug, Clone)]
 pub struct HirClass {
     pub name: String,
     pub superclass: Option<String>,
     pub interfaces: Vec<String>,
+    pub friends: Vec<String>,
+    pub create_visibility: Visibility,
     pub is_for_testing: bool,
     pub is_abstract: bool,
     pub attributes: Vec<HirAttrDecl>,
@@ -78,6 +89,8 @@ pub struct HirAttrDecl {
     pub ty: AbapType,
     pub is_static: bool,
     pub is_constant: bool,
+    pub is_read_only: bool,
+    pub visibility: Visibility,
     pub initial_expr: Option<HirExpr>,
 }
 
@@ -130,6 +143,7 @@ pub struct HirMethodSig {
     pub name: String,
     pub is_static: bool,
     pub is_for_testing: bool,
+    pub visibility: Visibility,
     pub params: Vec<HirParam>,
     pub raising: Vec<String>,
     pub rap_handler: Option<RapHandlerKind>,
