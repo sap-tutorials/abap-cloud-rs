@@ -5424,4 +5424,105 @@ ENDCLASS.
             "codes: {codes:?}"
         );
     }
+
+    #[test]
+    fn tier2_shift_translate_find_events_statics_hex_int1_int2_timestamps_and_retry() {
+        let res = eval_ok(
+            r#"
+" 1. SHIFT, TRANSLATE, FIND statements
+DATA lv_s TYPE string VALUE '00042'.
+SHIFT lv_s LEFT DELETING LEADING '0'.
+DATA lv_up TYPE string VALUE 'hello'.
+TRANSLATE lv_up TO UPPER CASE.
+DATA lv_off TYPE i.
+DATA lv_len TYPE i.
+DATA lv_cnt TYPE i.
+FIND ALL OCCURRENCES OF PCRE `\d+` IN 'a12b345c' MATCH OFFSET lv_off MATCH LENGTH lv_len MATCH COUNT lv_cnt.
+
+" 2. ABAP OO EVENTS + SET HANDLER + RAISE EVENT + ACTIVATION
+CLASS lcl_counter DEFINITION CREATE PUBLIC.
+  PUBLIC SECTION.
+    EVENTS changed EXPORTING VALUE(ev_val) TYPE i.
+    METHODS bump IMPORTING iv_n TYPE i.
+    CLASS-METHODS next_id RETURNING VALUE(rv_id) TYPE i.
+ENDCLASS.
+CLASS lcl_counter IMPLEMENTATION.
+  METHOD bump.
+    RAISE EVENT changed EXPORTING ev_val = iv_n.
+  ENDMETHOD.
+  METHOD next_id.
+    STATICS sv_seq TYPE i VALUE 10.
+    sv_seq += 1.
+    rv_id = sv_seq.
+  ENDMETHOD.
+ENDCLASS.
+
+CLASS lcl_listener DEFINITION CREATE PUBLIC.
+  PUBLIC SECTION.
+    DATA mv_sum TYPE i VALUE 0.
+    METHODS on_changed FOR EVENT changed OF lcl_counter IMPORTING ev_val.
+ENDCLASS.
+CLASS lcl_listener IMPLEMENTATION.
+  METHOD on_changed.
+    mv_sum += ev_val.
+  ENDMETHOD.
+ENDCLASS.
+
+FINAL(lo_c) = NEW lcl_counter( ).
+FINAL(lo_l) = NEW lcl_listener( ).
+SET HANDLER lo_l->on_changed FOR lo_c.
+lo_c->bump( 5 ).
+lo_c->bump( 7 ).
+SET HANDLER lo_l->on_changed FOR lo_c ACTIVATION abap_false.
+lo_c->bump( 100 ).
+
+" 3. STATICS persistence across method calls
+FINAL(lv_id1) = lcl_counter=>next_id( ).
+FINAL(lv_id2) = lcl_counter=>next_id( ).
+
+" 4. Fixed-length TYPE x LENGTH 2 + INT1/INT2 overflow bounds
+DATA lv_hex TYPE x LENGTH 2 VALUE 'AB'.
+DATA lv_i1 TYPE int1 VALUE 255.
+DATA lv_i1_ovf TYPE abap_bool VALUE abap_false.
+TRY.
+    lv_i1 = 256.
+  CATCH cx_sy_arithmetic_overflow.
+    lv_i1_ovf = abap_true.
+ENDTRY.
+DATA lv_i2_ovf TYPE abap_bool VALUE abap_false.
+TRY.
+    DATA lv_i2 TYPE int2.
+    lv_i2 = 40000.
+  CATCH cx_sy_arithmetic_overflow.
+    lv_i2_ovf = abap_true.
+ENDTRY.
+
+" 5. GET TIME STAMP + CONVERT TIME STAMP / CONVERT DATE
+DATA lv_ts TYPE string.
+GET TIME STAMP FIELD lv_ts.
+DATA lv_d TYPE d.
+DATA lv_t TYPE t.
+CONVERT TIME STAMP '20261230233000' TIME ZONE 'CET' INTO DATE lv_d TIME lv_t.
+DATA lv_rt_ts TYPE string.
+CONVERT DATE lv_d TIME lv_t INTO TIME STAMP lv_rt_ts TIME ZONE 'CET'.
+
+" 6. RETRY inside CATCH block
+DATA lv_try_count TYPE i VALUE 0.
+TRY.
+    lv_try_count += 1.
+    IF lv_try_count < 3.
+      RAISE EXCEPTION TYPE cx_sy_zerodivide.
+    ENDIF.
+  CATCH cx_sy_zerodivide.
+    RETRY.
+ENDTRY.
+
+out->write( |str={ lv_s }/{ lv_up }/{ lv_off }:{ lv_len }:{ lv_cnt } evt={ lo_l->mv_sum } stat={ lv_id1 }/{ lv_id2 } hex={ lv_hex } ovf={ lv_i1_ovf }/{ lv_i2_ovf } tz={ lv_d }:{ lv_t }:{ lv_rt_ts } retry={ lv_try_count }| ).
+"#,
+        );
+        assert_eq!(
+            res.console.plain_text(),
+            "str=42/HELLO/4:3:2 evt=12 stat=11/12 hex=AB00 ovf=X/X tz=20261231:003000:20261230233000 retry=3"
+        );
+    }
 }

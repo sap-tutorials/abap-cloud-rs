@@ -457,6 +457,7 @@ fn check_stmts(
                 ty,
                 init,
                 is_readonly,
+                ..
             } => {
                 env.types.insert(name.clone(), ty.clone());
                 if *is_readonly {
@@ -595,6 +596,7 @@ fn check_stmts(
                 class_name,
                 args,
                 instance,
+                ..
             } => {
                 if let Some(c) = class_name {
                     check_instantiation(caller_cls, c, loc, classes, diagnostics);

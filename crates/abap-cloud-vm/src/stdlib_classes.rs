@@ -725,6 +725,22 @@ impl Vm<'_> {
     fn alloc_rtti_for_type(&mut self, ty: &AbapType) -> AbapValue {
         let mut attrs = HashMap::new();
         let (descr_cls, kind, type_kind, length, decimals, abs_name) = match ty {
+            AbapType::Int1 => (
+                "CL_ABAP_ELEMDESCR",
+                "E",
+                "b",
+                1,
+                0,
+                "\\TYPE=INT1".to_string(),
+            ),
+            AbapType::Int2 => (
+                "CL_ABAP_ELEMDESCR",
+                "E",
+                "s",
+                2,
+                0,
+                "\\TYPE=INT2".to_string(),
+            ),
             AbapType::Int4 => ("CL_ABAP_ELEMDESCR", "E", "I", 4, 0, "\\TYPE=I".to_string()),
             AbapType::Int8 => (
                 "CL_ABAP_ELEMDESCR",
@@ -774,6 +790,14 @@ impl Vm<'_> {
                 0,
                 0,
                 "\\TYPE=XSTRING".to_string(),
+            ),
+            AbapType::Hex(n) => (
+                "CL_ABAP_ELEMDESCR",
+                "E",
+                "X",
+                *n as i32,
+                0,
+                "\\TYPE=X".to_string(),
             ),
             AbapType::Char(n) => (
                 "CL_ABAP_ELEMDESCR",
@@ -2192,6 +2216,8 @@ fn rtti_component_table_type() -> Rc<TableType> {
 
 fn elem_type_kind_len_dec(ty: &AbapType) -> (&'static str, i32, i32) {
     match ty {
+        AbapType::Int1 => ("b", 1, 0),
+        AbapType::Int2 => ("s", 2, 0),
         AbapType::Int4 => ("I", 4, 0),
         AbapType::Int8 => ("8", 8, 0),
         AbapType::Float => ("F", 8, 0),
@@ -2204,6 +2230,7 @@ fn elem_type_kind_len_dec(ty: &AbapType) -> (&'static str, i32, i32) {
         AbapType::Time => ("T", 6, 0),
         AbapType::Bool => ("C", 1, 0),
         AbapType::XString => ("y", 0, 0),
+        AbapType::Hex(n) => ("X", *n as i32, 0),
         AbapType::Struct(_) | AbapType::PolymorphicStruct(_) | AbapType::NamedDataType(_) => {
             ("u", 0, 0)
         }

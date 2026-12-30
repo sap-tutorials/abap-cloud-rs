@@ -153,6 +153,8 @@ pub struct HirMethodSig {
     pub params: Vec<HirParam>,
     pub raising: Vec<String>,
     pub rap_handler: Option<RapHandlerKind>,
+    /// `(event_name, source_class_or_interface)` for `METHODS m FOR EVENT <evt> OF <cls>`.
+    pub event_handler: Option<(String, String)>,
 }
 
 #[derive(Debug, Clone)]
@@ -199,6 +201,7 @@ pub enum HirStmtKind {
         ty: AbapType,
         init: Option<HirExpr>,
         is_readonly: bool,
+        is_static_local: bool,
     },
     DeclareFieldSymbol {
         name: String,
@@ -277,6 +280,57 @@ pub enum HirStmtKind {
         class_name: Option<String>,
         args: Vec<HirCallArg>,
         instance: Option<HirExpr>,
+        is_resumable: bool,
+    },
+    Retry,
+    Resume,
+    RaiseEvent {
+        event_name: String,
+        args: Vec<HirCallArg>,
+    },
+    SetHandler {
+        handlers: Vec<(CallReceiver, String)>,
+        target: Option<HirExpr>,
+        all_instances: bool,
+        activation: Option<HirExpr>,
+    },
+    Shift {
+        target: HirPlace,
+        places: Option<HirExpr>,
+        right: bool,
+        circular: bool,
+        deleting_leading: Option<HirExpr>,
+        deleting_trailing: Option<HirExpr>,
+        up_to: Option<HirExpr>,
+    },
+    Translate {
+        target: HirPlace,
+        to_upper: bool,
+    },
+    Find {
+        all_occurrences: bool,
+        is_regex: bool,
+        ignoring_case: bool,
+        pattern: HirExpr,
+        source: HirExpr,
+        match_offset: Option<HirPlace>,
+        match_length: Option<HirPlace>,
+        match_count: Option<HirPlace>,
+    },
+    GetTimeStamp {
+        target: HirPlace,
+    },
+    ConvertTimeStamp {
+        timestamp: HirExpr,
+        time_zone: HirExpr,
+        into_date: Option<HirPlace>,
+        into_time: Option<HirPlace>,
+    },
+    ConvertDateToTimeStamp {
+        date: HirExpr,
+        time: Option<HirExpr>,
+        into_timestamp: HirPlace,
+        time_zone: HirExpr,
     },
     Append {
         value: Option<HirExpr>,

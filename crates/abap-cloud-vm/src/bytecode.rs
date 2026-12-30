@@ -39,6 +39,7 @@ pub enum Op {
         ty_idx: u32,
         has_init: bool,
         is_readonly: bool,
+        is_static_local: bool,
     },
     /// Declare local field-symbol `(names[name_idx], ty_idx)`.
     DeclareFs { name_idx: u32, ty_idx: u32 },

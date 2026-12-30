@@ -613,7 +613,7 @@ impl AbapValue {
     #[must_use]
     pub fn initial_for(ty: &AbapType) -> Self {
         match ty {
-            AbapType::Int4 => Self::Int4(0),
+            AbapType::Int1 | AbapType::Int2 | AbapType::Int4 => Self::Int4(0),
             AbapType::Int8 => Self::Int8(0),
             AbapType::Float => Self::Float(0.0),
             AbapType::DecFloat16 => Self::DecFloat(DecFloat::zero(DecFloatKind::DecFloat16)),
@@ -637,6 +637,7 @@ impl AbapValue {
             AbapType::Time => Self::Time(*b"000000"),
             AbapType::Bool => Self::Bool(false),
             AbapType::XString => Self::XString(Vec::new()),
+            AbapType::Hex(len) => Self::XString(vec![0u8; (*len).max(1)]),
             AbapType::Struct(st) | AbapType::PolymorphicStruct(st) => {
                 let fields = st.fields.iter().map(|f| Self::initial_for(&f.ty)).collect();
                 Self::Struct(Box::new(StructValue {
@@ -896,6 +897,18 @@ impl AbapValue {
     pub fn convert_to(&self, target: &AbapType) -> Result<Self, ValueError> {
         match target {
             AbapType::Any => Ok(self.clone()),
+            AbapType::Int1 => {
+                let n = self.to_i64()?;
+                if !(0..=255).contains(&n) {
+                    return Err(ValueError::ArithmeticOverflow);
+                }
+                Ok(Self::Int4(n as i32))
+            }
+            AbapType::Int2 => {
+                let n = self.to_i64()?;
+                let v = i16::try_from(n).map_err(|_| ValueError::ArithmeticOverflow)?;
+                Ok(Self::Int4(i32::from(v)))
+            }
             AbapType::Int4 => {
                 let n = self.to_i64()?;
                 let v = i32::try_from(n).map_err(|_| ValueError::ArithmeticOverflow)?;
@@ -1018,6 +1031,14 @@ impl AbapValue {
                     Ok(Self::XString(bytes))
                 }
             },
+            AbapType::Hex(len) => {
+                let target_len = (*len).max(1);
+                let Self::XString(mut bytes) = self.convert_to(&AbapType::XString)? else {
+                    unreachable!()
+                };
+                bytes.resize(target_len, 0);
+                Ok(Self::XString(bytes))
+            }
             AbapType::PolymorphicStruct(req_st) => match self {
                 Self::Struct(src_st) => {
                     // Validate every required component in `ANY STRUCTURE CONTAINING ...` (order-independent)

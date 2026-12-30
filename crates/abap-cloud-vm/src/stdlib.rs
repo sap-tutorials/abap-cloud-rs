@@ -983,6 +983,22 @@ pub fn format_utclong_epoch_secs(total_secs: f64) -> String {
 
 // ─── Bounded Pure-Rust PCRE Subset Engine (`MiniRegex`) ───────────────────────
 
+/// Compile `pattern` and return all `(char_offset, char_len)` matches in `text`.
+#[must_use]
+pub(crate) fn find_all_regex_matches(
+    pattern: &str,
+    text: &str,
+    ignore_case: bool,
+) -> Vec<(usize, usize)> {
+    let Ok(re) = MiniRegex::compile(pattern, ignore_case) else {
+        return Vec::new();
+    };
+    re.find_all(text)
+        .into_iter()
+        .map(|m| (m.start_char, m.end_char.saturating_sub(m.start_char)))
+        .collect()
+}
+
 #[derive(Debug, Clone)]
 pub struct RegexMatch {
     pub start_char: usize,

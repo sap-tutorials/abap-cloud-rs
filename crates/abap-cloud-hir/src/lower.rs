@@ -588,6 +588,7 @@ pub fn lower_workspace_with_tables(
                 }],
                 raising: Vec::new(),
                 rap_handler: None,
+                event_handler: None,
             },
             locals,
             body,
@@ -1311,6 +1312,7 @@ fn default_known_interface_sig(mname: &str) -> HirMethodSig {
             }],
             raising: Vec::new(),
             rap_handler: None,
+            event_handler: None,
         };
     }
     if mname == "IF_HTTP_SERVICE_EXTENSION~HANDLE_REQUEST" {
@@ -1340,6 +1342,7 @@ fn default_known_interface_sig(mname: &str) -> HirMethodSig {
             ],
             raising: Vec::new(),
             rap_handler: None,
+            event_handler: None,
         };
     }
     if mname == "GET_TEXT" || mname == "IF_MESSAGE~GET_TEXT" {
@@ -1360,6 +1363,7 @@ fn default_known_interface_sig(mname: &str) -> HirMethodSig {
             }],
             raising: Vec::new(),
             rap_handler: None,
+            event_handler: None,
         };
     }
     HirMethodSig {
@@ -1373,6 +1377,7 @@ fn default_known_interface_sig(mname: &str) -> HirMethodSig {
         params: Vec::new(),
         raising: Vec::new(),
         rap_handler: None,
+        event_handler: None,
     }
 }
 
@@ -1615,6 +1620,7 @@ fn parse_method_sig_stmt(
     let mut is_abstract = false;
     let mut is_final = false;
     let mut is_redefinition = false;
+    let mut event_handler = None;
     let mut params = Vec::new();
     let mut raising = Vec::new();
     let mut current_kind = ParamKind::Importing;
@@ -1623,6 +1629,19 @@ fn parse_method_sig_stmt(
         if kw_at(&toks, cur, "FOR") && kw_at(&toks, cur + 1, "TESTING") {
             is_for_testing = true;
             cur += 2;
+            continue;
+        }
+        if kw_at(&toks, cur, "FOR") && kw_at(&toks, cur + 1, "EVENT") && cur + 2 < toks.len() {
+            let evt = toks[cur + 2].text().to_ascii_uppercase();
+            cur += 3;
+            let src_cls = if kw_at(&toks, cur, "OF") && cur + 1 < toks.len() {
+                let (c, next_c) = read_qualified_name(&toks, cur + 1);
+                cur = next_c;
+                c.to_ascii_uppercase()
+            } else {
+                String::new()
+            };
+            event_handler = Some((evt, src_cls));
             continue;
         }
         if kw_at(&toks, cur, "ABSTRACT") {
@@ -1744,6 +1763,7 @@ fn parse_method_sig_stmt(
         params,
         raising,
         rap_handler: None,
+        event_handler,
     }]
 }
 
@@ -1968,6 +1988,7 @@ fn parse_rap_handler_method_sig(
         params,
         raising: Vec::new(),
         rap_handler,
+        event_handler: None,
     }
 }
 
@@ -2075,6 +2096,7 @@ fn lower_body_items(items: &[BodyItem], ctx: &mut MethodLowerCtx<'_>) -> Vec<Hir
                                 ty: sty,
                                 init: Some(HirExpr::Literal(sv)),
                                 is_readonly: true,
+                                is_static_local: false,
                             },
                             loc,
                         });
@@ -2090,6 +2112,7 @@ fn lower_body_items(items: &[BodyItem], ctx: &mut MethodLowerCtx<'_>) -> Vec<Hir
                                     ty: parsed_enum.base_type.clone(),
                                     init: Some(HirExpr::Literal(mval.clone())),
                                     is_readonly: true,
+                                    is_static_local: false,
                                 },
                                 loc: loc.clone(),
                             });
@@ -2115,6 +2138,7 @@ fn lower_body_items(items: &[BodyItem], ctx: &mut MethodLowerCtx<'_>) -> Vec<Hir
                                 ty: sty,
                                 init: None,
                                 is_readonly: head == "CONSTANTS",
+                                is_static_local: head == "STATICS",
                             },
                             loc,
                         });
@@ -2761,6 +2785,7 @@ fn lower_single_stmt(stmt: &Statement, ctx: &mut MethodLowerCtx<'_>) -> Option<H
         K::DataStmt | K::ConstantsStmt | K::StaticsStmt => {
             // Note: `DATA(lv) = expr.` is parsed by `abap-cloud-syntax` as `AssignmentStmt`, NOT `DataStmt`!
             let is_const = stmt.kind() == K::ConstantsStmt;
+            let is_static_local = stmt.kind() == K::StaticsStmt;
             let mut attr = parse_attr_decl_stmt(stmt, false, is_const, &scope)?;
             // Support `LIKE <var>` / `LIKE LINE OF <itab>` / `LIKE [STANDARD|SORTED|HASHED] TABLE OF <var>`
             if let Some(like_pos) = toks
@@ -2781,6 +2806,7 @@ fn lower_single_stmt(stmt: &Statement, ctx: &mut MethodLowerCtx<'_>) -> Option<H
                     ty: attr.ty,
                     init: attr.initial_expr,
                     is_readonly: is_const,
+                    is_static_local,
                 },
                 loc,
             })
@@ -2976,10 +3002,34 @@ fn lower_single_stmt(stmt: &Statement, ctx: &mut MethodLowerCtx<'_>) -> Option<H
                 loc,
             })
         }
+        K::RetryStmt => Some(HirStmt {
+            kind: HirStmtKind::Retry,
+            loc,
+        }),
+        K::ResumeStmt => Some(HirStmt {
+            kind: HirStmtKind::Resume,
+            loc,
+        }),
+        K::RaiseEventStmt => lower_raise_event_stmt(&toks, loc, &scope),
+        K::SetHandlerStmt => lower_set_handler_stmt(&toks, loc, &scope),
+        K::GetTimeStampStmt => lower_get_time_stamp_stmt(&toks, loc, &scope),
+        K::ConvertStmt => lower_convert_stmt(&toks, loc, &scope),
+        K::ShiftStmt => lower_shift_stmt(&toks, loc, &scope),
+        K::TranslateStmt => lower_translate_stmt(&toks, loc, &scope),
+        K::FindStmt => lower_find_stmt(&toks, loc, &scope),
         K::RaiseExceptionStmt => {
-            // `RAISE EXCEPTION NEW zcx_foo( ... )` OR `RAISE EXCEPTION TYPE zcx_foo [EXPORTING ...]` OR `RAISE EXCEPTION lx_err`
-            let mut cur = 2; // skip `RAISE EXCEPTION`
+            // `RAISE [RESUMABLE] EXCEPTION NEW zcx_foo( ... )` OR `RAISE [RESUMABLE] EXCEPTION TYPE zcx_foo [EXPORTING ...]`
+            let mut cur = 1; // skip `RAISE`
+            let mut is_resumable = false;
             if kw_at(&toks, cur, "RESUMABLE") {
+                is_resumable = true;
+                cur += 1;
+            }
+            if kw_at(&toks, cur, "EXCEPTION") {
+                cur += 1;
+            }
+            if kw_at(&toks, cur, "RESUMABLE") {
+                is_resumable = true;
                 cur += 1;
             }
             if kw_at(&toks, cur, "TYPE") && cur + 1 < toks.len() {
@@ -2991,6 +3041,7 @@ fn lower_single_stmt(stmt: &Statement, ctx: &mut MethodLowerCtx<'_>) -> Option<H
                         class_name: Some(cname.to_ascii_uppercase()),
                         args,
                         instance: None,
+                        is_resumable,
                     },
                     loc,
                 })
@@ -3002,6 +3053,7 @@ fn lower_single_stmt(stmt: &Statement, ctx: &mut MethodLowerCtx<'_>) -> Option<H
                         class_name: None,
                         args: Vec::new(),
                         instance: Some(expr),
+                        is_resumable,
                     },
                     loc,
                 })
@@ -3871,6 +3923,407 @@ fn lower_call_transformation_stmt(
             result_is_json,
             result_raw,
             results,
+        },
+        loc,
+    })
+}
+
+fn lower_raise_event_stmt(
+    toks: &[abap_cloud_syntax::abap::SyntaxToken],
+    loc: SourceLoc,
+    scope: &TypeScope<'_>,
+) -> Option<HirStmt> {
+    // `RAISE EVENT <evt> [EXPORTING p1 = v1 ...]`
+    if toks.len() < 3 {
+        return None;
+    }
+    let event_name = toks[2].text().to_ascii_uppercase();
+    let mut cur = 3;
+    if kw_at(toks, cur, "EXPORTING") {
+        cur += 1;
+    }
+    let mut ep = ExprParser::new(&toks[cur..], scope);
+    let args = ep.parse_call_args_until_rparen().unwrap_or_default();
+    Some(HirStmt {
+        kind: HirStmtKind::RaiseEvent { event_name, args },
+        loc,
+    })
+}
+
+fn lower_set_handler_stmt(
+    toks: &[abap_cloud_syntax::abap::SyntaxToken],
+    loc: SourceLoc,
+    scope: &TypeScope<'_>,
+) -> Option<HirStmt> {
+    // `SET HANDLER <h1 [h2 ...]> [FOR <sender> | FOR ALL INSTANCES] [ACTIVATION <flag>]`
+    let mut cur = 2; // skip `SET HANDLER`
+    let mut handlers: Vec<(crate::model::CallReceiver, String)> = Vec::new();
+    while cur < toks.len() && !kw_at(toks, cur, "FOR") && !kw_at(toks, cur, "ACTIVATION") {
+        if cur + 2 < toks.len() && toks[cur + 1].kind() == K::Selector {
+            let lhs = toks[cur].text().to_ascii_uppercase();
+            let sel = toks[cur + 1].text();
+            let meth = toks[cur + 2].text().to_ascii_uppercase();
+            let recv = if sel == "=>" {
+                crate::model::CallReceiver::Static(lhs)
+            } else {
+                crate::model::CallReceiver::Expr(Box::new(HirExpr::Var(lhs)))
+            };
+            handlers.push((recv, meth));
+            cur += 3;
+        } else {
+            let meth = toks[cur].text().to_ascii_uppercase();
+            handlers.push((crate::model::CallReceiver::ImplicitMe, meth));
+            cur += 1;
+        }
+    }
+
+    let mut target = None;
+    let mut all_instances = false;
+    let mut activation = None;
+    while cur < toks.len() {
+        if kw_at(toks, cur, "FOR") {
+            cur += 1;
+            if kw_at(toks, cur, "ALL") && kw_at(toks, cur + 1, "INSTANCES") {
+                all_instances = true;
+                cur += 2;
+            } else {
+                let end = toks[cur..]
+                    .iter()
+                    .position(|t| t.text().eq_ignore_ascii_case("ACTIVATION"))
+                    .map_or(toks.len(), |p| cur + p);
+                let mut ep = ExprParser::new(&toks[cur..end], scope);
+                target = ep.parse_expr().ok();
+                cur = end;
+            }
+        } else if kw_at(toks, cur, "ACTIVATION") {
+            cur += 1;
+            let mut ep = ExprParser::new(&toks[cur..], scope);
+            activation = ep.parse_expr().ok();
+            cur = toks.len();
+        } else {
+            cur += 1;
+        }
+    }
+
+    Some(HirStmt {
+        kind: HirStmtKind::SetHandler {
+            handlers,
+            target,
+            all_instances,
+            activation,
+        },
+        loc,
+    })
+}
+
+fn lower_get_time_stamp_stmt(
+    toks: &[abap_cloud_syntax::abap::SyntaxToken],
+    loc: SourceLoc,
+    scope: &TypeScope<'_>,
+) -> Option<HirStmt> {
+    // `GET TIME STAMP FIELD <target>`
+    let fpos = toks
+        .iter()
+        .position(|t| t.text().eq_ignore_ascii_case("FIELD"))?;
+    let mut ep = ExprParser::new(&toks[fpos + 1..], scope);
+    let target = ep.parse_place().ok()?;
+    Some(HirStmt {
+        kind: HirStmtKind::GetTimeStamp { target },
+        loc,
+    })
+}
+
+fn lower_convert_stmt(
+    toks: &[abap_cloud_syntax::abap::SyntaxToken],
+    loc: SourceLoc,
+    scope: &TypeScope<'_>,
+) -> Option<HirStmt> {
+    // 1. `CONVERT TIME STAMP <ts> TIME ZONE <tz> INTO [DATE <d>] [TIME <t>]`
+    if kw_at(toks, 1, "TIME") && kw_at(toks, 2, "STAMP") {
+        let tz_pos = toks[3..]
+            .windows(2)
+            .position(|w| {
+                w[0].text().eq_ignore_ascii_case("TIME") && w[1].text().eq_ignore_ascii_case("ZONE")
+            })
+            .map(|p| 3 + p)?;
+        let into_pos = toks[tz_pos + 2..]
+            .iter()
+            .position(|t| t.text().eq_ignore_ascii_case("INTO"))
+            .map(|p| tz_pos + 2 + p)?;
+        let mut ts_ep = ExprParser::new(&toks[3..tz_pos], scope);
+        let timestamp = ts_ep.parse_expr().ok()?;
+        let mut tz_ep = ExprParser::new(&toks[tz_pos + 2..into_pos], scope);
+        let time_zone = tz_ep.parse_expr().ok()?;
+        let mut into_date = None;
+        let mut into_time = None;
+        let mut cur = into_pos + 1;
+        while cur < toks.len() {
+            if kw_at(toks, cur, "DATE") {
+                cur += 1;
+                let mut pep = ExprParser::new(&toks[cur..], scope);
+                if let Ok(p) = pep.parse_place() {
+                    into_date = Some(p);
+                    cur += pep.pos();
+                } else {
+                    break;
+                }
+            } else if kw_at(toks, cur, "TIME") {
+                cur += 1;
+                let mut pep = ExprParser::new(&toks[cur..], scope);
+                if let Ok(p) = pep.parse_place() {
+                    into_time = Some(p);
+                    cur += pep.pos();
+                } else {
+                    break;
+                }
+            } else {
+                cur += 1;
+            }
+        }
+        return Some(HirStmt {
+            kind: HirStmtKind::ConvertTimeStamp {
+                timestamp,
+                time_zone,
+                into_date,
+                into_time,
+            },
+            loc,
+        });
+    }
+
+    // 2. `CONVERT DATE <d> [TIME <t>] INTO TIME STAMP <ts> TIME ZONE <tz>`
+    if kw_at(toks, 1, "DATE") {
+        let into_pos = toks[2..]
+            .iter()
+            .position(|t| t.text().eq_ignore_ascii_case("INTO"))
+            .map(|p| 2 + p)?;
+        let time_pos = toks[2..into_pos]
+            .iter()
+            .position(|t| t.text().eq_ignore_ascii_case("TIME"))
+            .map(|p| 2 + p);
+        let date_end = time_pos.unwrap_or(into_pos);
+        let mut d_ep = ExprParser::new(&toks[2..date_end], scope);
+        let date = d_ep.parse_expr().ok()?;
+        let time = time_pos.and_then(|tp| {
+            let mut t_ep = ExprParser::new(&toks[tp + 1..into_pos], scope);
+            t_ep.parse_expr().ok()
+        });
+        let mut cur = into_pos + 1;
+        if kw_at(toks, cur, "TIME") && kw_at(toks, cur + 1, "STAMP") {
+            cur += 2;
+        }
+        let tz_pos = toks[cur..]
+            .windows(2)
+            .position(|w| {
+                w[0].text().eq_ignore_ascii_case("TIME") && w[1].text().eq_ignore_ascii_case("ZONE")
+            })
+            .map(|p| cur + p)?;
+        let mut ts_ep = ExprParser::new(&toks[cur..tz_pos], scope);
+        let into_timestamp = ts_ep.parse_place().ok()?;
+        let mut tz_ep = ExprParser::new(&toks[tz_pos + 2..], scope);
+        let time_zone = tz_ep.parse_expr().ok()?;
+        return Some(HirStmt {
+            kind: HirStmtKind::ConvertDateToTimeStamp {
+                date,
+                time,
+                into_timestamp,
+                time_zone,
+            },
+            loc,
+        });
+    }
+    None
+}
+
+fn lower_shift_stmt(
+    toks: &[abap_cloud_syntax::abap::SyntaxToken],
+    loc: SourceLoc,
+    scope: &TypeScope<'_>,
+) -> Option<HirStmt> {
+    // `SHIFT <target> [BY <n> PLACES] [LEFT|RIGHT] [CIRCULAR] [DELETING LEADING|TRAILING <pat>] [UP TO <pat>]`
+    let mut ep = ExprParser::new(&toks[1..], scope);
+    let target = ep.parse_place().ok()?;
+    let mut cur = 1 + ep.pos();
+    let mut places = None;
+    let mut right = false;
+    let mut circular = false;
+    let mut deleting_leading = None;
+    let mut deleting_trailing = None;
+    let mut up_to = None;
+
+    while cur < toks.len() {
+        if kw_at(toks, cur, "BY") {
+            cur += 1;
+            let mut pep = ExprParser::new(&toks[cur..], scope);
+            if let Ok(e) = pep.parse_expr() {
+                places = Some(e);
+                cur += pep.pos();
+            }
+            if kw_at(toks, cur, "PLACES") {
+                cur += 1;
+            }
+        } else if kw_at(toks, cur, "RIGHT") {
+            right = true;
+            cur += 1;
+        } else if kw_at(toks, cur, "LEFT") {
+            right = false;
+            cur += 1;
+        } else if kw_at(toks, cur, "CIRCULAR") {
+            circular = true;
+            cur += 1;
+        } else if kw_at(toks, cur, "LEFT") && kw_at(toks, cur + 1, "DELETING") {
+            cur += 1;
+        } else if kw_at(toks, cur, "DELETING") {
+            cur += 1;
+            let trailing = kw_at(toks, cur, "TRAILING");
+            if kw_at(toks, cur, "LEADING") || trailing {
+                cur += 1;
+            }
+            let mut pep = ExprParser::new(&toks[cur..], scope);
+            if let Ok(e) = pep.parse_expr() {
+                if trailing {
+                    deleting_trailing = Some(e);
+                } else {
+                    deleting_leading = Some(e);
+                }
+                cur += pep.pos();
+            } else {
+                break;
+            }
+        } else if kw_at(toks, cur, "UP") && kw_at(toks, cur + 1, "TO") {
+            cur += 2;
+            let mut pep = ExprParser::new(&toks[cur..], scope);
+            if let Ok(e) = pep.parse_expr() {
+                up_to = Some(e);
+                cur += pep.pos();
+            } else {
+                break;
+            }
+        } else {
+            cur += 1;
+        }
+    }
+
+    Some(HirStmt {
+        kind: HirStmtKind::Shift {
+            target,
+            places,
+            right,
+            circular,
+            deleting_leading,
+            deleting_trailing,
+            up_to,
+        },
+        loc,
+    })
+}
+
+fn lower_translate_stmt(
+    toks: &[abap_cloud_syntax::abap::SyntaxToken],
+    loc: SourceLoc,
+    scope: &TypeScope<'_>,
+) -> Option<HirStmt> {
+    // `TRANSLATE <target> TO UPPER|LOWER CASE.`
+    let mut ep = ExprParser::new(&toks[1..], scope);
+    let target = ep.parse_place().ok()?;
+    let to_upper = toks.iter().any(|t| t.text().eq_ignore_ascii_case("UPPER"));
+    Some(HirStmt {
+        kind: HirStmtKind::Translate { target, to_upper },
+        loc,
+    })
+}
+
+fn lower_find_stmt(
+    toks: &[abap_cloud_syntax::abap::SyntaxToken],
+    loc: SourceLoc,
+    scope: &TypeScope<'_>,
+) -> Option<HirStmt> {
+    // `FIND [FIRST OCCURRENCE OF | ALL OCCURRENCES OF] [PCRE | REGEX] <pat> IN <src>
+    //   [IGNORING CASE] [MATCH OFFSET <o>] [MATCH LENGTH <l>] [MATCH COUNT <c>]`
+    let mut cur = 1;
+    let mut all_occurrences = false;
+    let mut is_regex = false;
+    if kw_at(toks, cur, "ALL") {
+        all_occurrences = true;
+        cur += 1;
+        if kw_at(toks, cur, "OCCURRENCES") {
+            cur += 1;
+        }
+        if kw_at(toks, cur, "OF") {
+            cur += 1;
+        }
+    } else if kw_at(toks, cur, "FIRST") {
+        cur += 1;
+        if kw_at(toks, cur, "OCCURRENCE") {
+            cur += 1;
+        }
+        if kw_at(toks, cur, "OF") {
+            cur += 1;
+        }
+    }
+    if kw_at(toks, cur, "PCRE") || kw_at(toks, cur, "REGEX") {
+        is_regex = true;
+        cur += 1;
+    } else if kw_at(toks, cur, "SUBSTRING") {
+        cur += 1;
+    }
+
+    let in_pos = toks[cur..]
+        .iter()
+        .position(|t| t.text().eq_ignore_ascii_case("IN"))
+        .map(|p| cur + p)?;
+    let mut pat_ep = ExprParser::new(&toks[cur..in_pos], scope);
+    let pattern = pat_ep.parse_expr().ok()?;
+
+    cur = in_pos + 1;
+    let src_end = (cur..toks.len())
+        .find(|&p| {
+            kw_at(toks, p, "IGNORING") || kw_at(toks, p, "RESPECTING") || kw_at(toks, p, "MATCH")
+        })
+        .unwrap_or(toks.len());
+    let mut src_ep = ExprParser::new(&toks[cur..src_end], scope);
+    let source = src_ep.parse_expr().ok()?;
+
+    let mut ignoring_case = false;
+    let mut match_offset = None;
+    let mut match_length = None;
+    let mut match_count = None;
+    cur = src_end;
+    while cur < toks.len() {
+        if kw_at(toks, cur, "IGNORING") && kw_at(toks, cur + 1, "CASE") {
+            ignoring_case = true;
+            cur += 2;
+        } else if kw_at(toks, cur, "RESPECTING") && kw_at(toks, cur + 1, "CASE") {
+            ignoring_case = false;
+            cur += 2;
+        } else if kw_at(toks, cur, "MATCH") && cur + 1 < toks.len() {
+            let sub = toks[cur + 1].text().to_ascii_uppercase();
+            cur += 2;
+            let mut pep = ExprParser::new(&toks[cur..], scope);
+            if let Ok(p) = pep.parse_place() {
+                match sub.as_str() {
+                    "OFFSET" => match_offset = Some(p),
+                    "LENGTH" => match_length = Some(p),
+                    "COUNT" => match_count = Some(p),
+                    _ => {}
+                }
+                cur += pep.pos();
+            }
+        } else {
+            cur += 1;
+        }
+    }
+
+    Some(HirStmt {
+        kind: HirStmtKind::Find {
+            all_occurrences,
+            is_regex,
+            ignoring_case,
+            pattern,
+            source,
+            match_offset,
+            match_length,
+            match_count,
         },
         loc,
     })

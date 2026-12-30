@@ -168,6 +168,21 @@ enum FlowOutcome {
     MethodReturn(Option<AbapValue>),
     LoopExit,
     LoopContinue,
+    Retry,
+    Resume,
+}
+
+#[derive(Debug, Clone)]
+struct EventSubscription {
+    /// Event name (uppercase) and source class/interface name (uppercase).
+    event_name: String,
+    source_class: String,
+    /// `None` = static event or `FOR ALL INSTANCES`; `Some(id)` = specific sender object instance.
+    sender_filter: Option<HeapId>,
+    /// Handler receiver (`None` = static handler class, `Some(id)` = handler object instance).
+    handler_obj: Option<HeapId>,
+    handler_class: String,
+    handler_method: String,
 }
 
 #[derive(Debug, Clone)]
@@ -192,6 +207,8 @@ pub(crate) struct CallFrame {
     pub(crate) me: Option<HeapId>,
     /// Indexed local variable slots (`None` = compile-time slot not yet declared/active).
     pub(crate) slots: Vec<Option<AbapValue>>,
+    /// Declared narrow/fixed-width types (`Int1`, `Int2`, `Hex(n)`) enforced on slot writes.
+    pub(crate) slot_types: Vec<Option<AbapType>>,
     /// Slot ID -> uppercase variable name (shared from `CompiledMethod` for O(1) frame push).
     pub(crate) slot_names: Rc<Vec<String>>,
     /// Uppercase variable name -> slot ID (shared from `CompiledMethod`).
@@ -201,6 +218,7 @@ pub(crate) struct CallFrame {
     field_symbols: HashMap<String, FsBinding>,
     field_symbol_types: HashMap<String, AbapType>,
     supplied_params: HashSet<String>,
+    static_locals: HashSet<String>,
     saved_sy_index: Vec<i32>,
     current_loc: SourceLoc,
 }
@@ -218,12 +236,14 @@ impl CallFrame {
             method_name,
             me,
             slots: vec![None; method.local_names.len()],
+            slot_types: vec![None; method.local_names.len()],
             slot_names: Rc::clone(&method.local_names),
             slot_map: Rc::clone(&method.local_slots),
             dynamic_locals: HashMap::new(),
             field_symbols: HashMap::new(),
             field_symbol_types: HashMap::new(),
             supplied_params: HashSet::new(),
+            static_locals: HashSet::new(),
             saved_sy_index: Vec::new(),
             current_loc: loc,
         }
@@ -235,12 +255,14 @@ impl CallFrame {
             method_name: tag.into(),
             me: None,
             slots: Vec::new(),
+            slot_types: Vec::new(),
             slot_names: Rc::new(Vec::new()),
             slot_map: Rc::new(HashMap::new()),
             dynamic_locals: locals,
             field_symbols: HashMap::new(),
             field_symbol_types: HashMap::new(),
             supplied_params: HashSet::new(),
+            static_locals: HashSet::new(),
             saved_sy_index: Vec::new(),
             current_loc: loc,
         }
@@ -322,6 +344,7 @@ pub struct Vm<'p> {
     pub(crate) number_range_counters: HashMap<String, i64>,
     heap: Vec<HeapObject>,
     static_attrs: HashMap<(String, String), AbapValue>,
+    event_handlers: Vec<EventSubscription>,
     initialized_classes: HashSet<String>,
     pub(crate) frames: Vec<CallFrame>,
     pub(crate) console_obj_id: HeapId,
@@ -397,6 +420,7 @@ impl<'p> Vm<'p> {
             number_range_counters: HashMap::new(),
             heap,
             static_attrs: HashMap::new(),
+            event_handlers: Vec::new(),
             initialized_classes: HashSet::new(),
             frames: Vec::new(),
             console_obj_id: 0,
@@ -1425,6 +1449,20 @@ impl<'p> Vm<'p> {
         let exec_res = self.run_chunk(&cmethod.chunk);
         let finished_frame = self.frames.pop().unwrap();
 
+        // Persist any `STATICS` local variables declared in this method across calls
+        if !finished_frame.static_locals.is_empty() {
+            let scope_key = format!(
+                "__STATIC::{}::{}",
+                finished_frame.class_name, finished_frame.method_name
+            );
+            for sname in &finished_frame.static_locals {
+                if let Some(val) = finished_frame.get_local(sname) {
+                    self.static_attrs
+                        .insert((scope_key.clone(), sname.clone()), val.clone());
+                }
+            }
+        }
+
         let explicit_ret = match exec_res {
             Ok(FlowOutcome::MethodReturn(v)) => v,
             Ok(_) => None,
@@ -1821,11 +1859,12 @@ impl<'p> Vm<'p> {
                     slot,
                     ty_idx,
                     has_init,
+                    is_static_local,
                     ..
                 } => {
                     let raw_ty = &chunk.types[*ty_idx as usize];
                     let resolved_ty = self.resolve_runtime_type(raw_ty);
-                    let val = if *has_init {
+                    let init_val = if *has_init {
                         let raw = stack
                             .pop()
                             .unwrap_or_else(|| AbapValue::initial_for(&resolved_ty));
@@ -1838,7 +1877,34 @@ impl<'p> Vm<'p> {
                     } else {
                         AbapValue::initial_for(&resolved_ty)
                     };
-                    self.frames.last_mut().unwrap().slots[*slot as usize] = Some(val);
+                    let val = if *is_static_local {
+                        let (scope_key, var_name) = {
+                            let f = self.frames.last().unwrap();
+                            (
+                                format!("__STATIC::{}::{}", f.class_name, f.method_name),
+                                f.slot_names[*slot as usize].clone(),
+                            )
+                        };
+                        self.frames
+                            .last_mut()
+                            .unwrap()
+                            .static_locals
+                            .insert(var_name.clone());
+                        self.static_attrs
+                            .entry((scope_key, var_name))
+                            .or_insert(init_val)
+                            .clone()
+                    } else {
+                        init_val
+                    };
+                    let frame = self.frames.last_mut().unwrap();
+                    frame.slots[*slot as usize] = Some(val);
+                    if matches!(
+                        resolved_ty,
+                        AbapType::Int1 | AbapType::Int2 | AbapType::Hex(_)
+                    ) {
+                        frame.slot_types[*slot as usize] = Some(resolved_ty);
+                    }
                     ip += 1;
                 }
                 Op::DeclareFs { name_idx, ty_idx } => {
@@ -2499,9 +2565,32 @@ impl<'p> Vm<'p> {
             return Ok(());
         }
 
+        // Enforce narrow/fixed declared types (`Int1`, `Int2`, `Hex(n)`) on slot writes!
+        if op == AssignOp::Assign
+            && let Some(narrow_ty) = self
+                .frames
+                .last()
+                .and_then(|f| f.slot_types.get(sidx))
+                .and_then(Option::as_ref)
+                .cloned()
+        {
+            let coerced = rhs
+                .convert_to(&narrow_ty)
+                .map_err(|e| self.raise_value_error(e, loc))?;
+            self.frames.last_mut().unwrap().slots[sidx] = Some(coerced);
+            return Ok(());
+        }
+
         // Fast-path compound integer assignment directly in-place!
         if op != AssignOp::Assign {
-            if let Some(existing) = self.frames.last_mut().unwrap().slots[sidx].as_mut() {
+            let has_narrow = self
+                .frames
+                .last()
+                .and_then(|f| f.slot_types.get(sidx))
+                .is_some_and(Option::is_some);
+            if !has_narrow
+                && let Some(existing) = self.frames.last_mut().unwrap().slots[sidx].as_mut()
+            {
                 match (op, &mut *existing, &rhs) {
                     (AssignOp::AddAssign, AbapValue::Int4(a), AbapValue::Int4(b)) => {
                         if let Some(sum) = a.checked_add(*b) {
@@ -2833,51 +2922,64 @@ impl<'p> Vm<'p> {
     }
 
     fn exec_try(&mut self, desc: &crate::bytecode::TryDescriptor) -> Result<FlowOutcome, VmSignal> {
-        match self.run_chunk(&desc.body) {
-            Ok(outcome) => Ok(outcome),
-            Err(sig) => match *sig.0 {
-                VmSignalKind::AbapException {
-                    class_name,
-                    message,
-                    obj_id,
-                    loc,
-                    stack_trace,
-                } => {
-                    // Find first matching `CATCH`
-                    for catch in &desc.catches {
-                        let matched = catch
-                            .exception_classes
-                            .iter()
-                            .any(|c| self.exception_matches(&class_name, c));
-                        if matched {
-                            let obj_val = AbapValue::ObjRef {
-                                class_name: class_name.clone(),
-                                target: Some(obj_id),
-                            };
-                            if let Some(slot) = catch.into_slot {
-                                self.frames.last_mut().unwrap().slots[slot as usize] =
-                                    Some(obj_val);
-                            } else if let Some((var_name, _)) = &catch.into_var {
-                                self.frames.last_mut().unwrap().set_local(var_name, obj_val);
-                            }
-                            return self.run_chunk(&catch.body);
-                        }
-                    }
-                    // Uncaught in this TRY -> execute `CLEANUP` before re-propagating!
-                    if !desc.cleanup.code.is_empty() {
-                        let _ = self.run_chunk(&desc.cleanup)?;
-                    }
-                    Err(VmSignalKind::AbapException {
+        loop {
+            match self.run_chunk(&desc.body) {
+                Ok(outcome) => return Ok(outcome),
+                Err(sig) => match *sig.0 {
+                    VmSignalKind::AbapException {
                         class_name,
                         message,
                         obj_id,
                         loc,
                         stack_trace,
+                    } => {
+                        let mut caught_outcome = None;
+                        for catch in &desc.catches {
+                            let matched = catch
+                                .exception_classes
+                                .iter()
+                                .any(|c| self.exception_matches(&class_name, c));
+                            if matched {
+                                let obj_val = AbapValue::ObjRef {
+                                    class_name: class_name.clone(),
+                                    target: Some(obj_id),
+                                };
+                                if let Some(slot) = catch.into_slot {
+                                    self.frames.last_mut().unwrap().slots[slot as usize] =
+                                        Some(obj_val);
+                                } else if let Some((var_name, _)) = &catch.into_var {
+                                    self.frames.last_mut().unwrap().set_local(var_name, obj_val);
+                                }
+                                caught_outcome = Some(self.run_chunk(&catch.body)?);
+                                break;
+                            }
+                        }
+                        if let Some(outcome) = caught_outcome {
+                            match outcome {
+                                FlowOutcome::Retry => {
+                                    self.consume_fuel(&loc)?;
+                                    continue;
+                                }
+                                FlowOutcome::Resume => return Ok(FlowOutcome::Normal),
+                                other => return Ok(other),
+                            }
+                        }
+                        // Uncaught in this TRY -> execute `CLEANUP` before re-propagating!
+                        if !desc.cleanup.code.is_empty() {
+                            let _ = self.run_chunk(&desc.cleanup)?;
+                        }
+                        return Err(VmSignalKind::AbapException {
+                            class_name,
+                            message,
+                            obj_id,
+                            loc,
+                            stack_trace,
+                        }
+                        .into());
                     }
-                    .into())
-                }
-                other => Err(other.into()),
-            },
+                    other => return Err(other.into()),
+                },
+            }
         }
     }
 
@@ -3019,9 +3121,11 @@ impl<'p> Vm<'p> {
                 match self.run_chunk(&desc.body)? {
                     FlowOutcome::Normal | FlowOutcome::LoopContinue => {}
                     FlowOutcome::LoopExit => break,
-                    FlowOutcome::MethodReturn(v) => {
+                    other @ (FlowOutcome::MethodReturn(_)
+                    | FlowOutcome::Retry
+                    | FlowOutcome::Resume) => {
                         self.sy.tabix = saved_tabix;
-                        return Ok(FlowOutcome::MethodReturn(v));
+                        return Ok(other);
                     }
                 }
             }
@@ -3209,9 +3313,11 @@ impl<'p> Vm<'p> {
             match self.run_chunk(&desc.body)? {
                 FlowOutcome::Normal | FlowOutcome::LoopContinue => {}
                 FlowOutcome::LoopExit => break,
-                FlowOutcome::MethodReturn(v) => {
+                other @ (FlowOutcome::MethodReturn(_)
+                | FlowOutcome::Retry
+                | FlowOutcome::Resume) => {
                     self.sy.tabix = saved_tabix;
-                    return Ok(FlowOutcome::MethodReturn(v));
+                    return Ok(other);
                 }
             }
         }
@@ -3284,6 +3390,7 @@ impl<'p> Vm<'p> {
                 class_name,
                 args,
                 instance,
+                ..
             } => {
                 if let Some(cname) = class_name {
                     let obj_id = self.instantiate_object(cname, args, loc)?;
@@ -3773,6 +3880,386 @@ impl<'p> Vm<'p> {
                 self.exec_eml_rollback();
                 Ok(FlowOutcome::Normal)
             }
+            HirStmtKind::Retry => Ok(FlowOutcome::Retry),
+            HirStmtKind::Resume => Ok(FlowOutcome::Resume),
+            HirStmtKind::SetHandler {
+                handlers,
+                target,
+                all_instances,
+                activation,
+            } => {
+                let active = if let Some(act_e) = activation {
+                    is_truthy(&self.eval_expr(act_e, None, loc)?)
+                } else {
+                    true
+                };
+                let sender_filter = if *all_instances {
+                    None
+                } else if let Some(t_e) = target {
+                    match self.eval_expr(t_e, None, loc)? {
+                        AbapValue::ObjRef { target: id, .. } => id,
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+
+                for (recv, meth) in handlers {
+                    let (handler_obj, handler_class) = match recv {
+                        CallReceiver::Static(cls) => (None, cls.clone()),
+                        CallReceiver::ImplicitMe => {
+                            let f = self.frames.last().unwrap();
+                            let cls = f.me.map_or_else(
+                                || f.class_name.clone(),
+                                |id| self.heap[id].class_name.clone(),
+                            );
+                            (f.me, cls)
+                        }
+                        CallReceiver::Expr(e) => match self.eval_expr(e, None, loc)? {
+                            AbapValue::ObjRef {
+                                target: Some(id), ..
+                            } => (Some(id), self.heap[id].class_name.clone()),
+                            _ => continue,
+                        },
+                        CallReceiver::Super => continue,
+                    };
+
+                    let Some((def_cls, m_resolved)) =
+                        self.resolve_method(&handler_class, &handler_class, meth)
+                    else {
+                        continue;
+                    };
+                    let Some((evt_name, src_cls)) = self
+                        .program
+                        .classes
+                        .get(&def_cls)
+                        .and_then(|c| c.methods.get(&m_resolved))
+                        .and_then(|m| m.sig.event_handler.clone())
+                    else {
+                        continue;
+                    };
+
+                    if active {
+                        let dup = self.event_handlers.iter().any(|s| {
+                            s.event_name == evt_name
+                                && s.source_class == src_cls
+                                && s.sender_filter == sender_filter
+                                && s.handler_obj == handler_obj
+                                && s.handler_class == handler_class
+                                && s.handler_method == m_resolved
+                        });
+                        if !dup {
+                            self.event_handlers.push(EventSubscription {
+                                event_name: evt_name,
+                                source_class: src_cls,
+                                sender_filter,
+                                handler_obj,
+                                handler_class,
+                                handler_method: m_resolved,
+                            });
+                        }
+                    } else {
+                        self.event_handlers.retain(|s| {
+                            !(s.event_name == evt_name
+                                && s.handler_obj == handler_obj
+                                && s.handler_class == handler_class
+                                && s.handler_method == m_resolved
+                                && (sender_filter.is_none() || s.sender_filter == sender_filter))
+                        });
+                    }
+                }
+                Ok(FlowOutcome::Normal)
+            }
+            HirStmtKind::RaiseEvent { event_name, args } => {
+                let (sender_id, sender_cls) = {
+                    let f = self.frames.last().unwrap();
+                    let cls = f.me.map_or_else(
+                        || f.class_name.clone(),
+                        |id| self.heap[id].class_name.clone(),
+                    );
+                    (f.me, cls)
+                };
+                // Evaluate event payload arguments once in raiser's frame
+                let mut eval_args: Vec<abap_cloud_hir::HirCallArg> =
+                    Vec::with_capacity(args.len() + 1);
+                for a in args {
+                    let v = self.eval_expr(&a.expr, None, loc)?;
+                    eval_args.push(abap_cloud_hir::HirCallArg {
+                        name: a.name.clone(),
+                        expr: HirExpr::Literal(v),
+                        target_place: None,
+                    });
+                }
+                if let Some(sid) = sender_id {
+                    eval_args.push(abap_cloud_hir::HirCallArg {
+                        name: Some("SENDER".into()),
+                        expr: HirExpr::Literal(AbapValue::ObjRef {
+                            class_name: sender_cls.clone(),
+                            target: Some(sid),
+                        }),
+                        target_place: None,
+                    });
+                }
+
+                let matching: Vec<EventSubscription> = self
+                    .event_handlers
+                    .iter()
+                    .filter(|s| {
+                        s.event_name.eq_ignore_ascii_case(event_name)
+                            && (s.source_class.is_empty()
+                                || self.is_subtype_of(&sender_cls, &s.source_class))
+                            && (s.sender_filter.is_none() || s.sender_filter == sender_id)
+                    })
+                    .cloned()
+                    .collect();
+
+                for sub in matching {
+                    let _ = self.invoke_method(
+                        sub.handler_obj,
+                        &sub.handler_class,
+                        &sub.handler_class,
+                        &sub.handler_method,
+                        &eval_args,
+                        loc,
+                    )?;
+                }
+                Ok(FlowOutcome::Normal)
+            }
+            HirStmtKind::Shift {
+                target,
+                places,
+                right,
+                circular,
+                deleting_leading,
+                deleting_trailing,
+                up_to,
+            } => {
+                let cur_val = self.read_place(target, loc)?;
+                let mut s = cur_val.to_abap_string();
+                if let Some(lead_e) = deleting_leading {
+                    let pat = self.eval_expr(lead_e, None, loc)?.to_abap_string();
+                    while !pat.is_empty() && s.starts_with(&pat) {
+                        s = s[pat.len()..].to_string();
+                    }
+                    self.sy.subrc = 0;
+                } else if let Some(trail_e) = deleting_trailing {
+                    let pat = self.eval_expr(trail_e, None, loc)?.to_abap_string();
+                    while !pat.is_empty() && s.ends_with(&pat) {
+                        let new_len = s.len() - pat.len();
+                        s.truncate(new_len);
+                    }
+                    self.sy.subrc = 0;
+                } else if let Some(up_e) = up_to {
+                    let pat = self.eval_expr(up_e, None, loc)?.to_abap_string();
+                    if let Some(pos) = s.find(&pat) {
+                        if *circular {
+                            s = format!("{}{}", &s[pos..], &s[..pos]);
+                        } else {
+                            s = s[pos..].to_string();
+                        }
+                        self.sy.subrc = 0;
+                    } else {
+                        self.sy.subrc = 4;
+                    }
+                } else {
+                    let n = if let Some(pe) = places {
+                        self.eval_expr(pe, None, loc)?.to_i64().unwrap_or(1).max(0) as usize
+                    } else {
+                        1
+                    };
+                    let chars: Vec<char> = s.chars().collect();
+                    let len = chars.len();
+                    if len > 0 && n > 0 {
+                        let shift = n % len;
+                        if *circular {
+                            if *right {
+                                s = chars[len - shift..]
+                                    .iter()
+                                    .chain(&chars[..len - shift])
+                                    .collect();
+                            } else {
+                                s = chars[shift..].iter().chain(&chars[..shift]).collect();
+                            }
+                        } else if *right {
+                            let take = len.saturating_sub(n);
+                            s = format!(
+                                "{}{}",
+                                " ".repeat(n.min(len)),
+                                chars[..take].iter().collect::<String>()
+                            );
+                        } else {
+                            let start = n.min(len);
+                            s = chars[start..].iter().collect();
+                        }
+                    }
+                    self.sy.subrc = 0;
+                }
+                self.write_place(target, AssignOp::Assign, AbapValue::Str(Rc::from(s)), loc)?;
+                Ok(FlowOutcome::Normal)
+            }
+            HirStmtKind::Translate { target, to_upper } => {
+                let cur = self.read_place(target, loc)?.to_abap_string();
+                let next = if *to_upper {
+                    cur.to_uppercase()
+                } else {
+                    cur.to_lowercase()
+                };
+                self.write_place(
+                    target,
+                    AssignOp::Assign,
+                    AbapValue::Str(Rc::from(next)),
+                    loc,
+                )?;
+                Ok(FlowOutcome::Normal)
+            }
+            HirStmtKind::Find {
+                all_occurrences,
+                is_regex,
+                ignoring_case,
+                pattern,
+                source,
+                match_offset,
+                match_length,
+                match_count,
+            } => {
+                let pat = self.eval_expr(pattern, None, loc)?.to_abap_string();
+                let src = self.eval_expr(source, None, loc)?.to_abap_string();
+                let matches: Vec<(usize, usize)> = if *is_regex {
+                    crate::stdlib::find_all_regex_matches(&pat, &src, *ignoring_case)
+                } else if pat.is_empty() {
+                    Vec::new()
+                } else {
+                    let (hay, ndl) = if *ignoring_case {
+                        (src.to_lowercase(), pat.to_lowercase())
+                    } else {
+                        (src.clone(), pat.clone())
+                    };
+                    let mut out = Vec::new();
+                    let mut search_from = 0usize;
+                    while let Some(rel) = hay[search_from..].find(&ndl) {
+                        let bpos = search_from + rel;
+                        let char_off = hay[..bpos].chars().count();
+                        let char_len = ndl.chars().count();
+                        out.push((char_off, char_len));
+                        if !*all_occurrences {
+                            break;
+                        }
+                        search_from = bpos + ndl.len().max(1);
+                    }
+                    out
+                };
+
+                if matches.is_empty() {
+                    self.sy.subrc = 4;
+                    if let Some(mc) = match_count {
+                        self.write_place(mc, AssignOp::Assign, AbapValue::Int4(0), loc)?;
+                    }
+                } else {
+                    self.sy.subrc = 0;
+                    let (off, len) = if *all_occurrences {
+                        *matches.last().unwrap()
+                    } else {
+                        matches[0]
+                    };
+                    if let Some(mo) = match_offset {
+                        self.write_place(mo, AssignOp::Assign, AbapValue::Int4(off as i32), loc)?;
+                    }
+                    if let Some(ml) = match_length {
+                        self.write_place(ml, AssignOp::Assign, AbapValue::Int4(len as i32), loc)?;
+                    }
+                    if let Some(mc) = match_count {
+                        self.write_place(
+                            mc,
+                            AssignOp::Assign,
+                            AbapValue::Int4(matches.len() as i32),
+                            loc,
+                        )?;
+                    }
+                }
+                Ok(FlowOutcome::Normal)
+            }
+            HirStmtKind::GetTimeStamp { target } => {
+                let ts = format!("{}{}", self.sy.datum, self.sy.uzeit);
+                self.write_place(target, AssignOp::Assign, AbapValue::Str(Rc::from(ts)), loc)?;
+                Ok(FlowOutcome::Normal)
+            }
+            HirStmtKind::ConvertTimeStamp {
+                timestamp,
+                time_zone,
+                into_date,
+                into_time,
+            } => {
+                let ts_str = self.eval_expr(timestamp, None, loc)?.to_abap_string();
+                let tz_str = self.eval_expr(time_zone, None, loc)?.to_abap_string();
+                let digits: String = ts_str.chars().filter(char::is_ascii_digit).collect();
+                if digits.len() >= 14 {
+                    let mut d_bytes = *b"00000000";
+                    d_bytes.copy_from_slice(&digits.as_bytes()[0..8]);
+                    let mut t_bytes = *b"000000";
+                    t_bytes.copy_from_slice(&digits.as_bytes()[8..14]);
+                    let offset_sec = tz_offset_seconds(&tz_str);
+                    let total_sec = abap_cloud_value::datetime::dats_to_abap_int(&d_bytes) * 86_400
+                        + abap_cloud_value::datetime::tims_to_seconds(&t_bytes)
+                        + offset_sec;
+                    let new_days = total_sec.div_euclid(86_400);
+                    let new_secs = total_sec.rem_euclid(86_400);
+                    let out_d = abap_cloud_value::datetime::abap_int_to_dats(new_days);
+                    let out_t = abap_cloud_value::datetime::seconds_to_tims(new_secs);
+                    if let Some(dp) = into_date {
+                        self.write_place(dp, AssignOp::Assign, AbapValue::Date(out_d), loc)?;
+                    }
+                    if let Some(tp) = into_time {
+                        self.write_place(tp, AssignOp::Assign, AbapValue::Time(out_t), loc)?;
+                    }
+                    self.sy.subrc = 0;
+                } else {
+                    self.sy.subrc = 12;
+                }
+                Ok(FlowOutcome::Normal)
+            }
+            HirStmtKind::ConvertDateToTimeStamp {
+                date,
+                time,
+                into_timestamp,
+                time_zone,
+            } => {
+                let d_val = self
+                    .eval_expr(date, Some(&AbapType::Date), loc)?
+                    .convert_to(&AbapType::Date)
+                    .map_err(|e| self.raise_value_error(e, loc))?;
+                let t_val = if let Some(te) = time {
+                    self.eval_expr(te, Some(&AbapType::Time), loc)?
+                        .convert_to(&AbapType::Time)
+                        .map_err(|e| self.raise_value_error(e, loc))?
+                } else {
+                    AbapValue::Time(*b"000000")
+                };
+                let tz_str = self.eval_expr(time_zone, None, loc)?.to_abap_string();
+                let (AbapValue::Date(db), AbapValue::Time(tb)) = (d_val, t_val) else {
+                    unreachable!()
+                };
+                let offset_sec = tz_offset_seconds(&tz_str);
+                let utc_sec = abap_cloud_value::datetime::dats_to_abap_int(&db) * 86_400
+                    + abap_cloud_value::datetime::tims_to_seconds(&tb)
+                    - offset_sec;
+                let utc_days = utc_sec.div_euclid(86_400);
+                let utc_rem = utc_sec.rem_euclid(86_400);
+                let ud = abap_cloud_value::datetime::abap_int_to_dats(utc_days);
+                let ut = abap_cloud_value::datetime::seconds_to_tims(utc_rem);
+                let ts_out = format!(
+                    "{}{}",
+                    std::str::from_utf8(&ud).unwrap_or("00000000"),
+                    std::str::from_utf8(&ut).unwrap_or("000000")
+                );
+                self.write_place(
+                    into_timestamp,
+                    AssignOp::Assign,
+                    AbapValue::Str(Rc::from(ts_out)),
+                    loc,
+                )?;
+                self.sy.subrc = 0;
+                Ok(FlowOutcome::Normal)
+            }
             HirStmtKind::CaseTypeOf {
                 operand,
                 arms,
@@ -3967,7 +4454,9 @@ impl<'p> Vm<'p> {
                 match self.run_chunk(&desc.loop_body)? {
                     FlowOutcome::Normal | FlowOutcome::LoopContinue => {}
                     FlowOutcome::LoopExit => break,
-                    FlowOutcome::MethodReturn(v) => return Ok(FlowOutcome::MethodReturn(v)),
+                    other @ (FlowOutcome::MethodReturn(_)
+                    | FlowOutcome::Retry
+                    | FlowOutcome::Resume) => return Ok(other),
                 }
             }
             return Ok(FlowOutcome::Normal);
@@ -7111,6 +7600,32 @@ fn append_formatted_embed(
         }
     }
     out.push_str(&s);
+}
+
+/// Standard SAP / IANA timezone offset in seconds from UTC.
+fn tz_offset_seconds(tz: &str) -> i64 {
+    let up = tz.trim().to_ascii_uppercase();
+    match up.as_str() {
+        "" | "UTC" | "GMT" | "Z" => 0,
+        "CET" | "EUROPE/BERLIN" | "EUROPE/PARIS" | "EUROPE/ZURICH" => 3_600,
+        "CEST" => 7_200,
+        "EST" | "AMERICA/NEW_YORK" => -5 * 3_600,
+        "EDT" => -4 * 3_600,
+        "CST" | "AMERICA/CHICAGO" => -6 * 3_600,
+        "MST" | "AMERICA/DENVER" => -7 * 3_600,
+        "PST" | "AMERICA/LOS_ANGELES" => -8 * 3_600,
+        "IST" | "ASIA/KOLKATA" | "INDIA" => 5 * 3_600 + 1_800,
+        "JST" | "ASIA/TOKYO" => 9 * 3_600,
+        _ => {
+            if let Some(rest) = up.strip_prefix("UTC+") {
+                rest.parse::<i64>().unwrap_or(0) * 3_600
+            } else if let Some(rest) = up.strip_prefix("UTC-") {
+                -rest.parse::<i64>().unwrap_or(0) * 3_600
+            } else {
+                0
+            }
+        }
+    }
 }
 
 fn extract_dml_rows(val: &AbapValue, target_row_ty: &AbapType) -> Vec<StructValue> {

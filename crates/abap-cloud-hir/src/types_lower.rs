@@ -56,7 +56,9 @@ impl TypeScope<'_> {
 #[must_use]
 pub fn builtin_type_by_name(up: &str) -> Option<AbapType> {
     match up {
-        "I" | "INT4" | "INT2" | "INT1" => Some(AbapType::Int4),
+        "INT1" => Some(AbapType::Int1),
+        "INT2" => Some(AbapType::Int2),
+        "I" | "INT4" => Some(AbapType::Int4),
         "INT8" => Some(AbapType::Int8),
         "F" => Some(AbapType::Float),
         "DECFLOAT16" => Some(AbapType::DecFloat16),
@@ -82,7 +84,8 @@ pub fn builtin_type_by_name(up: &str) -> Option<AbapType> {
         "B" | "BOOL" | "BOOLEAN" | "ABAP_BOOL" | "ABAP_BOOLEAN" | "XSDBOOL" | "XSDBOOLEAN" => {
             Some(AbapType::Bool)
         }
-        "XSTRING" | "X" | "SYSUUID_X16" | "/DMO/ATTACHMENT" => Some(AbapType::XString),
+        "X" => Some(AbapType::Hex(1)),
+        "XSTRING" | "SYSUUID_X16" | "/DMO/ATTACHMENT" => Some(AbapType::XString),
         "SYSUUID_C32" => Some(AbapType::Char(32)),
         "SYSUUID_C36" => Some(AbapType::Char(36)),
         "/DMO/CARRIER_ID" => Some(AbapType::Char(3)),
@@ -521,6 +524,7 @@ pub fn parse_type_spec_tokens(
     let resolved = match up.as_str() {
         "C" => AbapType::Char(explicit_len.unwrap_or(1)),
         "N" => AbapType::Numc(explicit_len.unwrap_or(1)),
+        "X" => AbapType::Hex(explicit_len.unwrap_or(1)),
         "P" => AbapType::Packed {
             len: explicit_len.unwrap_or(8).clamp(1, 16) as u8,
             decimals: explicit_dec.unwrap_or(0).min(14),

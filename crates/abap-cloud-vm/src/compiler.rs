@@ -291,6 +291,103 @@ impl<'a> MethodSlotTable<'a> {
                     self.collect_stmt(s);
                 }
             }
+            HirStmtKind::Retry | HirStmtKind::Resume => {}
+            HirStmtKind::RaiseEvent { args, .. } => {
+                for a in args {
+                    self.collect_expr(&a.expr);
+                }
+            }
+            HirStmtKind::SetHandler {
+                handlers,
+                target,
+                activation,
+                ..
+            } => {
+                for (r, _) in handlers {
+                    if let abap_cloud_hir::CallReceiver::Expr(e) = r {
+                        self.collect_expr(e);
+                    }
+                }
+                if let Some(t) = target {
+                    self.collect_expr(t);
+                }
+                if let Some(a) = activation {
+                    self.collect_expr(a);
+                }
+            }
+            HirStmtKind::Shift {
+                target,
+                places,
+                deleting_leading,
+                deleting_trailing,
+                up_to,
+                ..
+            } => {
+                self.collect_place(target);
+                if let Some(p) = places {
+                    self.collect_expr(p);
+                }
+                if let Some(e) = deleting_leading {
+                    self.collect_expr(e);
+                }
+                if let Some(e) = deleting_trailing {
+                    self.collect_expr(e);
+                }
+                if let Some(e) = up_to {
+                    self.collect_expr(e);
+                }
+            }
+            HirStmtKind::Translate { target, .. } | HirStmtKind::GetTimeStamp { target } => {
+                self.collect_place(target);
+            }
+            HirStmtKind::Find {
+                pattern,
+                source,
+                match_offset,
+                match_length,
+                match_count,
+                ..
+            } => {
+                self.collect_expr(pattern);
+                self.collect_expr(source);
+                if let Some(p) = match_offset {
+                    self.collect_place(p);
+                }
+                if let Some(p) = match_length {
+                    self.collect_place(p);
+                }
+                if let Some(p) = match_count {
+                    self.collect_place(p);
+                }
+            }
+            HirStmtKind::ConvertTimeStamp {
+                timestamp,
+                time_zone,
+                into_date,
+                into_time,
+            } => {
+                self.collect_expr(timestamp);
+                self.collect_expr(time_zone);
+                if let Some(p) = into_date {
+                    self.collect_place(p);
+                }
+                if let Some(p) = into_time {
+                    self.collect_place(p);
+                }
+            }
+            HirStmtKind::ConvertDateToTimeStamp {
+                date,
+                time,
+                into_timestamp,
+                time_zone,
+            } => {
+                self.collect_expr(date);
+                if let Some(t) = time {
+                    self.collect_expr(t);
+                }
+                self.collect_place(into_timestamp);
+                self.collect_expr(time_zone);
+            }
             HirStmtKind::CreateData { target, .. } => self.collect_place(target),
             HirStmtKind::CallTransformation {
                 options,
@@ -1810,6 +1907,7 @@ impl<'s, 'a> ChunkBuilder<'s, 'a> {
                 ty,
                 init,
                 is_readonly,
+                is_static_local,
             } => {
                 let has_init = if let Some(init_e) = init {
                     self.emit_expr(init_e, loc);
@@ -1825,6 +1923,7 @@ impl<'s, 'a> ChunkBuilder<'s, 'a> {
                             ty_idx,
                             has_init,
                             is_readonly: *is_readonly,
+                            is_static_local: *is_static_local,
                         },
                         loc.clone(),
                     );
@@ -2053,6 +2152,7 @@ impl<'s, 'a> ChunkBuilder<'s, 'a> {
                             ty_idx: int_ty,
                             has_init: true,
                             is_readonly: false,
+                            is_static_local: false,
                         },
                         loc.clone(),
                     );
