@@ -5136,4 +5136,163 @@ out->write( |ro={ lo_b->mv_ro } sec={ lo_b->read_secret( ) } sub={ lo_s->run_sub
             "ro=7 sec=52 sub=35 fr=105 lfr=50"
         );
     }
+
+    #[test]
+    fn static_semantics_reject_final_write_abstract_instantiation_unimplemented_and_missing_params()
+    {
+        let ws = lower_workspace(&[SourceFileInput {
+            name: "zcl_sem_bad.clas.abap".into(),
+            content: r#"
+INTERFACE zif_worker.
+  METHODS work IMPORTING iv_job TYPE string RETURNING VALUE(rv_ok) TYPE abap_bool.
+ENDINTERFACE.
+
+CLASS lcl_base DEFINITION ABSTRACT.
+  PUBLIC SECTION.
+    METHODS compute ABSTRACT RETURNING VALUE(rv_n) TYPE i.
+ENDCLASS.
+CLASS lcl_base IMPLEMENTATION.
+ENDCLASS.
+
+CLASS lcl_broken DEFINITION INHERITING FROM lcl_base CREATE PUBLIC.
+  PUBLIC SECTION.
+    INTERFACES zif_worker.
+    METHODS greet IMPORTING iv_first TYPE string iv_last TYPE string RETURNING VALUE(rv_msg) TYPE string.
+ENDCLASS.
+CLASS lcl_broken IMPLEMENTATION.
+  METHOD greet.
+    iv_first = 'hacked'.
+    FINAL(lv_const) = 10.
+    lv_const = 20.
+    rv_msg = iv_first && iv_last.
+  ENDMETHOD.
+ENDCLASS.
+
+CLASS zcl_sem_bad DEFINITION PUBLIC FINAL CREATE PUBLIC.
+  PUBLIC SECTION.
+    INTERFACES if_oo_adt_classrun.
+ENDCLASS.
+CLASS zcl_sem_bad IMPLEMENTATION.
+  METHOD if_oo_adt_classrun~main.
+    FINAL(lo_abs) = NEW lcl_base( ).
+    FINAL(lo_b) = NEW lcl_broken( ).
+    lo_b->greet( iv_first = 'Ada' ).
+  ENDMETHOD.
+ENDCLASS.
+"#
+            .into(),
+        }]);
+
+        let codes: Vec<&str> = ws.diagnostics.iter().map(|d| d.code.as_str()).collect();
+        assert!(
+            codes.contains(&"OO_UNIMPLEMENTED_METHOD"),
+            "expected OO_UNIMPLEMENTED_METHOD in {codes:?}"
+        );
+        assert_eq!(
+            ws.diagnostics
+                .iter()
+                .filter(|d| d.code == "OO_UNIMPLEMENTED_METHOD")
+                .count(),
+            2,
+            "expected 2 unimplemented method diagnostics (ABSTRACT + INTERFACE): {:?}",
+            ws.diagnostics
+        );
+        assert_eq!(
+            ws.diagnostics
+                .iter()
+                .filter(|d| d.code == "SEMANTIC_FINAL_WRITE")
+                .count(),
+            2,
+            "expected 2 SEMANTIC_FINAL_WRITE diagnostics (IMPORTING + FINAL): {:?}",
+            ws.diagnostics
+        );
+        assert!(
+            codes.contains(&"OO_ABSTRACT_CLASS"),
+            "expected OO_ABSTRACT_CLASS in {codes:?}"
+        );
+        assert!(
+            codes.contains(&"OO_MISSING_MANDATORY_PARAM"),
+            "expected OO_MISSING_MANDATORY_PARAM in {codes:?}"
+        );
+
+        // Runtime guard also blocks ABSTRACT instantiation
+        let prog = compile_workspace(&ws);
+        let mut vm = Vm::new(&prog, VmConfig::default());
+        let exec = vm.execute(false);
+        assert_eq!(
+            exec.runtime_error
+                .as_ref()
+                .map(|e| e.exception_class.as_str()),
+            Some("CX_SY_CREATE_OBJECT_ERROR")
+        );
+    }
+
+    #[test]
+    fn abap_cloud_substring_bitwise_enum_assign_component_and_secondary_keys() {
+        let res = eval_ok(
+            r#"
+" 1. Offset/length substring on string & xstring
+DATA lv_text TYPE string VALUE 'ABAP_CLOUD_2611'.
+DATA lv_off TYPE i VALUE 5.
+DATA lv_len TYPE i VALUE 5.
+FINAL(lv_s1) = lv_text+0(4).
+FINAL(lv_s2) = lv_text+11.
+FINAL(lv_s3) = lv_text+lv_off(lv_len).
+
+" 2. Bitwise operations on xstring
+DATA lv_x1 TYPE xstring VALUE 'F00F'.
+DATA lv_x2 TYPE xstring VALUE '0FF0'.
+FINAL(lv_and) = lv_x1 BIT-AND lv_x2.
+FINAL(lv_or)  = lv_x1 BIT-OR lv_x2.
+FINAL(lv_xor) = lv_x1 BIT-XOR lv_x1.
+FINAL(lv_not) = BIT-NOT lv_x1.
+FINAL(lv_xslice) = lv_x1+1(1).
+
+" 3. TYPES BEGIN OF ENUM (structured & flat)
+TYPES: BEGIN OF ENUM ty_status STRUCTURE status BASE TYPE c,
+         initial VALUE IS INITIAL,
+         open    VALUE 'O',
+         closed  VALUE 'C',
+       END OF ENUM ty_status STRUCTURE status.
+DATA lv_st TYPE ty_status VALUE status-open.
+
+" 4. Dynamic ASSIGN COMPONENT ... OF STRUCTURE (read & in-place mutation + miss)
+TYPES: BEGIN OF ty_prod,
+         code  TYPE c LENGTH 4,
+         price TYPE i,
+       END OF ty_prod.
+DATA ls_p TYPE ty_prod VALUE VALUE #( code = 'P01' price = 100 ).
+ASSIGN COMPONENT 'PRICE' OF STRUCTURE ls_p TO FIELD-SYMBOL(<lv_price>).
+<lv_price> = 250.
+ASSIGN COMPONENT 1 OF STRUCTURE ls_p TO FIELD-SYMBOL(<lv_code>).
+DATA lv_miss_subrc TYPE i.
+ASSIGN COMPONENT 'NO_SUCH' OF STRUCTURE ls_p TO FIELD-SYMBOL(<lv_none>).
+lv_miss_subrc = sy-subrc.
+
+" 5. Secondary table keys (SORTED iteration order + UNIQUE HASHED duplicate guard)
+TYPES ty_prods TYPE STANDARD TABLE OF ty_prod WITH EMPTY KEY
+  WITH NON-UNIQUE SORTED KEY by_price COMPONENTS price
+  WITH UNIQUE HASHED KEY by_code COMPONENTS code.
+DATA lt_p TYPE ty_prods.
+INSERT VALUE #( code = 'B' price = 300 ) INTO TABLE lt_p.
+INSERT VALUE #( code = 'A' price = 100 ) INTO TABLE lt_p.
+INSERT VALUE #( code = 'C' price = 200 ) INTO TABLE lt_p.
+" Duplicate on UNIQUE secondary key `by_code` rejected (sy-subrc = 4)
+INSERT VALUE #( code = 'A' price = 999 ) INTO TABLE lt_p.
+FINAL(lv_dup_rc) = sy-subrc.
+
+DATA lv_order TYPE string.
+LOOP AT lt_p INTO DATA(ls_it) USING KEY by_price.
+  lv_order = lv_order && ls_it-code.
+ENDLOOP.
+FINAL(lv_by_code) = lt_p[ KEY by_code code = 'C' ]-price.
+
+out->write( |sub={ lv_s1 }/{ lv_s2 }/{ lv_s3 } bit={ lv_and }/{ lv_or }/{ lv_xor }/{ lv_not }/{ lv_xslice } enum={ lv_st } comp={ <lv_code> }:{ ls_p-price }/{ lv_miss_subrc } key={ lv_order }/{ lv_by_code }/{ lv_dup_rc }| ).
+"#,
+        );
+        assert_eq!(
+            res.console.plain_text(),
+            "sub=ABAP/2611/CLOUD bit=0000/FFFF/0000/0FF0/0F enum=O comp=P01:250/4 key=ACB/200/4"
+        );
+    }
 }

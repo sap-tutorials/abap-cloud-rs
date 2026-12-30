@@ -213,6 +213,14 @@ impl<'a> MethodSlotTable<'a> {
             HirStmtKind::AssignFieldSymbol { target, .. } | HirStmtKind::Clear(target) => {
                 self.collect_place(target);
             }
+            HirStmtKind::AssignComponent {
+                component,
+                structure,
+                ..
+            } => {
+                self.collect_expr(component);
+                self.collect_place(structure);
+            }
             HirStmtKind::Expr(e) | HirStmtKind::Check(e) | HirStmtKind::Assert(e) => {
                 self.collect_expr(e);
             }
@@ -586,6 +594,19 @@ impl<'a> MethodSlotTable<'a> {
                             self.collect_expr(c_expr);
                         }
                     }
+                }
+            }
+            HirExpr::Substring {
+                base,
+                offset,
+                length,
+            } => {
+                self.collect_expr(base);
+                if let Some(o) = offset {
+                    self.collect_expr(o);
+                }
+                if let Some(l) = length {
+                    self.collect_expr(l);
                 }
             }
             HirExpr::Field { base, .. }

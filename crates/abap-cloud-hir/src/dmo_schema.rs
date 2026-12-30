@@ -136,6 +136,7 @@ pub fn register_table_schemas(
             row_type: st_ty,
             key_fields: schema.key_fields.clone(),
             unique: false,
+            secondary_keys: Vec::new(),
         }));
         let tab_alias = if let Some(short) = schema.name.strip_prefix("/DMO/") {
             format!("/DMO/T_{short}")
@@ -357,6 +358,7 @@ pub fn register_dmo_types(global_types: &mut HashMap<String, AbapType>) {
                 row_type: st_ty,
                 key_fields: schema.key_fields.clone(),
                 unique: false,
+                secondary_keys: Vec::new(),
             }));
             global_types.insert(format!("/DMO/T_{short}"), tab_ty);
         }

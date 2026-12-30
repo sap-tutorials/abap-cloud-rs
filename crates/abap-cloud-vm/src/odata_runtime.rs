@@ -1445,6 +1445,7 @@ impl Vm<'_> {
                 row_type: AbapType::Struct(create_row_ty),
                 key_fields: Vec::new(),
                 unique: false,
+                secondary_keys: Vec::new(),
             });
             let mut itab = ItabData::new(tab_ty);
             let _ = itab.append(row_val);
@@ -1605,6 +1606,7 @@ impl Vm<'_> {
                 row_type: AbapType::Struct(update_row_ty),
                 key_fields: Vec::new(),
                 unique: false,
+                secondary_keys: Vec::new(),
             });
             let mut itab = ItabData::new(tab_ty);
             let _ = itab.append(row_val);
@@ -1726,6 +1728,7 @@ impl Vm<'_> {
                 row_type: AbapType::Struct(del_row_ty),
                 key_fields: Vec::new(),
                 unique: false,
+                secondary_keys: Vec::new(),
             });
             let mut itab = ItabData::new(tab_ty);
             let _ = itab.append(key_val);
@@ -1918,6 +1921,7 @@ impl Vm<'_> {
             row_type: AbapType::Struct(imp_row_ty),
             key_fields: Vec::new(),
             unique: false,
+            secondary_keys: Vec::new(),
         });
         let mut itab = ItabData::new(tab_ty);
         let _ = itab.append(imp_val);

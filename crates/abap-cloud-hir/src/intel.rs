@@ -754,6 +754,7 @@ fn infer_stmts_symbols(stmts: &[HirStmt], ws: &HirWorkspace, env: &mut MethodEnv
                             row_type: AbapType::Struct(row_st),
                             key_fields: Vec::new(),
                             unique: false,
+                            secondary_keys: Vec::new(),
                         }));
                         env.symbols.insert(
                             name.clone(),
@@ -1062,6 +1063,10 @@ fn infer_expr_type(expr: &HirExpr, ws: &HirWorkspace, env: &MethodEnv) -> AbapTy
         HirExpr::Literal(v) => v.abap_type(),
         HirExpr::Template(_) => AbapType::String,
         HirExpr::Var(n) => env.symbols.get(n).map_or(AbapType::Any, |s| s.ty.clone()),
+        HirExpr::Substring { base, .. } => match infer_expr_type(base, ws, env) {
+            AbapType::XString => AbapType::XString,
+            _ => AbapType::String,
+        },
         HirExpr::Field { base, field } => match infer_expr_type(base, ws, env) {
             AbapType::Struct(s) => s.field_type(field).cloned().unwrap_or(AbapType::Any),
             AbapType::ObjRef(cls) => find_class_attr_type(ws, &cls, field).unwrap_or(AbapType::Any),
@@ -1197,6 +1202,7 @@ fn infer_expr_type(expr: &HirExpr, ws: &HirWorkspace, env: &MethodEnv) -> AbapTy
         }
         HirExpr::Unary { op, expr: inner } => match op {
             crate::model::UnaryOp::Not => AbapType::Bool,
+            crate::model::UnaryOp::BitNot => AbapType::XString,
             crate::model::UnaryOp::Neg => infer_expr_type(inner, ws, env),
         },
         HirExpr::Let { body, .. } => infer_expr_type(body, ws, env),

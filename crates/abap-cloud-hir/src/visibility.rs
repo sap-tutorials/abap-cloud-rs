@@ -1,5 +1,10 @@
-//! Static ABAP OO visibility checker (`PUBLIC` / `PROTECTED` / `PRIVATE`,
-//! inheritance, `FRIENDS` / `LOCAL FRIENDS`, `CREATE PRIVATE`/`PROTECTED`, and `READ-ONLY`).
+//! Static ABAP OO visibility & semantic checker:
+//! - `PUBLIC` / `PROTECTED` / `PRIVATE SECTION` on methods & attributes
+//! - Inheritance, `FRIENDS` / `GLOBAL FRIENDS`, and `LOCAL FRIENDS`
+//! - `CREATE PRIVATE` / `CREATE PROTECTED` and `ABSTRACT` class instantiation
+//! - Unimplemented `ABSTRACT` & workspace `INTERFACE` methods on concrete classes
+//! - `READ-ONLY` / `CONSTANTS` / `FINAL(...)` / `IMPORTING` write protection
+//! - Missing mandatory `IMPORTING` parameters on user class method calls
 
 use std::collections::{HashMap, HashSet};
 
@@ -7,21 +12,111 @@ use abap_cloud_value::AbapType;
 
 use crate::diagnostics::{CloudDiagnostic, Severity, SourceLoc};
 use crate::model::{
-    CallReceiver, HirAttrDecl, HirClass, HirExpr, HirMethod, HirPlace, HirStmt, HirStmtKind,
-    Visibility,
+    CallReceiver, HirAttrDecl, HirCallArg, HirClass, HirExpr, HirInterface, HirMethod,
+    HirMethodSig, HirPlace, HirStmt, HirStmtKind, ParamKind, Visibility,
 };
 
-/// Inspect all lowered classes and emit `OO_VISIBILITY_ERROR` diagnostics for
-/// illegal accesses to `PRIVATE`/`PROTECTED` methods, attributes, `READ-ONLY` writes,
-/// and `CREATE PRIVATE`/`PROTECTED` instantiations.
-pub fn check_oo_visibility(classes: &[HirClass], diagnostics: &mut Vec<CloudDiagnostic>) {
+struct MethodCheckEnv {
+    types: HashMap<String, AbapType>,
+    /// Uppercase variable names that cannot be reassigned (`FINAL(...)`, `CONSTANTS`, `IMPORTING` params).
+    readonly_vars: HashSet<String>,
+}
+
+/// Inspect all lowered classes and emit static OO visibility & semantic diagnostics.
+pub fn check_oo_visibility(
+    classes: &[HirClass],
+    interfaces: &[HirInterface],
+    diagnostics: &mut Vec<CloudDiagnostic>,
+) {
     let class_map: HashMap<&str, &HirClass> =
         classes.iter().map(|c| (c.name.as_str(), c)).collect();
+    let intf_map: HashMap<&str, &HirInterface> =
+        interfaces.iter().map(|i| (i.name.as_str(), i)).collect();
 
+    // 1. Concrete classes must implement all inherited ABSTRACT methods and workspace INTERFACE methods
+    for cls in classes {
+        if cls.is_abstract || cls.name == crate::lower::SCRATCHPAD_CLASS_NAME {
+            continue;
+        }
+        check_concrete_class_completeness(cls, &class_map, &intf_map, diagnostics);
+    }
+
+    // 2. Per-method visibility, FINAL/READ-ONLY/IMPORTING write, ABSTRACT instantiation, & mandatory-param checks
     for cls in classes {
         for method in &cls.methods {
-            let mut env = build_method_type_env(cls, method, &class_map);
+            let mut env = build_method_check_env(cls, method, &class_map);
             check_stmts(&cls.name, &method.body, &mut env, &class_map, diagnostics);
+        }
+    }
+}
+
+fn check_concrete_class_completeness(
+    cls: &HirClass,
+    classes: &HashMap<&str, &HirClass>,
+    interfaces: &HashMap<&str, &HirInterface>,
+    diagnostics: &mut Vec<CloudDiagnostic>,
+) {
+    let loc = cls
+        .methods
+        .first()
+        .map_or_else(|| SourceLoc::synthetic(&cls.name), |m| m.loc.clone());
+
+    // Collect all concrete (non-abstract) methods implemented on `cls` or its superclasses
+    let mut implemented: HashSet<String> = HashSet::new();
+    let mut required_abstract: Vec<(String, String)> = Vec::new();
+    let mut cur = Some(cls.name.as_str());
+    let mut seen = HashSet::new();
+    while let Some(cname) = cur {
+        if !seen.insert(cname) {
+            break;
+        }
+        if let Some(cd) = classes.get(cname) {
+            for m in &cd.methods {
+                if m.sig.is_abstract {
+                    required_abstract.push((cd.name.clone(), m.sig.name.clone()));
+                } else {
+                    implemented.insert(m.sig.name.clone());
+                }
+            }
+            cur = cd.superclass.as_deref();
+        } else {
+            break;
+        }
+    }
+
+    for (decl_cls, mname) in required_abstract {
+        if !implemented.contains(&mname) {
+            diagnostics.push(CloudDiagnostic {
+                code: "OO_UNIMPLEMENTED_METHOD".into(),
+                severity: Severity::Error,
+                message: format!(
+                    "Concrete class `{}` must implement inherited ABSTRACT method `{mname}` from `{decl_cls}`.",
+                    cls.name
+                ),
+                loc: loc.clone(),
+                quick_fix: None,
+            });
+        }
+    }
+
+    // Check workspace-declared interfaces implemented by `cls`
+    for iname in &cls.interfaces {
+        if let Some(idef) = interfaces.get(iname.as_str()) {
+            for im in &idef.methods {
+                let qual = format!("{iname}~{}", im.name);
+                if !implemented.contains(&qual) && !implemented.contains(&im.name) {
+                    diagnostics.push(CloudDiagnostic {
+                        code: "OO_UNIMPLEMENTED_METHOD".into(),
+                        severity: Severity::Error,
+                        message: format!(
+                            "Concrete class `{}` must implement interface method `{qual}`.",
+                            cls.name
+                        ),
+                        loc: loc.clone(),
+                        quick_fix: None,
+                    });
+                }
+            }
         }
     }
 }
@@ -121,15 +216,16 @@ fn is_friend_of(caller: &str, target: &str, classes: &HashMap<&str, &HirClass>) 
     false
 }
 
-fn build_method_type_env(
+fn build_method_check_env(
     cls: &HirClass,
     method: &HirMethod,
     classes: &HashMap<&str, &HirClass>,
-) -> HashMap<String, AbapType> {
-    let mut env = HashMap::new();
-    env.insert("ME".into(), AbapType::ObjRef(cls.name.clone()));
+) -> MethodCheckEnv {
+    let mut types = HashMap::new();
+    let mut readonly_vars = HashSet::new();
+    types.insert("ME".into(), AbapType::ObjRef(cls.name.clone()));
     if let Some(sup) = &cls.superclass {
-        env.insert("SUPER".into(), AbapType::ObjRef(sup.clone()));
+        types.insert("SUPER".into(), AbapType::ObjRef(sup.clone()));
     }
     let mut cur = Some(cls.name.as_str());
     let mut seen = HashSet::new();
@@ -139,7 +235,10 @@ fn build_method_type_env(
         }
         if let Some(cd) = classes.get(cname) {
             for a in &cd.attributes {
-                env.entry(a.name.clone()).or_insert_with(|| a.ty.clone());
+                types.entry(a.name.clone()).or_insert_with(|| a.ty.clone());
+                if a.is_constant {
+                    readonly_vars.insert(a.name.clone());
+                }
             }
             cur = cd.superclass.as_deref();
         } else {
@@ -147,22 +246,28 @@ fn build_method_type_env(
         }
     }
     for p in &method.sig.params {
-        env.insert(p.name.clone(), p.ty.clone());
+        types.insert(p.name.clone(), p.ty.clone());
+        if p.kind == ParamKind::Importing {
+            readonly_vars.insert(p.name.clone());
+        }
     }
     for l in &method.locals {
-        env.insert(l.name.clone(), l.ty.clone());
+        types.insert(l.name.clone(), l.ty.clone());
     }
-    env
+    MethodCheckEnv {
+        types,
+        readonly_vars,
+    }
 }
 
 fn infer_obj_ref_class(
     expr: &HirExpr,
-    env: &HashMap<String, AbapType>,
+    env: &MethodCheckEnv,
     caller_cls: &str,
     classes: &HashMap<&str, &HirClass>,
 ) -> Option<String> {
     match expr {
-        HirExpr::Var(name) => match env.get(name) {
+        HirExpr::Var(name) => match env.types.get(name) {
             Some(AbapType::ObjRef(cls)) => Some(cls.clone()),
             _ => None,
         },
@@ -186,7 +291,7 @@ fn infer_obj_ref_class(
             }?;
             let (_, sig) = resolve_method_sig(&recv_cls, method, classes)?;
             sig.params.iter().find_map(|p| {
-                if p.kind == crate::model::ParamKind::Returning
+                if p.kind == ParamKind::Returning
                     && let AbapType::ObjRef(ret_cls) = &p.ty
                 {
                     Some(ret_cls.clone())
@@ -203,7 +308,7 @@ fn resolve_method_sig<'a>(
     target_cls: &str,
     method_name: &str,
     classes: &'a HashMap<&str, &'a HirClass>,
-) -> Option<(&'a str, &'a crate::model::HirMethodSig)> {
+) -> Option<(&'a str, &'a HirMethodSig)> {
     let mut cur = Some(target_cls);
     let mut seen = HashSet::new();
     while let Some(cname) = cur {
@@ -221,14 +326,6 @@ fn resolve_method_sig<'a>(
         cur = cd.superclass.as_deref();
     }
     None
-}
-
-fn resolve_method_decl<'a>(
-    target_cls: &str,
-    method_name: &str,
-    classes: &'a HashMap<&str, &'a HirClass>,
-) -> Option<(&'a str, Visibility)> {
-    resolve_method_sig(target_cls, method_name, classes).map(|(c, s)| (c, s.visibility))
 }
 
 fn resolve_attr_decl<'a>(
@@ -255,9 +352,14 @@ fn resolve_attr_decl<'a>(
     None
 }
 
-fn report_vis_err(diagnostics: &mut Vec<CloudDiagnostic>, loc: &SourceLoc, message: String) {
+fn report_diag(
+    diagnostics: &mut Vec<CloudDiagnostic>,
+    code: &str,
+    loc: &SourceLoc,
+    message: String,
+) {
     diagnostics.push(CloudDiagnostic {
-        code: "OO_VISIBILITY_ERROR".into(),
+        code: code.into(),
         severity: Severity::Error,
         message,
         loc: loc.clone(),
@@ -268,15 +370,23 @@ fn report_vis_err(diagnostics: &mut Vec<CloudDiagnostic>, loc: &SourceLoc, messa
 fn check_stmts(
     caller_cls: &str,
     stmts: &[HirStmt],
-    env: &mut HashMap<String, AbapType>,
+    env: &mut MethodCheckEnv,
     classes: &HashMap<&str, &HirClass>,
     diagnostics: &mut Vec<CloudDiagnostic>,
 ) {
     for stmt in stmts {
         let loc = &stmt.loc;
         match &stmt.kind {
-            HirStmtKind::Declare { name, ty, init, .. } => {
-                env.insert(name.clone(), ty.clone());
+            HirStmtKind::Declare {
+                name,
+                ty,
+                init,
+                is_readonly,
+            } => {
+                env.types.insert(name.clone(), ty.clone());
+                if *is_readonly {
+                    env.readonly_vars.insert(name.clone());
+                }
                 if let Some(e) = init {
                     check_expr(caller_cls, e, Some(ty), loc, env, classes, diagnostics);
                 }
@@ -285,17 +395,22 @@ fn check_stmts(
                 if let HirPlace::Ident {
                     name,
                     inline_decl: true,
-                    ..
+                    is_final,
                 } = target
-                    && let Some(cls) = infer_obj_ref_class(value, env, caller_cls, classes)
                 {
-                    env.insert(name.clone(), AbapType::ObjRef(cls));
+                    if let Some(cls) = infer_obj_ref_class(value, env, caller_cls, classes) {
+                        env.types.insert(name.clone(), AbapType::ObjRef(cls));
+                    }
+                    if *is_final {
+                        env.readonly_vars.insert(name.clone());
+                    }
+                } else {
+                    check_place(caller_cls, target, true, loc, env, classes, diagnostics);
                 }
                 let target_ty = match target {
-                    HirPlace::Ident { name, .. } => env.get(name).cloned(),
+                    HirPlace::Ident { name, .. } => env.types.get(name).cloned(),
                     _ => None,
                 };
-                check_place(caller_cls, target, true, loc, env, classes, diagnostics);
                 check_expr(
                     caller_cls,
                     value,
@@ -305,6 +420,14 @@ fn check_stmts(
                     classes,
                     diagnostics,
                 );
+            }
+            HirStmtKind::AssignComponent {
+                component,
+                structure,
+                ..
+            } => {
+                check_expr(caller_cls, component, None, loc, env, classes, diagnostics);
+                check_place(caller_cls, structure, false, loc, env, classes, diagnostics);
             }
             HirStmtKind::Expr(e) | HirStmtKind::Check(e) | HirStmtKind::Assert(e) => {
                 check_expr(caller_cls, e, None, loc, env, classes, diagnostics);
@@ -381,7 +504,7 @@ fn check_stmts(
                 instance,
             } => {
                 if let Some(c) = class_name {
-                    check_create_visibility(caller_cls, c, loc, classes, diagnostics);
+                    check_instantiation(caller_cls, c, loc, classes, diagnostics);
                 }
                 if let Some(e) = instance {
                     check_expr(caller_cls, e, None, loc, env, classes, diagnostics);
@@ -401,12 +524,14 @@ fn check_stmts(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn check_method_call(
     caller_cls: &str,
     receiver: &CallReceiver,
     method: &str,
+    args: &[HirCallArg],
     loc: &SourceLoc,
-    env: &HashMap<String, AbapType>,
+    env: &MethodCheckEnv,
     classes: &HashMap<&str, &HirClass>,
     diagnostics: &mut Vec<CloudDiagnostic>,
 ) {
@@ -422,47 +547,90 @@ fn check_method_call(
 
     if let Some(tcls) = target_cls
         && !method.eq_ignore_ascii_case("CONSTRUCTOR")
-        && let Some((decl_cls, vis)) = resolve_method_decl(&tcls, method, classes)
-        && !is_member_accessible(caller_cls, decl_cls, vis, classes)
+        && let Some((decl_cls, sig)) = resolve_method_sig(&tcls, method, classes)
     {
-        let label = match vis {
-            Visibility::Private => "private",
-            Visibility::Protected => "protected",
-            Visibility::Public => "public",
-        };
-        report_vis_err(
-            diagnostics,
-            loc,
-            format!(
-                "Cannot call {label} method `{method}` of class `{decl_cls}` from `{caller_cls}`."
-            ),
-        );
+        if !is_member_accessible(caller_cls, decl_cls, sig.visibility, classes) {
+            let label = match sig.visibility {
+                Visibility::Private => "private",
+                Visibility::Protected => "protected",
+                Visibility::Public => "public",
+            };
+            report_diag(
+                diagnostics,
+                "OO_VISIBILITY_ERROR",
+                loc,
+                format!(
+                    "Cannot call {label} method `{method}` of class `{decl_cls}` from `{caller_cls}`."
+                ),
+            );
+        }
+
+        // Check mandatory IMPORTING parameters on resolved user class methods
+        if sig.rap_handler.is_none() {
+            let mandatory_imp: Vec<&str> = sig
+                .params
+                .iter()
+                .filter(|p| {
+                    p.kind == ParamKind::Importing && !p.is_optional && p.default_expr.is_none()
+                })
+                .map(|p| p.name.as_str())
+                .collect();
+            let has_positional = args.iter().any(|a| a.name.is_none());
+            if !(mandatory_imp.len() == 1 && has_positional) {
+                for req in mandatory_imp {
+                    let supplied = args.iter().any(|a| {
+                        a.name
+                            .as_deref()
+                            .is_some_and(|n| n.eq_ignore_ascii_case(req))
+                    });
+                    if !supplied {
+                        report_diag(
+                            diagnostics,
+                            "OO_MISSING_MANDATORY_PARAM",
+                            loc,
+                            format!(
+                                "Missing mandatory IMPORTING parameter `{req}` in call to `{decl_cls}=>{method}`."
+                            ),
+                        );
+                    }
+                }
+            }
+        }
     }
 }
 
-fn check_create_visibility(
+fn check_instantiation(
     caller_cls: &str,
     target_cls: &str,
     loc: &SourceLoc,
     classes: &HashMap<&str, &HirClass>,
     diagnostics: &mut Vec<CloudDiagnostic>,
 ) {
-    if let Some(cd) = classes.get(target_cls)
-        && !is_member_accessible(caller_cls, &cd.name, cd.create_visibility, classes)
-    {
-        let label = match cd.create_visibility {
-            Visibility::Private => "CREATE PRIVATE",
-            Visibility::Protected => "CREATE PROTECTED",
-            Visibility::Public => "CREATE PUBLIC",
-        };
-        report_vis_err(
-            diagnostics,
-            loc,
-            format!(
-                "Cannot instantiate `{}` ({label}) from `{caller_cls}`.",
-                cd.name
-            ),
-        );
+    if let Some(cd) = classes.get(target_cls) {
+        if cd.is_abstract {
+            report_diag(
+                diagnostics,
+                "OO_ABSTRACT_CLASS",
+                loc,
+                format!("Cannot instantiate ABSTRACT class `{}`.", cd.name),
+            );
+        }
+        if !is_member_accessible(caller_cls, &cd.name, cd.create_visibility, classes) {
+            let label = match cd.create_visibility {
+                Visibility::Private => "CREATE PRIVATE",
+                Visibility::Protected => "CREATE PROTECTED",
+                Visibility::Public => "CREATE PUBLIC",
+            };
+            report_diag(
+                diagnostics,
+                "OO_VISIBILITY_ERROR",
+                loc,
+                format!(
+                    "Cannot instantiate `{}` ({label}) from `{caller_cls}`.",
+                    cd.name
+                ),
+            );
+        }
     }
 }
 
@@ -471,11 +639,27 @@ fn check_place(
     place: &HirPlace,
     is_write: bool,
     loc: &SourceLoc,
-    env: &HashMap<String, AbapType>,
+    env: &MethodCheckEnv,
     classes: &HashMap<&str, &HirClass>,
     diagnostics: &mut Vec<CloudDiagnostic>,
 ) {
     match place {
+        HirPlace::Ident {
+            name,
+            inline_decl: false,
+            ..
+        } if is_write => {
+            if env.readonly_vars.contains(name) {
+                report_diag(
+                    diagnostics,
+                    "SEMANTIC_FINAL_WRITE",
+                    loc,
+                    format!(
+                        "Cannot modify read-only/FINAL/IMPORTING variable `{name}` in `{caller_cls}`."
+                    ),
+                );
+            }
+        }
         HirPlace::Attr { receiver, attr } => {
             check_expr(caller_cls, receiver, None, loc, env, classes, diagnostics);
             if let Some(tcls) = infer_obj_ref_class(receiver, env, caller_cls, classes) {
@@ -521,8 +705,9 @@ fn check_attr_access(
             Visibility::Protected => "protected",
             Visibility::Public => "public",
         };
-        report_vis_err(
+        report_diag(
             diagnostics,
+            "OO_VISIBILITY_ERROR",
             loc,
             format!(
                 "Cannot access {label} attribute `{attr}` of class `{decl_cls}` from `{caller_cls}`."
@@ -537,8 +722,9 @@ fn check_attr_access(
         } else {
             "READ-ONLY attribute"
         };
-        report_vis_err(
+        report_diag(
             diagnostics,
+            "OO_VISIBILITY_ERROR",
             loc,
             format!("Cannot modify {label} `{attr}` of class `{decl_cls}` from `{caller_cls}`."),
         );
@@ -550,7 +736,7 @@ fn check_expr(
     expr: &HirExpr,
     expected_ty: Option<&AbapType>,
     loc: &SourceLoc,
-    env: &HashMap<String, AbapType>,
+    env: &MethodCheckEnv,
     classes: &HashMap<&str, &HirClass>,
     diagnostics: &mut Vec<CloudDiagnostic>,
 ) {
@@ -560,7 +746,16 @@ fn check_expr(
             method,
             args,
         } => {
-            check_method_call(caller_cls, receiver, method, loc, env, classes, diagnostics);
+            check_method_call(
+                caller_cls,
+                receiver,
+                method,
+                args,
+                loc,
+                env,
+                classes,
+                diagnostics,
+            );
             for a in args {
                 check_expr(caller_cls, &a.expr, None, loc, env, classes, diagnostics);
                 if let Some(tp) = &a.target_place {
@@ -572,6 +767,19 @@ fn check_expr(
             check_expr(caller_cls, base, None, loc, env, classes, diagnostics);
             if let Some(tcls) = infer_obj_ref_class(base, env, caller_cls, classes) {
                 check_attr_access(caller_cls, &tcls, field, false, loc, classes, diagnostics);
+            }
+        }
+        HirExpr::Substring {
+            base,
+            offset,
+            length,
+        } => {
+            check_expr(caller_cls, base, None, loc, env, classes, diagnostics);
+            if let Some(o) = offset {
+                check_expr(caller_cls, o, None, loc, env, classes, diagnostics);
+            }
+            if let Some(l) = length {
+                check_expr(caller_cls, l, None, loc, env, classes, diagnostics);
             }
         }
         HirExpr::StaticMember { class_name, member } => {
@@ -591,7 +799,7 @@ fn check_expr(
                 _ => None,
             });
             if let Some(c) = inferred {
-                check_create_visibility(caller_cls, c, loc, classes, diagnostics);
+                check_instantiation(caller_cls, c, loc, classes, diagnostics);
             }
             for a in args {
                 check_expr(caller_cls, &a.expr, None, loc, env, classes, diagnostics);

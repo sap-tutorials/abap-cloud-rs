@@ -26,8 +26,8 @@ use crate::sql_lower::{lower_abap_db_dml, lower_abap_select, lower_abap_with_sel
 use crate::srvd_dcl_lower::{lower_dcl_files, lower_srvd_files};
 use crate::table_lower::{is_ddic_table_file, lower_table_files};
 use crate::types_lower::{
-    TypeScope, kw_at, parse_type_spec_tokens, read_component_ident, read_qualified_name,
-    try_parse_begin_of_struct,
+    ParsedEnumType, TypeScope, kw_at, parse_type_spec_tokens, read_component_ident,
+    read_qualified_name, try_parse_begin_of_enum, try_parse_begin_of_struct,
 };
 
 pub const SCRATCHPAD_CLASS_NAME: &str = "__SCRATCHPAD";
@@ -574,6 +574,7 @@ pub fn lower_workspace_with_tables(
             sig: HirMethodSig {
                 name: "IF_OO_ADT_CLASSRUN~MAIN".into(),
                 is_static: false,
+                is_abstract: false,
                 is_for_testing: false,
                 visibility: Visibility::Public,
                 params: vec![HirParam {
@@ -612,8 +613,8 @@ pub fn lower_workspace_with_tables(
         (ExecutionMode::AdtClass, explicit_runner)
     };
 
-    // Static ABAP OO visibility enforcement (`PRIVATE`/`PROTECTED`/`READ-ONLY`/`CREATE PRIVATE`)
-    crate::visibility::check_oo_visibility(&classes, &mut diagnostics);
+    // Static ABAP OO visibility & semantic enforcement (`PRIVATE`/`PROTECTED`/`READ-ONLY`/`CREATE PRIVATE`/`ABSTRACT`/`FINAL`/mandatory params)
+    crate::visibility::check_oo_visibility(&classes, &interfaces, &mut diagnostics);
 
     let test_classes = classes
         .iter()
@@ -940,6 +941,18 @@ fn lower_class_def_block(
             global_types,
             known_classes_and_intfs: known_nominals,
         };
+        if let Some(parsed_enum) = try_parse_begin_of_enum(&all_stmts, i, &scope) {
+            register_class_enum(
+                &cls_name,
+                current_vis,
+                &parsed_enum,
+                &mut types,
+                global_types,
+                &mut attributes,
+            );
+            i = parsed_enum.next_idx;
+            continue;
+        }
         if let Some((sname, sty, next_i)) =
             try_parse_begin_of_struct(&all_stmts, i, "TYPES", &scope)
         {
@@ -1259,6 +1272,7 @@ fn default_known_interface_sig(mname: &str) -> HirMethodSig {
         return HirMethodSig {
             name: mname.into(),
             is_static: false,
+            is_abstract: false,
             is_for_testing: false,
             visibility: Visibility::Public,
             params: vec![HirParam {
@@ -1276,6 +1290,7 @@ fn default_known_interface_sig(mname: &str) -> HirMethodSig {
         return HirMethodSig {
             name: mname.into(),
             is_static: false,
+            is_abstract: false,
             is_for_testing: false,
             visibility: Visibility::Public,
             params: vec![
@@ -1302,6 +1317,7 @@ fn default_known_interface_sig(mname: &str) -> HirMethodSig {
         return HirMethodSig {
             name: mname.into(),
             is_static: false,
+            is_abstract: false,
             is_for_testing: false,
             visibility: Visibility::Public,
             params: vec![HirParam {
@@ -1318,11 +1334,65 @@ fn default_known_interface_sig(mname: &str) -> HirMethodSig {
     HirMethodSig {
         name: mname.into(),
         is_static: false,
+        is_abstract: false,
         is_for_testing: false,
         visibility: Visibility::Public,
         params: Vec::new(),
         raising: Vec::new(),
         rap_handler: None,
+    }
+}
+
+fn register_class_enum(
+    cls_name: &str,
+    vis: Visibility,
+    parsed: &ParsedEnumType,
+    types: &mut HashMap<String, AbapType>,
+    global_types: &mut HashMap<String, AbapType>,
+    attributes: &mut Vec<HirAttrDecl>,
+) {
+    global_types.insert(
+        format!("{cls_name}=>{}", parsed.enum_name),
+        parsed.base_type.clone(),
+    );
+    types.insert(parsed.enum_name.clone(), parsed.base_type.clone());
+    if let Some(sname) = &parsed.structure_name {
+        let st_ty = std::rc::Rc::new(abap_cloud_value::StructType {
+            name: Some(sname.clone()),
+            fields: parsed
+                .members
+                .iter()
+                .map(|(m, _)| abap_cloud_value::StructField {
+                    name: m.clone(),
+                    ty: parsed.base_type.clone(),
+                })
+                .collect(),
+        });
+        let sv = abap_cloud_value::AbapValue::Struct(Box::new(abap_cloud_value::StructValue {
+            ty: std::rc::Rc::clone(&st_ty),
+            fields: parsed.members.iter().map(|(_, v)| v.clone()).collect(),
+        }));
+        attributes.push(HirAttrDecl {
+            name: sname.clone(),
+            ty: AbapType::Struct(st_ty),
+            is_static: true,
+            is_constant: true,
+            is_read_only: true,
+            visibility: vis,
+            initial_expr: Some(HirExpr::Literal(sv)),
+        });
+    } else {
+        for (mname, mval) in &parsed.members {
+            attributes.push(HirAttrDecl {
+                name: mname.clone(),
+                ty: parsed.base_type.clone(),
+                is_static: true,
+                is_constant: true,
+                is_read_only: true,
+                visibility: vis,
+                initial_expr: Some(HirExpr::Literal(mval.clone())),
+            });
+        }
     }
 }
 
@@ -1492,6 +1562,7 @@ fn parse_method_sig_stmt(
     }
 
     let mut is_for_testing = false;
+    let mut is_abstract = false;
     let mut params = Vec::new();
     let mut raising = Vec::new();
     let mut current_kind = ParamKind::Importing;
@@ -1502,10 +1573,12 @@ fn parse_method_sig_stmt(
             cur += 2;
             continue;
         }
-        if kw_at(&toks, cur, "REDEFINITION")
-            || kw_at(&toks, cur, "ABSTRACT")
-            || kw_at(&toks, cur, "FINAL")
-        {
+        if kw_at(&toks, cur, "ABSTRACT") {
+            is_abstract = true;
+            cur += 1;
+            continue;
+        }
+        if kw_at(&toks, cur, "REDEFINITION") || kw_at(&toks, cur, "FINAL") {
             cur += 1;
             continue;
         }
@@ -1605,6 +1678,7 @@ fn parse_method_sig_stmt(
     vec![HirMethodSig {
         name: mname,
         is_static,
+        is_abstract,
         is_for_testing,
         visibility: Visibility::Public,
         params,
@@ -1826,6 +1900,7 @@ fn parse_rap_handler_method_sig(
     HirMethodSig {
         name: mname.to_string(),
         is_static: false,
+        is_abstract: false,
         is_for_testing: false,
         visibility: Visibility::Public,
         params,
@@ -1899,6 +1974,68 @@ fn lower_body_items(items: &[BodyItem], ctx: &mut MethodLowerCtx<'_>) -> Vec<Hir
                     global_types: ctx.global_types,
                     known_classes_and_intfs: ctx.known_nominals,
                 };
+                if head == "TYPES"
+                    && let Some(parsed_enum) = try_parse_begin_of_enum(&flat_stmts, 0, &scope)
+                {
+                    let loc = ctx.loc_of(s);
+                    ctx.local_types
+                        .insert(parsed_enum.enum_name.clone(), parsed_enum.base_type.clone());
+                    if let Some(sname) = &parsed_enum.structure_name {
+                        let st_ty = std::rc::Rc::new(abap_cloud_value::StructType {
+                            name: Some(sname.clone()),
+                            fields: parsed_enum
+                                .members
+                                .iter()
+                                .map(|(m, _)| abap_cloud_value::StructField {
+                                    name: m.clone(),
+                                    ty: parsed_enum.base_type.clone(),
+                                })
+                                .collect(),
+                        });
+                        let sv = abap_cloud_value::AbapValue::Struct(Box::new(
+                            abap_cloud_value::StructValue {
+                                ty: std::rc::Rc::clone(&st_ty),
+                                fields: parsed_enum
+                                    .members
+                                    .iter()
+                                    .map(|(_, v)| v.clone())
+                                    .collect(),
+                            },
+                        ));
+                        let sty = AbapType::Struct(st_ty);
+                        ctx.locals.push(HirLocalDecl {
+                            name: sname.clone(),
+                            ty: sty.clone(),
+                        });
+                        out.push(HirStmt {
+                            kind: HirStmtKind::Declare {
+                                name: sname.clone(),
+                                ty: sty,
+                                init: Some(HirExpr::Literal(sv)),
+                                is_readonly: true,
+                            },
+                            loc,
+                        });
+                    } else {
+                        for (mname, mval) in &parsed_enum.members {
+                            ctx.locals.push(HirLocalDecl {
+                                name: mname.clone(),
+                                ty: parsed_enum.base_type.clone(),
+                            });
+                            out.push(HirStmt {
+                                kind: HirStmtKind::Declare {
+                                    name: mname.clone(),
+                                    ty: parsed_enum.base_type.clone(),
+                                    init: Some(HirExpr::Literal(mval.clone())),
+                                    is_readonly: true,
+                                },
+                                loc: loc.clone(),
+                            });
+                        }
+                    }
+                    i += parsed_enum.next_idx;
+                    continue;
+                }
                 if let Some((sname, sty, consumed)) =
                     try_parse_begin_of_struct(&flat_stmts, 0, &head, &scope)
                 {
@@ -2224,13 +2361,17 @@ fn lower_loop_block(
 
     let mut cur = table_start + ep.pos();
     let mut target = LoopTarget::TransportingNoFields;
+    let mut using_key = None;
     let mut where_cond = None;
     let mut from_idx = None;
     let mut to_idx = None;
     let mut group_by = None;
 
     while cur < toks.len() {
-        if kw_at(&toks, cur, "GROUP") && kw_at(&toks, cur + 1, "BY") {
+        if kw_at(&toks, cur, "USING") && kw_at(&toks, cur + 1, "KEY") && cur + 2 < toks.len() {
+            using_key = Some(toks[cur + 2].text().to_ascii_uppercase());
+            cur += 3;
+        } else if kw_at(&toks, cur, "GROUP") && kw_at(&toks, cur + 1, "BY") {
             cur += 2;
             let (g_spec, next_c) = parse_loop_group_by(&toks, cur, &scope);
             group_by = g_spec;
@@ -2315,6 +2456,7 @@ fn lower_loop_block(
             is_group_member_loop,
             table,
             target,
+            using_key,
             where_cond,
             from_idx,
             to_idx,
@@ -2529,18 +2671,41 @@ fn lower_single_stmt(stmt: &Statement, ctx: &mut MethodLowerCtx<'_>) -> Option<H
             })
         }
         K::AssignStmt => {
-            // `ASSIGN <place> TO <fs>` or `ASSIGN <place> TO FIELD-SYMBOL(<fs>)`
+            // 1. `ASSIGN COMPONENT <expr> OF STRUCTURE <place> TO <fs>`
             let to_pos = toks
                 .iter()
                 .position(|t| t.text().eq_ignore_ascii_case("TO"))?;
-            let mut src_ep = ExprParser::new(&toks[1..to_pos], &scope);
-            let target = src_ep.parse_place().ok()?;
             let mut dst_ep = ExprParser::new(&toks[to_pos + 1..], &scope);
             let fs_place = dst_ep.parse_place().ok()?;
             let fs_name = match fs_place {
                 HirPlace::Ident { name, .. } => name,
                 _ => return None,
             };
+            if kw_at(&toks, 1, "COMPONENT")
+                && let Some(of_pos) = toks[2..to_pos]
+                    .windows(2)
+                    .position(|w| {
+                        w[0].text().eq_ignore_ascii_case("OF")
+                            && w[1].text().eq_ignore_ascii_case("STRUCTURE")
+                    })
+                    .map(|p| 2 + p)
+            {
+                let mut comp_ep = ExprParser::new(&toks[2..of_pos], &scope);
+                let component = comp_ep.parse_expr().ok()?;
+                let mut st_ep = ExprParser::new(&toks[of_pos + 2..to_pos], &scope);
+                let structure = st_ep.parse_place().ok()?;
+                return Some(HirStmt {
+                    kind: HirStmtKind::AssignComponent {
+                        component,
+                        structure,
+                        fs_name,
+                    },
+                    loc,
+                });
+            }
+            // 2. `ASSIGN <place> TO <fs>` or `ASSIGN <place> TO FIELD-SYMBOL(<fs>)`
+            let mut src_ep = ExprParser::new(&toks[1..to_pos], &scope);
+            let target = src_ep.parse_place().ok()?;
             Some(HirStmt {
                 kind: HirStmtKind::AssignFieldSymbol { fs_name, target },
                 loc,

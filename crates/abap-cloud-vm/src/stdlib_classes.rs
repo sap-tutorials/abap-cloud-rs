@@ -2186,6 +2186,7 @@ fn rtti_component_table_type() -> Rc<TableType> {
         row_type: AbapType::Struct(row_st),
         key_fields: vec!["NAME".into()],
         unique: false,
+        secondary_keys: Vec::new(),
     })
 }
 

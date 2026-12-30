@@ -106,10 +106,40 @@ impl ItabData {
         Ok(self.rows.len())
     }
 
+    /// Return 0-based row indices ordered according to a named secondary key (or natural order
+    /// for primary / hashed keys).
+    #[must_use]
+    pub fn row_indices_for_key(&self, key_name: Option<&str>) -> Vec<usize> {
+        let mut indices: Vec<usize> = (0..self.rows.len()).collect();
+        if let Some(kname) = key_name
+            && !kname.eq_ignore_ascii_case("PRIMARY_KEY")
+            && let Some(sk) = self.ty.secondary_key(kname)
+            && matches!(sk.kind, TableKind::Sorted)
+            && !sk.key_fields.is_empty()
+        {
+            indices.sort_by(|&ia, &ib| {
+                compare_row_keys(&self.rows[ia], &self.rows[ib], &sk.key_fields)
+            });
+        }
+        indices
+    }
+
     /// `INSERT row INTO TABLE itab`. Returns `Ok(Some(tabix_1based))` on success,
     /// `Ok(None)` when `UNIQUE` key rejected a duplicate (`sy-subrc = 4`).
     pub fn insert_by_key(&mut self, row: AbapValue) -> Result<Option<usize>, ValueError> {
         let coerced = row.convert_to(&self.ty.row_type)?;
+        // Enforce any UNIQUE secondary keys
+        for sk in &self.ty.secondary_keys {
+            if sk.unique
+                && !sk.key_fields.is_empty()
+                && self
+                    .rows
+                    .iter()
+                    .any(|ex| compare_row_keys(ex, &coerced, &sk.key_fields).is_eq())
+            {
+                return Ok(None);
+            }
+        }
         match self.ty.kind {
             TableKind::Standard => {
                 self.rows.push(coerced);
