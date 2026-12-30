@@ -1,8 +1,8 @@
 //! 1-Click "Expand to ADT Class" source transformer for Scratchpad snippets.
 
-use abap_syntax::SourceText;
-use kirigami_parser::abap::SyntaxKind as K;
-use kirigami_parser::abap::ast::AstNode;
+use abap_cloud_syntax::SourceText;
+use abap_cloud_syntax::abap::SyntaxKind as K;
+use abap_cloud_syntax::abap::ast::AstNode;
 
 /// Wraps a Scratchpad snippet in an idiomatic ABAP Cloud `if_oo_adt_classrun` global class,
 /// keeping any local helper classes/interfaces (`CLASS lcl_...` / `INTERFACE lif_...`)
@@ -15,7 +15,7 @@ pub fn expand_scratchpad_to_adt_class(snippet: &str, class_name: &str) -> String
         class_name.trim()
     };
     let src = SourceText::from_normalized(snippet);
-    let parsed = kirigami_parser::abap::parse(&src);
+    let parsed = abap_cloud_syntax::abap::parse(&src);
     let sf = parsed.source_file();
 
     // If it already defines a global class with PUBLIC, return normalized text unchanged.

@@ -3,9 +3,9 @@
 
 use std::rc::Rc;
 
+use abap_cloud_syntax::abap::SyntaxKind as K;
+use abap_cloud_syntax::abap::SyntaxToken;
 use abap_cloud_value::{AbapValue, PackedDecimal};
-use kirigami_parser::abap::SyntaxKind as K;
-use kirigami_parser::abap::SyntaxToken;
 
 use crate::cds_lower::{default_entity_alias, parse_cds_type_ref};
 use crate::expr_lower::ExprParser;

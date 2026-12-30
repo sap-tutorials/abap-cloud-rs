@@ -315,7 +315,7 @@ button.debug-launch-btn:hover {
   border-left-color: #60a5fa;
 }
 
-/* Semantic token classes driven by `kirigami-parser` CST (`highlightSourceJson`) */
+/* Semantic token classes driven by `abap-cloud-syntax` CST (`highlightSourceJson`) */
 .tok-keyword          { color: #569cd6; font-weight: 600; }
 .tok-type             { color: #4ec9b0; }
 .tok-definition       { color: #dcdcaa; font-weight: 600; }

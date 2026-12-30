@@ -1,6 +1,6 @@
 [package]
 name = "abap-cloud-hir"
-description = "ABAP Cloud Gatekeeper, Scratchpad/ADT mode resolver, and CST-to-HIR lowering on top of kirigami-parser"
+description = "ABAP Cloud Gatekeeper, Scratchpad/ADT mode resolver, and CST-to-HIR lowering on top of abap-cloud-syntax"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -10,9 +10,8 @@ authors.workspace = true
 repository.workspace = true
 
 [dependencies]
+abap-cloud-syntax.workspace = true
 abap-cloud-value = { path = "../abap-cloud-value", version = "0.1.0" }
-abap-syntax.workspace = true
-kirigami-parser.workspace = true
 rowan.workspace = true
 serde.workspace = true
 

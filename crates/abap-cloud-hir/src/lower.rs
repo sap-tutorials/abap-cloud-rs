@@ -2,11 +2,11 @@
 
 use std::collections::{HashMap, HashSet};
 
+use abap_cloud_syntax::abap::SyntaxKind as K;
+use abap_cloud_syntax::abap::SyntaxNode;
+use abap_cloud_syntax::abap::ast::{AstNode, Block, ChainStmt, Statement};
+use abap_cloud_syntax::{LineIndex, SourceText, Span};
 use abap_cloud_value::AbapType;
-use abap_syntax::{LineIndex, SourceText, Span};
-use kirigami_parser::abap::SyntaxKind as K;
-use kirigami_parser::abap::SyntaxNode;
-use kirigami_parser::abap::ast::{AstNode, Block, ChainStmt, Statement};
 
 use crate::bdef_lower::lower_bdef_files;
 use crate::cds_lower::lower_cds_files;
@@ -47,7 +47,7 @@ enum BodyItem {
 struct ParsedUnit {
     name: String,
     source: SourceText,
-    parse: kirigami_parser::abap::Parse,
+    parse: abap_cloud_syntax::abap::Parse,
 }
 
 fn empty_error_workspace(diag: CloudDiagnostic) -> HirWorkspace {
@@ -90,7 +90,7 @@ pub fn lint_file(file_name: &str, content: &str) -> Vec<CloudDiagnostic> {
     }
 
     if let Some(dialect) = detect_cds_dialect_with_content(file_name, src.text()) {
-        let cds_parse = kirigami_parser::cds::parse(&src, dialect);
+        let cds_parse = abap_cloud_syntax::cds::parse(&src, dialect);
         let li = LineIndex::new(src.text());
         for err in cds_parse.errors() {
             diagnostics.push(CloudDiagnostic {
@@ -102,10 +102,11 @@ pub fn lint_file(file_name: &str, content: &str) -> Vec<CloudDiagnostic> {
             });
         }
         match dialect {
-            abap_syntax::cds::Dialect::Ddls => {
-                use kirigami_parser::cds::SyntaxKind as CK;
-                use kirigami_parser::cds::ast::AstNode as CdsAstNode;
-                if let Some(sf) = kirigami_parser::cds::ast::SourceFile::cast(cds_parse.syntax()) {
+            abap_cloud_syntax::cds::Dialect::Ddls => {
+                use abap_cloud_syntax::cds::SyntaxKind as CK;
+                use abap_cloud_syntax::cds::ast::AstNode as CdsAstNode;
+                if let Some(sf) = abap_cloud_syntax::cds::ast::SourceFile::cast(cds_parse.syntax())
+                {
                     for def in sf.definitions() {
                         let kind_label = match def.kind() {
                             CK::AbstractEntityDef => Some("CDS abstract entity"),
@@ -136,18 +137,18 @@ pub fn lint_file(file_name: &str, content: &str) -> Vec<CloudDiagnostic> {
                     }
                 }
             }
-            abap_syntax::cds::Dialect::Srvd => {
+            abap_cloud_syntax::cds::Dialect::Srvd => {
                 let _ = lower_srvd_files(&[(file_name.to_owned(), src)], &mut diagnostics);
             }
-            abap_syntax::cds::Dialect::Dcl => {
+            abap_cloud_syntax::cds::Dialect::Dcl => {
                 let _ = lower_dcl_files(&[(file_name.to_owned(), src)], &mut diagnostics);
             }
-            abap_syntax::cds::Dialect::Bdef | abap_syntax::cds::Dialect::Ddlx => {}
+            abap_cloud_syntax::cds::Dialect::Bdef | abap_cloud_syntax::cds::Dialect::Ddlx => {}
         }
         return diagnostics;
     }
 
-    let parse = kirigami_parser::abap::parse(&src);
+    let parse = abap_cloud_syntax::abap::parse(&src);
     let li = LineIndex::new(src.text());
     for err in parse.errors() {
         diagnostics.push(CloudDiagnostic {
@@ -224,7 +225,7 @@ pub fn lower_workspace_with_tables(
         // For CDS files (`.asddls`, `.ddls`, `.acds`, `.asbdef`, `.bdef`, `.asdcls`, `.asddlx`, `.asddlxs`, `.assrvd`, `.srvdsrv`),
         // run the CDS parser for syntax diagnostics and collect DDLS + DDLX + BDEF + SRVD + DCL sources.
         if let Some(dialect) = detect_cds_dialect_with_content(&f.name, src.text()) {
-            let cds_parse = kirigami_parser::cds::parse(&src, dialect);
+            let cds_parse = abap_cloud_syntax::cds::parse(&src, dialect);
             let li = LineIndex::new(src.text());
             for err in cds_parse.errors() {
                 diagnostics.push(CloudDiagnostic {
@@ -235,21 +236,21 @@ pub fn lower_workspace_with_tables(
                     quick_fix: None,
                 });
             }
-            if dialect == abap_syntax::cds::Dialect::Ddls {
+            if dialect == abap_cloud_syntax::cds::Dialect::Ddls {
                 cds_sources.push((f.name.clone(), src));
-            } else if dialect == abap_syntax::cds::Dialect::Ddlx {
+            } else if dialect == abap_cloud_syntax::cds::Dialect::Ddlx {
                 ddlx_sources.push((f.name.clone(), src));
-            } else if dialect == abap_syntax::cds::Dialect::Bdef {
+            } else if dialect == abap_cloud_syntax::cds::Dialect::Bdef {
                 bdef_sources.push((f.name.clone(), src));
-            } else if dialect == abap_syntax::cds::Dialect::Srvd {
+            } else if dialect == abap_cloud_syntax::cds::Dialect::Srvd {
                 srvd_sources.push((f.name.clone(), src));
-            } else if dialect == abap_syntax::cds::Dialect::Dcl {
+            } else if dialect == abap_cloud_syntax::cds::Dialect::Dcl {
                 dcl_sources.push((f.name.clone(), src));
             }
             continue;
         }
 
-        let parse = kirigami_parser::abap::parse(&src);
+        let parse = abap_cloud_syntax::abap::parse(&src);
         let li = LineIndex::new(src.text());
 
         for err in parse.errors() {
@@ -603,8 +604,8 @@ pub fn lower_workspace_with_tables(
 }
 
 #[must_use]
-pub fn detect_cds_dialect(file_name: &str) -> Option<abap_syntax::cds::Dialect> {
-    use abap_syntax::cds::Dialect;
+pub fn detect_cds_dialect(file_name: &str) -> Option<abap_cloud_syntax::cds::Dialect> {
+    use abap_cloud_syntax::cds::Dialect;
     let lower = file_name.to_ascii_lowercase();
     if lower.ends_with(".asddls")
         || lower.ends_with(".ddls")
@@ -649,7 +650,7 @@ pub fn detect_cds_dialect(file_name: &str) -> Option<abap_syntax::cds::Dialect> 
 pub fn detect_cds_dialect_with_content(
     file_name: &str,
     content: &str,
-) -> Option<abap_syntax::cds::Dialect> {
+) -> Option<abap_cloud_syntax::cds::Dialect> {
     let lower = file_name.to_ascii_lowercase();
     if lower.ends_with(".acds")
         && !lower.ends_with(".ddls.acds")
@@ -664,8 +665,8 @@ pub fn detect_cds_dialect_with_content(
     detect_cds_dialect(file_name)
 }
 
-fn sniff_acds_dialect(content: &str) -> abap_syntax::cds::Dialect {
-    use abap_syntax::cds::Dialect;
+fn sniff_acds_dialect(content: &str) -> abap_cloud_syntax::cds::Dialect {
+    use abap_cloud_syntax::cds::Dialect;
     let mut in_block_comment = false;
     for raw_line in content.lines() {
         let mut line = raw_line.trim();
@@ -1486,7 +1487,7 @@ fn parse_method_sig_stmt(
 
 fn parse_rap_handler_method_sig(
     mname: &str,
-    toks: &[kirigami_parser::abap::SyntaxToken],
+    toks: &[abap_cloud_syntax::abap::SyntaxToken],
     scope: &TypeScope<'_>,
 ) -> HirMethodSig {
     // Examples:
@@ -2196,7 +2197,7 @@ fn lower_loop_block(
 }
 
 fn parse_loop_group_by(
-    toks: &[kirigami_parser::abap::SyntaxToken],
+    toks: &[abap_cloud_syntax::abap::SyntaxToken],
     mut cur: usize,
     scope: &TypeScope<'_>,
 ) -> (Option<LoopGroupBySpec>, usize) {
@@ -2363,7 +2364,7 @@ fn lower_single_stmt(stmt: &Statement, ctx: &mut MethodLowerCtx<'_>) -> Option<H
             None
         }
         K::DataStmt | K::ConstantsStmt | K::StaticsStmt => {
-            // Note: `DATA(lv) = expr.` is parsed by kirigami as `AssignmentStmt`, NOT `DataStmt`!
+            // Note: `DATA(lv) = expr.` is parsed by `abap-cloud-syntax` as `AssignmentStmt`, NOT `DataStmt`!
             let is_const = stmt.kind() == K::ConstantsStmt;
             let attr = parse_attr_decl_stmt(stmt, false, is_const, &scope)?;
             ctx.locals.push(HirLocalDecl {
@@ -2711,7 +2712,7 @@ fn lower_single_stmt(stmt: &Statement, ctx: &mut MethodLowerCtx<'_>) -> Option<H
 }
 
 fn lower_append_stmt(
-    toks: &[kirigami_parser::abap::SyntaxToken],
+    toks: &[abap_cloud_syntax::abap::SyntaxToken],
     loc: SourceLoc,
     scope: &TypeScope<'_>,
 ) -> Option<HirStmt> {
@@ -2753,7 +2754,7 @@ fn lower_append_stmt(
 }
 
 fn lower_insert_stmt(
-    toks: &[kirigami_parser::abap::SyntaxToken],
+    toks: &[abap_cloud_syntax::abap::SyntaxToken],
     loc: SourceLoc,
     scope: &TypeScope<'_>,
 ) -> Option<HirStmt> {
@@ -2787,7 +2788,7 @@ fn lower_insert_stmt(
 }
 
 fn lower_read_table_stmt(
-    toks: &[kirigami_parser::abap::SyntaxToken],
+    toks: &[abap_cloud_syntax::abap::SyntaxToken],
     loc: SourceLoc,
     scope: &TypeScope<'_>,
 ) -> Option<HirStmt> {
@@ -2879,7 +2880,7 @@ fn lower_read_table_stmt(
 }
 
 fn lower_modify_table_stmt(
-    toks: &[kirigami_parser::abap::SyntaxToken],
+    toks: &[abap_cloud_syntax::abap::SyntaxToken],
     loc: SourceLoc,
     scope: &TypeScope<'_>,
 ) -> Option<HirStmt> {
@@ -2920,7 +2921,7 @@ fn lower_modify_table_stmt(
 }
 
 fn lower_delete_table_stmt(
-    toks: &[kirigami_parser::abap::SyntaxToken],
+    toks: &[abap_cloud_syntax::abap::SyntaxToken],
     loc: SourceLoc,
     scope: &TypeScope<'_>,
 ) -> Option<HirStmt> {
@@ -2995,7 +2996,7 @@ fn lower_delete_table_stmt(
 }
 
 fn lower_sort_stmt(
-    toks: &[kirigami_parser::abap::SyntaxToken],
+    toks: &[abap_cloud_syntax::abap::SyntaxToken],
     loc: SourceLoc,
     scope: &TypeScope<'_>,
 ) -> Option<HirStmt> {
@@ -3047,7 +3048,7 @@ fn lower_sort_stmt(
 }
 
 fn lower_split_stmt(
-    toks: &[kirigami_parser::abap::SyntaxToken],
+    toks: &[abap_cloud_syntax::abap::SyntaxToken],
     loc: SourceLoc,
     scope: &TypeScope<'_>,
 ) -> Option<HirStmt> {
@@ -3100,7 +3101,7 @@ fn lower_split_stmt(
 }
 
 fn lower_concatenate_stmt(
-    toks: &[kirigami_parser::abap::SyntaxToken],
+    toks: &[abap_cloud_syntax::abap::SyntaxToken],
     loc: SourceLoc,
     scope: &TypeScope<'_>,
 ) -> Option<HirStmt> {
@@ -3130,7 +3131,7 @@ fn lower_concatenate_stmt(
 }
 
 fn lower_replace_stmt(
-    toks: &[kirigami_parser::abap::SyntaxToken],
+    toks: &[abap_cloud_syntax::abap::SyntaxToken],
     loc: SourceLoc,
     scope: &TypeScope<'_>,
 ) -> Option<HirStmt> {
@@ -3183,7 +3184,7 @@ fn lower_replace_stmt(
 }
 
 fn lower_create_data_stmt(
-    toks: &[kirigami_parser::abap::SyntaxToken],
+    toks: &[abap_cloud_syntax::abap::SyntaxToken],
     loc: SourceLoc,
     scope: &TypeScope<'_>,
 ) -> Option<HirStmt> {
@@ -3212,7 +3213,7 @@ fn lower_create_data_stmt(
 }
 
 fn lower_get_reference_stmt(
-    toks: &[kirigami_parser::abap::SyntaxToken],
+    toks: &[abap_cloud_syntax::abap::SyntaxToken],
     loc: SourceLoc,
     scope: &TypeScope<'_>,
 ) -> Option<HirStmt> {
@@ -3242,7 +3243,7 @@ fn lower_get_reference_stmt(
 }
 
 fn lower_call_transformation_stmt(
-    toks: &[kirigami_parser::abap::SyntaxToken],
+    toks: &[abap_cloud_syntax::abap::SyntaxToken],
     loc: SourceLoc,
     scope: &TypeScope<'_>,
 ) -> Option<HirStmt> {

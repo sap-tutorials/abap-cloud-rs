@@ -3,11 +3,11 @@
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
+use abap_cloud_syntax::cds::SyntaxKind as K;
+use abap_cloud_syntax::cds::SyntaxNode;
+use abap_cloud_syntax::cds::ast::{Annotation, Association, AstNode, Definition, Element};
+use abap_cloud_syntax::{LineIndex, SourceText, Span};
 use abap_cloud_value::{AbapType, AbapValue, StructField, StructType};
-use abap_syntax::{LineIndex, SourceText, Span};
-use kirigami_parser::cds::SyntaxKind as K;
-use kirigami_parser::cds::SyntaxNode;
-use kirigami_parser::cds::ast::{Annotation, Association, AstNode, Definition, Element};
 use rowan::NodeOrToken;
 
 use crate::diagnostics::{CloudDiagnostic, Severity, SourceLoc, Utf16Map};
@@ -45,9 +45,9 @@ pub fn lower_cds_files(
     for (file_name, src) in cds_sources {
         let u16_map = Utf16Map::new(src.text());
         let li = LineIndex::new(src.text());
-        let parse = kirigami_parser::cds::parse(src, abap_syntax::cds::Dialect::Ddls);
+        let parse = abap_cloud_syntax::cds::parse(src, abap_cloud_syntax::cds::Dialect::Ddls);
 
-        let sf = kirigami_parser::cds::ast::SourceFile::from_node(parse.syntax());
+        let sf = abap_cloud_syntax::cds::ast::SourceFile::from_node(parse.syntax());
         let header_label = extract_end_user_label(sf.annotations());
 
         for def in sf.definitions() {
@@ -217,10 +217,10 @@ fn backfill_composition_conditions(views: &mut [CdsViewDef]) {
 }
 
 trait SourceFileExt {
-    fn from_node(root: SyntaxNode) -> kirigami_parser::cds::ast::SourceFile;
+    fn from_node(root: SyntaxNode) -> abap_cloud_syntax::cds::ast::SourceFile;
 }
 
-impl SourceFileExt for kirigami_parser::cds::ast::SourceFile {
+impl SourceFileExt for abap_cloud_syntax::cds::ast::SourceFile {
     fn from_node(root: SyntaxNode) -> Self {
         Self::cast(root).expect("CDS root is SourceFile")
     }
@@ -1366,7 +1366,7 @@ fn topo_sort_views(views: Vec<CdsViewDef>) -> Vec<CdsViewDef> {
     ordered
 }
 
-fn non_trivia_tokens(node: &SyntaxNode) -> Vec<kirigami_parser::cds::SyntaxToken> {
+fn non_trivia_tokens(node: &SyntaxNode) -> Vec<abap_cloud_syntax::cds::SyntaxToken> {
     node.children_with_tokens()
         .filter_map(NodeOrToken::into_token)
         .filter(|t| !t.kind().is_trivia())

@@ -1,11 +1,11 @@
 //! Pure-Rust `Shift+F1` Pretty Printer for ABAP Cloud and the CDS family (`DDLS`, `BDEF`, `DCL`, `DDLX`, `SRVD`).
 //!
-//! Uses `kirigami-parser`'s lossless syntax tree so **only genuine contextual keywords**
+//! Uses `abap-cloud-syntax`'s lossless syntax tree so **only genuine contextual keywords**
 //! are uppercased in ABAP (never mangling identifiers named `data`, `result`, or `key`,
 //! string literals, string templates, or comments!) while applying clean 2-space structural indentation.
 
-use abap_syntax::SourceText;
-use kirigami_parser::abap::SyntaxKind as AK;
+use abap_cloud_syntax::SourceText;
+use abap_cloud_syntax::abap::SyntaxKind as AK;
 use rowan::NodeOrToken;
 
 use crate::lower::detect_cds_dialect_with_content;
@@ -20,7 +20,7 @@ pub fn format_source(file_name: &str, content: &str) -> String {
 }
 
 fn format_abap_source(src: &SourceText) -> String {
-    let parse = kirigami_parser::abap::parse(src);
+    let parse = abap_cloud_syntax::abap::parse(src);
     let root = parse.syntax();
 
     // Pass 1: Losslessly uppercase contextual `AK::Keyword` tokens (preserving every other byte!)
@@ -159,15 +159,15 @@ fn format_abap_source(src: &SourceText) -> String {
     out
 }
 
-fn format_cds_source(src: &SourceText, dialect: abap_syntax::cds::Dialect) -> String {
-    let parse = kirigami_parser::cds::parse(src, dialect);
+fn format_cds_source(src: &SourceText, dialect: abap_cloud_syntax::cds::Dialect) -> String {
+    let parse = abap_cloud_syntax::cds::parse(src, dialect);
     let root = parse.syntax();
 
     // Lowercase CDS keywords (`DEFINE VIEW ENTITY` -> `define view entity`) per ADT CDS conventions
     let mut cased = String::with_capacity(src.text().len());
     for elem in root.descendants_with_tokens() {
         if let NodeOrToken::Token(tok) = elem {
-            if tok.kind() == kirigami_parser::cds::SyntaxKind::Keyword {
+            if tok.kind() == abap_cloud_syntax::cds::SyntaxKind::Keyword {
                 cased.push_str(&tok.text().to_ascii_lowercase());
             } else {
                 cased.push_str(tok.text());

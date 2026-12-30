@@ -4,10 +4,10 @@
 //! - `DEFINE SERVICE <name> { EXPOSE <entity> [AS <alias>]; ... }` -> `ServiceDefinition`
 //! - `DEFINE ROLE <name> { GRANT SELECT ON <entity> [WHERE <cond>]; }` -> `DclRoleDef`
 
-use abap_syntax::{LineIndex, SourceText, Span};
-use kirigami_parser::cds::SyntaxKind as K;
-use kirigami_parser::cds::SyntaxNode;
-use kirigami_parser::cds::ast::{AstNode, SourceFile};
+use abap_cloud_syntax::cds::SyntaxKind as K;
+use abap_cloud_syntax::cds::SyntaxNode;
+use abap_cloud_syntax::cds::ast::{AstNode, SourceFile};
+use abap_cloud_syntax::{LineIndex, SourceText, Span};
 use serde::{Deserialize, Serialize};
 
 use crate::diagnostics::{CloudDiagnostic, Severity, SourceLoc, Utf16Map};
@@ -141,7 +141,7 @@ pub fn lower_srvd_files(
     for (file_name, src) in srvd_sources {
         let u16_map = Utf16Map::new(src.text());
         let li = LineIndex::new(src.text());
-        let parse = kirigami_parser::cds::parse(src, abap_syntax::cds::Dialect::Srvd);
+        let parse = abap_cloud_syntax::cds::parse(src, abap_cloud_syntax::cds::Dialect::Srvd);
         let Some(sf) = SourceFile::cast(parse.syntax()) else {
             continue;
         };
@@ -236,7 +236,7 @@ pub fn lower_dcl_files(
     for (file_name, src) in dcl_sources {
         let u16_map = Utf16Map::new(src.text());
         let li = LineIndex::new(src.text());
-        let parse = kirigami_parser::cds::parse(src, abap_syntax::cds::Dialect::Dcl);
+        let parse = abap_cloud_syntax::cds::parse(src, abap_cloud_syntax::cds::Dialect::Dcl);
         let Some(sf) = SourceFile::cast(parse.syntax()) else {
             continue;
         };

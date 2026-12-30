@@ -1,6 +1,6 @@
 //! Source locations, UTF-16 offset mapping, Quick Fixes, and structured diagnostics.
 
-use abap_syntax::{LineIndex, Span};
+use abap_cloud_syntax::{LineIndex, Span};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -179,7 +179,7 @@ pub struct AppliedQuickFix {
 
 /// Deterministically apply non-overlapping [`QuickFix`] edits to `content`.
 ///
-/// Normalizes line endings to match [`abap_syntax::SourceText::from_normalized`] before splicing
+/// Normalizes line endings to match [`abap_cloud_syntax::SourceText::from_normalized`] before splicing
 /// UTF-16 ranges in reverse offset order, then preserves CRLF if the original `content` used `\r\n`.
 /// When `filter_codes` is non-empty, only diagnostics whose `code` matches (case-insensitively)
 /// are applied.

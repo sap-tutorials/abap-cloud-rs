@@ -3,10 +3,10 @@
 use std::collections::HashMap;
 use std::rc::Rc;
 
+use abap_cloud_syntax::abap::SyntaxKind as K;
+use abap_cloud_syntax::abap::SyntaxToken;
+use abap_cloud_syntax::abap::ast::Statement;
 use abap_cloud_value::{AbapType, StructField, StructType, TableKind, TableType};
-use kirigami_parser::abap::SyntaxKind as K;
-use kirigami_parser::abap::SyntaxToken;
-use kirigami_parser::abap::ast::Statement;
 
 pub struct TypeScope<'a> {
     pub local_types: &'a HashMap<String, AbapType>,

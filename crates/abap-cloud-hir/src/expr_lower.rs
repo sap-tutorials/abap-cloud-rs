@@ -1,11 +1,11 @@
 //! Recursive-descent ABAP Cloud expression, constructor-expression, string-template,
-//! and place-expression parser over `kirigami-parser` token slices.
+//! and place-expression parser over `abap-cloud-syntax` token slices.
 
 use std::rc::Rc;
 
+use abap_cloud_syntax::abap::SyntaxKind as K;
+use abap_cloud_syntax::abap::SyntaxToken;
 use abap_cloud_value::{AbapType, AbapValue, PackedDecimal, TableKind, TableType};
-use kirigami_parser::abap::SyntaxKind as K;
-use kirigami_parser::abap::SyntaxToken;
 
 use crate::model::{
     BinOp, CallReceiver, CompatibleTarget, HirCallArg, HirExpr, HirForClause, HirPlace,
@@ -729,7 +729,7 @@ impl<'a, 's> ExprParser<'a, 's> {
         }
 
         // Identifiers starting with `/` (`/ui2/cl_json=>serialize( ... )` or `/dmo/flight`)
-        // Note: `abap-syntax` lexes `/ui2/cl_json` as a single `K::Word` token!
+        // Note: `abap-cloud-syntax` lexes `/ui2/cl_json` as a single `K::Word` token!
         let word_up = tok.text().to_ascii_uppercase();
         if matches!(
             word_up.as_str(),

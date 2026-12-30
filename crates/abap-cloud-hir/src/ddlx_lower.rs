@@ -9,10 +9,10 @@
 
 use std::collections::HashMap;
 
-use abap_syntax::SourceText;
-use kirigami_parser::cds::SyntaxKind as K;
-use kirigami_parser::cds::SyntaxNode;
-use kirigami_parser::cds::ast::{Annotation, AstNode, Definition, Element, SourceFile};
+use abap_cloud_syntax::SourceText;
+use abap_cloud_syntax::cds::SyntaxKind as K;
+use abap_cloud_syntax::cds::SyntaxNode;
+use abap_cloud_syntax::cds::ast::{Annotation, AstNode, Definition, Element, SourceFile};
 use serde::{Deserialize, Serialize};
 
 use crate::diagnostics::CloudDiagnostic;
@@ -248,7 +248,7 @@ pub fn lower_ui_metadata(
 
     // Pass 1: Extract annotations directly from `DDLS` view entities
     for (_file_name, src) in cds_sources {
-        let parse = kirigami_parser::cds::parse(src, abap_syntax::cds::Dialect::Ddls);
+        let parse = abap_cloud_syntax::cds::parse(src, abap_cloud_syntax::cds::Dialect::Ddls);
         let Some(sf) = SourceFile::cast(parse.syntax()) else {
             continue;
         };
@@ -294,7 +294,7 @@ pub fn lower_ui_metadata(
 
     // Pass 2: Overlay `DDLX` (`ANNOTATE VIEW <Target> WITH { ... }`) metadata extensions
     for (_file_name, src) in ddlx_sources {
-        let parse = kirigami_parser::cds::parse(src, abap_syntax::cds::Dialect::Ddlx);
+        let parse = abap_cloud_syntax::cds::parse(src, abap_cloud_syntax::cds::Dialect::Ddlx);
         let Some(sf) = SourceFile::cast(parse.syntax()) else {
             continue;
         };
@@ -976,7 +976,7 @@ fn parse_annot_value(raw: &str) -> Option<AnnotVal> {
 pub fn collect_projection_bases(cds_sources: &[(String, SourceText)]) -> HashMap<String, String> {
     let mut out = HashMap::new();
     for (_name, src) in cds_sources {
-        let parse = kirigami_parser::cds::parse(src, abap_syntax::cds::Dialect::Ddls);
+        let parse = abap_cloud_syntax::cds::parse(src, abap_cloud_syntax::cds::Dialect::Ddls);
         let Some(sf) = SourceFile::cast(parse.syntax()) else {
             continue;
         };

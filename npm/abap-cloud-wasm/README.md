@@ -11,8 +11,8 @@ This package is an **educational, in-memory, `/DMO/` sample-data-only sandbox** 
 
 Licensed under the **SAP Developer License Agreement (Version 3.2)** — see [`LICENSE`](LICENSE). Use is strictly limited to non-production learning, tutorial execution, and development for SAP platforms (such as SAP BTP ABAP Environment and SAP S/4HANA Cloud). Bypassing SAP license restrictions, redistributing or building derivative runtimes, or executing proprietary SAP S/4HANA source code outside a licensed SAP system is prohibited.
 
-Vendored parser crates (`abap-syntax`, `kirigami-parser`, Copyright 2026 Nils Lutz, MIT License) and other compiled third-party Rust dependencies remain governed by their respective open-source licenses — see [`THIRD_PARTY_LICENSES.txt`](THIRD_PARTY_LICENSES.txt) for full copyright notices and license texts.
+Compiled third-party Rust dependencies remain governed by their respective open-source licenses — see [`THIRD_PARTY_LICENSES.txt`](THIRD_PARTY_LICENSES.txt) for full copyright notices and license texts.
 
 ## Community Acknowledgments
 
-Informal thanks to **Lars Hvam** for his foundational work on [abaplint](https://github.com/abaplint/abaplint) and his many contributions to the ABAP open-source community, and to **Nils Lutz** for building and sharing `abap-syntax` and `kirigami-parser`.
+Informal thanks to **Lars Hvam** for his foundational work on [abaplint](https://github.com/abaplint/abaplint) and his many contributions to the ABAP open-source community.

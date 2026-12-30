@@ -192,8 +192,12 @@ function renderDocument({ title, scopeDescription, packages }) {
     }
   };
 
-  renderSection('1. Vendored Third-Party FOSS Crates', vendored);
-  renderSection('2. Compiled Third-Party Rust Dependencies', external);
+  if (vendored.length > 0) {
+    renderSection('1. Vendored Third-Party FOSS Crates', vendored);
+    renderSection('2. Compiled Third-Party Rust Dependencies', external);
+  } else {
+    renderSection('Compiled Third-Party Rust Dependencies', external);
+  }
 
   return lines.join('\n').replace(/\n+$/, '\n');
 }
@@ -233,7 +237,7 @@ const outputs = [
     content: renderDocument({
       title: 'THIRD-PARTY LICENSES — abap-cloud-rs',
       scopeDescription:
-        'This file lists the third-party Free and Open Source Software (FOSS) components vendored in abap-cloud-rs and compiled into distributed binaries (abap-cloud CLI, abap-cloud-mcp, and @sap-tutorials/abap-cloud-wasm).',
+        'This file lists the third-party Free and Open Source Software (FOSS) components compiled into distributed binaries (abap-cloud CLI, abap-cloud-mcp, and @sap-tutorials/abap-cloud-wasm).',
       packages: allDistributedPackages,
     }),
   },

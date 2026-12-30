@@ -284,7 +284,7 @@ out->
 
     #[test]
     fn acds_extension_detects_all_cds_dialects_and_sniffs_plain_acds() {
-        use abap_syntax::cds::Dialect;
+        use abap_cloud_syntax::cds::Dialect;
         assert_eq!(
             detect_cds_dialect("zi_travel.ddls.acds"),
             Some(Dialect::Ddls)
@@ -514,5 +514,58 @@ define abstract entity ZCustom_Param {
             fixed,
             "\" Grüß Gott\r\nout->write( 'Hallo' ).\r\nlv_b = lv_a.\r\n"
         );
+    }
+
+    #[test]
+    fn pretty_printer_is_idempotent_across_abap_and_all_cds_dialects() {
+        let samples = [
+            (
+                "zcl_idemp.clas.abap",
+                concat!(
+                    "* Column-1 comment\n",
+                    "class zcl_idemp definition public final create public.\n",
+                    "public section.\n",
+                    "interfaces if_oo_adt_classrun.\n",
+                    "endclass.\n",
+                    "class zcl_idemp implementation.\n",
+                    "method if_oo_adt_classrun~main.\n",
+                    "data: data type string value 'keep',\n",
+                    "      result type i value 1.\n",
+                    "if data is not initial.\n",
+                    "out->write( |val={ data } res={ result }| ).\n",
+                    "else.\n",
+                    "clear result.\n",
+                    "endif.\n",
+                    "endmethod.\n",
+                    "endclass.",
+                ),
+            ),
+            (
+                "zi_idemp.ddls.asddls",
+                "@EndUserText.label: 'Test'\nDEFINE ROOT VIEW ENTITY ZI_IDEMP\nAS SELECT FROM /dmo/travel\n{\nKEY travel_id AS TravelId,\ntotal_price AS TotalPrice\n}",
+            ),
+            (
+                "zi_idemp.bdef.asbdef",
+                "MANAGED IMPLEMENTATION IN CLASS zbp_i_idemp UNIQUE;\nSTRICT ( 2 );\nDEFINE BEHAVIOR FOR ZI_IDEMP ALIAS Travel\nPERSISTENT TABLE /dmo/travel\n{\nCREATE;\nUPDATE;\nDELETE;\n}",
+            ),
+            (
+                "zc_idemp.ddlx.asddlxs",
+                "@Metadata.layer: #CUSTOMER\nANNOTATE VIEW ZC_IDEMP WITH {\n@UI.lineItem: [{ position: 10 }]\nTravelId;\n}",
+            ),
+            (
+                "zui_idemp.srvd.srvdsrv",
+                "DEFINE SERVICE ZUI_IDEMP {\nEXPOSE ZC_IDEMP AS Travel;\n}",
+            ),
+            (
+                "zr_idemp.dcls.asdcls",
+                "DEFINE ROLE ZR_IDEMP {\nGRANT SELECT ON ZI_IDEMP WHERE OverallStatus = 'A';\n}",
+            ),
+        ];
+
+        for (name, input) in samples {
+            let once = format_source(name, input);
+            let twice = format_source(name, &once);
+            assert_eq!(once, twice, "formatter not idempotent for {name}");
+        }
     }
 }
