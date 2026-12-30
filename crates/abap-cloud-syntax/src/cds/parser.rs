@@ -1430,6 +1430,10 @@ impl<'a> CdsParser<'a> {
                 self.bump();
             }
         }
+        if depth > 0 {
+            let span = self.current_span();
+            self.errors.push(SyntaxError::new("expected `}`", span));
+        }
         self.builder.finish_node();
     }
 }

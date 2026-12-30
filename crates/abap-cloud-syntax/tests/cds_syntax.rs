@@ -1,0 +1,347 @@
+//! Comprehensive clean-room 5-dialect ABAP CDS syntax test battery:
+//! - DDLS (views, view entities, abstract entities, projections, parameters, joins, associations,
+//!   compositions, path filters, CAST, CASE, WHERE/GROUP BY/HAVING/UNION/INTERSECT/EXCEPT, annotations)
+//! - DDLX (annotate view / annotate entity, nested @UI objects & arrays)
+//! - BDEF (managed/unmanaged/projection, draft, strict, numbering, fields, actions, factory actions,
+//!   determinations, validations, associations, mappings, prepare)
+//! - SRVD (multi-expose with aliases & namespaces)
+//! - DCL (grants, boolean precedence, aspect user, pfcg_auth, inheriting conditions)
+//! - Truncated-prefix lossless sweep across all 5 dialects
+
+use abap_cloud_syntax::SourceText;
+use abap_cloud_syntax::cds::ast::{AstNode, SourceFile};
+use abap_cloud_syntax::cds::{Dialect, SyntaxKind as K, parse};
+
+fn assert_clean_round_trip(code: &str, dialect: Dialect) -> SourceFile {
+    let src = SourceText::from_normalized(code);
+    let parsed = parse(&src, dialect);
+    assert!(
+        parsed.errors().is_empty(),
+        "unexpected {dialect:?} errors: {:?}",
+        parsed.errors()
+    );
+    assert_eq!(parsed.syntax().text().to_string(), code);
+    SourceFile::cast(parsed.syntax()).expect("root is SourceFile")
+}
+
+fn assert_truncated_prefix_sweep(code: &str, dialect: Dialect) {
+    for (byte_idx, _) in code.char_indices() {
+        let prefix = &code[..byte_idx];
+        let parsed = parse(&SourceText::from_normalized(prefix), dialect);
+        assert_eq!(
+            parsed.syntax().text().to_string(),
+            prefix,
+            "{dialect:?} lossless round-trip failed at byte {byte_idx}"
+        );
+    }
+}
+
+#[test]
+fn ddls_full_view_entity_with_params_joins_assocs_case_cast_and_set_ops() {
+    let code = "\
+@AccessControl.authorizationCheck: #NOT_REQUIRED
+@EndUserText.label: 'Comprehensive Travel Analytics'
+@Metadata.allowExtensions: true
+define root view entity ZI_TRAVEL_ANALYTICS
+  with parameters
+    p_currency : abap.cuky,
+    p_min_fare : abap.dec( 16, 2 )
+  as select distinct from /dmo/travel as Travel
+    inner join /dmo/agency as Agency
+      on Travel.agency_id = Agency.agency_id
+    left outer join /dmo/customer as Customer
+      on Travel.customer_id = Customer.customer_id
+  association [0..*] to /dmo/booking as _Booking
+    on $projection.TravelId = _Booking.travel_id
+  composition of exact one to many ZI_BOOKING_ITEM as _Items
+{
+  key Travel.travel_id                                                as TravelId,
+      Agency.name                                                     as AgencyName,
+      @Semantics.amount.currencyCode: 'CurrencyCode'
+      cast( Travel.total_price as abap.dec( 16, 2 ) preserving type ) as TotalPrice,
+      Travel.currency_code                                            as CurrencyCode,
+      case
+        when Travel.total_price >= 5000 then 'VIP'
+        when Travel.total_price between 1000 and 4999 then 'PLUS'
+        else 'STD'
+      end                                                             as Tier,
+      case Travel.status
+        when 'B' then 'Booked'
+        when 'X' then 'Cancelled'
+        else 'Open'
+      end                                                             as StatusText,
+      _Booking[ 1: booking_status = 'B' ].carrier_id                  as FirstCarrier,
+      $session.system_date                                            as Today,
+      $parameters.p_currency                                          as TargetCurrency,
+      count( distinct _Booking.booking_id )                           as BookingCount,
+      currency_conversion(
+        amount             => Travel.total_price,
+        source_currency    => Travel.currency_code,
+        target_currency    => :p_currency,
+        exchange_rate_date => abap.dats'20261230'
+      )                                                               as ConvertedPrice,
+      _Booking,
+      _Items
+}
+where ( Travel.total_price >= $parameters.p_min_fare
+        and Travel.description is not null
+        and Travel.status is not initial
+        and Travel.currency_code in ( 'EUR', 'USD' )
+        and Travel.description not like '%TEST%' escape '!' )
+   or not Travel.agency_id = '000000'
+group by Travel.travel_id, Agency.name, Travel.total_price, Travel.currency_code, Travel.status, _Booking.carrier_id
+having sum( Travel.total_price ) > 0
+union all
+select from /dmo/travel as Travel2
+{
+  key Travel2.travel_id as TravelId,
+      'Archived'        as AgencyName
+}
+where Travel2.status = 'X'
+";
+    let sf = assert_clean_round_trip(code, Dialect::Ddls);
+    assert_eq!(sf.annotations().count(), 3);
+
+    let def = sf.definitions().next().expect("ViewEntityDef");
+    assert_eq!(def.kind(), K::ViewEntityDef);
+    assert!(def.is_root());
+    assert_eq!(def.name().as_deref(), Some("ZI_TRAVEL_ANALYTICS"));
+
+    // Verify key clauses exist
+    assert!(def.syntax().children().any(|n| n.kind() == K::ParamList));
+    assert!(def.syntax().children().any(|n| n.kind() == K::SelectSource));
+    assert_eq!(
+        def.syntax()
+            .children()
+            .filter(|n| n.kind() == K::JoinClause)
+            .count(),
+        2
+    );
+    assert_eq!(def.associations().count(), 2);
+    assert!(def.elements().count() >= 12);
+    assert!(def.syntax().children().any(|n| n.kind() == K::WhereClause));
+    assert!(
+        def.syntax()
+            .children()
+            .any(|n| n.kind() == K::GroupByClause)
+    );
+    assert!(def.syntax().children().any(|n| n.kind() == K::HavingClause));
+    assert!(def.syntax().children().any(|n| n.kind() == K::UnionClause));
+
+    assert_truncated_prefix_sweep(code, Dialect::Ddls);
+}
+
+#[test]
+fn ddls_projection_view_and_abstract_entity() {
+    let proj = "\
+@EndUserText.label: 'Travel Projection'
+define root view entity ZC_TRAVEL
+  provider contract transactional_query
+  as projection on ZI_TRAVEL
+{
+  key TravelId,
+      _Status._Text.Text as StatusText : localized,
+      _Booking : redirected to composition child ZC_BOOKING,
+      _Parent  : redirected to parent ZC_ROOT
+}
+";
+    let sf_proj = assert_clean_round_trip(proj, Dialect::Ddls);
+    let def_proj = sf_proj.definitions().next().unwrap();
+    assert_eq!(def_proj.kind(), K::ViewEntityDef);
+    assert!(
+        def_proj
+            .syntax()
+            .children()
+            .any(|n| n.kind() == K::ProjectionSource)
+    );
+    assert_eq!(def_proj.elements().count(), 4);
+
+    let abs = "\
+@EndUserText.label: 'Discount Parameter'
+define abstract entity ZA_DISCOUNT_PARAM
+{
+  discount_percent : abap.int4;
+  reason           : abap.char( 80 );
+}
+";
+    let sf_abs = assert_clean_round_trip(abs, Dialect::Ddls);
+    let def_abs = sf_abs.definitions().next().unwrap();
+    assert_eq!(def_abs.kind(), K::AbstractEntityDef);
+    assert_eq!(def_abs.name().as_deref(), Some("ZA_DISCOUNT_PARAM"));
+    assert_eq!(def_abs.elements().count(), 2);
+}
+
+#[test]
+fn ddlx_annotate_view_and_entity_with_nested_ui_annotations() {
+    let code = "\
+@Metadata.layer: #CUSTOMER
+@UI: {
+  headerInfo: {
+    typeName: 'Travel',
+    typeNamePlural: 'Travels',
+    title: { type: #STANDARD, value: 'TravelId' }
+  }
+}
+annotate entity ZC_TRAVEL with
+{
+  @UI.facet: [ { id: 'General', type: #IDENTIFICATION_REFERENCE, label: 'General', position: 10 } ]
+  @UI: {
+    lineItem: [ { position: 10, importance: #HIGH }, { type: #FOR_ACTION, dataAction: 'acceptTravel', label: 'Accept' } ],
+    identification: [ { position: 10 } ],
+    selectionField: [ { position: 10 } ]
+  }
+  TravelId;
+
+  @UI.hidden: true
+  LocalLastChangedAt;
+}
+";
+    let sf = assert_clean_round_trip(code, Dialect::Ddlx);
+    let def = sf.definitions().next().unwrap();
+    assert_eq!(def.kind(), K::AnnotateDef);
+    assert_eq!(def.name().as_deref(), Some("ZC_TRAVEL"));
+    assert_eq!(def.elements().count(), 2);
+
+    assert_truncated_prefix_sweep(code, Dialect::Ddlx);
+}
+
+#[test]
+fn bdef_managed_draft_and_projection_conformance() {
+    let managed = "\
+managed implementation in class zbp_i_travel unique;
+strict ( 2 );
+with draft;
+
+define behavior for ZI_TRAVEL alias Travel
+persistent table /dmo/travel
+draft table ztravel_d
+lock master total etag LastChangedAt
+authorization master ( global, instance )
+early numbering
+{
+  create;
+  update ( features : instance );
+  delete ( features : instance );
+
+  field ( readonly, numbering : managed ) TravelUUID;
+  field ( mandatory ) AgencyId, CustomerId;
+
+  action ( features : instance ) acceptTravel result [1] $self;
+  action deductDiscount parameter ZA_DISCOUNT_PARAM result [1] $self;
+  factory action copyTravel [1];
+  internal action recalcTotalPrice;
+
+  determination setStatusToOpen on modify { create; }
+  validation validateDates on save { create; field BeginDate, EndDate; }
+
+  draft action ( features : instance ) Edit;
+  draft action Activate optimized;
+  draft action Discard;
+  draft action Resume;
+  draft determine action Prepare {
+    validation validateDates;
+    determination setStatusToOpen;
+  }
+
+  association _Booking { create; with draft; }
+
+  mapping for /dmo/travel
+  {
+    TravelId = travel_id;
+    AgencyId = agency_id;
+  }
+}
+";
+    let sf = assert_clean_round_trip(managed, Dialect::Bdef);
+    assert_eq!(sf.statements().count(), 3);
+    let def = sf.definitions().next().unwrap();
+    assert_eq!(def.kind(), K::BehaviorDef);
+    assert_eq!(def.name().as_deref(), Some("ZI_TRAVEL"));
+    assert_eq!(def.alias().as_deref(), Some("Travel"));
+
+    let words: Vec<String> = def.statements().map(|s| s.words()).collect();
+    assert!(words.iter().any(|w| w == "create"));
+    assert!(words.iter().any(|w| w == "update"));
+    assert!(words.iter().any(|w| w == "field"));
+    assert!(words.iter().any(|w| w.starts_with("factory action")));
+    assert!(
+        words
+            .iter()
+            .any(|w| w.starts_with("draft determine action"))
+    );
+    assert!(words.iter().any(|w| w.starts_with("mapping for")));
+
+    assert_truncated_prefix_sweep(managed, Dialect::Bdef);
+
+    let projection = "\
+projection;
+strict ( 2 );
+use draft;
+define behavior for ZC_TRAVEL alias Travel
+use etag
+{
+  use create;
+  use update;
+  use delete;
+  use action Edit;
+  use action acceptTravel;
+  use association _Booking { create; with draft; }
+}
+";
+    let sf_p = assert_clean_round_trip(projection, Dialect::Bdef);
+    assert_eq!(sf_p.definitions().count(), 1);
+    assert_truncated_prefix_sweep(projection, Dialect::Bdef);
+}
+
+#[test]
+fn srvd_and_dcl_conformance_and_truncated_sweep() {
+    let srvd = "\
+@EndUserText.label: 'Travel OData V4 Service'
+define service ZUI_TRAVEL_O4 {
+  expose ZC_TRAVEL as Travel;
+  expose /DMO/I_Agency as Agency;
+  expose ZC_BOOKING;
+}
+";
+    let sf_s = assert_clean_round_trip(srvd, Dialect::Srvd);
+    let def_s = sf_s.definitions().next().unwrap();
+    assert_eq!(def_s.kind(), K::ServiceDef);
+    assert_eq!(def_s.name().as_deref(), Some("ZUI_TRAVEL_O4"));
+    assert_truncated_prefix_sweep(srvd, Dialect::Srvd);
+
+    let dcl = "\
+@EndUserText.label: 'Travel Access Control'
+@MappingRole: true
+define role ZR_TRAVEL {
+  grant select on ZI_TRAVEL
+    where ( AgencyId ) = aspect pfcg_auth( ZAGENCY, AGENCY, ACTVT = '03' )
+      and ( CreatedBy = aspect user or OverallStatus = 'A' )
+      and inheriting conditions from entity ZI_BASE_TRAVEL;
+}
+";
+    let sf_d = assert_clean_round_trip(dcl, Dialect::Dcl);
+    let def_d = sf_d.definitions().next().unwrap();
+    assert_eq!(def_d.kind(), K::RoleDef);
+    assert_eq!(def_d.name().as_deref(), Some("ZR_TRAVEL"));
+    assert_truncated_prefix_sweep(dcl, Dialect::Dcl);
+}
+
+#[test]
+fn reports_cds_syntax_errors_losslessly() {
+    let unclosed_comment = "/* unclosed block comment\ndefine view entity Z_BAD as select from /dmo/travel { key travel_id }";
+    let p1 = parse(
+        &SourceText::from_normalized(unclosed_comment),
+        Dialect::Ddls,
+    );
+    assert!(
+        p1.errors()
+            .iter()
+            .any(|e| e.message.contains("block comment"))
+    );
+    assert_eq!(p1.syntax().text().to_string(), unclosed_comment);
+
+    let unclosed_brace = "define service ZUI_BAD {\n  expose ZC_TRAVEL as Travel;\n";
+    let p2 = parse(&SourceText::from_normalized(unclosed_brace), Dialect::Srvd);
+    assert!(p2.errors().iter().any(|e| e.message.contains('}')));
+    assert_eq!(p2.syntax().text().to_string(), unclosed_brace);
+}

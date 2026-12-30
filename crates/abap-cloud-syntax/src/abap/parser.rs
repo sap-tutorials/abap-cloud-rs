@@ -79,13 +79,54 @@ pub(crate) fn parse_tokens(src: &str) -> RawParse {
     let mut idx = 0usize;
     emit_sequence(src, &units, &mut idx, None, &mut builder, &mut errors);
 
-    // Emit any trailing trivia after the last statement (if split_statements left trailing trivia as Empty?)
-    // Note: split_statements attaches trailing trivia to a final trailing bucket handled below.
     builder.finish_node();
 
     RawParse {
         green: builder.finish(),
         errors,
+    }
+}
+
+fn check_balanced_delimiters(tokens: &[RawToken], errors: &mut Vec<SyntaxError>) {
+    let mut stack: Vec<(SyntaxKind, Span)> = Vec::new();
+    for &t in tokens {
+        match t.kind {
+            SyntaxKind::LParen | SyntaxKind::LBracket => {
+                stack.push((t.kind, Span::new(t.start, t.end)));
+            }
+            SyntaxKind::RParen => {
+                if stack.last().is_some_and(|(k, _)| *k == SyntaxKind::LParen) {
+                    stack.pop();
+                } else {
+                    errors.push(SyntaxError::new(
+                        "unmatched closing `)`",
+                        Span::new(t.start, t.end),
+                    ));
+                }
+            }
+            SyntaxKind::RBracket => {
+                if stack
+                    .last()
+                    .is_some_and(|(k, _)| *k == SyntaxKind::LBracket)
+                {
+                    stack.pop();
+                } else {
+                    errors.push(SyntaxError::new(
+                        "unmatched closing `]`",
+                        Span::new(t.start, t.end),
+                    ));
+                }
+            }
+            _ => {}
+        }
+    }
+    for (open_kind, span) in stack {
+        let ch = if open_kind == SyntaxKind::LParen {
+            '('
+        } else {
+            '['
+        };
+        errors.push(SyntaxError::new(format!("unclosed delimiter `{ch}`"), span));
     }
 }
 
@@ -162,6 +203,7 @@ fn split_statements(
     for &tok in tokens {
         cur.push(tok);
         if tok.kind == SyntaxKind::Period {
+            check_balanced_delimiters(&cur, errors);
             units.push(build_unit(src, std::mem::take(&mut cur)));
         }
     }
@@ -169,6 +211,7 @@ fn split_statements(
     if !cur.is_empty() {
         let has_sig = cur.iter().any(|t| !t.kind.is_trivia());
         if has_sig {
+            check_balanced_delimiters(&cur, errors);
             let last = cur.last().copied().unwrap();
             errors.push(SyntaxError::new(
                 "unterminated statement: expected `.`",
@@ -807,6 +850,31 @@ fn emit_sequence(
                     builder,
                     errors,
                 )
+            }
+            SyntaxKind::EndClassStmt
+            | SyntaxKind::EndInterfaceStmt
+            | SyntaxKind::EndMethodStmt
+            | SyntaxKind::EndIfStmt
+            | SyntaxKind::EndCaseStmt
+            | SyntaxKind::EndDoStmt
+            | SyntaxKind::EndWhileStmt
+            | SyntaxKind::EndLoopStmt
+            | SyntaxKind::EndTryStmt
+            | SyntaxKind::EndSelectStmt
+            | SyntaxKind::EndWithStmt
+            | SyntaxKind::ElseIfStmt
+            | SyntaxKind::ElseStmt
+            | SyntaxKind::WhenStmt
+            | SyntaxKind::WhenOthersStmt
+            | SyntaxKind::CatchStmt
+            | SyntaxKind::CleanupStmt => {
+                let span = unit_span(&units[*idx]);
+                errors.push(SyntaxError::new(
+                    format!("unexpected block keyword (`{cur_kind:?}`) without matching opener"),
+                    span,
+                ));
+                emit_unit(src, &units[*idx], builder);
+                *idx += 1;
             }
             _ => {
                 emit_unit(src, &units[*idx], builder);
