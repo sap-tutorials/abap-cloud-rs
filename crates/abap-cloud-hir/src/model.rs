@@ -248,6 +248,7 @@ pub enum HirStmtKind {
     CreateData {
         target: HirPlace,
         type_spec: Option<AbapType>,
+        handle: Option<HirExpr>,
     },
     CallTransformation {
         name: String,

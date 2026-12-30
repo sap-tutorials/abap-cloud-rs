@@ -18,6 +18,8 @@ use crate::model::{
 
 struct MethodCheckEnv {
     types: HashMap<String, AbapType>,
+    /// Uppercase variable names declared in scope (params, locals, attrs, inline decls, FOR/LET/CATCH vars).
+    declared: HashSet<String>,
     /// Uppercase variable names that cannot be reassigned (`FINAL(...)`, `CONSTANTS`, `IMPORTING` params).
     readonly_vars: HashSet<String>,
 }
@@ -293,6 +295,23 @@ fn build_method_check_env(
     classes: &HashMap<&str, &HirClass>,
 ) -> MethodCheckEnv {
     let mut types = HashMap::new();
+    let mut declared: HashSet<String> = [
+        "SY",
+        "SYST",
+        "ME",
+        "SUPER",
+        "OUT",
+        "ABAP_TRUE",
+        "ABAP_FALSE",
+        "ABAP_UNDEFINED",
+        "SPACE",
+        "TRUE",
+        "FALSE",
+        "TABLE_LINE",
+    ]
+    .into_iter()
+    .map(str::to_string)
+    .collect();
     let mut readonly_vars = HashSet::new();
     types.insert("ME".into(), AbapType::ObjRef(cls.name.clone()));
     if let Some(sup) = &cls.superclass {
@@ -307,6 +326,7 @@ fn build_method_check_env(
         if let Some(cd) = classes.get(cname) {
             for a in &cd.attributes {
                 types.entry(a.name.clone()).or_insert_with(|| a.ty.clone());
+                declared.insert(a.name.clone());
                 if a.is_constant {
                     readonly_vars.insert(a.name.clone());
                 }
@@ -318,15 +338,18 @@ fn build_method_check_env(
     }
     for p in &method.sig.params {
         types.insert(p.name.clone(), p.ty.clone());
+        declared.insert(p.name.clone());
         if p.kind == ParamKind::Importing {
             readonly_vars.insert(p.name.clone());
         }
     }
     for l in &method.locals {
         types.insert(l.name.clone(), l.ty.clone());
+        declared.insert(l.name.clone());
     }
     MethodCheckEnv {
         types,
+        declared,
         readonly_vars,
     }
 }
@@ -442,6 +465,20 @@ fn report_diag(
     });
 }
 
+fn record_place_decls(place: &HirPlace, env: &mut MethodCheckEnv) {
+    if let HirPlace::Ident {
+        name,
+        inline_decl: true,
+        is_final,
+    } = place
+    {
+        env.declared.insert(name.clone());
+        if *is_final {
+            env.readonly_vars.insert(name.clone());
+        }
+    }
+}
+
 fn check_stmts(
     caller_cls: &str,
     stmts: &[HirStmt],
@@ -460,12 +497,21 @@ fn check_stmts(
                 ..
             } => {
                 env.types.insert(name.clone(), ty.clone());
+                env.declared.insert(name.clone());
                 if *is_readonly {
                     env.readonly_vars.insert(name.clone());
                 }
                 if let Some(e) = init {
                     check_expr(caller_cls, e, Some(ty), loc, env, classes, diagnostics);
                 }
+            }
+            HirStmtKind::DeclareFieldSymbol { name, ty } => {
+                env.types.insert(name.clone(), ty.clone());
+                env.declared.insert(name.clone());
+            }
+            HirStmtKind::AssignFieldSymbol { fs_name, target } => {
+                env.declared.insert(fs_name.clone());
+                check_place(caller_cls, target, false, loc, env, classes, diagnostics);
             }
             HirStmtKind::Assign { target, value, .. } => {
                 if let HirPlace::Ident {
@@ -474,6 +520,7 @@ fn check_stmts(
                     is_final,
                 } = target
                 {
+                    env.declared.insert(name.clone());
                     if let Some(cls) = infer_obj_ref_class(value, env, caller_cls, classes) {
                         env.types.insert(name.clone(), AbapType::ObjRef(cls));
                     }
@@ -500,8 +547,9 @@ fn check_stmts(
             HirStmtKind::AssignComponent {
                 component,
                 structure,
-                ..
+                fs_name,
             } => {
+                env.declared.insert(fs_name.clone());
                 check_expr(caller_cls, component, None, loc, env, classes, diagnostics);
                 check_place(caller_cls, structure, false, loc, env, classes, diagnostics);
             }
@@ -546,6 +594,7 @@ fn check_stmts(
                 check_expr(caller_cls, operand, None, loc, env, classes, diagnostics);
                 for arm in arms {
                     if let Some((vname, is_final)) = &arm.into_var {
+                        env.declared.insert(vname.clone());
                         env.types
                             .insert(vname.clone(), AbapType::ObjRef(arm.class_name.clone()));
                         if *is_final {
@@ -562,7 +611,10 @@ fn check_stmts(
                 others_body,
             } => {
                 check_expr(caller_cls, operand, None, loc, env, classes, diagnostics);
-                for (_, _, body) in arms {
+                for (_, fs_opt, body) in arms {
+                    if let Some(fs) = fs_opt {
+                        env.declared.insert(fs.clone());
+                    }
                     check_stmts(caller_cls, body, env, classes, diagnostics);
                 }
                 check_stmts(caller_cls, others_body, env, classes, diagnostics);
@@ -579,7 +631,34 @@ fn check_stmts(
             }
             HirStmtKind::LoopAt(lp) => {
                 check_expr(caller_cls, &lp.table, None, loc, env, classes, diagnostics);
+                match &lp.target {
+                    crate::model::LoopTarget::Into { place, .. } => {
+                        record_place_decls(place, env);
+                    }
+                    crate::model::LoopTarget::Assigning { fs_name } => {
+                        env.declared.insert(fs_name.clone());
+                    }
+                    crate::model::LoopTarget::TransportingNoFields => {}
+                }
+                if let Some(gb) = &lp.group_by {
+                    if let Some(p) = &gb.into_group {
+                        record_place_decls(p, env);
+                    }
+                    if let Some(fs) = &gb.assigning_group_fs {
+                        env.declared.insert(fs.clone());
+                    }
+                }
                 check_stmts(caller_cls, &lp.body, env, classes, diagnostics);
+            }
+            HirStmtKind::ReadTable { table, target, .. } => {
+                check_expr(caller_cls, table, None, loc, env, classes, diagnostics);
+                match target {
+                    crate::model::ReadTarget::Into { place, .. } => record_place_decls(place, env),
+                    crate::model::ReadTarget::Assigning { fs_name } => {
+                        env.declared.insert(fs_name.clone());
+                    }
+                    crate::model::ReadTarget::TransportingNoFields => {}
+                }
             }
             HirStmtKind::Try {
                 body,
@@ -588,6 +667,9 @@ fn check_stmts(
             } => {
                 check_stmts(caller_cls, body, env, classes, diagnostics);
                 for c in catches {
+                    if let Some((vname, _)) = &c.into_var {
+                        env.declared.insert(vname.clone());
+                    }
                     check_stmts(caller_cls, &c.body, env, classes, diagnostics);
                 }
                 check_stmts(caller_cls, cleanup, env, classes, diagnostics);
@@ -608,11 +690,121 @@ fn check_stmts(
                     check_expr(caller_cls, &a.expr, None, loc, env, classes, diagnostics);
                 }
             }
-            HirStmtKind::Append { value, table, .. } => {
+            HirStmtKind::Append {
+                value,
+                table,
+                assigning_fs,
+            } => {
                 if let Some(v) = value {
                     check_expr(caller_cls, v, None, loc, env, classes, diagnostics);
                 }
+                if let Some(fs) = assigning_fs {
+                    env.declared.insert(fs.clone());
+                }
                 check_place(caller_cls, table, true, loc, env, classes, diagnostics);
+            }
+            HirStmtKind::Select(sel) => {
+                match &sel.target {
+                    crate::sql_ir::SelectIntoTarget::Table { place, .. }
+                    | crate::sql_ir::SelectIntoTarget::WorkArea { place, .. } => {
+                        record_place_decls(place, env);
+                    }
+                    crate::sql_ir::SelectIntoTarget::ScalarList(list) => {
+                        for p in list {
+                            record_place_decls(p, env);
+                        }
+                    }
+                }
+                check_stmts(caller_cls, &sel.loop_body, env, classes, diagnostics);
+            }
+            HirStmtKind::EmlModify(m) => {
+                for p in [&m.mapped_target, &m.failed_target, &m.reported_target]
+                    .into_iter()
+                    .flatten()
+                {
+                    record_place_decls(p, env);
+                }
+                for op in &m.operations {
+                    if let crate::rap_ir::EmlModifyOp::ExecuteAction {
+                        result_target: Some(r),
+                        ..
+                    } = op
+                    {
+                        record_place_decls(r, env);
+                    }
+                }
+            }
+            HirStmtKind::EmlRead(r) => {
+                for p in [&r.failed_target, &r.reported_target].into_iter().flatten() {
+                    record_place_decls(p, env);
+                }
+                for op in &r.reads {
+                    if let Some(rt) = &op.result_target {
+                        record_place_decls(rt, env);
+                    }
+                    if let Some(lt) = &op.link_target {
+                        record_place_decls(lt, env);
+                    }
+                }
+            }
+            HirStmtKind::EmlCommit(c) => {
+                for p in [&c.failed_target, &c.reported_target].into_iter().flatten() {
+                    record_place_decls(p, env);
+                }
+            }
+            HirStmtKind::Split {
+                into_table,
+                into_vars,
+                ..
+            } => {
+                if let Some(p) = into_table {
+                    record_place_decls(p, env);
+                }
+                for p in into_vars {
+                    record_place_decls(p, env);
+                }
+            }
+            HirStmtKind::Find {
+                match_offset,
+                match_length,
+                match_count,
+                ..
+            } => {
+                for p in [match_offset, match_length, match_count]
+                    .into_iter()
+                    .flatten()
+                {
+                    record_place_decls(p, env);
+                }
+            }
+            HirStmtKind::ConvertTimeStamp {
+                into_date,
+                into_time,
+                ..
+            } => {
+                for p in [into_date, into_time].into_iter().flatten() {
+                    record_place_decls(p, env);
+                }
+            }
+            HirStmtKind::ConvertDateToTimeStamp { into_timestamp, .. } => {
+                record_place_decls(into_timestamp, env);
+            }
+            HirStmtKind::GetTimeStamp { target }
+            | HirStmtKind::Concatenate { target, .. }
+            | HirStmtKind::CreateData { target, .. } => {
+                record_place_decls(target, env);
+            }
+            HirStmtKind::CallTransformation {
+                result_raw,
+                results,
+                ..
+            } => {
+                if let Some(p) = result_raw {
+                    record_place_decls(p, env);
+                }
+                for (_, p) in results {
+                    record_place_decls(p, env);
+                }
             }
             _ => {}
         }
@@ -626,7 +818,7 @@ fn check_method_call(
     method: &str,
     args: &[HirCallArg],
     loc: &SourceLoc,
-    env: &MethodCheckEnv,
+    env: &mut MethodCheckEnv,
     classes: &HashMap<&str, &HirClass>,
     diagnostics: &mut Vec<CloudDiagnostic>,
 ) {
@@ -642,53 +834,74 @@ fn check_method_call(
 
     if let Some(tcls) = target_cls
         && !method.eq_ignore_ascii_case("CONSTRUCTOR")
-        && let Some((decl_cls, sig)) = resolve_method_sig(&tcls, method, classes)
+        && !method.eq_ignore_ascii_case("CLASS_CONSTRUCTOR")
     {
-        if !is_member_accessible(caller_cls, decl_cls, sig.visibility, classes) {
-            let label = match sig.visibility {
-                Visibility::Private => "private",
-                Visibility::Protected => "protected",
-                Visibility::Public => "public",
-            };
-            report_diag(
-                diagnostics,
-                "OO_VISIBILITY_ERROR",
-                loc,
-                format!(
-                    "Cannot call {label} method `{method}` of class `{decl_cls}` from `{caller_cls}`."
-                ),
-            );
-        }
+        if let Some((decl_cls, sig)) = resolve_method_sig(&tcls, method, classes) {
+            if !is_member_accessible(caller_cls, decl_cls, sig.visibility, classes) {
+                let label = match sig.visibility {
+                    Visibility::Private => "private",
+                    Visibility::Protected => "protected",
+                    Visibility::Public => "public",
+                };
+                report_diag(
+                    diagnostics,
+                    "OO_VISIBILITY_ERROR",
+                    loc,
+                    format!(
+                        "Cannot call {label} method `{method}` of class `{decl_cls}` from `{caller_cls}`."
+                    ),
+                );
+            }
 
-        // Check mandatory IMPORTING parameters on resolved user class methods
-        if sig.rap_handler.is_none() {
-            let mandatory_imp: Vec<&str> = sig
-                .params
-                .iter()
-                .filter(|p| {
-                    p.kind == ParamKind::Importing && !p.is_optional && p.default_expr.is_none()
-                })
-                .map(|p| p.name.as_str())
-                .collect();
-            let has_positional = args.iter().any(|a| a.name.is_none());
-            if !(mandatory_imp.len() == 1 && has_positional) {
-                for req in mandatory_imp {
-                    let supplied = args.iter().any(|a| {
-                        a.name
-                            .as_deref()
-                            .is_some_and(|n| n.eq_ignore_ascii_case(req))
-                    });
-                    if !supplied {
-                        report_diag(
-                            diagnostics,
-                            "OO_MISSING_MANDATORY_PARAM",
-                            loc,
-                            format!(
-                                "Missing mandatory IMPORTING parameter `{req}` in call to `{decl_cls}=>{method}`."
-                            ),
-                        );
+            // Check mandatory IMPORTING parameters on resolved user class methods
+            if sig.rap_handler.is_none() {
+                let mandatory_imp: Vec<&str> = sig
+                    .params
+                    .iter()
+                    .filter(|p| {
+                        p.kind == ParamKind::Importing && !p.is_optional && p.default_expr.is_none()
+                    })
+                    .map(|p| p.name.as_str())
+                    .collect();
+                let has_positional = args.iter().any(|a| a.name.is_none());
+                if !(mandatory_imp.len() == 1 && has_positional) {
+                    for req in mandatory_imp {
+                        let supplied = args.iter().any(|a| {
+                            a.name
+                                .as_deref()
+                                .is_some_and(|n| n.eq_ignore_ascii_case(req))
+                        });
+                        if !supplied {
+                            report_diag(
+                                diagnostics,
+                                "OO_MISSING_MANDATORY_PARAM",
+                                loc,
+                                format!(
+                                    "Missing mandatory IMPORTING parameter `{req}` in call to `{decl_cls}=>{method}`."
+                                ),
+                            );
+                        }
                     }
                 }
+            }
+        } else if let Some(cd) = classes.get(tcls.as_str()) {
+            let suffix = format!("~{}", method.to_ascii_uppercase());
+            let on_intf = cd.methods.iter().any(|m| m.sig.name.ends_with(&suffix));
+            let is_framework_builtin = matches!(
+                method.to_ascii_uppercase().as_str(),
+                "GET_TEXT" | "NEW_MESSAGE" | "NEW_MESSAGE_WITH_TEXT"
+            );
+            let has_external_super = cd
+                .superclass
+                .as_deref()
+                .is_some_and(|s| !classes.contains_key(s));
+            if !on_intf && !is_framework_builtin && !has_external_super {
+                report_diag(
+                    diagnostics,
+                    "OO_UNKNOWN_METHOD",
+                    loc,
+                    format!("Method `{method}` does not exist on class `{tcls}`."),
+                );
             }
         }
     }
@@ -734,7 +947,7 @@ fn check_place(
     place: &HirPlace,
     is_write: bool,
     loc: &SourceLoc,
-    env: &MethodCheckEnv,
+    env: &mut MethodCheckEnv,
     classes: &HashMap<&str, &HirClass>,
     diagnostics: &mut Vec<CloudDiagnostic>,
 ) {
@@ -744,7 +957,14 @@ fn check_place(
             inline_decl: false,
             ..
         } if is_write => {
-            if env.readonly_vars.contains(name) {
+            if !env.declared.contains(name) && !classes.contains_key(name.as_str()) {
+                report_diag(
+                    diagnostics,
+                    "SEMANTIC_UNDECLARED_VAR",
+                    loc,
+                    format!("Undeclared variable `{name}` in `{caller_cls}`."),
+                );
+            } else if env.readonly_vars.contains(name) {
                 report_diag(
                     diagnostics,
                     "SEMANTIC_FINAL_WRITE",
@@ -831,11 +1051,21 @@ fn check_expr(
     expr: &HirExpr,
     expected_ty: Option<&AbapType>,
     loc: &SourceLoc,
-    env: &MethodCheckEnv,
+    env: &mut MethodCheckEnv,
     classes: &HashMap<&str, &HirClass>,
     diagnostics: &mut Vec<CloudDiagnostic>,
 ) {
     match expr {
+        HirExpr::Var(name) => {
+            if !env.declared.contains(name) && !classes.contains_key(name.as_str()) {
+                report_diag(
+                    diagnostics,
+                    "SEMANTIC_UNDECLARED_VAR",
+                    loc,
+                    format!("Undeclared variable `{name}` in `{caller_cls}`."),
+                );
+            }
+        }
         HirExpr::MethodCall {
             receiver,
             method,
@@ -852,9 +1082,11 @@ fn check_expr(
                 diagnostics,
             );
             for a in args {
-                check_expr(caller_cls, &a.expr, None, loc, env, classes, diagnostics);
                 if let Some(tp) = &a.target_place {
+                    record_place_decls(tp, env);
                     check_place(caller_cls, tp, true, loc, env, classes, diagnostics);
+                } else {
+                    check_expr(caller_cls, &a.expr, None, loc, env, classes, diagnostics);
                 }
             }
         }
@@ -969,8 +1201,12 @@ fn check_expr(
             }
         }
         HirExpr::Let { bindings, body } => {
-            for (_, e) in bindings {
+            let mut added = Vec::new();
+            for (bname, e) in bindings {
                 check_expr(caller_cls, e, None, loc, env, classes, diagnostics);
+                if env.declared.insert(bname.clone()) {
+                    added.push(bname.clone());
+                }
             }
             check_expr(
                 caller_cls,
@@ -981,6 +1217,9 @@ fn check_expr(
                 classes,
                 diagnostics,
             );
+            for bname in added {
+                env.declared.remove(&bname);
+            }
         }
         _ => {}
     }

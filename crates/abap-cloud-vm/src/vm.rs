@@ -342,6 +342,7 @@ pub struct Vm<'p> {
     pub(crate) rap_buffer: RapTransactionalBuffer,
     pub(crate) test_double_backups: HashMap<HeapId, HashMap<String, Vec<StructValue>>>,
     pub(crate) number_range_counters: HashMap<String, i64>,
+    pub(crate) rtti_types: HashMap<HeapId, AbapType>,
     heap: Vec<HeapObject>,
     static_attrs: HashMap<(String, String), AbapValue>,
     event_handlers: Vec<EventSubscription>,
@@ -418,6 +419,7 @@ impl<'p> Vm<'p> {
             rap_buffer: RapTransactionalBuffer::default(),
             test_double_backups: HashMap::new(),
             number_range_counters: HashMap::new(),
+            rtti_types: HashMap::new(),
             heap,
             static_attrs: HashMap::new(),
             event_handlers: Vec::new(),
@@ -4366,8 +4368,19 @@ impl<'p> Vm<'p> {
                 }
                 Ok(FlowOutcome::Normal)
             }
-            HirStmtKind::CreateData { target, type_spec } => {
-                let target_dref_ty = if let Some(ts) = type_spec {
+            HirStmtKind::CreateData {
+                target,
+                type_spec,
+                handle,
+            } => {
+                let target_dref_ty = if let Some(h_expr) = handle {
+                    match self.eval_expr(h_expr, None, loc)? {
+                        AbapValue::ObjRef {
+                            target: Some(id), ..
+                        } => self.rtti_types.get(&id).cloned().unwrap_or(AbapType::Any),
+                        _ => AbapType::Any,
+                    }
+                } else if let Some(ts) = type_spec {
                     self.resolve_runtime_type(ts)
                 } else {
                     match self.infer_place_type(target) {

@@ -727,11 +727,61 @@ pub fn eval_pure_builtin_parts(
                 .cloned()
                 .unwrap_or_else(first)
                 .to_abap_string();
-            let escaped = s
-                .replace('&', "&amp;")
-                .replace('<', "&lt;")
-                .replace('>', "&gt;")
-                .replace('"', "&quot;");
+            let fmt_code = get_arg("FORMAT").and_then(|v| v.to_i64().ok()).unwrap_or(4); // default `CL_ABAP_FORMAT=>E_HTML_TEXT` (4)
+            let escaped = match fmt_code {
+                // `CL_ABAP_FORMAT=>E_URL` (12)
+                12 => {
+                    let mut out = String::with_capacity(s.len());
+                    for b in s.bytes() {
+                        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+                            out.push(b as char);
+                        } else {
+                            use std::fmt::Write as _;
+                            let _ = write!(&mut out, "%{b:02X}");
+                        }
+                    }
+                    out
+                }
+                // `CL_ABAP_FORMAT=>E_JSON_STRING` (24)
+                24 => s
+                    .replace('\\', "\\\\")
+                    .replace('"', "\\\"")
+                    .replace('\n', "\\n")
+                    .replace('\r', "\\r")
+                    .replace('\t', "\\t"),
+                // `CL_ABAP_FORMAT=>E_REGEX_EQ` (32)
+                32 => {
+                    let mut out = String::with_capacity(s.len());
+                    for ch in s.chars() {
+                        if matches!(
+                            ch,
+                            '\\' | '.'
+                                | '+'
+                                | '*'
+                                | '?'
+                                | '('
+                                | ')'
+                                | '['
+                                | ']'
+                                | '{'
+                                | '}'
+                                | '^'
+                                | '$'
+                                | '|'
+                        ) {
+                            out.push('\\');
+                        }
+                        out.push(ch);
+                    }
+                    out
+                }
+                // HTML / XML text & attributes (`E_XML_TEXT=0`, `E_XML_ATTR=1`, `E_HTML_TEXT=4`, `E_HTML_ATTR=5`)
+                _ => s
+                    .replace('&', "&amp;")
+                    .replace('<', "&lt;")
+                    .replace('>', "&gt;")
+                    .replace('"', "&quot;"),
+            };
             Ok(AbapValue::Str(Rc::from(escaped)))
         }
         "ABS" => match get_arg("VAL").or_else(first_ref) {
@@ -834,9 +884,12 @@ pub fn eval_pure_builtin_parts(
         "ROUND" => {
             let val = get_arg("VAL").cloned().unwrap_or_else(first);
             let dec_raw = get_arg("DEC").and_then(|v| v.to_i64().ok()).unwrap_or(0);
-            let mode = get_arg("MODE").and_then(|v| v.to_i64().ok()).unwrap_or(2); // ABAP default `ROUND_HALF_UP` (commercial half-away)
+            // Official `CL_ABAP_MATH=>ROUND_*` constants:
+            // ROUND_UP = 0, ROUND_HALF_UP = 1 (default), ROUND_HALF_EVEN = 2,
+            // ROUND_HALF_DOWN = 3, ROUND_DOWN = 4, ROUND_CEILING = 5, ROUND_FLOOR = 6
+            let mode = get_arg("MODE").and_then(|v| v.to_i64().ok()).unwrap_or(1);
             if let AbapValue::DecFloat(d) = val {
-                let half_even = mode == 3; // `CL_ABAP_MATH=>ROUND_HALF_EVEN`
+                let half_even = mode == 2; // `CL_ABAP_MATH=>ROUND_HALF_EVEN`
                 let r = d
                     .round_dec(dec_raw as i32, half_even)
                     .map_err(|e| e.to_string())?;

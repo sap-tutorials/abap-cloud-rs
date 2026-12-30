@@ -332,6 +332,10 @@ pub fn lower_workspace_with_tables(
         "IF_OSQL_TEST_ENVIRONMENT",
         "CL_NUMBERRANGE_RUNTIME",
         "CX_NUMBER_RANGES",
+        "CL_ABAP_MATH",
+        "CL_ABAP_FORMAT",
+        "XCO_CP",
+        "CL_ABAP_STRING_UTILITIES",
     ]
     .into_iter()
     .map(str::to_string)
@@ -3752,26 +3756,36 @@ fn lower_create_data_stmt(
     loc: SourceLoc,
     scope: &TypeScope<'_>,
 ) -> Option<HirStmt> {
-    // `CREATE DATA <target> [TYPE <type_spec>]`
+    // `CREATE DATA <target> [TYPE HANDLE <rtti_expr> | TYPE <type_spec>]`
     if toks.len() < 3 {
         return None;
     }
     let mut tep = ExprParser::new(&toks[2..], scope);
     let target = tep.parse_place().ok()?;
     let mut cur = 2 + tep.pos();
-    let type_spec = if kw_at(toks, cur, "TYPE") {
+    let mut type_spec = None;
+    let mut handle = None;
+    if kw_at(toks, cur, "TYPE") {
         cur += 1;
-        let (mut ty, next_i) = parse_type_spec_tokens(toks, cur, scope);
-        if ty == AbapType::Any && next_i > cur && !kw_at(toks, cur, "DATA") {
-            let (raw_n, _) = read_component_ident(toks, cur);
-            ty = AbapType::NamedDataType(raw_n.to_ascii_uppercase());
+        if kw_at(toks, cur, "HANDLE") {
+            cur += 1;
+            let mut hep = ExprParser::new(&toks[cur..], scope);
+            handle = hep.parse_expr().ok();
+        } else {
+            let (mut ty, next_i) = parse_type_spec_tokens(toks, cur, scope);
+            if ty == AbapType::Any && next_i > cur && !kw_at(toks, cur, "DATA") {
+                let (raw_n, _) = read_component_ident(toks, cur);
+                ty = AbapType::NamedDataType(raw_n.to_ascii_uppercase());
+            }
+            type_spec = Some(ty);
         }
-        Some(ty)
-    } else {
-        None
-    };
+    }
     Some(HirStmt {
-        kind: HirStmtKind::CreateData { target, type_spec },
+        kind: HirStmtKind::CreateData {
+            target,
+            type_spec,
+            handle,
+        },
         loc,
     })
 }

@@ -388,7 +388,12 @@ impl<'a> MethodSlotTable<'a> {
                 self.collect_place(into_timestamp);
                 self.collect_expr(time_zone);
             }
-            HirStmtKind::CreateData { target, .. } => self.collect_place(target),
+            HirStmtKind::CreateData { target, handle, .. } => {
+                self.collect_place(target);
+                if let Some(h) = handle {
+                    self.collect_expr(h);
+                }
+            }
             HirStmtKind::CallTransformation {
                 options,
                 source_raw,

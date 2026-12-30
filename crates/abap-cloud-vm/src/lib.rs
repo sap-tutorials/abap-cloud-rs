@@ -4947,7 +4947,7 @@ DATA lv_neg TYPE decfloat34 VALUE '-2.5'.
 FINAL(lv_abs) = abs( lv_neg ).
 FINAL(lv_floor) = floor( lv_neg ).
 FINAL(lv_ceil) = ceil( lv_neg ).
-FINAL(lv_round_even) = round( val = decfloat34`2.5` dec = 0 mode = 3 ).
+FINAL(lv_round_even) = round( val = decfloat34`2.5` dec = 0 mode = cl_abap_math=>round_half_even ).
 
 FINAL(lo_d16) = cl_abap_typedescr=>describe_by_data( lv_third16 ).
 FINAL(lo_d34) = cl_abap_typedescr=>describe_by_data( lv_sum ).
@@ -5523,6 +5523,88 @@ out->write( |str={ lv_s }/{ lv_up }/{ lv_off }:{ lv_len }:{ lv_cnt } evt={ lo_l-
         assert_eq!(
             res.console.plain_text(),
             "str=42/HELLO/4:3:2 evt=12 stat=11/12 hex=AB00 ovf=X/X tz=20261231:003000:20261230233000 retry=3"
+        );
+    }
+
+    #[test]
+    fn tier3_undeclared_var_unknown_method_and_released_cloud_stdlib_classes() {
+        // 1. Static compile-time detection of undeclared variables & unknown methods in untaken branches!
+        let bad_ws = lower_workspace(&[SourceFileInput {
+            name: "zcl_t3_bad.clas.abap".into(),
+            content: r#"
+CLASS lcl_svc DEFINITION CREATE PUBLIC.
+  PUBLIC SECTION.
+    METHODS ping RETURNING VALUE(rv_ok) TYPE abap_bool.
+ENDCLASS.
+CLASS lcl_svc IMPLEMENTATION.
+  METHOD ping.
+    rv_ok = abap_true.
+  ENDMETHOD.
+ENDCLASS.
+
+CLASS zcl_t3_bad DEFINITION PUBLIC FINAL CREATE PUBLIC.
+  PUBLIC SECTION.
+    INTERFACES if_oo_adt_classrun.
+ENDCLASS.
+CLASS zcl_t3_bad IMPLEMENTATION.
+  METHOD if_oo_adt_classrun~main.
+    FINAL(lo_s) = NEW lcl_svc( ).
+    IF 1 = 2.
+      lv_never_declared = 42.
+      out->write( lv_also_missing ).
+      lo_s->does_not_exist( ).
+    ENDIF.
+  ENDMETHOD.
+ENDCLASS.
+"#
+            .into(),
+        }]);
+        let codes: Vec<&str> = bad_ws.diagnostics.iter().map(|d| d.code.as_str()).collect();
+        assert_eq!(
+            bad_ws
+                .diagnostics
+                .iter()
+                .filter(|d| d.code == "SEMANTIC_UNDECLARED_VAR")
+                .count(),
+            2,
+            "expected 2 SEMANTIC_UNDECLARED_VAR diagnostics: {:?}",
+            bad_ws.diagnostics
+        );
+        assert!(
+            codes.contains(&"OO_UNKNOWN_METHOD"),
+            "expected OO_UNKNOWN_METHOD in {codes:?}"
+        );
+
+        // 2. Released ABAP Cloud stdlib: CL_ABAP_MATH, CL_ABAP_FORMAT + escape, XCO_CP,
+        //    CL_ABAP_STRING_UTILITIES, and CL_ABAP_TABLEDESCR=>CREATE + CREATE DATA ... TYPE HANDLE!
+        let res = eval_ok(
+            r#"
+FINAL(lv_r_even) = round( val = decfloat34`2.5` dec = 0 mode = cl_abap_math=>round_half_even ).
+FINAL(lv_r_up)   = round( val = decfloat34`2.5` dec = 0 mode = cl_abap_math=>round_half_up ).
+FINAL(lv_url)    = escape( val = 'a b&c' format = cl_abap_format=>e_url ).
+FINAL(lv_json_e) = escape( val = 'hi "you"' format = cl_abap_format=>e_json_string ).
+FINAL(lv_xco_s)  = xco_cp=>string( 'abap' )->to_upper_case( )->append( '_CLOUD' )->value.
+FINAL(lv_xco_d)  = xco_cp=>sy->date( )->year.
+
+DATA lv_pad TYPE string VALUE 'trim   '.
+cl_abap_string_utilities=>del_trailing_blanks( CHANGING str = lv_pad ).
+
+" Dynamic RTTI table creation via `CL_ABAP_TABLEDESCR=>CREATE` + `CREATE DATA ... TYPE HANDLE`
+DATA lv_sample TYPE string.
+FINAL(lo_elem) = cl_abap_typedescr=>describe_by_data( lv_sample ).
+FINAL(lo_tabd) = cl_abap_tabledescr=>create( p_line_type = lo_elem ).
+DATA lr_dyn TYPE REF TO data.
+CREATE DATA lr_dyn TYPE HANDLE lo_tabd.
+FIELD-SYMBOLS <lt_dyn> TYPE STANDARD TABLE.
+ASSIGN lr_dyn->* TO <lt_dyn>.
+APPEND 'dynamic_row' TO <lt_dyn>.
+
+out->write( |rnd={ lv_r_even }/{ lv_r_up } url={ lv_url } je={ lv_json_e } xco={ lv_xco_s }:{ lv_xco_d } util=[{ lv_pad }] dyn={ lines( <lt_dyn> ) }| ).
+"#,
+        );
+        assert_eq!(
+            res.console.plain_text(),
+            "rnd=2/3 url=a%20b%26c je=hi \\\"you\\\" xco=ABAP_CLOUD:2026 util=[trim] dyn=1"
         );
     }
 }
