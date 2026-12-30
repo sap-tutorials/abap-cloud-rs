@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::ValueError;
 use crate::datetime::{abap_int_to_dats, dats_to_abap_int, seconds_to_tims, tims_to_seconds};
+use crate::decfloat::{DecFloat, DecFloatKind};
 use crate::decimal::PackedDecimal;
 use crate::types::{AbapType, StructType, TableKind, TableType};
 
@@ -400,6 +401,15 @@ fn abap_value_fingerprint(val: &AbapValue) -> String {
                 format!("F:{f}")
             }
         }
+        AbapValue::DecFloat(d) => {
+            let s = d.to_string();
+            let trimmed = if s.contains('.') && !s.contains(['e', 'E']) {
+                s.trim_end_matches('0').trim_end_matches('.')
+            } else {
+                s.as_str()
+            };
+            format!("N:{trimmed}")
+        }
         AbapValue::Packed(p) => {
             let s = p.to_string();
             let trimmed = if s.contains('.') {
@@ -539,6 +549,7 @@ pub enum AbapValue {
     Int4(i32),
     Int8(i64),
     Float(f64),
+    DecFloat(DecFloat),
     Packed(PackedDecimal),
     Str(Rc<str>),
     Char {
@@ -575,6 +586,8 @@ impl AbapValue {
             AbapType::Int4 => Self::Int4(0),
             AbapType::Int8 => Self::Int8(0),
             AbapType::Float => Self::Float(0.0),
+            AbapType::DecFloat16 => Self::DecFloat(DecFloat::zero(DecFloatKind::DecFloat16)),
+            AbapType::DecFloat34 => Self::DecFloat(DecFloat::zero(DecFloatKind::DecFloat34)),
             AbapType::Packed { len, decimals } => {
                 Self::Packed(PackedDecimal::zero(*len, *decimals))
             }
@@ -620,6 +633,10 @@ impl AbapValue {
             Self::Int4(_) => AbapType::Int4,
             Self::Int8(_) => AbapType::Int8,
             Self::Float(_) => AbapType::Float,
+            Self::DecFloat(d) => match d.kind {
+                DecFloatKind::DecFloat16 => AbapType::DecFloat16,
+                DecFloatKind::DecFloat34 => AbapType::DecFloat34,
+            },
             Self::Packed(p) => AbapType::Packed {
                 len: p.len,
                 decimals: p.decimals,
@@ -644,6 +661,7 @@ impl AbapValue {
             Self::Int4(v) => *v == 0,
             Self::Int8(v) => *v == 0,
             Self::Float(v) => *v == 0.0,
+            Self::DecFloat(d) => d.is_zero(),
             Self::Packed(p) => p.raw == 0,
             Self::Str(s) => s.is_empty(),
             Self::Char { value, .. } => value.trim_end_matches(' ').is_empty(),
@@ -706,6 +724,7 @@ impl AbapValue {
                     v.to_string()
                 }
             }
+            Self::DecFloat(d) => d.to_string(),
             Self::Packed(p) => p.to_string(),
             Self::Str(s) => s.to_string(),
             Self::Char { value, .. } => value.trim_end_matches(' ').to_string(),
@@ -757,6 +776,7 @@ impl AbapValue {
             Self::Int4(v) => Ok(i64::from(*v)),
             Self::Int8(v) => Ok(*v),
             Self::Float(v) => Ok(v.round() as i64),
+            Self::DecFloat(d) => d.to_i64_rounded(),
             Self::Packed(p) => Ok(p.to_i64_rounded()),
             Self::Date(d) => Ok(dats_to_abap_int(d)),
             Self::Time(t) => Ok(tims_to_seconds(t)),
@@ -780,6 +800,7 @@ impl AbapValue {
             Self::Int4(v) => PackedDecimal::from_i64(i64::from(*v), len, decimals),
             Self::Int8(v) => PackedDecimal::from_i64(*v, len, decimals),
             Self::Float(v) => PackedDecimal::from_f64(*v, len, decimals),
+            Self::DecFloat(d) => d.to_packed(len, decimals),
             Self::Str(s) => PackedDecimal::parse_str(s, len, decimals),
             Self::Char { value, .. } => PackedDecimal::parse_str(value, len, decimals),
             Self::Numc { digits, .. } => PackedDecimal::parse_str(digits, len, decimals),
@@ -792,9 +813,32 @@ impl AbapValue {
         }
     }
 
+    pub fn to_decfloat(&self, kind: DecFloatKind) -> Result<DecFloat, ValueError> {
+        match self {
+            Self::DecFloat(d) => d.rescale_to(kind),
+            Self::Int4(v) => DecFloat::from_i64(i64::from(*v), kind),
+            Self::Int8(v) => DecFloat::from_i64(*v, kind),
+            Self::Float(v) => DecFloat::from_f64(*v, kind),
+            Self::Packed(p) => DecFloat::from_packed(*p, kind),
+            Self::Date(d) => DecFloat::from_i64(dats_to_abap_int(d), kind),
+            Self::Time(t) => DecFloat::from_i64(tims_to_seconds(t), kind),
+            Self::Str(s) => DecFloat::parse_str(s, kind),
+            Self::Char { value, .. } => DecFloat::parse_str(value, kind),
+            Self::Numc { digits, .. } => DecFloat::parse_str(digits, kind),
+            other => Err(ValueError::IncompatibleTypes {
+                from: other.abap_type().label(),
+                to: match kind {
+                    DecFloatKind::DecFloat16 => "decfloat16".into(),
+                    DecFloatKind::DecFloat34 => "decfloat34".into(),
+                },
+            }),
+        }
+    }
+
     pub fn to_f64(&self) -> Result<f64, ValueError> {
         match self {
             Self::Float(v) => Ok(*v),
+            Self::DecFloat(d) => Ok(d.to_f64()),
             Self::Int4(v) => Ok(f64::from(*v)),
             Self::Int8(v) => Ok(*v as f64),
             Self::Packed(p) => Ok(p.to_f64()),
@@ -829,6 +873,8 @@ impl AbapValue {
             }
             AbapType::Int8 => Ok(Self::Int8(self.to_i64()?)),
             AbapType::Float => Ok(Self::Float(self.to_f64()?)),
+            AbapType::DecFloat16 => Ok(Self::DecFloat(self.to_decfloat(DecFloatKind::DecFloat16)?)),
+            AbapType::DecFloat34 => Ok(Self::DecFloat(self.to_decfloat(DecFloatKind::DecFloat34)?)),
             AbapType::Packed { len, decimals } => {
                 Ok(Self::Packed(self.to_packed(*len, *decimals)?))
             }
@@ -859,7 +905,11 @@ impl AbapValue {
             AbapType::Numc(len) => {
                 let n = (*len).max(1);
                 let digits_only: String = match self {
-                    Self::Int4(_) | Self::Int8(_) | Self::Packed(_) | Self::Float(_) => {
+                    Self::Int4(_)
+                    | Self::Int8(_)
+                    | Self::Packed(_)
+                    | Self::DecFloat(_)
+                    | Self::Float(_) => {
                         let iv = self.to_i64()?.unsigned_abs();
                         iv.to_string()
                     }
@@ -881,9 +931,11 @@ impl AbapValue {
             }
             AbapType::Date => match self {
                 Self::Date(d) => Ok(Self::Date(*d)),
-                Self::Int4(_) | Self::Int8(_) | Self::Packed(_) | Self::Float(_) => {
-                    Ok(Self::Date(abap_int_to_dats(self.to_i64()?)))
-                }
+                Self::Int4(_)
+                | Self::Int8(_)
+                | Self::Packed(_)
+                | Self::DecFloat(_)
+                | Self::Float(_) => Ok(Self::Date(abap_int_to_dats(self.to_i64()?))),
                 _ => {
                     let s = self.to_abap_string();
                     let mut out = *b"00000000";
@@ -895,9 +947,11 @@ impl AbapValue {
             },
             AbapType::Time => match self {
                 Self::Time(t) => Ok(Self::Time(*t)),
-                Self::Int4(_) | Self::Int8(_) | Self::Packed(_) | Self::Float(_) => {
-                    Ok(Self::Time(seconds_to_tims(self.to_i64()?)))
-                }
+                Self::Int4(_)
+                | Self::Int8(_)
+                | Self::Packed(_)
+                | Self::DecFloat(_)
+                | Self::Float(_) => Ok(Self::Time(seconds_to_tims(self.to_i64()?))),
                 _ => {
                     let s = self.to_abap_string();
                     let mut out = *b"000000";
@@ -1175,6 +1229,13 @@ impl AbapValue {
             if matches!(self, Self::Float(_)) || matches!(other, Self::Float(_)) {
                 if let (Ok(a), Ok(b)) = (self.to_f64(), other.to_f64()) {
                     return a.total_cmp(&b);
+                }
+            } else if matches!(self, Self::DecFloat(_)) || matches!(other, Self::DecFloat(_)) {
+                if let (Ok(a), Ok(b)) = (
+                    self.to_decfloat(DecFloatKind::DecFloat34),
+                    other.to_decfloat(DecFloatKind::DecFloat34),
+                ) {
+                    return a.cmp(&b);
                 }
             } else if matches!(self, Self::Packed(_)) || matches!(other, Self::Packed(_)) {
                 if let (Ok(a), Ok(b)) = (self.to_packed(16, 14), other.to_packed(16, 14)) {

@@ -735,6 +735,22 @@ impl Vm<'_> {
                 "\\TYPE=INT8".to_string(),
             ),
             AbapType::Float => ("CL_ABAP_ELEMDESCR", "E", "F", 8, 0, "\\TYPE=F".to_string()),
+            AbapType::DecFloat16 => (
+                "CL_ABAP_ELEMDESCR",
+                "E",
+                "a",
+                8,
+                0,
+                "\\TYPE=DECFLOAT16".to_string(),
+            ),
+            AbapType::DecFloat34 => (
+                "CL_ABAP_ELEMDESCR",
+                "E",
+                "e",
+                16,
+                0,
+                "\\TYPE=DECFLOAT34".to_string(),
+            ),
             AbapType::Packed { len, decimals } => (
                 "CL_ABAP_ELEMDESCR",
                 "E",
@@ -1934,6 +1950,17 @@ pub(crate) fn abap_to_json_value(
         AbapValue::Int8(n) => serde_json::Value::Number((*n).into()),
         AbapValue::Float(f) => serde_json::Number::from_f64(*f)
             .map_or(serde_json::Value::Null, serde_json::Value::Number),
+        AbapValue::DecFloat(d) => {
+            let s = d.to_string();
+            if decimal_fits_f64_losslessly(&s) {
+                s.parse::<f64>()
+                    .ok()
+                    .and_then(serde_json::Number::from_f64)
+                    .map_or(serde_json::Value::String(s), serde_json::Value::Number)
+            } else {
+                serde_json::Value::String(s)
+            }
+        }
         AbapValue::Packed(p) => {
             let s = p.to_string();
             if decimal_fits_f64_losslessly(&s) {
@@ -2089,6 +2116,20 @@ pub(crate) fn json_to_abap_value(jv: &serde_json::Value, target_ty: &AbapType) -
                 AbapValue::XString(Vec::new())
             }
         }
+        AbapType::DecFloat16 | AbapType::DecFloat34 => {
+            let kind = if matches!(target_ty, AbapType::DecFloat16) {
+                abap_cloud_value::DecFloatKind::DecFloat16
+            } else {
+                abap_cloud_value::DecFloatKind::DecFloat34
+            };
+            let raw_s = match jv {
+                serde_json::Value::Number(n) => n.to_string(),
+                serde_json::Value::String(s) => s.clone(),
+                _ => "0".into(),
+            };
+            abap_cloud_value::DecFloat::parse_str(&raw_s, kind)
+                .map_or_else(|_| AbapValue::initial_for(target_ty), AbapValue::DecFloat)
+        }
         AbapType::Packed { len, decimals } => {
             let raw_s = match jv {
                 serde_json::Value::Number(n) => n.to_string(),
@@ -2153,6 +2194,8 @@ fn elem_type_kind_len_dec(ty: &AbapType) -> (&'static str, i32, i32) {
         AbapType::Int4 => ("I", 4, 0),
         AbapType::Int8 => ("8", 8, 0),
         AbapType::Float => ("F", 8, 0),
+        AbapType::DecFloat16 => ("a", 8, 0),
+        AbapType::DecFloat34 => ("e", 16, 0),
         AbapType::Packed { len, decimals } => ("P", *len as i32, *decimals as i32),
         AbapType::Char(n) => ("C", *n as i32, 0),
         AbapType::Numc(n) => ("N", *n as i32, 0),

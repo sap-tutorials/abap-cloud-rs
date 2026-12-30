@@ -905,6 +905,15 @@ impl<'p> Vm<'p> {
         }
 
         let up = class_name.to_ascii_uppercase();
+        if let Some(cdef) = self.program.classes.get(&up) {
+            self.check_member_visibility(
+                &cdef.name,
+                cdef.create_visibility,
+                "CX_SY_CREATE_OBJECT_ERROR",
+                &format!("instantiation of `{up}`"),
+                loc,
+            )?;
+        }
         self.ensure_class_initialized(&up, loc)?;
 
         // Collect instance attributes across inheritance chain (base -> derived)
@@ -1011,6 +1020,151 @@ impl<'p> Vm<'p> {
             }
         }
         false
+    }
+
+    fn is_friend_of(&self, caller: &str, target: &str) -> bool {
+        let mut caller_ids = HashSet::new();
+        let mut cur_c = Some(caller.to_ascii_uppercase());
+        while let Some(c) = cur_c.take() {
+            if !caller_ids.insert(c.clone()) {
+                break;
+            }
+            if let Some(cd) = self.program.classes.get(&c) {
+                for intf in &cd.interfaces {
+                    caller_ids.insert(intf.clone());
+                }
+                cur_c.clone_from(&cd.superclass);
+            }
+        }
+        let mut cur_t = Some(target.to_ascii_uppercase());
+        let mut seen_t = HashSet::new();
+        while let Some(t) = cur_t.take() {
+            if !seen_t.insert(t.clone()) {
+                break;
+            }
+            if let Some(td) = self.program.classes.get(&t) {
+                if td.friends.iter().any(|f| caller_ids.contains(f)) {
+                    return true;
+                }
+                cur_t.clone_from(&td.superclass);
+            }
+        }
+        false
+    }
+
+    pub(crate) fn check_member_visibility(
+        &mut self,
+        declaring_cls: &str,
+        vis: abap_cloud_hir::Visibility,
+        exc_class: &str,
+        member_desc: &str,
+        loc: &SourceLoc,
+    ) -> Result<(), VmSignal> {
+        use abap_cloud_hir::Visibility;
+        if vis == Visibility::Public {
+            return Ok(());
+        }
+        // Framework / harness invocations (no active ABAP caller frame) are always permitted
+        let Some(caller_cls) = self.frames.last().map(|f| f.class_name.clone()) else {
+            return Ok(());
+        };
+        let allowed = match vis {
+            Visibility::Public => true,
+            Visibility::Protected => {
+                caller_cls.eq_ignore_ascii_case(declaring_cls)
+                    || self.is_subtype_of(&caller_cls, declaring_cls)
+                    || self.is_friend_of(&caller_cls, declaring_cls)
+            }
+            Visibility::Private => {
+                caller_cls.eq_ignore_ascii_case(declaring_cls)
+                    || self.is_friend_of(&caller_cls, declaring_cls)
+            }
+        };
+        if allowed {
+            Ok(())
+        } else {
+            let vlabel = match vis {
+                Visibility::Private => "private",
+                Visibility::Protected => "protected",
+                Visibility::Public => "public",
+            };
+            Err(self.raise_system_exception(
+                exc_class,
+                format!(
+                    "Cannot access {vlabel} {member_desc} of `{declaring_cls}` from `{caller_cls}`"
+                ),
+                loc,
+            ))
+        }
+    }
+
+    fn resolve_attr_decl(
+        &self,
+        target_cls: &str,
+        attr: &str,
+    ) -> Option<(String, &abap_cloud_hir::HirAttrDecl)> {
+        let mut cur = Some(target_cls.to_ascii_uppercase());
+        let mut seen = HashSet::new();
+        while let Some(c) = cur.take() {
+            if !seen.insert(c.clone()) {
+                break;
+            }
+            if let Some(cd) = self.program.classes.get(&c) {
+                if let Some(ad) = cd
+                    .attributes
+                    .iter()
+                    .find(|a| a.name.eq_ignore_ascii_case(attr))
+                {
+                    return Some((c, ad));
+                }
+                cur.clone_from(&cd.superclass);
+            }
+        }
+        None
+    }
+
+    fn check_attr_visibility(
+        &mut self,
+        target_cls: &str,
+        attr: &str,
+        is_write: bool,
+        loc: &SourceLoc,
+    ) -> Result<(), VmSignal> {
+        let Some((decl_cls, vis, is_read_only, is_constant)) = self
+            .resolve_attr_decl(target_cls, attr)
+            .map(|(c, a)| (c, a.visibility, a.is_read_only, a.is_constant))
+        else {
+            return Ok(());
+        };
+        self.check_member_visibility(
+            &decl_cls,
+            vis,
+            "CX_SY_DYN_CALL_ILLEGAL_TYPE",
+            &format!("attribute `{attr}`"),
+            loc,
+        )?;
+        if is_write && (is_read_only || is_constant) {
+            let Some(caller_cls) = self.frames.last().map(|f| f.class_name.clone()) else {
+                return Ok(());
+            };
+            let writable = !is_constant
+                && (caller_cls.eq_ignore_ascii_case(&decl_cls)
+                    || self.is_subtype_of(&caller_cls, &decl_cls)
+                    || self.is_friend_of(&caller_cls, &decl_cls));
+            if !writable {
+                let label = if is_constant {
+                    "constant"
+                } else {
+                    "READ-ONLY attribute"
+                };
+                return Err(self.raise_system_exception(
+                    "CX_SY_DYN_CALL_ILLEGAL_TYPE",
+                    format!("Cannot modify {label} `{attr}` of `{decl_cls}` from `{caller_cls}`"),
+                    loc,
+                ));
+            }
+        }
+        Ok(())
     }
 
     pub(crate) fn resolve_method(
@@ -1137,6 +1291,20 @@ impl<'p> Vm<'p> {
             .get(&defining_cls)
             .and_then(|c| c.methods.get(&resolved_mname))
             .unwrap();
+
+        // Enforce ABAP OO method visibility (`PRIVATE` / `PROTECTED` / `PUBLIC`);
+        // `CONSTRUCTOR` instantiation access is governed by `CREATE PUBLIC|PROTECTED|PRIVATE` in `instantiate_object`,
+        // and RAP behavior handler methods (`FOR DETERMINE|VALIDATE|MODIFY|...`) are declared PRIVATE by convention
+        // and invoked by the RAP runtime framework.
+        if resolved_mname != "CONSTRUCTOR" && cmethod.sig.rap_handler.is_none() {
+            self.check_member_visibility(
+                &defining_cls,
+                cmethod.sig.visibility,
+                "CX_SY_DYN_CALL_ILLEGAL_METHOD",
+                &format!("method `{resolved_mname}`"),
+                call_loc,
+            )?;
+        }
 
         if let Some(caller) = self.frames.last_mut() {
             caller.current_loc.clone_from(call_loc);
@@ -2247,13 +2415,17 @@ impl<'p> Vm<'p> {
             }
             AbapValue::ObjRef {
                 target: Some(id), ..
-            } => self.heap[id].attrs.get(field).cloned().ok_or_else(|| {
-                self.raise_system_exception(
-                    "CX_SY_DYN_CALL_ILLEGAL_TYPE",
-                    format!("Unknown object attribute `{field}`"),
-                    loc,
-                )
-            }),
+            } => {
+                let obj_cls = self.heap[id].class_name.clone();
+                self.check_attr_visibility(&obj_cls, field, false, loc)?;
+                self.heap[id].attrs.get(field).cloned().ok_or_else(|| {
+                    self.raise_system_exception(
+                        "CX_SY_DYN_CALL_ILLEGAL_TYPE",
+                        format!("Unknown object attribute `{field}`"),
+                        loc,
+                    )
+                })
+            }
             AbapValue::ObjRef { target: None, .. } => Err(self.raise_system_exception(
                 "CX_SY_REF_IS_INITIAL",
                 format!("Dereferencing initial reference on `->{field}`"),
@@ -4164,13 +4336,17 @@ impl<'p> Vm<'p> {
                     }),
                     AbapValue::ObjRef {
                         target: Some(id), ..
-                    } => self.heap[id].attrs.get(field).cloned().ok_or_else(|| {
-                        self.raise_system_exception(
-                            "CX_SY_DYN_CALL_ILLEGAL_TYPE",
-                            format!("Unknown object attribute `{field}`"),
-                            loc,
-                        )
-                    }),
+                    } => {
+                        let obj_cls = self.heap[id].class_name.clone();
+                        self.check_attr_visibility(&obj_cls, field, false, loc)?;
+                        self.heap[id].attrs.get(field).cloned().ok_or_else(|| {
+                            self.raise_system_exception(
+                                "CX_SY_DYN_CALL_ILLEGAL_TYPE",
+                                format!("Unknown object attribute `{field}`"),
+                                loc,
+                            )
+                        })
+                    }
                     AbapValue::ObjRef { target: None, .. } => Err(self.raise_system_exception(
                         "CX_SY_REF_IS_INITIAL",
                         format!("Dereferencing initial reference on `->{field}`"),
@@ -4212,6 +4388,7 @@ impl<'p> Vm<'p> {
                 if let Some(std_v) = self.try_eval_stdlib_static_member(class_name, member) {
                     return Ok(std_v);
                 }
+                self.check_attr_visibility(class_name, member, false, loc)?;
                 self.ensure_class_initialized(class_name, loc)?;
                 if let Some(v) = self.static_attrs.get(&(class_name.clone(), member.clone())) {
                     return Ok(v.clone());
@@ -5378,6 +5555,30 @@ impl<'p> Vm<'p> {
                     return Ok(AbapValue::Float(r));
                 }
 
+                // DecFloat calculation type if either operand is DecFloat (and neither is binary Float `f`)
+                if matches!(lhs, AbapValue::DecFloat(_)) || matches!(rhs, AbapValue::DecFloat(_)) {
+                    let kind = match (lhs, rhs) {
+                        (AbapValue::DecFloat(a), AbapValue::DecFloat(b)) => a.kind.common(b.kind),
+                        (AbapValue::DecFloat(a), _) | (_, AbapValue::DecFloat(a)) => a.kind,
+                        _ => abap_cloud_value::DecFloatKind::DecFloat34,
+                    };
+                    let da = lhs
+                        .to_decfloat(kind)
+                        .map_err(|e| self.raise_value_error(e, loc))?;
+                    let db = rhs
+                        .to_decfloat(kind)
+                        .map_err(|e| self.raise_value_error(e, loc))?;
+                    let res = match op {
+                        BinOp::Add => da.checked_add(db),
+                        BinOp::Sub => da.checked_sub(db),
+                        BinOp::Mul => da.checked_mul(db),
+                        BinOp::Div => da.checked_div(db),
+                        _ => unreachable!(),
+                    }
+                    .map_err(|e| self.raise_value_error(e, loc))?;
+                    return Ok(AbapValue::DecFloat(res));
+                }
+
                 // Packed calculation type (or `/` division with fraction!)
                 if matches!(lhs, AbapValue::Packed(_))
                     || matches!(rhs, AbapValue::Packed(_))
@@ -5448,6 +5649,7 @@ impl<'p> Vm<'p> {
                 AbapValue::Int4(n) => Ok(AbapValue::Int4(-n)),
                 AbapValue::Int8(n) => Ok(AbapValue::Int8(-n)),
                 AbapValue::Float(n) => Ok(AbapValue::Float(-n)),
+                AbapValue::DecFloat(d) => Ok(AbapValue::DecFloat(d.neg())),
                 AbapValue::Packed(p) => Ok(AbapValue::Packed(PackedDecimal {
                     raw: -p.raw,
                     len: p.len,
@@ -5597,11 +5799,15 @@ impl<'p> Vm<'p> {
                 match rv {
                     AbapValue::ObjRef {
                         target: Some(id), ..
-                    } => Ok(self.heap[id]
-                        .attrs
-                        .get(attr)
-                        .cloned()
-                        .unwrap_or(AbapValue::Int4(0))),
+                    } => {
+                        let obj_cls = self.heap[id].class_name.clone();
+                        self.check_attr_visibility(&obj_cls, attr, false, loc)?;
+                        Ok(self.heap[id]
+                            .attrs
+                            .get(attr)
+                            .cloned()
+                            .unwrap_or(AbapValue::Int4(0)))
+                    }
                     AbapValue::DataRef {
                         target: Some(id), ..
                     } => {
@@ -5630,6 +5836,7 @@ impl<'p> Vm<'p> {
                 }
             }
             HirPlace::StaticAttr { class_name, attr } => {
+                self.check_attr_visibility(class_name, attr, false, loc)?;
                 self.ensure_class_initialized(class_name, loc)?;
                 Ok(self
                     .static_attrs
@@ -5811,6 +6018,8 @@ impl<'p> Vm<'p> {
                     AbapValue::ObjRef {
                         target: Some(id), ..
                     } => {
+                        let obj_cls = self.heap[id].class_name.clone();
+                        self.check_attr_visibility(&obj_cls, attr, true, loc)?;
                         let target_ty = self.heap[id]
                             .attrs
                             .get(attr)
@@ -5862,6 +6071,7 @@ impl<'p> Vm<'p> {
                 }
             }
             HirPlace::StaticAttr { class_name, attr } => {
+                self.check_attr_visibility(class_name, attr, true, loc)?;
                 self.ensure_class_initialized(class_name, loc)?;
                 let key = (class_name.clone(), attr.clone());
                 let target_ty = self
@@ -6597,7 +6807,11 @@ fn format_template_value(
                 val.to_abap_string()
             }
         }
-        AbapValue::Int4(_) | AbapValue::Int8(_) | AbapValue::Packed(_) | AbapValue::Float(_) => {
+        AbapValue::Int4(_)
+        | AbapValue::Int8(_)
+        | AbapValue::Packed(_)
+        | AbapValue::DecFloat(_)
+        | AbapValue::Float(_) => {
             let raw = val.to_abap_string();
             if let Some(ts_fmt) = timestamp {
                 format_timestamp_str(&raw, ts_fmt, country, sy_langu)

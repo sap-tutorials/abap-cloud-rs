@@ -20,7 +20,7 @@ use crate::model::{
     AssignOp, DeleteSelector, ExecutionMode, HirAttrDecl, HirCatch, HirClass, HirExpr,
     HirInterface, HirLocalDecl, HirLoopAt, HirMethod, HirMethodSig, HirParam, HirPlace, HirStmt,
     HirStmtKind, HirWorkspace, LoopGroupBySpec, LoopTarget, ParamKind, RapHandlerKind, ReadTarget,
-    SourceFileInput, TableLookup,
+    SourceFileInput, TableLookup, Visibility,
 };
 use crate::sql_lower::{lower_abap_db_dml, lower_abap_select, lower_abap_with_select};
 use crate::srvd_dcl_lower::{lower_dcl_files, lower_srvd_files};
@@ -420,11 +420,12 @@ pub fn lower_workspace_with_tables(
     let mut class_order: Vec<String> = Vec::new();
 
     // Collect interfaces & class definitions first so cross-class types & signatures exist
+    let mut local_friends_map: HashMap<String, Vec<String>> = HashMap::new();
     for u in &units {
         let items = collect_body_items(u.parse.source_file().syntax());
         for item in &items {
-            if let BodyItem::Block(blk) = item {
-                match blk.kind() {
+            match item {
+                BodyItem::Block(blk) => match blk.kind() {
                     K::InterfaceBlock => {
                         let intf = lower_interface_block(blk, &mut global_types, &known_nominals);
                         interfaces.push(intf);
@@ -438,6 +439,34 @@ pub fn lower_workspace_with_tables(
                         class_defs.insert(cname, cls);
                     }
                     _ => {}
+                },
+                BodyItem::Stmt(stmt) if stmt.kind() == K::ClassLocalFriendsStmt => {
+                    // `CLASS <cls> DEFINITION LOCAL FRIENDS <f1> <f2> ...`
+                    let toks = stmt.tokens();
+                    if let Some(cls_tok) = toks.get(1)
+                        && let Some(fpos) = toks
+                            .iter()
+                            .position(|t| t.text().eq_ignore_ascii_case("FRIENDS"))
+                    {
+                        let target = cls_tok.text().to_ascii_uppercase();
+                        let entry = local_friends_map.entry(target).or_default();
+                        for ft in &toks[fpos + 1..] {
+                            let fup = ft.text().to_ascii_uppercase();
+                            if !entry.contains(&fup) {
+                                entry.push(fup);
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    for (target, f_list) in local_friends_map {
+        if let Some(c) = class_defs.get_mut(&target) {
+            for f in f_list {
+                if !c.friends.contains(&f) {
+                    c.friends.push(f);
                 }
             }
         }
@@ -546,6 +575,7 @@ pub fn lower_workspace_with_tables(
                 name: "IF_OO_ADT_CLASSRUN~MAIN".into(),
                 is_static: false,
                 is_for_testing: false,
+                visibility: Visibility::Public,
                 params: vec![HirParam {
                     name: "OUT".into(),
                     ty: AbapType::ObjRef("IF_OO_ADT_CLASSRUN_OUT".into()),
@@ -565,6 +595,8 @@ pub fn lower_workspace_with_tables(
             name: SCRATCHPAD_CLASS_NAME.into(),
             superclass: None,
             interfaces: vec!["IF_OO_ADT_CLASSRUN".into()],
+            friends: Vec::new(),
+            create_visibility: Visibility::Public,
             is_for_testing: false,
             is_abstract: false,
             attributes: Vec::new(),
@@ -579,6 +611,9 @@ pub fn lower_workspace_with_tables(
     } else {
         (ExecutionMode::AdtClass, explicit_runner)
     };
+
+    // Static ABAP OO visibility enforcement (`PRIVATE`/`PROTECTED`/`READ-ONLY`/`CREATE PRIVATE`)
+    crate::visibility::check_oo_visibility(&classes, &mut diagnostics);
 
     let test_classes = classes
         .iter()
@@ -801,6 +836,8 @@ fn lower_class_def_block(
         .to_ascii_uppercase();
 
     let mut superclass = None;
+    let mut friends = Vec::new();
+    let mut create_visibility = Visibility::Public;
     let mut is_for_testing = false;
     let mut is_abstract = false;
 
@@ -814,6 +851,42 @@ fn lower_class_def_block(
             {
                 superclass = Some(toks[idx + 2].text().to_ascii_uppercase());
                 idx += 3;
+                continue;
+            }
+            if kw_at(&toks, idx, "CREATE") && idx + 1 < toks.len() {
+                if kw_at(&toks, idx + 1, "PRIVATE") {
+                    create_visibility = Visibility::Private;
+                } else if kw_at(&toks, idx + 1, "PROTECTED") {
+                    create_visibility = Visibility::Protected;
+                } else if kw_at(&toks, idx + 1, "PUBLIC") {
+                    create_visibility = Visibility::Public;
+                }
+                idx += 2;
+                continue;
+            }
+            if kw_at(&toks, idx, "FRIENDS") {
+                idx += 1;
+                while idx < toks.len() {
+                    let w = toks[idx].text().to_ascii_uppercase();
+                    if matches!(
+                        w.as_str(),
+                        "PUBLIC"
+                            | "FINAL"
+                            | "ABSTRACT"
+                            | "CREATE"
+                            | "FOR"
+                            | "RISK"
+                            | "DURATION"
+                            | "INHERITING"
+                            | "SHARED"
+                    ) {
+                        break;
+                    }
+                    if !friends.contains(&w) {
+                        friends.push(w);
+                    }
+                    idx += 1;
+                }
                 continue;
             }
             if kw_at(&toks, idx, "FOR") && kw_at(&toks, idx + 1, "TESTING") {
@@ -833,14 +906,34 @@ fn lower_class_def_block(
     let mut method_sigs: Vec<HirMethodSig> = Vec::new();
     let mut types: HashMap<String, AbapType> = HashMap::new();
 
-    // Collect statements from optional body AND all `PUBLIC`/`PROTECTED`/`PRIVATE` `SectionClause`s
+    // Collect statements from optional body AND any clauses
     let mut all_stmts = blk.body_statements();
     for clause in blk.clauses() {
         all_stmts.extend(clause.body_statements());
     }
 
+    let mut current_vis = Visibility::Public;
     let mut i = 0;
     while i < all_stmts.len() {
+        match all_stmts[i].kind() {
+            K::PublicSectionStmt => {
+                current_vis = Visibility::Public;
+                i += 1;
+                continue;
+            }
+            K::ProtectedSectionStmt => {
+                current_vis = Visibility::Protected;
+                i += 1;
+                continue;
+            }
+            K::PrivateSectionStmt => {
+                current_vis = Visibility::Private;
+                i += 1;
+                continue;
+            }
+            _ => {}
+        }
+
         let scope = TypeScope {
             local_types: &HashMap::new(),
             class_types: &types,
@@ -868,6 +961,8 @@ fn lower_class_def_block(
                 ty: dty,
                 is_static: true,
                 is_constant: true,
+                is_read_only: true,
+                visibility: current_vis,
                 initial_expr: init_expr,
             });
             i = next_i;
@@ -876,6 +971,10 @@ fn lower_class_def_block(
         if let Some((dname, dty, next_i)) =
             try_parse_begin_of_struct(&all_stmts, i, "CLASS-DATA", &scope)
         {
+            let is_ro = all_stmts[i]
+                .tokens()
+                .iter()
+                .any(|t| t.text().eq_ignore_ascii_case("READ-ONLY"));
             let init_expr = extract_begin_of_struct_init(
                 &all_stmts[i + 1..next_i.saturating_sub(1)],
                 &dty,
@@ -886,6 +985,8 @@ fn lower_class_def_block(
                 ty: dty,
                 is_static: true,
                 is_constant: false,
+                is_read_only: is_ro,
+                visibility: current_vis,
                 initial_expr: init_expr,
             });
             i = next_i;
@@ -893,6 +994,10 @@ fn lower_class_def_block(
         }
         if let Some((dname, dty, next_i)) = try_parse_begin_of_struct(&all_stmts, i, "DATA", &scope)
         {
+            let is_ro = all_stmts[i]
+                .tokens()
+                .iter()
+                .any(|t| t.text().eq_ignore_ascii_case("READ-ONLY"));
             let init_expr = extract_begin_of_struct_init(
                 &all_stmts[i + 1..next_i.saturating_sub(1)],
                 &dty,
@@ -903,6 +1008,8 @@ fn lower_class_def_block(
                 ty: dty,
                 is_static: false,
                 is_constant: false,
+                is_read_only: is_ro,
+                visibility: current_vis,
                 initial_expr: init_expr,
             });
             i = next_i;
@@ -924,23 +1031,29 @@ fn lower_class_def_block(
                 }
             }
             K::DataStmt => {
-                if let Some(attr) = parse_attr_decl_stmt(s, false, false, &scope) {
+                if let Some(mut attr) = parse_attr_decl_stmt(s, false, false, &scope) {
+                    attr.visibility = current_vis;
                     attributes.push(attr);
                 }
             }
             K::ClassDataStmt => {
-                if let Some(attr) = parse_attr_decl_stmt(s, true, false, &scope) {
+                if let Some(mut attr) = parse_attr_decl_stmt(s, true, false, &scope) {
+                    attr.visibility = current_vis;
                     attributes.push(attr);
                 }
             }
             K::ConstantsStmt => {
-                if let Some(attr) = parse_attr_decl_stmt(s, true, true, &scope) {
+                if let Some(mut attr) = parse_attr_decl_stmt(s, true, true, &scope) {
+                    attr.visibility = current_vis;
                     attributes.push(attr);
                 }
             }
             K::MethodsStmt | K::ClassMethodsStmt => {
                 let is_static = s.kind() == K::ClassMethodsStmt;
-                for sig in parse_method_sig_stmt(s, is_static, &scope) {
+                for mut sig in parse_method_sig_stmt(s, is_static, &scope) {
+                    if !sig.name.contains('~') {
+                        sig.visibility = current_vis;
+                    }
                     method_sigs.push(sig);
                 }
             }
@@ -963,6 +1076,8 @@ fn lower_class_def_block(
         name: cls_name,
         superclass,
         interfaces,
+        friends,
+        create_visibility,
         is_for_testing,
         is_abstract,
         attributes,
@@ -995,6 +1110,8 @@ fn lower_class_impl_block(
                 name: cls_name.clone(),
                 superclass: None,
                 interfaces: Vec::new(),
+                friends: Vec::new(),
+                create_visibility: Visibility::Public,
                 is_for_testing: false,
                 is_abstract: false,
                 attributes: Vec::new(),
@@ -1143,6 +1260,7 @@ fn default_known_interface_sig(mname: &str) -> HirMethodSig {
             name: mname.into(),
             is_static: false,
             is_for_testing: false,
+            visibility: Visibility::Public,
             params: vec![HirParam {
                 name: "OUT".into(),
                 ty: AbapType::ObjRef("IF_OO_ADT_CLASSRUN_OUT".into()),
@@ -1159,6 +1277,7 @@ fn default_known_interface_sig(mname: &str) -> HirMethodSig {
             name: mname.into(),
             is_static: false,
             is_for_testing: false,
+            visibility: Visibility::Public,
             params: vec![
                 HirParam {
                     name: "REQUEST".into(),
@@ -1184,6 +1303,7 @@ fn default_known_interface_sig(mname: &str) -> HirMethodSig {
             name: mname.into(),
             is_static: false,
             is_for_testing: false,
+            visibility: Visibility::Public,
             params: vec![HirParam {
                 name: "RESULT".into(),
                 ty: AbapType::String,
@@ -1199,6 +1319,7 @@ fn default_known_interface_sig(mname: &str) -> HirMethodSig {
         name: mname.into(),
         is_static: false,
         is_for_testing: false,
+        visibility: Visibility::Public,
         params: Vec::new(),
         raising: Vec::new(),
         rap_handler: None,
@@ -1330,11 +1451,17 @@ fn parse_attr_decl_stmt(
             cur += 1;
         }
     }
+    let is_read_only = is_constant
+        || toks
+            .iter()
+            .any(|t| t.text().eq_ignore_ascii_case("READ-ONLY"));
     Some(HirAttrDecl {
         name: name.to_ascii_uppercase(),
         ty,
         is_static,
         is_constant,
+        is_read_only,
+        visibility: Visibility::Public,
         initial_expr,
     })
 }
@@ -1479,6 +1606,7 @@ fn parse_method_sig_stmt(
         name: mname,
         is_static,
         is_for_testing,
+        visibility: Visibility::Public,
         params,
         raising,
         rap_handler: None,
@@ -1699,6 +1827,7 @@ fn parse_rap_handler_method_sig(
         name: mname.to_string(),
         is_static: false,
         is_for_testing: false,
+        visibility: Visibility::Public,
         params,
         raising: Vec::new(),
         rap_handler,

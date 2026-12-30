@@ -790,6 +790,8 @@ pub fn compile_workspace(ws: &HirWorkspace) -> CompiledProgram {
                 name: hcls.name.clone(),
                 superclass: hcls.superclass.clone(),
                 interfaces: hcls.interfaces.clone(),
+                friends: hcls.friends.clone(),
+                create_visibility: hcls.create_visibility,
                 is_for_testing: hcls.is_for_testing,
                 is_abstract: hcls.is_abstract,
                 attributes,

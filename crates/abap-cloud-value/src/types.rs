@@ -53,8 +53,12 @@ pub enum AbapType {
     Int4,
     /// `int8` (64-bit signed integer)
     Int8,
-    /// `f` / `decfloat16` / `decfloat34`
+    /// `f` (IEEE-754 binary floating-point)
     Float,
+    /// `decfloat16` (IEEE-754 decimal64: 16 significant digits, exp `-383..=384`)
+    DecFloat16,
+    /// `decfloat34` (IEEE-754 decimal128: 34 significant digits, exp `-6143..=6144`)
+    DecFloat34,
     /// `p LENGTH len DECIMALS decimals` (default `len = 8, decimals = 0`)
     Packed { len: u8, decimals: u8 },
     /// `string` (variable-length character string)
@@ -94,6 +98,8 @@ impl AbapType {
             Self::Int4 => "i".into(),
             Self::Int8 => "int8".into(),
             Self::Float => "f".into(),
+            Self::DecFloat16 => "decfloat16".into(),
+            Self::DecFloat34 => "decfloat34".into(),
             Self::Packed { len, decimals } => format!("p({len}) DECIMALS {decimals}"),
             Self::String => "string".into(),
             Self::Char(n) => format!("c({n})"),
@@ -124,7 +130,12 @@ impl AbapType {
     pub const fn is_numeric(&self) -> bool {
         matches!(
             self,
-            Self::Int4 | Self::Int8 | Self::Float | Self::Packed { .. }
+            Self::Int4
+                | Self::Int8
+                | Self::Float
+                | Self::DecFloat16
+                | Self::DecFloat34
+                | Self::Packed { .. }
         )
     }
 

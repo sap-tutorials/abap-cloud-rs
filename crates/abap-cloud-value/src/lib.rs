@@ -1,12 +1,14 @@
 //! ABAP Cloud runtime value & type foundation (`abap-cloud-value`).
 
 pub mod datetime;
+pub mod decfloat;
 pub mod decimal;
 pub mod types;
 pub mod value;
 
 use thiserror::Error;
 
+pub use decfloat::{DecFloat, DecFloatKind};
 pub use decimal::PackedDecimal;
 pub use types::{AbapType, StructField, StructType, TableKind, TableType};
 pub use value::{AbapValue, HeapId, ItabData, SortSpec, StructValue};

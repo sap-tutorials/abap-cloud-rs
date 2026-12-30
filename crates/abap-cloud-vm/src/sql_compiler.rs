@@ -294,6 +294,9 @@ fn abap_type_to_sql_ddl(ty: &AbapType, dialect: SqlDialect) -> String {
         (AbapType::Float, SqlDialect::Sqlite) => "REAL".into(),
         (AbapType::Float, SqlDialect::Postgres) => "DOUBLE PRECISION".into(),
         (AbapType::Float, SqlDialect::Hana) => "DOUBLE".into(),
+        (AbapType::DecFloat16 | AbapType::DecFloat34, SqlDialect::Sqlite) => "TEXT".into(),
+        (AbapType::DecFloat16 | AbapType::DecFloat34, SqlDialect::Postgres) => "NUMERIC".into(),
+        (AbapType::DecFloat16 | AbapType::DecFloat34, SqlDialect::Hana) => "DECIMAL".into(),
         (AbapType::Bool, SqlDialect::Sqlite) => "INTEGER".into(),
         (AbapType::Bool, _) => "BOOLEAN".into(),
         (AbapType::Packed { len, decimals }, SqlDialect::Sqlite) => {
@@ -895,6 +898,7 @@ pub fn abap_value_to_sql_param(val: &AbapValue) -> SqlParam {
         AbapValue::Int4(n) => SqlParam::Int(i64::from(*n)),
         AbapValue::Int8(n) => SqlParam::Int(*n),
         AbapValue::Float(f) => SqlParam::Float(*f),
+        AbapValue::DecFloat(d) => SqlParam::Text(d.to_string()),
         AbapValue::Packed(p) => p
             .to_string()
             .parse::<f64>()

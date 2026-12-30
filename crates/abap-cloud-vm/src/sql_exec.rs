@@ -2012,6 +2012,28 @@ impl Vm<'_> {
                 rhs.to_abap_string()
             ))));
         }
+        if matches!(lhs, AbapValue::DecFloat(_)) || matches!(rhs, AbapValue::DecFloat(_)) {
+            let kind = match (lhs, rhs) {
+                (AbapValue::DecFloat(a), AbapValue::DecFloat(b)) => a.kind.common(b.kind),
+                (AbapValue::DecFloat(a), _) | (_, AbapValue::DecFloat(a)) => a.kind,
+                _ => abap_cloud_value::DecFloatKind::DecFloat34,
+            };
+            let da = lhs
+                .to_decfloat(kind)
+                .map_err(|e| self.raise_value_error(e, loc))?;
+            let db = rhs
+                .to_decfloat(kind)
+                .map_err(|e| self.raise_value_error(e, loc))?;
+            let r = match op {
+                BinOp::Add => da.checked_add(db),
+                BinOp::Sub => da.checked_sub(db),
+                BinOp::Mul => da.checked_mul(db),
+                BinOp::Div => da.checked_div(db),
+                _ => Ok(da),
+            }
+            .map_err(|e| self.raise_value_error(e, loc))?;
+            return Ok(AbapValue::DecFloat(r));
+        }
         if matches!(lhs, AbapValue::Packed(_))
             || matches!(rhs, AbapValue::Packed(_))
             || op == BinOp::Div

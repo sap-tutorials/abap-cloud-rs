@@ -8,7 +8,7 @@ use abap_cloud_hir::{
     AssignOp, BinOp, CdsViewDef, DclRoleDef, DdicTableSchema, ExecutionMode, HirAttrDecl, HirExpr,
     HirLoopAt, HirMethodSig, HirPlace, HirSelect, HirStmtKind, RapBdef, ServiceDefinition,
     SourceLoc, TemplateAlign, TemplateCase, TemplateDateFormat, TemplateNumberFormat,
-    TemplateTimeFormat, TemplateTimestampFormat, UnaryOp,
+    TemplateTimeFormat, TemplateTimestampFormat, UnaryOp, Visibility,
 };
 use abap_cloud_value::{AbapType, AbapValue};
 
@@ -287,6 +287,8 @@ pub struct CompiledClass {
     pub name: String,
     pub superclass: Option<String>,
     pub interfaces: Vec<String>,
+    pub friends: Vec<String>,
+    pub create_visibility: Visibility,
     pub is_for_testing: bool,
     pub is_abstract: bool,
     pub attributes: Vec<HirAttrDecl>,
