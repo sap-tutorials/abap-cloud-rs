@@ -134,3 +134,8 @@ Under the SAP Developer License Agreement:
 
 ### Third-Party FOSS Components
 Vendored parser crates under `vendor/abap-syntax/` and `vendor/kirigami-parser/` are third-party Free and Open Source Software (FOSS) components (Copyright 2026 Nils Lutz), licensed under the **MIT License** — see [`LICENSES/MIT.txt`](LICENSES/MIT.txt) and [`REUSE.toml`](REUSE.toml). Per Section 4 of the SAP Developer License Agreement, their MIT license terms continue to govern those vendored crates.
+
+Full copyright notices and license texts for all vendored and compiled third-party Rust dependencies are collected in [`THIRD_PARTY_LICENSES.txt`](THIRD_PARTY_LICENSES.txt) (and [`npm/abap-cloud-wasm/THIRD_PARTY_LICENSES.txt`](npm/abap-cloud-wasm/THIRD_PARTY_LICENSES.txt) for the npm WASM package; regenerate with `node scripts/generate-third-party-licenses.mjs`), and are distributed alongside all npm and GitHub Release artifacts.
+
+### Community Acknowledgments
+An informal thank-you to **Lars Hvam** for his pioneering work on [abaplint](https://github.com/abaplint/abaplint) and his long-standing contributions to the ABAP open-source community, which helped shape modern open ABAP tooling and conventions across the ecosystem, and to **Nils Lutz** for creating and open-sourcing `abap-syntax` and `kirigami-parser`.

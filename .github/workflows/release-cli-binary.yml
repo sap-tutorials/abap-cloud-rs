@@ -131,11 +131,12 @@ jobs:
           path: release-dist
           merge-multiple: true
 
-      - name: Generate SHA-256 checksums
-        working-directory: release-dist
+      - name: Stage license notices & generate SHA-256 checksums
         run: |
+          cp LICENSE THIRD_PARTY_LICENSES.txt release-dist/
+          cd release-dist
           chmod +x abap-cloud-linux-x64-musl abap-cloud-darwin-arm64
-          sha256sum abap-cloud-* > SHA256SUMS.txt
+          sha256sum abap-cloud-* LICENSE THIRD_PARTY_LICENSES.txt > SHA256SUMS.txt
           ls -lh
           cat SHA256SUMS.txt
 
@@ -144,6 +145,8 @@ jobs:
         with:
           subject-path: |
             release-dist/abap-cloud-*
+            release-dist/LICENSE
+            release-dist/THIRD_PARTY_LICENSES.txt
             release-dist/SHA256SUMS.txt
 
       - name: Publish GitHub Release
@@ -157,5 +160,5 @@ jobs:
           else
             gh release create "$TAG" * \
               --title "abap-cloud CLI ${TAG#abap-cloud-cli/}" \
-              --notes "Prebuilt pure-Rust \`abap-cloud\` CLI binaries (Linux x64 static musl, macOS Apple Silicon, Windows x64) for ABAP Cloud Clean Core linting (SARIF + \`--fix\`), formatting, local sandbox execution/ABAP Unit (JUnit), CDS SQL compilation, \`--remote\` MCP client, and unified \`abap-cloud mcp\` server. Licensed under SAP Developer License Agreement v3.2 (non-production educational sandbox). Verify downloads against \`SHA256SUMS.txt\` or via \`gh attestation verify <binary> -R sap-tutorials/abap-cloud-rs\`."
+              --notes "Prebuilt pure-Rust \`abap-cloud\` CLI binaries (Linux x64 static musl, macOS Apple Silicon, Windows x64) for ABAP Cloud Clean Core linting (SARIF + \`--fix\`), formatting, local sandbox execution/ABAP Unit (JUnit), CDS SQL compilation, \`--remote\` MCP client, and unified \`abap-cloud mcp\` server. Licensed under SAP Developer License Agreement v3.2 (\`LICENSE\`); third-party FOSS copyright and license notices are included in \`THIRD_PARTY_LICENSES.txt\`. Verify downloads against \`SHA256SUMS.txt\` or via \`gh attestation verify <binary> -R sap-tutorials/abap-cloud-rs\`."
           fi

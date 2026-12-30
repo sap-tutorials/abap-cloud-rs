@@ -26,6 +26,7 @@
   },
   "files": [
     "LICENSE",
+    "THIRD_PARTY_LICENSES.txt",
     "index.cjs",
     "index.d.ts",
     "README.md",

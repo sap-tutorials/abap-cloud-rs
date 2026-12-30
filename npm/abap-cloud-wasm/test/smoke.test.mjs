@@ -7,6 +7,8 @@ const abapWasm = require('../index.cjs');
 
 assert.ok(fs.existsSync(abapWasm.wasmBinaryPath));
 assert.ok(fs.existsSync(abapWasm.webWasmBinaryPath));
+assert.ok(fs.existsSync(new URL('../LICENSE', import.meta.url)));
+assert.ok(fs.existsSync(new URL('../THIRD_PARTY_LICENSES.txt', import.meta.url)));
 
 const runRes = JSON.parse(
   abapWasm.runWorkspaceJson(

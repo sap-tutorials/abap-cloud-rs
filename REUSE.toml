@@ -14,3 +14,13 @@ path = ["vendor/abap-syntax/**", "vendor/kirigami-parser/**"]
 precedence = "override"
 SPDX-FileCopyrightText = "2026 Nils Lutz"
 SPDX-License-Identifier = "MIT"
+
+[[annotations]]
+path = [
+  "vendor/kirigami-parser/src/abap/expr.rs",
+  "vendor/kirigami-parser/src/abap/grammar/rules.rs",
+  "vendor/kirigami-parser/tests/abap.rs",
+]
+precedence = "aggregate"
+SPDX-FileCopyrightText = "2026 SAP SE or an SAP affiliate company and abap-cloud-rs contributors"
+SPDX-License-Identifier = "MIT"
