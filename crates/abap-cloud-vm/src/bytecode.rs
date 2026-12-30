@@ -288,6 +288,7 @@ pub struct CompiledClass {
     pub superclass: Option<String>,
     pub interfaces: Vec<String>,
     pub friends: Vec<String>,
+    pub aliases: HashMap<String, String>,
     pub create_visibility: Visibility,
     pub is_for_testing: bool,
     pub is_abstract: bool,

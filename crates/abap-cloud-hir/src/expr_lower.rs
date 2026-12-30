@@ -200,6 +200,25 @@ impl<'a, 's> ExprParser<'a, 's> {
                 };
                 return Ok(HirExpr::IsAssigned { fs_name, negated });
             }
+            if self.eat_kw("SUPPLIED") {
+                let param_name = match &lhs {
+                    HirExpr::Var(n) => n.clone(),
+                    _ => String::new(),
+                };
+                return Ok(HirExpr::IsSupplied {
+                    param_name,
+                    negated,
+                });
+            }
+            if self.eat_kw("INSTANCE") && self.eat_kw("OF") {
+                let (cls_raw, next_i) = read_qualified_name(self.toks, self.pos);
+                self.pos = next_i;
+                return Ok(HirExpr::IsInstanceOf {
+                    expr: Box::new(lhs),
+                    class_name: cls_raw.to_ascii_uppercase(),
+                    negated,
+                });
+            }
             if self.eat_kw("COMPATIBLE") && self.eat_kw("WITH") {
                 let target = self.parse_compatible_target()?;
                 return Ok(HirExpr::IsCompatibleWith {
@@ -208,7 +227,9 @@ impl<'a, 's> ExprParser<'a, 's> {
                     negated,
                 });
             }
-            return Err("expected INITIAL, BOUND, ASSIGNED, or COMPATIBLE WITH after IS".into());
+            return Err(
+                "expected INITIAL, BOUND, ASSIGNED, SUPPLIED, INSTANCE OF, or COMPATIBLE WITH after IS".into(),
+            );
         }
 
         // `[NOT] BETWEEN low AND high`
@@ -844,6 +865,7 @@ impl<'a, 's> ExprParser<'a, 's> {
             "VALUE"
                 | "NEW"
                 | "CONV"
+                | "EXACT"
                 | "REF"
                 | "CORRESPONDING"
                 | "COND"
@@ -1018,6 +1040,14 @@ impl<'a, 's> ExprParser<'a, 's> {
             "CONV" => {
                 let inner = self.parse_expr()?;
                 HirExpr::ConstructorConv {
+                    type_spec,
+                    type_name,
+                    expr: Box::new(inner),
+                }
+            }
+            "EXACT" => {
+                let inner = self.parse_expr()?;
+                HirExpr::ConstructorExact {
                     type_spec,
                     type_name,
                     expr: Box::new(inner),

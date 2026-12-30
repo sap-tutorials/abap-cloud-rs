@@ -5295,4 +5295,133 @@ out->write( |sub={ lv_s1 }/{ lv_s2 }/{ lv_s3 } bit={ lv_and }/{ lv_or }/{ lv_xor
             "sub=ABAP/2611/CLOUD bit=0000/FFFF/0000/0FF0/0F enum=O comp=P01:250/4 key=ACB/200/4"
         );
     }
+
+    #[test]
+    fn tier1_instance_of_case_type_of_is_supplied_aliases_like_exact_and_final_guards() {
+        // 1. Runtime test: IS INSTANCE OF, CASE TYPE OF ... INTO, IS SUPPLIED, ALIASES, LIKE, EXACT
+        let res = eval_ok(
+            r#"
+INTERFACE lif_greeter.
+  METHODS say_hi IMPORTING iv_name TYPE string OPTIONAL RETURNING VALUE(rv_txt) TYPE string.
+ENDINTERFACE.
+
+CLASS lcl_animal DEFINITION CREATE PUBLIC.
+  PUBLIC SECTION.
+    METHODS sound RETURNING VALUE(rv_s) TYPE string.
+ENDCLASS.
+CLASS lcl_animal IMPLEMENTATION.
+  METHOD sound.
+    rv_s = '...'.
+  ENDMETHOD.
+ENDCLASS.
+
+CLASS lcl_dog DEFINITION INHERITING FROM lcl_animal CREATE PUBLIC.
+  PUBLIC SECTION.
+    INTERFACES lif_greeter.
+    ALIASES greet FOR lif_greeter~say_hi.
+    METHODS sound REDEFINITION.
+    METHODS bark RETURNING VALUE(rv_s) TYPE string.
+ENDCLASS.
+CLASS lcl_dog IMPLEMENTATION.
+  METHOD sound.
+    rv_s = 'woof'.
+  ENDMETHOD.
+  METHOD bark.
+    rv_s = 'WOOF!'.
+  ENDMETHOD.
+  METHOD lif_greeter~say_hi.
+    IF iv_name IS SUPPLIED.
+      rv_txt = |Hi { iv_name }|.
+    ELSE.
+      rv_txt = 'Hi anon'.
+    ENDIF.
+  ENDMETHOD.
+ENDCLASS.
+
+DATA lo_a TYPE REF TO lcl_animal.
+lo_a = NEW lcl_dog( ).
+FINAL(lv_is_dog) = xsdbool( lo_a IS INSTANCE OF lcl_dog ).
+FINAL(lv_is_intf) = xsdbool( lo_a IS INSTANCE OF lif_greeter ).
+
+DATA lv_case_res TYPE string.
+CASE TYPE OF lo_a.
+  WHEN TYPE lcl_dog INTO FINAL(lo_d).
+    lv_case_res = lo_d->bark( ) && '|' && lo_d->greet( ) && '|' && lo_d->greet( iv_name = 'Rex' ).
+  WHEN OTHERS.
+    lv_case_res = 'other'.
+ENDCASE.
+
+" LIKE declarations
+DATA lv_orig TYPE p LENGTH 8 DECIMALS 2 VALUE '12.50'.
+DATA lv_copy LIKE lv_orig VALUE '3.50'.
+DATA lt_nums LIKE STANDARD TABLE OF lv_orig.
+APPEND lv_orig TO lt_nums.
+DATA ls_line LIKE LINE OF lt_nums.
+ls_line = lt_nums[ 1 ] + lv_copy.
+
+" EXACT lossless conversion: succeeds on exact integer, raises CX_SY_CONVERSION_ROUNDING on loss
+DATA lv_exact_ok TYPE i.
+lv_exact_ok = EXACT i( p`14.00` ).
+DATA lv_exact_err TYPE abap_bool VALUE abap_false.
+TRY.
+    DATA(lv_bad) = EXACT i( p`14.25` ).
+  CATCH cx_sy_conversion_rounding.
+    lv_exact_err = abap_true.
+ENDTRY.
+
+out->write( |inst={ lv_is_dog }/{ lv_is_intf } case={ lv_case_res } like={ ls_line } ex={ lv_exact_ok }/{ lv_exact_err }| ).
+"#,
+        );
+        assert_eq!(
+            res.console.plain_text(),
+            "inst=X/X case=WOOF!|Hi anon|Hi Rex like=16.00 ex=14/X"
+        );
+
+        // 2. Static checks: FINAL class inheritance, FINAL method redefinition, missing REDEFINITION
+        let bad_ws = lower_workspace(&[SourceFileInput {
+            name: "zcl_final_bad.clas.abap".into(),
+            content: r#"
+CLASS lcl_sealed DEFINITION FINAL.
+ENDCLASS.
+CLASS lcl_sealed IMPLEMENTATION.
+ENDCLASS.
+CLASS lcl_illegal_sub DEFINITION INHERITING FROM lcl_sealed.
+ENDCLASS.
+CLASS lcl_illegal_sub IMPLEMENTATION.
+ENDCLASS.
+
+CLASS lcl_parent DEFINITION.
+  PUBLIC SECTION.
+    METHODS locked FINAL.
+    METHODS overridable.
+ENDCLASS.
+CLASS lcl_parent IMPLEMENTATION.
+  METHOD locked.
+  ENDMETHOD.
+  METHOD overridable.
+  ENDMETHOD.
+ENDCLASS.
+
+CLASS lcl_child DEFINITION INHERITING FROM lcl_parent.
+  PUBLIC SECTION.
+    METHODS locked REDEFINITION.
+    METHODS overridable.
+ENDCLASS.
+CLASS lcl_child IMPLEMENTATION.
+  METHOD locked.
+  ENDMETHOD.
+  METHOD overridable.
+  ENDMETHOD.
+ENDCLASS.
+"#
+            .into(),
+        }]);
+        let codes: Vec<&str> = bad_ws.diagnostics.iter().map(|d| d.code.as_str()).collect();
+        assert!(codes.contains(&"OO_FINAL_CLASS"), "codes: {codes:?}");
+        assert!(codes.contains(&"OO_FINAL_METHOD"), "codes: {codes:?}");
+        assert!(
+            codes.contains(&"OO_MISSING_REDEFINITION"),
+            "codes: {codes:?}"
+        );
+    }
 }

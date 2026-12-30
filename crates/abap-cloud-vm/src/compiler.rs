@@ -257,6 +257,25 @@ impl<'a> MethodSlotTable<'a> {
                     self.collect_stmt(s);
                 }
             }
+            HirStmtKind::CaseTypeOf {
+                operand,
+                arms,
+                others_body,
+            } => {
+                self.collect_expr(operand);
+                for arm in arms {
+                    if let Some((vname, _)) = &arm.into_var {
+                        self.alloc_slot(vname);
+                        self.record_local_type(vname, AbapType::ObjRef(arm.class_name.clone()));
+                    }
+                    for s in &arm.body {
+                        self.collect_stmt(s);
+                    }
+                }
+                for s in others_body {
+                    self.collect_stmt(s);
+                }
+            }
             HirStmtKind::CaseDataTypeOf {
                 operand,
                 arms,
@@ -613,8 +632,10 @@ impl<'a> MethodSlotTable<'a> {
             | HirExpr::Unary { expr: base, .. }
             | HirExpr::IsInitial { expr: base, .. }
             | HirExpr::IsBound { expr: base, .. }
+            | HirExpr::IsInstanceOf { expr: base, .. }
             | HirExpr::IsCompatibleWith { expr: base, .. }
             | HirExpr::ConstructorConv { expr: base, .. }
+            | HirExpr::ConstructorExact { expr: base, .. }
             | HirExpr::ConstructorRef { expr: base, .. }
             | HirExpr::Cast { expr: base, .. } => self.collect_expr(base),
             HirExpr::Binary { lhs, rhs, .. } => {
@@ -750,7 +771,8 @@ impl<'a> MethodSlotTable<'a> {
             HirExpr::Literal(_)
             | HirExpr::Var(_)
             | HirExpr::StaticMember { .. }
-            | HirExpr::IsAssigned { .. } => {}
+            | HirExpr::IsAssigned { .. }
+            | HirExpr::IsSupplied { .. } => {}
         }
     }
 }
@@ -812,6 +834,7 @@ pub fn compile_workspace(ws: &HirWorkspace) -> CompiledProgram {
                 superclass: hcls.superclass.clone(),
                 interfaces: hcls.interfaces.clone(),
                 friends: hcls.friends.clone(),
+                aliases: hcls.aliases.clone(),
                 create_visibility: hcls.create_visibility,
                 is_for_testing: hcls.is_for_testing,
                 is_abstract: hcls.is_abstract,

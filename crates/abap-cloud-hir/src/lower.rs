@@ -575,6 +575,8 @@ pub fn lower_workspace_with_tables(
                 name: "IF_OO_ADT_CLASSRUN~MAIN".into(),
                 is_static: false,
                 is_abstract: false,
+                is_final: false,
+                is_redefinition: false,
                 is_for_testing: false,
                 visibility: Visibility::Public,
                 params: vec![HirParam {
@@ -597,9 +599,11 @@ pub fn lower_workspace_with_tables(
             superclass: None,
             interfaces: vec!["IF_OO_ADT_CLASSRUN".into()],
             friends: Vec::new(),
+            aliases: HashMap::new(),
             create_visibility: Visibility::Public,
             is_for_testing: false,
             is_abstract: false,
+            is_final: true,
             attributes: Vec::new(),
             methods: vec![main_method],
             types: local_types,
@@ -778,6 +782,7 @@ fn lower_interface_block(
     let mut types: HashMap<String, AbapType> = HashMap::new();
     let mut methods = Vec::new();
     let mut constants = Vec::new();
+    let mut aliases: HashMap<String, String> = HashMap::new();
 
     let stmts = blk.body_statements();
     let mut i = 0;
@@ -807,6 +812,11 @@ fn lower_interface_block(
                     constants.push(attr);
                 }
             }
+            K::AliasesStmt => {
+                if let Some((alias, target)) = parse_alias_stmt(s) {
+                    aliases.insert(alias, target);
+                }
+            }
             K::MethodsStmt | K::ClassMethodsStmt => {
                 let is_static = s.kind() == K::ClassMethodsStmt;
                 for sig in parse_method_sig_stmt(s, is_static, &scope) {
@@ -822,6 +832,7 @@ fn lower_interface_block(
         name: intf_name,
         methods,
         constants,
+        aliases,
         types,
     }
 }
@@ -841,6 +852,7 @@ fn lower_class_def_block(
     let mut create_visibility = Visibility::Public;
     let mut is_for_testing = false;
     let mut is_abstract = false;
+    let mut is_final = false;
 
     if let Some(opener) = blk.opener() {
         let toks = opener.tokens();
@@ -898,11 +910,15 @@ fn lower_class_def_block(
             if kw_at(&toks, idx, "ABSTRACT") {
                 is_abstract = true;
             }
+            if kw_at(&toks, idx, "FINAL") {
+                is_final = true;
+            }
             idx += 1;
         }
     }
 
     let mut interfaces = Vec::new();
+    let mut aliases: HashMap<String, String> = HashMap::new();
     let mut attributes = Vec::new();
     let mut method_sigs: Vec<HirMethodSig> = Vec::new();
     let mut types: HashMap<String, AbapType> = HashMap::new();
@@ -1037,6 +1053,11 @@ fn lower_class_def_block(
                     interfaces.push(toks[1].text().to_ascii_uppercase());
                 }
             }
+            K::AliasesStmt => {
+                if let Some((alias, target)) = parse_alias_stmt(s) {
+                    aliases.insert(alias, target);
+                }
+            }
             K::TypesStmt => {
                 if let Some((tname, ty)) = parse_single_types_stmt(s, &scope) {
                     global_types.insert(format!("{cls_name}=>{tname}"), ty.clone());
@@ -1090,9 +1111,11 @@ fn lower_class_def_block(
         superclass,
         interfaces,
         friends,
+        aliases,
         create_visibility,
         is_for_testing,
         is_abstract,
+        is_final,
         attributes,
         methods,
         types,
@@ -1124,9 +1147,11 @@ fn lower_class_impl_block(
                 superclass: None,
                 interfaces: Vec::new(),
                 friends: Vec::new(),
+                aliases: HashMap::new(),
                 create_visibility: Visibility::Public,
                 is_for_testing: false,
                 is_abstract: false,
+                is_final: false,
                 attributes: Vec::new(),
                 methods: Vec::new(),
                 types: HashMap::new(),
@@ -1273,6 +1298,8 @@ fn default_known_interface_sig(mname: &str) -> HirMethodSig {
             name: mname.into(),
             is_static: false,
             is_abstract: false,
+            is_final: false,
+            is_redefinition: false,
             is_for_testing: false,
             visibility: Visibility::Public,
             params: vec![HirParam {
@@ -1291,6 +1318,8 @@ fn default_known_interface_sig(mname: &str) -> HirMethodSig {
             name: mname.into(),
             is_static: false,
             is_abstract: false,
+            is_final: false,
+            is_redefinition: false,
             is_for_testing: false,
             visibility: Visibility::Public,
             params: vec![
@@ -1318,6 +1347,8 @@ fn default_known_interface_sig(mname: &str) -> HirMethodSig {
             name: mname.into(),
             is_static: false,
             is_abstract: false,
+            is_final: false,
+            is_redefinition: false,
             is_for_testing: false,
             visibility: Visibility::Public,
             params: vec![HirParam {
@@ -1335,12 +1366,31 @@ fn default_known_interface_sig(mname: &str) -> HirMethodSig {
         name: mname.into(),
         is_static: false,
         is_abstract: false,
+        is_final: false,
+        is_redefinition: false,
         is_for_testing: false,
         visibility: Visibility::Public,
         params: Vec::new(),
         raising: Vec::new(),
         rap_handler: None,
     }
+}
+
+fn parse_alias_stmt(s: &Statement) -> Option<(String, String)> {
+    // `ALIASES <short_name> FOR <intf>~<member>.`
+    let toks = s.tokens();
+    let for_pos = toks
+        .iter()
+        .position(|t| t.text().eq_ignore_ascii_case("FOR"))?;
+    if for_pos < 2 || for_pos + 1 >= toks.len() {
+        return None;
+    }
+    let alias = toks[1].text().to_ascii_uppercase();
+    let (target, _) = read_qualified_name(&toks, for_pos + 1);
+    if alias.is_empty() || target.is_empty() {
+        return None;
+    }
+    Some((alias, target.to_ascii_uppercase()))
 }
 
 fn register_class_enum(
@@ -1563,6 +1613,8 @@ fn parse_method_sig_stmt(
 
     let mut is_for_testing = false;
     let mut is_abstract = false;
+    let mut is_final = false;
+    let mut is_redefinition = false;
     let mut params = Vec::new();
     let mut raising = Vec::new();
     let mut current_kind = ParamKind::Importing;
@@ -1578,7 +1630,13 @@ fn parse_method_sig_stmt(
             cur += 1;
             continue;
         }
-        if kw_at(&toks, cur, "REDEFINITION") || kw_at(&toks, cur, "FINAL") {
+        if kw_at(&toks, cur, "FINAL") {
+            is_final = true;
+            cur += 1;
+            continue;
+        }
+        if kw_at(&toks, cur, "REDEFINITION") {
+            is_redefinition = true;
             cur += 1;
             continue;
         }
@@ -1679,6 +1737,8 @@ fn parse_method_sig_stmt(
         name: mname,
         is_static,
         is_abstract,
+        is_final,
+        is_redefinition,
         is_for_testing,
         visibility: Visibility::Public,
         params,
@@ -1901,6 +1961,8 @@ fn parse_rap_handler_method_sig(
         name: mname.to_string(),
         is_static: false,
         is_abstract: false,
+        is_final: false,
+        is_redefinition: false,
         is_for_testing: false,
         visibility: Visibility::Public,
         params,
@@ -2178,6 +2240,68 @@ fn lower_control_block(blk: &Block, ctx: &mut MethodLowerCtx<'_>) -> Option<HirS
                 }
                 return Some(HirStmt {
                     kind: HirStmtKind::CaseDataTypeOf {
+                        operand,
+                        arms,
+                        others_body,
+                    },
+                    loc,
+                });
+            }
+
+            // Standard ABAP OO: `CASE TYPE OF <oref>. WHEN TYPE <cls> [INTO [DATA(|FINAL(]lo[)]]. ... ENDCASE.`
+            if opener.kind() == K::CaseTypeStmt && kw_at(&op_toks, 1, "TYPE") {
+                let operand = parse_stmt_expr_slice(&opener, 3, None, ctx)?;
+                let mut arms = Vec::new();
+                let mut others_body = Vec::new();
+
+                for clause in blk.clauses() {
+                    if clause.kind() != K::WhenClause {
+                        continue;
+                    }
+                    let Some(wop) = clause.opener() else {
+                        continue;
+                    };
+                    let c_items = clause
+                        .body()
+                        .map(|b| collect_body_items(&b))
+                        .unwrap_or_default();
+                    let c_stmts = lower_body_items(&c_items, ctx);
+
+                    if wop.kind() == K::WhenOthersStmt {
+                        others_body = c_stmts;
+                    } else {
+                        let wtoks = wop.tokens();
+                        if kw_at(&wtoks, 1, "TYPE") && wtoks.len() >= 3 {
+                            let (cls_raw, next_i) = read_qualified_name(&wtoks, 2);
+                            let cls_up = cls_raw.to_ascii_uppercase();
+                            let into_opt = if kw_at(&wtoks, next_i, "INTO") {
+                                let i2 = next_i + 1;
+                                if (kw_at(&wtoks, i2, "DATA") || kw_at(&wtoks, i2, "FINAL"))
+                                    && i2 + 3 < wtoks.len()
+                                    && wtoks[i2 + 1].kind() == K::LParen
+                                {
+                                    Some((
+                                        wtoks[i2 + 2].text().to_ascii_uppercase(),
+                                        kw_at(&wtoks, i2, "FINAL"),
+                                    ))
+                                } else {
+                                    wtoks
+                                        .get(i2)
+                                        .map(|t| (t.text().to_ascii_uppercase(), false))
+                                }
+                            } else {
+                                None
+                            };
+                            arms.push(crate::model::CaseTypeArm {
+                                class_name: cls_up,
+                                into_var: into_opt,
+                                body: c_stmts,
+                            });
+                        }
+                    }
+                }
+                return Some(HirStmt {
+                    kind: HirStmtKind::CaseTypeOf {
                         operand,
                         arms,
                         others_body,
@@ -2637,7 +2761,16 @@ fn lower_single_stmt(stmt: &Statement, ctx: &mut MethodLowerCtx<'_>) -> Option<H
         K::DataStmt | K::ConstantsStmt | K::StaticsStmt => {
             // Note: `DATA(lv) = expr.` is parsed by `abap-cloud-syntax` as `AssignmentStmt`, NOT `DataStmt`!
             let is_const = stmt.kind() == K::ConstantsStmt;
-            let attr = parse_attr_decl_stmt(stmt, false, is_const, &scope)?;
+            let mut attr = parse_attr_decl_stmt(stmt, false, is_const, &scope)?;
+            // Support `LIKE <var>` / `LIKE LINE OF <itab>` / `LIKE [STANDARD|SORTED|HASHED] TABLE OF <var>`
+            if let Some(like_pos) = toks
+                .iter()
+                .position(|t| t.text().eq_ignore_ascii_case("LIKE"))
+                && let Some(resolved_like) =
+                    resolve_like_type(&toks, like_pos + 1, &scope, ctx.locals)
+            {
+                attr.ty = resolved_like;
+            }
             ctx.locals.push(HirLocalDecl {
                 name: attr.name.clone(),
                 ty: attr.ty.clone(),
@@ -2653,13 +2786,15 @@ fn lower_single_stmt(stmt: &Statement, ctx: &mut MethodLowerCtx<'_>) -> Option<H
             })
         }
         K::FieldSymbolStmt => {
-            // `FIELD-SYMBOLS <fs> TYPE ...`
+            // `FIELD-SYMBOLS <fs> TYPE ... | LIKE ...`
             let mut ep = ExprParser::new(&toks[1..], &scope);
             let fs_name = ep.read_fs_name().ok()?;
             let mut cur = 1 + ep.pos();
             let ty = if kw_at(&toks, cur, "TYPE") {
                 let (t, _) = parse_type_spec_tokens(&toks, cur + 1, &scope);
                 t
+            } else if kw_at(&toks, cur, "LIKE") {
+                resolve_like_type(&toks, cur + 1, &scope, ctx.locals).unwrap_or(AbapType::Any)
             } else {
                 cur += 0;
                 let _ = cur;
@@ -3003,6 +3138,89 @@ fn lower_single_stmt(stmt: &Statement, ctx: &mut MethodLowerCtx<'_>) -> Option<H
             None
         }
     }
+}
+
+fn resolve_like_type(
+    toks: &[abap_cloud_syntax::abap::SyntaxToken],
+    mut cur: usize,
+    scope: &TypeScope<'_>,
+    locals: &[HirLocalDecl],
+) -> Option<AbapType> {
+    let lookup_var = |name: &str| -> Option<AbapType> {
+        let up = name.to_ascii_uppercase();
+        if let Some((base, field)) = up.split_once('-') {
+            if base == "SY" || base == "SYST" {
+                return Some(match field {
+                    "DATUM" => AbapType::Date,
+                    "UZEIT" => AbapType::Time,
+                    "MANDT" => AbapType::Char(3),
+                    "UNAME" => AbapType::Char(12),
+                    "LANGU" => AbapType::Char(1),
+                    _ => AbapType::Int4,
+                });
+            }
+            if let Some(AbapType::Struct(st)) = locals
+                .iter()
+                .rev()
+                .find(|l| l.name.eq_ignore_ascii_case(base))
+                .map(|l| &l.ty)
+            {
+                return st.field_type(field).cloned();
+            }
+        }
+        locals
+            .iter()
+            .rev()
+            .find(|l| l.name.eq_ignore_ascii_case(&up))
+            .map(|l| l.ty.clone())
+            .or_else(|| scope.resolve_named(&up))
+    };
+
+    if kw_at(toks, cur, "LINE") && kw_at(toks, cur + 1, "OF") {
+        let (vname, _) = read_component_ident(toks, cur + 2);
+        return match lookup_var(&vname)? {
+            AbapType::Table(tt) => Some(tt.row_type.clone()),
+            other => Some(other),
+        };
+    }
+    if kw_at(toks, cur, "REF") && kw_at(toks, cur + 1, "TO") {
+        let (vname, _) = read_component_ident(toks, cur + 2);
+        return Some(AbapType::DataRef(Box::new(lookup_var(&vname)?)));
+    }
+    let tab_kind = if kw_at(toks, cur, "STANDARD") && kw_at(toks, cur + 1, "TABLE") {
+        cur += 2;
+        Some(abap_cloud_value::TableKind::Standard)
+    } else if kw_at(toks, cur, "SORTED") && kw_at(toks, cur + 1, "TABLE") {
+        cur += 2;
+        Some(abap_cloud_value::TableKind::Sorted)
+    } else if kw_at(toks, cur, "HASHED") && kw_at(toks, cur + 1, "TABLE") {
+        cur += 2;
+        Some(abap_cloud_value::TableKind::Hashed)
+    } else if kw_at(toks, cur, "TABLE") && kw_at(toks, cur + 1, "OF") {
+        cur += 1;
+        Some(abap_cloud_value::TableKind::Standard)
+    } else {
+        None
+    };
+    if let Some(kind) = tab_kind {
+        if kw_at(toks, cur, "OF") {
+            cur += 1;
+        }
+        let (vname, _) = read_component_ident(toks, cur);
+        let row_type = lookup_var(&vname)?;
+        let is_hashed = matches!(kind, abap_cloud_value::TableKind::Hashed);
+        return Some(AbapType::Table(std::rc::Rc::new(
+            abap_cloud_value::TableType {
+                kind,
+                row_type,
+                key_fields: Vec::new(),
+                unique: is_hashed,
+                secondary_keys: Vec::new(),
+            },
+        )));
+    }
+    let (vname, _) = read_component_ident(toks, cur);
+    lookup_var(&vname)
 }
 
 fn lower_append_stmt(

@@ -33,12 +33,15 @@ pub fn check_oo_visibility(
     let intf_map: HashMap<&str, &HirInterface> =
         interfaces.iter().map(|i| (i.name.as_str(), i)).collect();
 
-    // 1. Concrete classes must implement all inherited ABSTRACT methods and workspace INTERFACE methods
+    // 1. Class inheritance / FINAL / REDEFINITION / ABSTRACT / INTERFACE completeness checks
     for cls in classes {
-        if cls.is_abstract || cls.name == crate::lower::SCRATCHPAD_CLASS_NAME {
+        if cls.name == crate::lower::SCRATCHPAD_CLASS_NAME {
             continue;
         }
-        check_concrete_class_completeness(cls, &class_map, &intf_map, diagnostics);
+        check_class_inheritance_rules(cls, &class_map, diagnostics);
+        if !cls.is_abstract {
+            check_concrete_class_completeness(cls, &class_map, &intf_map, diagnostics);
+        }
     }
 
     // 2. Per-method visibility, FINAL/READ-ONLY/IMPORTING write, ABSTRACT instantiation, & mandatory-param checks
@@ -46,6 +49,69 @@ pub fn check_oo_visibility(
         for method in &cls.methods {
             let mut env = build_method_check_env(cls, method, &class_map);
             check_stmts(&cls.name, &method.body, &mut env, &class_map, diagnostics);
+        }
+    }
+}
+
+fn check_class_inheritance_rules(
+    cls: &HirClass,
+    classes: &HashMap<&str, &HirClass>,
+    diagnostics: &mut Vec<CloudDiagnostic>,
+) {
+    let Some(sup_name) = &cls.superclass else {
+        return;
+    };
+    let loc = cls
+        .methods
+        .first()
+        .map_or_else(|| SourceLoc::synthetic(&cls.name), |m| m.loc.clone());
+
+    if let Some(sup) = classes.get(sup_name.as_str())
+        && sup.is_final
+    {
+        report_diag(
+            diagnostics,
+            "OO_FINAL_CLASS",
+            &loc,
+            format!(
+                "Class `{}` cannot inherit from FINAL class `{}`.",
+                cls.name, sup.name
+            ),
+        );
+    }
+
+    // Check every method declared on `cls` against inherited superclass methods
+    for m in &cls.methods {
+        let mname = &m.sig.name;
+        if mname == "CONSTRUCTOR"
+            || mname == "CLASS_CONSTRUCTOR"
+            || mname.contains('~')
+            || m.sig.rap_handler.is_some()
+        {
+            continue;
+        }
+        if let Some((sup_decl, sup_sig)) = resolve_method_sig(sup_name, mname, classes) {
+            if sup_sig.is_final {
+                report_diag(
+                    diagnostics,
+                    "OO_FINAL_METHOD",
+                    &m.loc,
+                    format!(
+                        "Class `{}` cannot redefine FINAL method `{mname}` of `{sup_decl}`.",
+                        cls.name
+                    ),
+                );
+            } else if !m.sig.is_redefinition && !sup_sig.is_abstract {
+                report_diag(
+                    diagnostics,
+                    "OO_MISSING_REDEFINITION",
+                    &m.loc,
+                    format!(
+                        "Method `{mname}` in `{}` overrides `{sup_decl}=>{mname}` without `REDEFINITION`.",
+                        cls.name
+                    ),
+                );
+            }
         }
     }
 }
@@ -76,6 +142,11 @@ fn check_concrete_class_completeness(
                     required_abstract.push((cd.name.clone(), m.sig.name.clone()));
                 } else {
                     implemented.insert(m.sig.name.clone());
+                }
+            }
+            for target in cd.aliases.values() {
+                if implemented.contains(target) {
+                    implemented.insert(target.clone());
                 }
             }
             cur = cd.superclass.as_deref();
@@ -316,10 +387,14 @@ fn resolve_method_sig<'a>(
             break;
         }
         let cd = classes.get(cname)?;
+        let lookup = cd
+            .aliases
+            .get(&method_name.to_ascii_uppercase())
+            .map_or(method_name, String::as_str);
         if let Some(m) = cd
             .methods
             .iter()
-            .find(|m| m.sig.name.eq_ignore_ascii_case(method_name))
+            .find(|m| m.sig.name.eq_ignore_ascii_case(lookup))
         {
             return Some((cd.name.as_str(), &m.sig));
         }
@@ -459,6 +534,24 @@ fn check_stmts(
                         check_expr(caller_cls, v, None, loc, env, classes, diagnostics);
                     }
                     check_stmts(caller_cls, body, env, classes, diagnostics);
+                }
+                check_stmts(caller_cls, others_body, env, classes, diagnostics);
+            }
+            HirStmtKind::CaseTypeOf {
+                operand,
+                arms,
+                others_body,
+            } => {
+                check_expr(caller_cls, operand, None, loc, env, classes, diagnostics);
+                for arm in arms {
+                    if let Some((vname, is_final)) = &arm.into_var {
+                        env.types
+                            .insert(vname.clone(), AbapType::ObjRef(arm.class_name.clone()));
+                        if *is_final {
+                            env.readonly_vars.insert(vname.clone());
+                        }
+                    }
+                    check_stmts(caller_cls, &arm.body, env, classes, diagnostics);
                 }
                 check_stmts(caller_cls, others_body, env, classes, diagnostics);
             }
@@ -811,10 +904,12 @@ fn check_expr(
         }
         HirExpr::Unary { expr: inner, .. }
         | HirExpr::ConstructorConv { expr: inner, .. }
+        | HirExpr::ConstructorExact { expr: inner, .. }
         | HirExpr::Cast { expr: inner, .. }
         | HirExpr::ConstructorRef { expr: inner, .. }
         | HirExpr::IsInitial { expr: inner, .. }
         | HirExpr::IsBound { expr: inner, .. }
+        | HirExpr::IsInstanceOf { expr: inner, .. }
         | HirExpr::IsCompatibleWith { expr: inner, .. } => {
             check_expr(caller_cls, inner, None, loc, env, classes, diagnostics);
         }

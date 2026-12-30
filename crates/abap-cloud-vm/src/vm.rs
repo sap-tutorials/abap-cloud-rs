@@ -200,6 +200,7 @@ pub(crate) struct CallFrame {
     pub(crate) dynamic_locals: HashMap<String, AbapValue>,
     field_symbols: HashMap<String, FsBinding>,
     field_symbol_types: HashMap<String, AbapType>,
+    supplied_params: HashSet<String>,
     saved_sy_index: Vec<i32>,
     current_loc: SourceLoc,
 }
@@ -222,6 +223,7 @@ impl CallFrame {
             dynamic_locals: HashMap::new(),
             field_symbols: HashMap::new(),
             field_symbol_types: HashMap::new(),
+            supplied_params: HashSet::new(),
             saved_sy_index: Vec::new(),
             current_loc: loc,
         }
@@ -238,6 +240,7 @@ impl CallFrame {
             dynamic_locals: locals,
             field_symbols: HashMap::new(),
             field_symbol_types: HashMap::new(),
+            supplied_params: HashSet::new(),
             saved_sy_index: Vec::new(),
             current_loc: loc,
         }
@@ -1190,18 +1193,24 @@ impl<'p> Vm<'p> {
                 break;
             }
             if let Some(cdef) = self.program.classes.get(&cname) {
+                // 0. Check `ALIASES <short> FOR <intf>~<member>`
+                let effective = cdef
+                    .aliases
+                    .get(&m_up)
+                    .cloned()
+                    .unwrap_or_else(|| m_up.clone());
                 // 1. Exact match (`M` or `ZIF_A~M`)
-                if cdef.methods.contains_key(&m_up) {
-                    return Some((cname, m_up));
+                if cdef.methods.contains_key(&effective) {
+                    return Some((cname, effective));
                 }
                 // 2. Static reference is an interface (`lo_intf->m()` -> `ZIF_A~M`)
-                if !m_up.contains('~') {
-                    let qual = format!("{}~{m_up}", static_ref_type.to_ascii_uppercase());
+                if !effective.contains('~') {
+                    let qual = format!("{}~{effective}", static_ref_type.to_ascii_uppercase());
                     if cdef.methods.contains_key(&qual) {
                         return Some((cname, qual));
                     }
                     // 3. Any implemented interface defining `~M`
-                    let suffix = format!("~{m_up}");
+                    let suffix = format!("~{effective}");
                     if let Some(found) = cdef.method_order.iter().find(|k| k.ends_with(&suffix)) {
                         return Some((cname, found.clone()));
                     }
@@ -1369,6 +1378,9 @@ impl<'p> Vm<'p> {
                             .map_err(|e| self.raise_value_error(e, call_loc))?;
                         callee_frame.set_local(&pname.to_ascii_uppercase(), coerced);
                     }
+                    callee_frame
+                        .supplied_params
+                        .insert(pname.to_ascii_uppercase());
                     writebacks.push((pname.to_ascii_uppercase(), wb_place.clone()));
                 }
                 continue;
@@ -1388,6 +1400,7 @@ impl<'p> Vm<'p> {
             } else {
                 continue;
             };
+            callee_frame.supplied_params.insert(pname.clone());
 
             let val = self.eval_expr(&arg.expr, Some(&expected_ty), call_loc)?;
             let coerced = val
@@ -3760,6 +3773,42 @@ impl<'p> Vm<'p> {
                 self.exec_eml_rollback();
                 Ok(FlowOutcome::Normal)
             }
+            HirStmtKind::CaseTypeOf {
+                operand,
+                arms,
+                others_body,
+            } => {
+                let op_val = self.eval_expr(operand, None, loc)?;
+                if let AbapValue::ObjRef {
+                    target: Some(obj_id),
+                    ..
+                } = op_val
+                {
+                    let actual_cls = self.heap[obj_id].class_name.clone();
+                    for arm in arms {
+                        if arm.class_name == "OBJECT"
+                            || self.is_subtype_of(&actual_cls, &arm.class_name)
+                        {
+                            if let Some((vname, _)) = &arm.into_var {
+                                self.frames.last_mut().unwrap().set_local(
+                                    vname,
+                                    AbapValue::ObjRef {
+                                        class_name: arm.class_name.clone(),
+                                        target: Some(obj_id),
+                                    },
+                                );
+                            }
+                            let sub_chunk = self.compile_stmts_for_current_frame(&arm.body);
+                            return self.run_chunk(&sub_chunk);
+                        }
+                    }
+                }
+                if !others_body.is_empty() {
+                    let sub_chunk = self.compile_stmts_for_current_frame(others_body);
+                    return self.run_chunk(&sub_chunk);
+                }
+                Ok(FlowOutcome::Normal)
+            }
             HirStmtKind::AssignComponent {
                 component,
                 structure,
@@ -4652,6 +4701,33 @@ impl<'p> Vm<'p> {
                 let ok = self.eval_is_compatible(&v, target, loc)?;
                 Ok(AbapValue::Bool(ok ^ *negated))
             }
+            HirExpr::IsSupplied {
+                param_name,
+                negated,
+            } => {
+                let supplied = self
+                    .frames
+                    .last()
+                    .is_some_and(|f| f.supplied_params.contains(&param_name.to_ascii_uppercase()));
+                Ok(AbapValue::Bool(supplied ^ *negated))
+            }
+            HirExpr::IsInstanceOf {
+                expr: inner,
+                class_name,
+                negated,
+            } => {
+                let v = self.eval_expr(inner, None, loc)?;
+                let is_inst = match v {
+                    AbapValue::ObjRef {
+                        target: Some(id), ..
+                    } => {
+                        let actual = self.heap[id].class_name.clone();
+                        class_name == "OBJECT" || self.is_subtype_of(&actual, class_name)
+                    }
+                    _ => false,
+                };
+                Ok(AbapValue::Bool(is_inst ^ *negated))
+            }
             HirExpr::Between {
                 expr: inner,
                 low,
@@ -4820,6 +4896,56 @@ impl<'p> Vm<'p> {
                 } else {
                     Ok(v)
                 }
+            }
+            HirExpr::ConstructorExact {
+                type_spec,
+                type_name,
+                expr: inner,
+            } => {
+                let v = self.eval_expr(inner, None, loc)?;
+                let ty =
+                    self.resolve_ctor_type(type_spec.as_ref(), type_name.as_deref(), expected_ty);
+                let Some(t) = ty else {
+                    return Ok(v);
+                };
+                let converted = v
+                    .convert_to(&t)
+                    .map_err(|e| self.raise_value_error(e, loc))?;
+                // Lossless validation: check truncation for Char/Numc and rounding for numeric targets
+                match (&v, &t) {
+                    (AbapValue::Str(s), AbapType::Char(n))
+                        if s.trim_end_matches(' ').chars().count() > *n =>
+                    {
+                        return Err(self.raise_system_exception(
+                            "CX_SY_CONVERSION_DATA_LOSS",
+                            format!("EXACT conversion truncated string `{s}` to c({n})"),
+                            loc,
+                        ));
+                    }
+                    (AbapValue::Char { value: s, .. }, AbapType::Char(n))
+                        if s.trim_end_matches(' ').chars().count() > *n =>
+                    {
+                        return Err(self.raise_system_exception(
+                            "CX_SY_CONVERSION_DATA_LOSS",
+                            format!("EXACT conversion truncated string `{s}` to c({n})"),
+                            loc,
+                        ));
+                    }
+                    _ if t.is_numeric() && v.abap_type().is_numeric() && !v.abap_eq(&converted) => {
+                        return Err(self.raise_system_exception(
+                            "CX_SY_CONVERSION_ROUNDING",
+                            format!(
+                                "EXACT conversion lost precision converting `{}` to `{}` (`{}`)",
+                                v.to_abap_string(),
+                                t.label(),
+                                converted.to_abap_string()
+                            ),
+                            loc,
+                        ));
+                    }
+                    _ => {}
+                }
+                Ok(converted)
             }
             HirExpr::Cast {
                 type_name,
