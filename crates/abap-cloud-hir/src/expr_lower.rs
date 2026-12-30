@@ -328,6 +328,7 @@ impl<'a, 's> ExprParser<'a, 's> {
                     row_type: AbapType::Any,
                     key_fields: vec!["__ANY_TABLE".into()],
                     unique: false,
+                    secondary_keys: Vec::new(),
                 },
             ))));
         }
@@ -343,6 +344,7 @@ impl<'a, 's> ExprParser<'a, 's> {
                     row_type: AbapType::Any,
                     key_fields: vec!["__INDEX_TABLE".into()],
                     unique: false,
+                    secondary_keys: Vec::new(),
                 },
             ))));
         }
@@ -368,6 +370,7 @@ impl<'a, 's> ExprParser<'a, 's> {
                     row_type: AbapType::Any,
                     key_fields: Vec::new(),
                     unique: false,
+                    secondary_keys: Vec::new(),
                 },
             ))));
         }
@@ -383,6 +386,7 @@ impl<'a, 's> ExprParser<'a, 's> {
                     row_type: AbapType::Any,
                     key_fields: Vec::new(),
                     unique: false,
+                    secondary_keys: Vec::new(),
                 },
             ))));
         }
@@ -482,12 +486,54 @@ impl<'a, 's> ExprParser<'a, 's> {
     }
 
     fn parse_concat(&mut self) -> Result<HirExpr, String> {
-        let mut lhs = self.parse_additive()?;
+        let mut lhs = self.parse_bit_or()?;
         while self.peek().is_some_and(|t| t.text() == "&&") {
+            self.pos += 1;
+            let rhs = self.parse_bit_or()?;
+            lhs = HirExpr::Binary {
+                op: BinOp::Concat,
+                lhs: Box::new(lhs),
+                rhs: Box::new(rhs),
+            };
+        }
+        Ok(lhs)
+    }
+
+    fn parse_bit_or(&mut self) -> Result<HirExpr, String> {
+        let mut lhs = self.parse_bit_xor()?;
+        while self.at_kw("BIT-OR") {
+            self.pos += 1;
+            let rhs = self.parse_bit_xor()?;
+            lhs = HirExpr::Binary {
+                op: BinOp::BitOr,
+                lhs: Box::new(lhs),
+                rhs: Box::new(rhs),
+            };
+        }
+        Ok(lhs)
+    }
+
+    fn parse_bit_xor(&mut self) -> Result<HirExpr, String> {
+        let mut lhs = self.parse_bit_and()?;
+        while self.at_kw("BIT-XOR") {
+            self.pos += 1;
+            let rhs = self.parse_bit_and()?;
+            lhs = HirExpr::Binary {
+                op: BinOp::BitXor,
+                lhs: Box::new(lhs),
+                rhs: Box::new(rhs),
+            };
+        }
+        Ok(lhs)
+    }
+
+    fn parse_bit_and(&mut self) -> Result<HirExpr, String> {
+        let mut lhs = self.parse_additive()?;
+        while self.at_kw("BIT-AND") {
             self.pos += 1;
             let rhs = self.parse_additive()?;
             lhs = HirExpr::Binary {
-                op: BinOp::Concat,
+                op: BinOp::BitAnd,
                 lhs: Box::new(lhs),
                 rhs: Box::new(rhs),
             };
@@ -555,6 +601,14 @@ impl<'a, 's> ExprParser<'a, 's> {
 
     fn parse_unary(&mut self) -> Result<HirExpr, String> {
         if let Some(t) = self.peek() {
+            if t.text().eq_ignore_ascii_case("BIT-NOT") {
+                self.pos += 1;
+                let inner = self.parse_unary()?;
+                return Ok(HirExpr::Unary {
+                    op: UnaryOp::BitNot,
+                    expr: Box::new(inner),
+                });
+            }
             if t.text() == "-" {
                 self.pos += 1;
                 let inner = self.parse_unary()?;
@@ -642,6 +696,58 @@ impl<'a, 's> ExprParser<'a, 's> {
                     lookup,
                     optional: false,
                     default: None,
+                };
+                continue;
+            }
+
+            // ABAP offset / length substring slice: `base+off(len)` or `base+off`
+            // Disambiguated from binary `+` because `+` is glued to the preceding token with zero whitespace!
+            if self.pos > 0
+                && let Some(plus_tok) = self.peek()
+                && plus_tok.text() == "+"
+                && plus_tok.text_range().start() == self.toks[self.pos - 1].text_range().end()
+                && let Some(off_tok) = self.peek_n(1)
+                && off_tok.text_range().start() == plus_tok.text_range().end()
+            {
+                self.pos += 1; // consume glued `+`
+                let offset_expr = if off_tok.kind() == K::Number {
+                    let n = off_tok.text().parse::<i32>().unwrap_or(0);
+                    self.pos += 1;
+                    HirExpr::Literal(AbapValue::Int4(n))
+                } else if matches!(off_tok.kind(), K::Ident | K::Keyword | K::Word) {
+                    let v = off_tok.text().to_ascii_uppercase();
+                    self.pos += 1;
+                    HirExpr::Var(v)
+                } else if off_tok.kind() == K::LParen {
+                    self.pos += 1;
+                    let inner = self.parse_expr()?;
+                    if !self.eat_kind(K::RParen) {
+                        return Err("expected `)` closing offset expression".into());
+                    }
+                    inner
+                } else {
+                    break;
+                };
+
+                // Optional glued `(len)` immediately following offset
+                let length_expr = if let Some(lp) = self.peek()
+                    && lp.kind() == K::LParen
+                    && lp.text_range().start() == self.toks[self.pos - 1].text_range().end()
+                {
+                    self.pos += 1;
+                    let len_e = self.parse_expr()?;
+                    if !self.eat_kind(K::RParen) {
+                        return Err("expected `)` closing substring length".into());
+                    }
+                    Some(Box::new(len_e))
+                } else {
+                    None
+                };
+
+                expr = HirExpr::Substring {
+                    base: Box::new(expr),
+                    offset: Some(Box::new(offset_expr)),
+                    length: length_expr,
                 };
                 continue;
             }

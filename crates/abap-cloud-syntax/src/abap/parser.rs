@@ -16,6 +16,10 @@ pub(crate) struct RawParse {
 /// Hyphenated multi-word ABAP keywords that should be coalesced into a single token
 /// when written with no intervening trivia (and not immediately following a selector/dash).
 const HYPHENATED_KEYWORDS: &[&str] = &[
+    "BIT-AND",
+    "BIT-NOT",
+    "BIT-OR",
+    "BIT-XOR",
     "BREAK-POINT",
     "BYPASSING-BUFFER",
     "CLASS-DATA",

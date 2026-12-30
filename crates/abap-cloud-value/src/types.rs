@@ -39,12 +39,32 @@ impl StructType {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SecondaryTableKey {
+    /// Uppercase canonical secondary key name (e.g. `BY_PRICE`).
+    pub name: String,
+    pub kind: TableKind,
+    pub key_fields: Vec<String>,
+    pub unique: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TableType {
     pub kind: TableKind,
     pub row_type: AbapType,
     /// Empty means `DEFAULT KEY` (all non-numeric/non-table elementary fields, or whole line).
     pub key_fields: Vec<String>,
     pub unique: bool,
+    #[serde(default)]
+    pub secondary_keys: Vec<SecondaryTableKey>,
+}
+
+impl TableType {
+    #[must_use]
+    pub fn secondary_key(&self, name: &str) -> Option<&SecondaryTableKey> {
+        self.secondary_keys
+            .iter()
+            .find(|k| k.name.eq_ignore_ascii_case(name))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -110,6 +110,7 @@ fn name_value_table_value(map: &HashMap<String, String>) -> AbapValue {
         row_type: AbapType::Struct(Rc::clone(&row_st)),
         key_fields: vec!["NAME".into()],
         unique: false,
+        secondary_keys: Vec::new(),
     });
     let mut keys: Vec<&String> = map.keys().collect();
     keys.sort();

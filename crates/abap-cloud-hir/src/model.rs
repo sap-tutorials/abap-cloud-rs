@@ -142,6 +142,7 @@ pub struct HirMethodSig {
     /// Uppercase method name (`MAIN` or `IF_OO_ADT_CLASSRUN~MAIN`).
     pub name: String,
     pub is_static: bool,
+    pub is_abstract: bool,
     pub is_for_testing: bool,
     pub visibility: Visibility,
     pub params: Vec<HirParam>,
@@ -199,6 +200,11 @@ pub enum HirStmtKind {
     AssignFieldSymbol {
         fs_name: String,
         target: HirPlace,
+    },
+    AssignComponent {
+        component: HirExpr,
+        structure: HirPlace,
+        fs_name: String,
     },
     UnassignFieldSymbol {
         fs_name: String,
@@ -330,6 +336,7 @@ pub struct HirLoopAt {
     pub is_group_member_loop: bool,
     pub table: HirExpr,
     pub target: LoopTarget,
+    pub using_key: Option<String>,
     pub where_cond: Option<HirExpr>,
     pub from_idx: Option<HirExpr>,
     pub to_idx: Option<HirExpr>,
@@ -432,12 +439,16 @@ pub enum BinOp {
     NotInRange,
     And,
     Or,
+    BitAnd,
+    BitOr,
+    BitXor,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UnaryOp {
     Neg,
     Not,
+    BitNot,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -550,6 +561,12 @@ pub enum HirExpr {
     Field {
         base: Box<HirExpr>,
         field: String,
+    },
+    /// Offset / length substring slice (`lv_str+2(4)`, `lv_str+2`, `lv_xstr+1(2)`).
+    Substring {
+        base: Box<HirExpr>,
+        offset: Option<Box<HirExpr>>,
+        length: Option<Box<HirExpr>>,
     },
     StaticMember {
         class_name: String,

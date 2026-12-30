@@ -188,6 +188,7 @@ impl Vm<'_> {
                             row_type: AbapType::Struct(Rc::clone(&eb.derived.create_row)),
                             key_fields: Vec::new(),
                             unique: false,
+                            secondary_keys: Vec::new(),
                         }));
                         for (idx, in_row) in incoming.iter().enumerate() {
                             let mut crow = initial_struct_value(&eb.derived.create_row);
@@ -766,6 +767,7 @@ impl Vm<'_> {
                 row_type: AbapType::Struct(row_struct_ty),
                 key_fields: Vec::new(),
                 unique: false,
+                secondary_keys: Vec::new(),
             });
             let mut out_itab = ItabData::new(res_tt);
 
@@ -951,12 +953,14 @@ impl Vm<'_> {
             row_type: AbapType::Struct(Rc::clone(&target_eb.derived.read_result_row)),
             key_fields: Vec::new(),
             unique: false,
+            secondary_keys: Vec::new(),
         });
         let link_tt = Rc::new(TableType {
             kind: TableKind::Standard,
             row_type: AbapType::Struct(Rc::clone(&assoc_def.read_link_row)),
             key_fields: Vec::new(),
             unique: false,
+            secondary_keys: Vec::new(),
         });
         let mut out_itab = ItabData::new(res_tt);
         let mut link_itab = ItabData::new(link_tt);
@@ -1035,6 +1039,7 @@ impl Vm<'_> {
             row_type: AbapType::Struct(Rc::clone(&eb.derived.action_result_row)),
             key_fields: Vec::new(),
             unique: false,
+            secondary_keys: Vec::new(),
         });
         let mut out_res = ItabData::new(res_tt);
         let req_rows = extract_input_rows(keys_val);
@@ -2132,6 +2137,7 @@ impl Vm<'_> {
             row_type: AbapType::Struct(Rc::clone(&row_struct_ty)),
             key_fields: Vec::new(),
             unique: false,
+            secondary_keys: Vec::new(),
         });
         let mut itab = ItabData::new(tt);
         for r in extract_input_rows(raw_keys) {
@@ -2436,6 +2442,7 @@ fn std_tab_ty(row: &Rc<StructType>) -> AbapType {
         row_type: AbapType::Struct(Rc::clone(row)),
         key_fields: Vec::new(),
         unique: false,
+        secondary_keys: Vec::new(),
     }))
 }
 
@@ -2615,6 +2622,7 @@ fn build_keys_table_from_instances(
         row_type: AbapType::Struct(Rc::clone(&eb.derived.key_row)),
         key_fields: Vec::new(),
         unique: false,
+        secondary_keys: Vec::new(),
     });
     let mut itab = ItabData::new(tt);
     for (kpairs, is_draft) in instances {

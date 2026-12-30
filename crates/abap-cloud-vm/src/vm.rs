@@ -177,6 +177,7 @@ enum FsBinding {
     TableRow { base_var: String, row_1based: usize },
     HeapAttr { obj_id: HeapId, attr: String },
     DataRefVal { obj_id: HeapId },
+    StructField { base: Box<FsBinding>, field: String },
 }
 
 #[derive(Debug, Clone)]
@@ -906,6 +907,13 @@ impl<'p> Vm<'p> {
 
         let up = class_name.to_ascii_uppercase();
         if let Some(cdef) = self.program.classes.get(&up) {
+            if cdef.is_abstract {
+                return Err(self.raise_system_exception(
+                    "CX_SY_CREATE_OBJECT_ERROR",
+                    format!("Cannot instantiate ABSTRACT class `{up}`"),
+                    loc,
+                ));
+            }
             self.check_member_visibility(
                 &cdef.name,
                 cdef.create_visibility,
@@ -2906,7 +2914,8 @@ impl<'p> Vm<'p> {
             ));
         };
 
-        let row_count = initial_rc.len();
+        let ordered = initial_rc.row_indices_for_key(desc.spec.using_key.as_deref());
+        let row_count = ordered.len();
         let from_1 = if let Some(fe) = &desc.spec.from_idx {
             self.eval_expr(fe, None, loc)?
                 .to_i64()
@@ -2927,7 +2936,8 @@ impl<'p> Vm<'p> {
         let mut matched_any = false;
 
         if from_1 <= to_1 && row_count > 0 {
-            for idx_1 in from_1..=to_1.min(row_count) {
+            for pos_1 in from_1..=to_1.min(row_count) {
+                let idx_1 = ordered[pos_1 - 1] + 1;
                 self.consume_fuel(loc)?;
 
                 // Re-fetch row if direct variable (supports mutations via `<fs>`!)
@@ -3112,6 +3122,7 @@ impl<'p> Vm<'p> {
             row_type: initial_rc.ty.row_type.clone(),
             key_fields: Vec::new(),
             unique: false,
+            secondary_keys: Vec::new(),
         });
 
         // Phase 2: Execute outer group loop body for each group!
@@ -3644,6 +3655,7 @@ impl<'p> Vm<'p> {
                         row_type: AbapType::String,
                         key_fields: Vec::new(),
                         unique: false,
+                        secondary_keys: Vec::new(),
                     });
                     let mut itab = ItabData::new(tt);
                     for p in parts {
@@ -3746,6 +3758,76 @@ impl<'p> Vm<'p> {
             }
             HirStmtKind::EmlRollback => {
                 self.exec_eml_rollback();
+                Ok(FlowOutcome::Normal)
+            }
+            HirStmtKind::AssignComponent {
+                component,
+                structure,
+                fs_name,
+            } => {
+                let comp_val = self.eval_expr(component, None, loc)?;
+                let st_val = self.read_place(structure, loc)?;
+                let field_name = if let AbapValue::Struct(sv) = &st_val {
+                    match &comp_val {
+                        AbapValue::Int4(n) if *n > 0 => {
+                            sv.ty.fields.get((*n - 1) as usize).map(|f| f.name.clone())
+                        }
+                        AbapValue::Int8(n) if *n > 0 => {
+                            sv.ty.fields.get((*n - 1) as usize).map(|f| f.name.clone())
+                        }
+                        other => {
+                            let s = other.to_abap_string();
+                            let trimmed = s.trim();
+                            if let Ok(idx_1) = trimmed.parse::<usize>()
+                                && idx_1 > 0
+                                && !matches!(other, AbapValue::Str(_) | AbapValue::Char { .. })
+                            {
+                                sv.ty.fields.get(idx_1 - 1).map(|f| f.name.clone())
+                            } else {
+                                sv.ty
+                                    .field_index(trimmed)
+                                    .map(|idx| sv.ty.fields[idx].name.clone())
+                            }
+                        }
+                    }
+                } else {
+                    None
+                };
+
+                let fs_up = fs_name.to_ascii_uppercase();
+                if let Some(fname) = field_name {
+                    let base_binding = self.bind_fs_to_place(structure, loc);
+                    let binding = if matches!(base_binding, FsBinding::Unassigned) {
+                        FsBinding::Unassigned
+                    } else {
+                        FsBinding::StructField {
+                            base: Box::new(base_binding),
+                            field: fname,
+                        }
+                    };
+                    if matches!(binding, FsBinding::Unassigned) {
+                        self.frames
+                            .last_mut()
+                            .unwrap()
+                            .field_symbols
+                            .insert(fs_up, FsBinding::Unassigned);
+                        self.sy.subrc = 4;
+                    } else {
+                        self.frames
+                            .last_mut()
+                            .unwrap()
+                            .field_symbols
+                            .insert(fs_up, binding);
+                        self.sy.subrc = 0;
+                    }
+                } else {
+                    self.frames
+                        .last_mut()
+                        .unwrap()
+                        .field_symbols
+                        .insert(fs_up, FsBinding::Unassigned);
+                    self.sy.subrc = 4;
+                }
                 Ok(FlowOutcome::Normal)
             }
             HirStmtKind::CreateData { target, type_spec } => {
@@ -3862,6 +3944,7 @@ impl<'p> Vm<'p> {
                         row_type: AbapType::Struct(Rc::clone(&rel.row_type)),
                         key_fields: Vec::new(),
                         unique: false,
+                        secondary_keys: Vec::new(),
                     });
                     let mut itab = ItabData::new(tt);
                     for r in rel.rows {
@@ -4319,6 +4402,105 @@ impl<'p> Vm<'p> {
                 Ok(AbapValue::Str(Rc::from(out)))
             }
             HirExpr::Var(name) => self.read_var(name, loc),
+            HirExpr::Substring {
+                base,
+                offset,
+                length,
+            } => {
+                let bval = self.eval_expr(base, None, loc)?;
+                let off_i = if let Some(oe) = offset {
+                    self.eval_expr(oe, None, loc)?
+                        .to_i64()
+                        .map_err(|e| self.raise_value_error(e, loc))?
+                } else {
+                    0
+                };
+                let len_opt = if let Some(le) = length {
+                    Some(
+                        self.eval_expr(le, None, loc)?
+                            .to_i64()
+                            .map_err(|e| self.raise_value_error(e, loc))?,
+                    )
+                } else {
+                    None
+                };
+                if off_i < 0 || len_opt.is_some_and(|l| l < 0) {
+                    return Err(self.raise_system_exception(
+                        "CX_SY_RANGE_OUT_OF_BOUNDS",
+                        "Negative offset or length in substring access",
+                        loc,
+                    ));
+                }
+                let off = off_i as usize;
+                match bval {
+                    AbapValue::XString(bytes) => {
+                        if off > bytes.len() {
+                            return Err(self.raise_system_exception(
+                                "CX_SY_RANGE_OUT_OF_BOUNDS",
+                                format!("Byte offset {off} exceeds xstring length {}", bytes.len()),
+                                loc,
+                            ));
+                        }
+                        let end = match len_opt {
+                            Some(l) => {
+                                let e = off.saturating_add(l as usize);
+                                if e > bytes.len() {
+                                    return Err(self.raise_system_exception(
+                                        "CX_SY_RANGE_OUT_OF_BOUNDS",
+                                        format!(
+                                            "Byte slice +{off}({l}) exceeds xstring length {}",
+                                            bytes.len()
+                                        ),
+                                        loc,
+                                    ));
+                                }
+                                e
+                            }
+                            None => bytes.len(),
+                        };
+                        Ok(AbapValue::XString(bytes[off..end].to_vec()))
+                    }
+                    other => {
+                        let s = match &other {
+                            AbapValue::Char { value, len } => {
+                                let mut padded = value.clone();
+                                while padded.chars().count() < *len {
+                                    padded.push(' ');
+                                }
+                                padded
+                            }
+                            _ => other.to_abap_string(),
+                        };
+                        let chars: Vec<char> = s.chars().collect();
+                        if off > chars.len() {
+                            return Err(self.raise_system_exception(
+                                "CX_SY_RANGE_OUT_OF_BOUNDS",
+                                format!("Offset {off} exceeds string length {}", chars.len()),
+                                loc,
+                            ));
+                        }
+                        let end = match len_opt {
+                            Some(l) => {
+                                let e = off.saturating_add(l as usize);
+                                if e > chars.len() {
+                                    return Err(self.raise_system_exception(
+                                        "CX_SY_RANGE_OUT_OF_BOUNDS",
+                                        format!(
+                                            "Slice +{off}({l}) exceeds string length {}",
+                                            chars.len()
+                                        ),
+                                        loc,
+                                    ));
+                                }
+                                e
+                            }
+                            None => chars.len(),
+                        };
+                        let sliced: String = chars[off..end].iter().collect();
+                        Ok(AbapValue::Str(Rc::from(sliced)))
+                    }
+                }
+            }
             HirExpr::Field { base, field } => {
                 if let HirExpr::Var(v) = base.as_ref()
                     && (v == "SY" || v == "SYST")
@@ -4954,6 +5136,7 @@ impl<'p> Vm<'p> {
                         row_type: row_ty,
                         key_fields: Vec::new(),
                         unique: false,
+                        secondary_keys: Vec::new(),
                     })
                 }
             };
@@ -5497,6 +5680,33 @@ impl<'p> Vm<'p> {
             }
             BinOp::And => Ok(AbapValue::Bool(is_truthy(lhs) && is_truthy(rhs))),
             BinOp::Or => Ok(AbapValue::Bool(is_truthy(lhs) || is_truthy(rhs))),
+            BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor => {
+                let AbapValue::XString(a) = lhs
+                    .convert_to(&AbapType::XString)
+                    .map_err(|e| self.raise_value_error(e, loc))?
+                else {
+                    unreachable!()
+                };
+                let AbapValue::XString(b) = rhs
+                    .convert_to(&AbapType::XString)
+                    .map_err(|e| self.raise_value_error(e, loc))?
+                else {
+                    unreachable!()
+                };
+                let n = a.len().max(b.len());
+                let mut out = Vec::with_capacity(n);
+                for i in 0..n {
+                    let ba = a.get(i).copied().unwrap_or(0);
+                    let bb = b.get(i).copied().unwrap_or(0);
+                    out.push(match op {
+                        BinOp::BitAnd => ba & bb,
+                        BinOp::BitOr => ba | bb,
+                        BinOp::BitXor => ba ^ bb,
+                        _ => unreachable!(),
+                    });
+                }
+                Ok(AbapValue::XString(out))
+            }
             BinOp::Pow => {
                 let a = lhs.to_f64().map_err(|e| self.raise_value_error(e, loc))?;
                 let b = rhs.to_f64().map_err(|e| self.raise_value_error(e, loc))?;
@@ -5645,6 +5855,15 @@ impl<'p> Vm<'p> {
     ) -> Result<AbapValue, VmSignal> {
         match op {
             UnaryOp::Not => Ok(AbapValue::Bool(!is_truthy(v))),
+            UnaryOp::BitNot => {
+                let AbapValue::XString(bytes) = v
+                    .convert_to(&AbapType::XString)
+                    .map_err(|e| self.raise_value_error(e, loc))?
+                else {
+                    unreachable!()
+                };
+                Ok(AbapValue::XString(bytes.into_iter().map(|b| !b).collect()))
+            }
             UnaryOp::Neg => match v {
                 AbapValue::Int4(n) => Ok(AbapValue::Int4(-n)),
                 AbapValue::Int8(n) => Ok(AbapValue::Int8(-n)),
@@ -5723,6 +5942,10 @@ impl<'p> Vm<'p> {
                     .get("__VAL")
                     .cloned()
                     .unwrap_or(AbapValue::Int4(0))),
+                FsBinding::StructField { base, field } => {
+                    let bval = self.read_fs_binding(base, loc)?;
+                    Ok(bval.field(field).cloned().unwrap_or(AbapValue::Int4(0)))
+                }
             };
         }
 
@@ -5969,6 +6192,9 @@ impl<'p> Vm<'p> {
                             self.heap[obj_id].attrs.insert("__VAL".into(), coerced);
                             Ok(())
                         }
+                        FsBinding::StructField { base, field } => {
+                            self.write_fs_struct_field(&base, &field, val, loc)
+                        }
                     };
                 }
 
@@ -6137,10 +6363,137 @@ impl<'p> Vm<'p> {
         self.write_place_direct(place, cur, loc)
     }
 
+    fn read_fs_binding(&self, binding: &FsBinding, loc: &SourceLoc) -> Result<AbapValue, VmSignal> {
+        match binding {
+            FsBinding::Unassigned => Err(VmSignalKind::Fatal(RuntimeError {
+                exception_class: "CX_SY_ASSIGN_OUT_OF_RANGE".into(),
+                message: "Field symbol is not assigned".into(),
+                loc: loc.clone(),
+                stack_trace: self.capture_stack_trace(),
+            })
+            .into()),
+            FsBinding::LocalVar(v) => self.read_var(v, loc),
+            FsBinding::TableRow {
+                base_var,
+                row_1based,
+            } => {
+                let tv = self.read_var(base_var, loc)?;
+                if let AbapValue::Table(t) = tv
+                    && let Some(row) = t.get_1based(*row_1based as i64)
+                {
+                    Ok(row.clone())
+                } else {
+                    Err(VmSignalKind::Fatal(RuntimeError {
+                        exception_class: "CX_SY_ITAB_LINE_NOT_FOUND".into(),
+                        message: format!("Table row {row_1based} no longer exists"),
+                        loc: loc.clone(),
+                        stack_trace: self.capture_stack_trace(),
+                    })
+                    .into())
+                }
+            }
+            FsBinding::HeapAttr { obj_id, attr } => Ok(self.heap[*obj_id]
+                .attrs
+                .get(attr)
+                .cloned()
+                .unwrap_or(AbapValue::Int4(0))),
+            FsBinding::DataRefVal { obj_id } => Ok(self.heap[*obj_id]
+                .attrs
+                .get("__VAL")
+                .cloned()
+                .unwrap_or(AbapValue::Int4(0))),
+            FsBinding::StructField { base, field } => {
+                let bval = self.read_fs_binding(base, loc)?;
+                Ok(bval.field(field).cloned().unwrap_or(AbapValue::Int4(0)))
+            }
+        }
+    }
+
+    fn write_fs_struct_field(
+        &mut self,
+        base: &FsBinding,
+        field: &str,
+        val: AbapValue,
+        loc: &SourceLoc,
+    ) -> Result<(), VmSignal> {
+        let mut st_val = self.read_fs_binding(base, loc)?;
+        let Some(fslot) = st_val.field_mut(field) else {
+            return Err(self.raise_system_exception(
+                "CX_SY_DYN_CALL_ILLEGAL_TYPE",
+                format!("Unknown structure component `{field}`"),
+                loc,
+            ));
+        };
+        let fty = fslot.abap_type();
+        *fslot = val
+            .convert_to(&fty)
+            .map_err(|e| self.raise_value_error(e, loc))?;
+        match base {
+            FsBinding::LocalVar(v) => self.write_place_direct(
+                &HirPlace::Ident {
+                    name: v.clone(),
+                    inline_decl: false,
+                    is_final: false,
+                },
+                st_val,
+                loc,
+            ),
+            FsBinding::TableRow {
+                base_var,
+                row_1based,
+            } => {
+                let mut tv = self.read_var(base_var, loc)?;
+                if let AbapValue::Table(rc_tab) = &mut tv {
+                    let tab = Rc::make_mut(rc_tab);
+                    if let Some(slot) = tab.get_1based_mut(*row_1based as i64) {
+                        *slot = st_val;
+                    }
+                    tab.rebuild_hash_index();
+                }
+                self.write_place_direct(
+                    &HirPlace::Ident {
+                        name: base_var.clone(),
+                        inline_decl: false,
+                        is_final: false,
+                    },
+                    tv,
+                    loc,
+                )
+            }
+            FsBinding::HeapAttr { obj_id, attr } => {
+                self.heap[*obj_id].attrs.insert(attr.clone(), st_val);
+                Ok(())
+            }
+            FsBinding::DataRefVal { obj_id } => {
+                self.heap[*obj_id].attrs.insert("__VAL".into(), st_val);
+                Ok(())
+            }
+            FsBinding::StructField {
+                base: inner_base,
+                field: inner_field,
+            } => self.write_fs_struct_field(inner_base, inner_field, st_val, loc),
+            FsBinding::Unassigned => Err(self.raise_system_exception(
+                "CX_SY_ASSIGN_OUT_OF_RANGE",
+                "Field symbol is not assigned",
+                loc,
+            )),
+        }
+    }
+
     fn bind_fs_to_place(&mut self, place: &HirPlace, loc: &SourceLoc) -> FsBinding {
         match place {
             HirPlace::Ident { name, .. } => {
                 let up = name.to_ascii_uppercase();
+                if up.starts_with('<') {
+                    return self
+                        .frames
+                        .last()
+                        .unwrap()
+                        .field_symbols
+                        .get(&up)
+                        .cloned()
+                        .unwrap_or(FsBinding::Unassigned);
+                }
                 if self.frames.last().unwrap().contains_local(&up) {
                     return FsBinding::LocalVar(up);
                 }
@@ -6153,6 +6506,17 @@ impl<'p> Vm<'p> {
                     };
                 }
                 FsBinding::Unassigned
+            }
+            HirPlace::Field { base, field } => {
+                let inner = self.bind_fs_to_place(base, loc);
+                if matches!(inner, FsBinding::Unassigned) {
+                    FsBinding::Unassigned
+                } else {
+                    FsBinding::StructField {
+                        base: Box::new(inner),
+                        field: field.clone(),
+                    }
+                }
             }
             HirPlace::TableRow { table, lookup } => {
                 if let HirPlace::Ident { name: tvar, .. } = table.as_ref()
@@ -6303,6 +6667,7 @@ impl<'p> Vm<'p> {
                 row_type: self.normalize_type_for_compat(&tt.row_type, depth + 1),
                 key_fields: tt.key_fields.clone(),
                 unique: tt.unique,
+                secondary_keys: tt.secondary_keys.clone(),
             })),
             AbapType::DataRef(inner) => match inner.as_ref() {
                 AbapType::NamedDataType(_) => ty.clone(),
