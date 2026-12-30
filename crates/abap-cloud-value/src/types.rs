@@ -39,22 +39,50 @@ impl StructType {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SecondaryTableKey {
+    /// Uppercase canonical secondary key name (e.g. `BY_PRICE`).
+    pub name: String,
+    pub kind: TableKind,
+    pub key_fields: Vec<String>,
+    pub unique: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TableType {
     pub kind: TableKind,
     pub row_type: AbapType,
     /// Empty means `DEFAULT KEY` (all non-numeric/non-table elementary fields, or whole line).
     pub key_fields: Vec<String>,
     pub unique: bool,
+    #[serde(default)]
+    pub secondary_keys: Vec<SecondaryTableKey>,
+}
+
+impl TableType {
+    #[must_use]
+    pub fn secondary_key(&self, name: &str) -> Option<&SecondaryTableKey> {
+        self.secondary_keys
+            .iter()
+            .find(|k| k.name.eq_ignore_ascii_case(name))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AbapType {
+    /// `int1` (unsigned 8-bit integer `0..=255`)
+    Int1,
+    /// `int2` (signed 16-bit integer `-32768..=32767`)
+    Int2,
     /// `i` (32-bit signed integer)
     Int4,
     /// `int8` (64-bit signed integer)
     Int8,
-    /// `f` / `decfloat16` / `decfloat34`
+    /// `f` (IEEE-754 binary floating-point)
     Float,
+    /// `decfloat16` (IEEE-754 decimal64: 16 significant digits, exp `-383..=384`)
+    DecFloat16,
+    /// `decfloat34` (IEEE-754 decimal128: 34 significant digits, exp `-6143..=6144`)
+    DecFloat34,
     /// `p LENGTH len DECIMALS decimals` (default `len = 8, decimals = 0`)
     Packed { len: u8, decimals: u8 },
     /// `string` (variable-length character string)
@@ -71,6 +99,8 @@ pub enum AbapType {
     Bool,
     /// `xstring` (variable-length byte string)
     XString,
+    /// `x LENGTH len` (fixed-length right-zero-padded byte field)
+    Hex(usize),
     /// Structured type (`TYPES BEGIN OF ... END OF ...`)
     Struct(Rc<StructType>),
     /// ABAP 2611+ Polymorphic Structure (`TYPES ty TYPE ANY STRUCTURE CONTAINING c1 TYPE i ...` or `ANY STRUCTURE`)
@@ -91,9 +121,13 @@ impl AbapType {
     #[must_use]
     pub fn label(&self) -> String {
         match self {
+            Self::Int1 => "int1".into(),
+            Self::Int2 => "int2".into(),
             Self::Int4 => "i".into(),
             Self::Int8 => "int8".into(),
             Self::Float => "f".into(),
+            Self::DecFloat16 => "decfloat16".into(),
+            Self::DecFloat34 => "decfloat34".into(),
             Self::Packed { len, decimals } => format!("p({len}) DECIMALS {decimals}"),
             Self::String => "string".into(),
             Self::Char(n) => format!("c({n})"),
@@ -102,6 +136,7 @@ impl AbapType {
             Self::Time => "t".into(),
             Self::Bool => "b".into(),
             Self::XString => "xstring".into(),
+            Self::Hex(n) => format!("x({n})"),
             Self::Struct(s) => s.name.clone().unwrap_or_else(|| "structure".into()),
             Self::PolymorphicStruct(s) => {
                 if s.fields.is_empty() {
@@ -124,7 +159,14 @@ impl AbapType {
     pub const fn is_numeric(&self) -> bool {
         matches!(
             self,
-            Self::Int4 | Self::Int8 | Self::Float | Self::Packed { .. }
+            Self::Int1
+                | Self::Int2
+                | Self::Int4
+                | Self::Int8
+                | Self::Float
+                | Self::DecFloat16
+                | Self::DecFloat34
+                | Self::Packed { .. }
         )
     }
 

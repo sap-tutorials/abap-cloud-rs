@@ -1,14 +1,16 @@
 //! ABAP Cloud runtime value & type foundation (`abap-cloud-value`).
 
 pub mod datetime;
+pub mod decfloat;
 pub mod decimal;
 pub mod types;
 pub mod value;
 
 use thiserror::Error;
 
+pub use decfloat::{DecFloat, DecFloatKind};
 pub use decimal::PackedDecimal;
-pub use types::{AbapType, StructField, StructType, TableKind, TableType};
+pub use types::{AbapType, SecondaryTableKey, StructField, StructType, TableKind, TableType};
 pub use value::{AbapValue, HeapId, ItabData, SortSpec, StructValue};
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -99,6 +101,7 @@ mod tests {
             row_type: AbapType::Struct(Rc::clone(&st)),
             key_fields: vec!["CARRID".into()],
             unique: true,
+            secondary_keys: Vec::new(),
         });
 
         let make_row = |carrid: &str, price: &str| {
@@ -185,6 +188,7 @@ mod tests {
             row_type: AbapType::Struct(Rc::clone(&st)),
             key_fields: vec!["K".into()],
             unique: true,
+            secondary_keys: Vec::new(),
         });
         let mut htab = ItabData::new(hashed_ty);
         for i in 0..2_000i32 {
@@ -217,6 +221,7 @@ mod tests {
             row_type: AbapType::Struct(Rc::clone(&st)),
             key_fields: vec!["K".into()],
             unique: true,
+            secondary_keys: Vec::new(),
         });
         let mut stab = ItabData::new(sorted_ty);
         for i in (0..500i32).rev() {

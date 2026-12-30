@@ -1315,6 +1315,7 @@ fn std_tab(row_type: AbapType) -> AbapType {
         row_type,
         key_fields: Vec::new(),
         unique: false,
+        secondary_keys: Vec::new(),
     }))
 }
 

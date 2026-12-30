@@ -16,6 +16,10 @@ pub(crate) struct RawParse {
 /// Hyphenated multi-word ABAP keywords that should be coalesced into a single token
 /// when written with no intervening trivia (and not immediately following a selector/dash).
 const HYPHENATED_KEYWORDS: &[&str] = &[
+    "BIT-AND",
+    "BIT-NOT",
+    "BIT-OR",
+    "BIT-XOR",
     "BREAK-POINT",
     "BYPASSING-BUFFER",
     "CLASS-DATA",
@@ -431,7 +435,16 @@ fn classify_statement(src: &str, sig: &[RawToken]) -> SyntaxKind {
         "EXIT" => SyntaxKind::ExitStmt,
         "CONTINUE" => SyntaxKind::ContinueStmt,
         "RETURN" => SyntaxKind::ReturnStmt,
-        "RAISE" => SyntaxKind::RaiseExceptionStmt,
+        "RAISE" => {
+            if w1.as_deref() == Some("EVENT") {
+                SyntaxKind::RaiseEventStmt
+            } else {
+                SyntaxKind::RaiseExceptionStmt
+            }
+        }
+        "RETRY" => SyntaxKind::RetryStmt,
+        "RESUME" => SyntaxKind::ResumeStmt,
+        "CONVERT" => SyntaxKind::ConvertStmt,
         "ASSERT" => SyntaxKind::AssertStmt,
         "BREAK-POINT" => SyntaxKind::BreakPointStmt,
         "BREAK" => SyntaxKind::BreakStmt,
@@ -450,6 +463,7 @@ fn classify_statement(src: &str, sig: &[RawToken]) -> SyntaxKind {
             _ => SyntaxKind::CreateObjectStmt,
         },
         "GET" if w1.as_deref() == Some("REFERENCE") => SyntaxKind::GetReferenceStmt,
+        "GET" if w1.as_deref() == Some("TIME") => SyntaxKind::GetTimeStampStmt,
         "ASSIGN" => SyntaxKind::AssignStmt,
         "UNASSIGN" => SyntaxKind::UnassignStmt,
         "CLEAR" => SyntaxKind::ClearStmt,
@@ -507,6 +521,7 @@ fn classify_statement(src: &str, sig: &[RawToken]) -> SyntaxKind {
         "SELECT-OPTIONS" => SyntaxKind::SelectOptionsStmt,
         "SELECTION-SCREEN" => SyntaxKind::SelectionScreenStmt,
         "SET" => match w1.as_deref() {
+            Some("HANDLER") => SyntaxKind::SetHandlerStmt,
             Some("SCREEN") => SyntaxKind::SetScreenStmt,
             Some("PF-STATUS") => SyntaxKind::SetPfStatusStmt,
             Some("TITLEBAR") => SyntaxKind::SetTitlebarStmt,

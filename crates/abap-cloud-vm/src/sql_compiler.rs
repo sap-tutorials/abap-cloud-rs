@@ -287,13 +287,16 @@ pub fn compile_create_table_ddl(schema: &DdicTableSchema, dialect: SqlDialect) -
 
 fn abap_type_to_sql_ddl(ty: &AbapType, dialect: SqlDialect) -> String {
     match (ty, dialect) {
-        (AbapType::Int4, SqlDialect::Sqlite) => "INTEGER".into(),
-        (AbapType::Int4, _) => "INTEGER".into(),
+        (AbapType::Int1 | AbapType::Int2 | AbapType::Int4, SqlDialect::Sqlite) => "INTEGER".into(),
+        (AbapType::Int1 | AbapType::Int2 | AbapType::Int4, _) => "INTEGER".into(),
         (AbapType::Int8, SqlDialect::Sqlite) => "INTEGER".into(),
         (AbapType::Int8, _) => "BIGINT".into(),
         (AbapType::Float, SqlDialect::Sqlite) => "REAL".into(),
         (AbapType::Float, SqlDialect::Postgres) => "DOUBLE PRECISION".into(),
         (AbapType::Float, SqlDialect::Hana) => "DOUBLE".into(),
+        (AbapType::DecFloat16 | AbapType::DecFloat34, SqlDialect::Sqlite) => "TEXT".into(),
+        (AbapType::DecFloat16 | AbapType::DecFloat34, SqlDialect::Postgres) => "NUMERIC".into(),
+        (AbapType::DecFloat16 | AbapType::DecFloat34, SqlDialect::Hana) => "DECIMAL".into(),
         (AbapType::Bool, SqlDialect::Sqlite) => "INTEGER".into(),
         (AbapType::Bool, _) => "BOOLEAN".into(),
         (AbapType::Packed { len, decimals }, SqlDialect::Sqlite) => {
@@ -312,9 +315,9 @@ fn abap_type_to_sql_ddl(ty: &AbapType, dialect: SqlDialect) -> String {
         (AbapType::Char(n) | AbapType::Numc(n), SqlDialect::Postgres) => format!("VARCHAR({n})"),
         (AbapType::Date, SqlDialect::Hana) => "NVARCHAR(10)".into(),
         (AbapType::Time, SqlDialect::Hana) => "NVARCHAR(8)".into(),
-        (AbapType::XString, SqlDialect::Postgres) => "BYTEA".into(),
-        (AbapType::XString, SqlDialect::Hana) => "VARBINARY(5000)".into(),
-        (AbapType::XString, SqlDialect::Sqlite) => "BLOB".into(),
+        (AbapType::XString | AbapType::Hex(_), SqlDialect::Postgres) => "BYTEA".into(),
+        (AbapType::XString | AbapType::Hex(_), SqlDialect::Hana) => "VARBINARY(5000)".into(),
+        (AbapType::XString | AbapType::Hex(_), SqlDialect::Sqlite) => "BLOB".into(),
         (_, SqlDialect::Hana) => "NVARCHAR(5000)".into(),
         (_, _) => "TEXT".into(),
     }
@@ -895,6 +898,7 @@ pub fn abap_value_to_sql_param(val: &AbapValue) -> SqlParam {
         AbapValue::Int4(n) => SqlParam::Int(i64::from(*n)),
         AbapValue::Int8(n) => SqlParam::Int(*n),
         AbapValue::Float(f) => SqlParam::Float(*f),
+        AbapValue::DecFloat(d) => SqlParam::Text(d.to_string()),
         AbapValue::Packed(p) => p
             .to_string()
             .parse::<f64>()

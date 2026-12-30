@@ -727,17 +727,68 @@ pub fn eval_pure_builtin_parts(
                 .cloned()
                 .unwrap_or_else(first)
                 .to_abap_string();
-            let escaped = s
-                .replace('&', "&amp;")
-                .replace('<', "&lt;")
-                .replace('>', "&gt;")
-                .replace('"', "&quot;");
+            let fmt_code = get_arg("FORMAT").and_then(|v| v.to_i64().ok()).unwrap_or(4); // default `CL_ABAP_FORMAT=>E_HTML_TEXT` (4)
+            let escaped = match fmt_code {
+                // `CL_ABAP_FORMAT=>E_URL` (12)
+                12 => {
+                    let mut out = String::with_capacity(s.len());
+                    for b in s.bytes() {
+                        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+                            out.push(b as char);
+                        } else {
+                            use std::fmt::Write as _;
+                            let _ = write!(&mut out, "%{b:02X}");
+                        }
+                    }
+                    out
+                }
+                // `CL_ABAP_FORMAT=>E_JSON_STRING` (24)
+                24 => s
+                    .replace('\\', "\\\\")
+                    .replace('"', "\\\"")
+                    .replace('\n', "\\n")
+                    .replace('\r', "\\r")
+                    .replace('\t', "\\t"),
+                // `CL_ABAP_FORMAT=>E_REGEX_EQ` (32)
+                32 => {
+                    let mut out = String::with_capacity(s.len());
+                    for ch in s.chars() {
+                        if matches!(
+                            ch,
+                            '\\' | '.'
+                                | '+'
+                                | '*'
+                                | '?'
+                                | '('
+                                | ')'
+                                | '['
+                                | ']'
+                                | '{'
+                                | '}'
+                                | '^'
+                                | '$'
+                                | '|'
+                        ) {
+                            out.push('\\');
+                        }
+                        out.push(ch);
+                    }
+                    out
+                }
+                // HTML / XML text & attributes (`E_XML_TEXT=0`, `E_XML_ATTR=1`, `E_HTML_TEXT=4`, `E_HTML_ATTR=5`)
+                _ => s
+                    .replace('&', "&amp;")
+                    .replace('<', "&lt;")
+                    .replace('>', "&gt;")
+                    .replace('"', "&quot;"),
+            };
             Ok(AbapValue::Str(Rc::from(escaped)))
         }
         "ABS" => match get_arg("VAL").or_else(first_ref) {
             Some(AbapValue::Int4(n)) => Ok(AbapValue::Int4(n.abs())),
             Some(AbapValue::Int8(n)) => Ok(AbapValue::Int8(n.abs())),
             Some(AbapValue::Float(n)) => Ok(AbapValue::Float(n.abs())),
+            Some(AbapValue::DecFloat(d)) => Ok(AbapValue::DecFloat(d.abs())),
             Some(AbapValue::Packed(p)) => {
                 let mut cp = *p;
                 cp.raw = cp.raw.abs();
@@ -748,48 +799,71 @@ pub fn eval_pure_builtin_parts(
         },
         "SIGN" => {
             let v = get_arg("VAL").cloned().unwrap_or_else(first);
-            let f = v.to_f64().unwrap_or(0.0);
-            let s = if f > 0.0 {
-                1
-            } else if f < 0.0 {
-                -1
-            } else {
-                0
+            let s = match v {
+                AbapValue::DecFloat(d) => d.coeff.signum() as i32,
+                _ => {
+                    let f = v.to_f64().unwrap_or(0.0);
+                    if f > 0.0 {
+                        1
+                    } else if f < 0.0 {
+                        -1
+                    } else {
+                        0
+                    }
+                }
             };
             Ok(AbapValue::Int4(s))
         }
-        "CEIL" => {
-            let f = get_arg("VAL")
-                .cloned()
-                .unwrap_or_else(first)
-                .to_f64()
-                .unwrap_or(0.0);
-            Ok(AbapValue::Int8(f.ceil() as i64))
-        }
-        "FLOOR" => {
-            let f = get_arg("VAL")
-                .cloned()
-                .unwrap_or_else(first)
-                .to_f64()
-                .unwrap_or(0.0);
-            Ok(AbapValue::Int8(f.floor() as i64))
-        }
-        "TRUNC" => {
-            let f = get_arg("VAL")
-                .cloned()
-                .unwrap_or_else(first)
-                .to_f64()
-                .unwrap_or(0.0);
-            Ok(AbapValue::Int8(f.trunc() as i64))
-        }
-        "FRAC" => {
-            let f = get_arg("VAL")
-                .cloned()
-                .unwrap_or_else(first)
-                .to_f64()
-                .unwrap_or(0.0);
-            Ok(AbapValue::Float(f.fract()))
-        }
+        "CEIL" => match get_arg("VAL").or_else(first_ref) {
+            Some(AbapValue::DecFloat(d)) => {
+                Ok(AbapValue::DecFloat(d.ceil().map_err(|e| e.to_string())?))
+            }
+            _ => {
+                let f = get_arg("VAL")
+                    .cloned()
+                    .unwrap_or_else(first)
+                    .to_f64()
+                    .unwrap_or(0.0);
+                Ok(AbapValue::Int8(f.ceil() as i64))
+            }
+        },
+        "FLOOR" => match get_arg("VAL").or_else(first_ref) {
+            Some(AbapValue::DecFloat(d)) => {
+                Ok(AbapValue::DecFloat(d.floor().map_err(|e| e.to_string())?))
+            }
+            _ => {
+                let f = get_arg("VAL")
+                    .cloned()
+                    .unwrap_or_else(first)
+                    .to_f64()
+                    .unwrap_or(0.0);
+                Ok(AbapValue::Int8(f.floor() as i64))
+            }
+        },
+        "TRUNC" => match get_arg("VAL").or_else(first_ref) {
+            Some(AbapValue::DecFloat(d)) => Ok(AbapValue::DecFloat(d.trunc())),
+            _ => {
+                let f = get_arg("VAL")
+                    .cloned()
+                    .unwrap_or_else(first)
+                    .to_f64()
+                    .unwrap_or(0.0);
+                Ok(AbapValue::Int8(f.trunc() as i64))
+            }
+        },
+        "FRAC" => match get_arg("VAL").or_else(first_ref) {
+            Some(AbapValue::DecFloat(d)) => {
+                Ok(AbapValue::DecFloat(d.frac().map_err(|e| e.to_string())?))
+            }
+            _ => {
+                let f = get_arg("VAL")
+                    .cloned()
+                    .unwrap_or_else(first)
+                    .to_f64()
+                    .unwrap_or(0.0);
+                Ok(AbapValue::Float(f.fract()))
+            }
+        },
         "SQRT" => {
             let f = get_arg("VAL")
                 .cloned()
@@ -809,10 +883,19 @@ pub fn eval_pure_builtin_parts(
         }
         "ROUND" => {
             let val = get_arg("VAL").cloned().unwrap_or_else(first);
-            let dec = get_arg("DEC")
-                .and_then(|v| v.to_i64().ok())
-                .unwrap_or(0)
-                .clamp(0, 14) as u8;
+            let dec_raw = get_arg("DEC").and_then(|v| v.to_i64().ok()).unwrap_or(0);
+            // Official `CL_ABAP_MATH=>ROUND_*` constants:
+            // ROUND_UP = 0, ROUND_HALF_UP = 1 (default), ROUND_HALF_EVEN = 2,
+            // ROUND_HALF_DOWN = 3, ROUND_DOWN = 4, ROUND_CEILING = 5, ROUND_FLOOR = 6
+            let mode = get_arg("MODE").and_then(|v| v.to_i64().ok()).unwrap_or(1);
+            if let AbapValue::DecFloat(d) = val {
+                let half_even = mode == 2; // `CL_ABAP_MATH=>ROUND_HALF_EVEN`
+                let r = d
+                    .round_dec(dec_raw as i32, half_even)
+                    .map_err(|e| e.to_string())?;
+                return Ok(AbapValue::DecFloat(r));
+            }
+            let dec = dec_raw.clamp(0, 14) as u8;
             let pd = val.to_packed(16, 14).map_err(|e| e.to_string())?;
             let rounded = pd.rescale(16, dec).map_err(|e| e.to_string())?;
             let _ = (div_round_half_away, pow10, PackedDecimal::zero);
@@ -952,6 +1035,22 @@ pub fn format_utclong_epoch_secs(total_secs: f64) -> String {
 }
 
 // ─── Bounded Pure-Rust PCRE Subset Engine (`MiniRegex`) ───────────────────────
+
+/// Compile `pattern` and return all `(char_offset, char_len)` matches in `text`.
+#[must_use]
+pub(crate) fn find_all_regex_matches(
+    pattern: &str,
+    text: &str,
+    ignore_case: bool,
+) -> Vec<(usize, usize)> {
+    let Ok(re) = MiniRegex::compile(pattern, ignore_case) else {
+        return Vec::new();
+    };
+    re.find_all(text)
+        .into_iter()
+        .map(|m| (m.start_char, m.end_char.saturating_sub(m.start_char)))
+        .collect()
+}
 
 #[derive(Debug, Clone)]
 pub struct RegexMatch {

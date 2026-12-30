@@ -213,6 +213,14 @@ impl<'a> MethodSlotTable<'a> {
             HirStmtKind::AssignFieldSymbol { target, .. } | HirStmtKind::Clear(target) => {
                 self.collect_place(target);
             }
+            HirStmtKind::AssignComponent {
+                component,
+                structure,
+                ..
+            } => {
+                self.collect_expr(component);
+                self.collect_place(structure);
+            }
             HirStmtKind::Expr(e) | HirStmtKind::Check(e) | HirStmtKind::Assert(e) => {
                 self.collect_expr(e);
             }
@@ -249,6 +257,25 @@ impl<'a> MethodSlotTable<'a> {
                     self.collect_stmt(s);
                 }
             }
+            HirStmtKind::CaseTypeOf {
+                operand,
+                arms,
+                others_body,
+            } => {
+                self.collect_expr(operand);
+                for arm in arms {
+                    if let Some((vname, _)) = &arm.into_var {
+                        self.alloc_slot(vname);
+                        self.record_local_type(vname, AbapType::ObjRef(arm.class_name.clone()));
+                    }
+                    for s in &arm.body {
+                        self.collect_stmt(s);
+                    }
+                }
+                for s in others_body {
+                    self.collect_stmt(s);
+                }
+            }
             HirStmtKind::CaseDataTypeOf {
                 operand,
                 arms,
@@ -264,7 +291,109 @@ impl<'a> MethodSlotTable<'a> {
                     self.collect_stmt(s);
                 }
             }
-            HirStmtKind::CreateData { target, .. } => self.collect_place(target),
+            HirStmtKind::Retry | HirStmtKind::Resume => {}
+            HirStmtKind::RaiseEvent { args, .. } => {
+                for a in args {
+                    self.collect_expr(&a.expr);
+                }
+            }
+            HirStmtKind::SetHandler {
+                handlers,
+                target,
+                activation,
+                ..
+            } => {
+                for (r, _) in handlers {
+                    if let abap_cloud_hir::CallReceiver::Expr(e) = r {
+                        self.collect_expr(e);
+                    }
+                }
+                if let Some(t) = target {
+                    self.collect_expr(t);
+                }
+                if let Some(a) = activation {
+                    self.collect_expr(a);
+                }
+            }
+            HirStmtKind::Shift {
+                target,
+                places,
+                deleting_leading,
+                deleting_trailing,
+                up_to,
+                ..
+            } => {
+                self.collect_place(target);
+                if let Some(p) = places {
+                    self.collect_expr(p);
+                }
+                if let Some(e) = deleting_leading {
+                    self.collect_expr(e);
+                }
+                if let Some(e) = deleting_trailing {
+                    self.collect_expr(e);
+                }
+                if let Some(e) = up_to {
+                    self.collect_expr(e);
+                }
+            }
+            HirStmtKind::Translate { target, .. } | HirStmtKind::GetTimeStamp { target } => {
+                self.collect_place(target);
+            }
+            HirStmtKind::Find {
+                pattern,
+                source,
+                match_offset,
+                match_length,
+                match_count,
+                ..
+            } => {
+                self.collect_expr(pattern);
+                self.collect_expr(source);
+                if let Some(p) = match_offset {
+                    self.collect_place(p);
+                }
+                if let Some(p) = match_length {
+                    self.collect_place(p);
+                }
+                if let Some(p) = match_count {
+                    self.collect_place(p);
+                }
+            }
+            HirStmtKind::ConvertTimeStamp {
+                timestamp,
+                time_zone,
+                into_date,
+                into_time,
+            } => {
+                self.collect_expr(timestamp);
+                self.collect_expr(time_zone);
+                if let Some(p) = into_date {
+                    self.collect_place(p);
+                }
+                if let Some(p) = into_time {
+                    self.collect_place(p);
+                }
+            }
+            HirStmtKind::ConvertDateToTimeStamp {
+                date,
+                time,
+                into_timestamp,
+                time_zone,
+            } => {
+                self.collect_expr(date);
+                if let Some(t) = time {
+                    self.collect_expr(t);
+                }
+                self.collect_place(into_timestamp);
+                self.collect_expr(time_zone);
+            }
+            HirStmtKind::CreateData { target, handle, .. } => {
+                self.collect_place(target);
+                if let Some(h) = handle {
+                    self.collect_expr(h);
+                }
+            }
             HirStmtKind::CallTransformation {
                 options,
                 source_raw,
@@ -588,12 +717,27 @@ impl<'a> MethodSlotTable<'a> {
                     }
                 }
             }
+            HirExpr::Substring {
+                base,
+                offset,
+                length,
+            } => {
+                self.collect_expr(base);
+                if let Some(o) = offset {
+                    self.collect_expr(o);
+                }
+                if let Some(l) = length {
+                    self.collect_expr(l);
+                }
+            }
             HirExpr::Field { base, .. }
             | HirExpr::Unary { expr: base, .. }
             | HirExpr::IsInitial { expr: base, .. }
             | HirExpr::IsBound { expr: base, .. }
+            | HirExpr::IsInstanceOf { expr: base, .. }
             | HirExpr::IsCompatibleWith { expr: base, .. }
             | HirExpr::ConstructorConv { expr: base, .. }
+            | HirExpr::ConstructorExact { expr: base, .. }
             | HirExpr::ConstructorRef { expr: base, .. }
             | HirExpr::Cast { expr: base, .. } => self.collect_expr(base),
             HirExpr::Binary { lhs, rhs, .. } => {
@@ -729,7 +873,8 @@ impl<'a> MethodSlotTable<'a> {
             HirExpr::Literal(_)
             | HirExpr::Var(_)
             | HirExpr::StaticMember { .. }
-            | HirExpr::IsAssigned { .. } => {}
+            | HirExpr::IsAssigned { .. }
+            | HirExpr::IsSupplied { .. } => {}
         }
     }
 }
@@ -790,6 +935,9 @@ pub fn compile_workspace(ws: &HirWorkspace) -> CompiledProgram {
                 name: hcls.name.clone(),
                 superclass: hcls.superclass.clone(),
                 interfaces: hcls.interfaces.clone(),
+                friends: hcls.friends.clone(),
+                aliases: hcls.aliases.clone(),
+                create_visibility: hcls.create_visibility,
                 is_for_testing: hcls.is_for_testing,
                 is_abstract: hcls.is_abstract,
                 attributes,
@@ -1764,6 +1912,7 @@ impl<'s, 'a> ChunkBuilder<'s, 'a> {
                 ty,
                 init,
                 is_readonly,
+                is_static_local,
             } => {
                 let has_init = if let Some(init_e) = init {
                     self.emit_expr(init_e, loc);
@@ -1779,6 +1928,7 @@ impl<'s, 'a> ChunkBuilder<'s, 'a> {
                             ty_idx,
                             has_init,
                             is_readonly: *is_readonly,
+                            is_static_local: *is_static_local,
                         },
                         loc.clone(),
                     );
@@ -2007,6 +2157,7 @@ impl<'s, 'a> ChunkBuilder<'s, 'a> {
                             ty_idx: int_ty,
                             has_init: true,
                             is_readonly: false,
+                            is_static_local: false,
                         },
                         loc.clone(),
                     );

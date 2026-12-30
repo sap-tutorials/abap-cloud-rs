@@ -6,7 +6,9 @@ use std::rc::Rc;
 use abap_cloud_syntax::abap::SyntaxKind as K;
 use abap_cloud_syntax::abap::SyntaxToken;
 use abap_cloud_syntax::abap::ast::Statement;
-use abap_cloud_value::{AbapType, StructField, StructType, TableKind, TableType};
+use abap_cloud_value::{
+    AbapType, AbapValue, SecondaryTableKey, StructField, StructType, TableKind, TableType,
+};
 
 pub struct TypeScope<'a> {
     pub local_types: &'a HashMap<String, AbapType>,
@@ -54,9 +56,13 @@ impl TypeScope<'_> {
 #[must_use]
 pub fn builtin_type_by_name(up: &str) -> Option<AbapType> {
     match up {
-        "I" | "INT4" | "INT2" | "INT1" => Some(AbapType::Int4),
+        "INT1" => Some(AbapType::Int1),
+        "INT2" => Some(AbapType::Int2),
+        "I" | "INT4" => Some(AbapType::Int4),
         "INT8" => Some(AbapType::Int8),
-        "F" | "DECFLOAT16" | "DECFLOAT34" => Some(AbapType::Float),
+        "F" => Some(AbapType::Float),
+        "DECFLOAT16" => Some(AbapType::DecFloat16),
+        "DECFLOAT34" => Some(AbapType::DecFloat34),
         "P" => Some(AbapType::Packed {
             len: 8,
             decimals: 0,
@@ -78,7 +84,8 @@ pub fn builtin_type_by_name(up: &str) -> Option<AbapType> {
         "B" | "BOOL" | "BOOLEAN" | "ABAP_BOOL" | "ABAP_BOOLEAN" | "XSDBOOL" | "XSDBOOLEAN" => {
             Some(AbapType::Bool)
         }
-        "XSTRING" | "X" | "SYSUUID_X16" | "/DMO/ATTACHMENT" => Some(AbapType::XString),
+        "X" => Some(AbapType::Hex(1)),
+        "XSTRING" | "SYSUUID_X16" | "/DMO/ATTACHMENT" => Some(AbapType::XString),
         "SYSUUID_C32" => Some(AbapType::Char(32)),
         "SYSUUID_C36" => Some(AbapType::Char(36)),
         "/DMO/CARRIER_ID" => Some(AbapType::Char(3)),
@@ -105,6 +112,7 @@ pub fn builtin_type_by_name(up: &str) -> Option<AbapType> {
             row_type: AbapType::String,
             key_fields: Vec::new(),
             unique: false,
+            secondary_keys: Vec::new(),
         }))),
         "ANY" | "DATA" | "NUMERIC" | "SIMPLE" | "INDEX TABLE" | "ANY TABLE" | "STANDARD TABLE" => {
             Some(AbapType::Any)
@@ -310,6 +318,7 @@ pub fn parse_type_spec_tokens(
                 row_type: AbapType::Struct(range_line),
                 key_fields: Vec::new(),
                 unique: false,
+                secondary_keys: Vec::new(),
             })),
             next_c,
         );
@@ -339,19 +348,21 @@ pub fn parse_type_spec_tokens(
         let (row_type, mut cur) = parse_type_spec_tokens(toks, idx, scope);
         let mut unique = matches!(kind, TableKind::Hashed);
         let mut key_fields = Vec::new();
+        let mut secondary_keys = Vec::new();
 
         while cur < toks.len() {
             if kw_at(toks, cur, "WITH") {
                 cur += 1;
+                let mut clause_unique: Option<bool> = None;
                 if kw_at(toks, cur, "UNIQUE") {
-                    unique = true;
+                    clause_unique = Some(true);
                     cur += 1;
                 } else if kw_at(toks, cur, "NON-UNIQUE")
                     || (toks[cur].text().eq_ignore_ascii_case("NON")
                         && toks.get(cur + 1).is_some_and(|t| t.text() == "-")
                         && kw_at(toks, cur + 2, "UNIQUE"))
                 {
-                    unique = false;
+                    clause_unique = Some(false);
                     cur += if toks[cur].text().eq_ignore_ascii_case("NON") {
                         3
                     } else {
@@ -362,35 +373,84 @@ pub fn parse_type_spec_tokens(
                     || kw_at(toks, cur, "EMPTY")
                     || kw_at(toks, cur, "PRIMARY")
                 {
+                    if let Some(u) = clause_unique {
+                        unique = u;
+                    }
                     cur += 1;
                     if kw_at(toks, cur, "KEY") {
                         cur += 1;
                     }
                 } else if kw_at(toks, cur, "SORTED") || kw_at(toks, cur, "HASHED") {
-                    // Secondary key declaration — skip key name & COMPONENTS for Phase 0
+                    // Secondary table key: `WITH [UNIQUE|NON-UNIQUE] (SORTED|HASHED) KEY <name> COMPONENTS <f1> <f2> ...`
+                    let sec_kind = if kw_at(toks, cur, "HASHED") {
+                        TableKind::Hashed
+                    } else {
+                        TableKind::Sorted
+                    };
+                    let sec_unique = clause_unique.unwrap_or(matches!(sec_kind, TableKind::Hashed));
                     cur += 1;
                     if kw_at(toks, cur, "KEY") {
                         cur += 1;
                     }
-                    if cur < toks.len() {
-                        cur += 1; // secondary key alias
+                    let sec_name = if cur < toks.len() {
+                        let n = toks[cur].text().to_ascii_uppercase();
+                        cur += 1;
+                        n
+                    } else {
+                        String::new()
+                    };
+                    if kw_at(toks, cur, "ALIAS") && cur + 1 < toks.len() {
+                        cur += 2;
                     }
+                    let mut sec_fields = Vec::new();
                     if kw_at(toks, cur, "COMPONENTS") {
                         cur += 1;
                         while cur < toks.len()
                             && !is_decl_terminator(toks, cur)
                             && !kw_at(toks, cur, "WITH")
+                            && !kw_at(toks, cur, "WITHOUT")
+                            && !toks.get(cur + 1).is_some_and(|t| {
+                                t.text().eq_ignore_ascii_case("TYPE")
+                                    || t.text().eq_ignore_ascii_case("LIKE")
+                            })
                         {
-                            cur += 1;
+                            let (fnm, next_c) = read_component_ident(toks, cur);
+                            if fnm.is_empty() {
+                                break;
+                            }
+                            sec_fields.push(fnm.to_ascii_uppercase());
+                            cur = next_c;
                         }
+                    }
+                    if !sec_name.is_empty() {
+                        secondary_keys.push(SecondaryTableKey {
+                            name: sec_name,
+                            kind: sec_kind,
+                            key_fields: sec_fields,
+                            unique: sec_unique,
+                        });
                     }
                     continue;
                 } else if kw_at(toks, cur, "KEY") {
+                    if let Some(u) = clause_unique {
+                        unique = u;
+                    }
                     cur += 1;
+                } else if kw_at(toks, cur, "FURTHER") {
+                    cur += 1;
+                    while cur < toks.len()
+                        && (kw_at(toks, cur, "SECONDARY") || kw_at(toks, cur, "KEYS"))
+                    {
+                        cur += 1;
+                    }
+                    continue;
+                } else if let Some(u) = clause_unique {
+                    unique = u;
                 }
                 while cur < toks.len()
                     && !is_decl_terminator(toks, cur)
                     && !kw_at(toks, cur, "WITH")
+                    && !kw_at(toks, cur, "WITHOUT")
                     && !toks.get(cur + 1).is_some_and(|t| {
                         t.text().eq_ignore_ascii_case("TYPE")
                             || t.text().eq_ignore_ascii_case("LIKE")
@@ -402,6 +462,13 @@ pub fn parse_type_spec_tokens(
                     }
                     key_fields.push(field_name.to_ascii_uppercase());
                     cur = next_c;
+                }
+            } else if kw_at(toks, cur, "WITHOUT") && kw_at(toks, cur + 1, "FURTHER") {
+                cur += 2;
+                while cur < toks.len()
+                    && (kw_at(toks, cur, "SECONDARY") || kw_at(toks, cur, "KEYS"))
+                {
+                    cur += 1;
                 }
             } else if kw_at(toks, cur, "INITIAL") && kw_at(toks, cur + 1, "SIZE") {
                 cur += 3;
@@ -416,6 +483,7 @@ pub fn parse_type_spec_tokens(
                 row_type,
                 key_fields,
                 unique,
+                secondary_keys,
             })),
             cur,
         );
@@ -456,6 +524,7 @@ pub fn parse_type_spec_tokens(
     let resolved = match up.as_str() {
         "C" => AbapType::Char(explicit_len.unwrap_or(1)),
         "N" => AbapType::Numc(explicit_len.unwrap_or(1)),
+        "X" => AbapType::Hex(explicit_len.unwrap_or(1)),
         "P" => AbapType::Packed {
             len: explicit_len.unwrap_or(8).clamp(1, 16) as u8,
             decimals: explicit_dec.unwrap_or(0).min(14),
@@ -479,6 +548,7 @@ pub fn try_parse_begin_of_struct(
         || !toks[0].text().eq_ignore_ascii_case(head_kw)
         || !toks[1].text().eq_ignore_ascii_case("BEGIN")
         || !toks[2].text().eq_ignore_ascii_case("OF")
+        || toks[3].text().eq_ignore_ascii_case("ENUM")
     {
         return None;
     }
@@ -562,6 +632,108 @@ pub fn try_parse_begin_of_struct(
         fields,
     }));
     Some((struct_name, st_ty, i))
+}
+
+/// Parsed ABAP Cloud `TYPES BEGIN OF ENUM <name> [STRUCTURE <struc>] [BASE TYPE <ty>] ... END OF ENUM <name>`.
+#[derive(Debug, Clone)]
+pub struct ParsedEnumType {
+    pub enum_name: String,
+    pub base_type: AbapType,
+    pub structure_name: Option<String>,
+    pub members: Vec<(String, AbapValue)>,
+    pub next_idx: usize,
+}
+
+/// Consumes a `TYPES BEGIN OF ENUM ... END OF ENUM` sequence from `stmts[start..]`.
+pub fn try_parse_begin_of_enum(
+    stmts: &[Statement],
+    start: usize,
+    scope: &TypeScope<'_>,
+) -> Option<ParsedEnumType> {
+    let stmt = stmts.get(start)?;
+    let toks = stmt.tokens();
+    if toks.len() < 5
+        || !toks[0].text().eq_ignore_ascii_case("TYPES")
+        || !toks[1].text().eq_ignore_ascii_case("BEGIN")
+        || !toks[2].text().eq_ignore_ascii_case("OF")
+        || !toks[3].text().eq_ignore_ascii_case("ENUM")
+    {
+        return None;
+    }
+    let enum_name = toks[4].text().to_ascii_uppercase();
+    let mut structure_name = None;
+    let mut base_type = AbapType::Int4;
+    let mut cur = 5;
+    while cur < toks.len() {
+        if kw_at(&toks, cur, "STRUCTURE") && cur + 1 < toks.len() {
+            structure_name = Some(toks[cur + 1].text().to_ascii_uppercase());
+            cur += 2;
+        } else if kw_at(&toks, cur, "BASE") && kw_at(&toks, cur + 1, "TYPE") {
+            let (ty, next_c) = parse_type_spec_tokens(&toks, cur + 2, scope);
+            base_type = ty;
+            cur = next_c;
+        } else {
+            cur += 1;
+        }
+    }
+
+    let mut members: Vec<(String, AbapValue)> = Vec::new();
+    let mut next_auto_int: i32 = 0;
+    let mut i = start + 1;
+    while i < stmts.len() {
+        let st = stmts[i].tokens();
+        if st.len() >= 4
+            && st[0].text().eq_ignore_ascii_case("TYPES")
+            && st[1].text().eq_ignore_ascii_case("END")
+            && st[2].text().eq_ignore_ascii_case("OF")
+            && st[3].text().eq_ignore_ascii_case("ENUM")
+        {
+            i += 1;
+            break;
+        }
+        if st.len() >= 2 && st[0].text().eq_ignore_ascii_case("TYPES") {
+            let mname = st[1].text().to_ascii_uppercase();
+            let val = if kw_at(&st, 2, "VALUE") {
+                if kw_at(&st, 3, "IS") && kw_at(&st, 4, "INITIAL") {
+                    next_auto_int = 1;
+                    AbapValue::initial_for(&base_type)
+                } else if let Some(lit_tok) = st.get(3) {
+                    let raw = lit_tok.text();
+                    let unq = if (raw.starts_with('\'') && raw.ends_with('\''))
+                        || (raw.starts_with('`') && raw.ends_with('`'))
+                    {
+                        &raw[1..raw.len() - 1]
+                    } else {
+                        raw
+                    };
+                    if let Ok(n) = unq.parse::<i32>() {
+                        next_auto_int = n + 1;
+                    }
+                    AbapValue::Str(Rc::from(unq))
+                        .convert_to(&base_type)
+                        .unwrap_or_else(|_| AbapValue::initial_for(&base_type))
+                } else {
+                    AbapValue::initial_for(&base_type)
+                }
+            } else {
+                let v = AbapValue::Int4(next_auto_int)
+                    .convert_to(&base_type)
+                    .unwrap_or_else(|_| AbapValue::initial_for(&base_type));
+                next_auto_int += 1;
+                v
+            };
+            members.push((mname, val));
+        }
+        i += 1;
+    }
+
+    Some(ParsedEnumType {
+        enum_name,
+        base_type,
+        structure_name,
+        members,
+        next_idx: i,
+    })
 }
 
 #[must_use]
