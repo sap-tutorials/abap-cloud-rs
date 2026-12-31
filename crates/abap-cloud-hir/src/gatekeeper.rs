@@ -227,12 +227,15 @@ pub fn check_abap_cloud_rules(
                 });
             }
             K::MoveCorrespondingStmt => {
+                let quick_fix = build_move_corresponding_quick_fix(
+                    text, &stmt, start_b, end_b, start_u16, end_u16,
+                );
                 out.push(CloudDiagnostic {
                     code: "CLOUD_OBSOLETE_MOVE_CORRESPONDING".into(),
                     severity: Severity::Error,
-                    message: "Prefer the constructor expression `dst = CORRESPONDING #( src ).` in ABAP Cloud instead of `MOVE-CORRESPONDING`.".into(),
+                    message: "Prefer the constructor expression `dst = CORRESPONDING #( BASE ( dst ) src ).` in ABAP Cloud instead of `MOVE-CORRESPONDING`.".into(),
                     loc,
-                    quick_fix: None,
+                    quick_fix,
                 });
             }
             K::ComputeStmt => {
@@ -371,12 +374,14 @@ pub fn check_abap_cloud_rules(
                 });
             }
             K::OverlayStmt => {
+                let quick_fix =
+                    build_overlay_quick_fix(text, &stmt, start_b, end_b, start_u16, end_u16);
                 out.push(CloudDiagnostic {
                     code: "CLOUD_OBSOLETE_OVERLAY".into(),
                     severity: Severity::Error,
-                    message: "Obsolete `OVERLAY` statement is forbidden in ABAP Cloud. Use string expressions, `REPLACE`, or character-processing functions.".into(),
+                    message: "Obsolete `OVERLAY` statement is forbidden in ABAP Cloud. Use string expressions, `replace( ... )`, or character-processing functions.".into(),
                     loc,
-                    quick_fix: None,
+                    quick_fix,
                 });
             }
             K::GenerateSubroutinePoolStmt
@@ -484,6 +489,110 @@ fn build_move_quick_fix(
         start_utf16,
         end_utf16,
         replacement: format!("{dst} = {src}."),
+    })
+}
+
+fn build_move_corresponding_quick_fix(
+    text: &str,
+    stmt: &Statement,
+    start_b: u32,
+    end_b: u32,
+    start_utf16: u32,
+    end_utf16: u32,
+) -> Option<QuickFix> {
+    if stmt.chain().is_some() {
+        return None;
+    }
+    let toks = stmt.tokens();
+    let to_pos = toks
+        .iter()
+        .position(|t| t.kind() == K::Keyword && t.text().eq_ignore_ascii_case("TO"))?;
+    let mut src_start_idx = 1usize;
+    if toks
+        .get(src_start_idx)
+        .is_some_and(|t| t.text().eq_ignore_ascii_case("EXACT"))
+    {
+        src_start_idx += 1;
+    }
+    if to_pos <= src_start_idx || to_pos + 1 >= toks.len() {
+        return None;
+    }
+    let dst_end_idx = toks[to_pos + 1..]
+        .iter()
+        .position(|t| {
+            let up = t.text().to_ascii_uppercase();
+            matches!(up.as_str(), "EXPANDING" | "KEEPING")
+        })
+        .map_or(toks.len(), |p| to_pos + 1 + p);
+    if dst_end_idx <= to_pos + 1 {
+        return None;
+    }
+    let src_s: usize = toks[src_start_idx].text_range().start().into();
+    let src_e: usize = toks[to_pos - 1].text_range().end().into();
+    let dst_s: usize = toks[to_pos + 1].text_range().start().into();
+    let dst_e: usize = toks[dst_end_idx - 1].text_range().end().into();
+    let src = text.get(src_s..src_e)?.trim();
+    let dst = text.get(dst_s..dst_e)?.trim();
+    let replacement = format!("{dst} = CORRESPONDING #( BASE ( {dst} ) {src} ).");
+    Some(QuickFix {
+        title: format!("Replace with `{replacement}`"),
+        start_byte: start_b,
+        end_byte: end_b,
+        start_utf16,
+        end_utf16,
+        replacement,
+    })
+}
+
+fn build_overlay_quick_fix(
+    text: &str,
+    stmt: &Statement,
+    start_b: u32,
+    end_b: u32,
+    start_utf16: u32,
+    end_utf16: u32,
+) -> Option<QuickFix> {
+    if stmt.chain().is_some() {
+        return None;
+    }
+    let toks = stmt.tokens();
+    let with_pos = toks
+        .iter()
+        .position(|t| t.kind() == K::Keyword && t.text().eq_ignore_ascii_case("WITH"))?;
+    if with_pos < 2 || with_pos + 1 >= toks.len() {
+        return None;
+    }
+    let only_pos = toks[with_pos + 1..]
+        .iter()
+        .position(|t| t.kind() == K::Keyword && t.text().eq_ignore_ascii_case("ONLY"))
+        .map(|p| with_pos + 1 + p);
+    let b_end_idx = only_pos.unwrap_or(toks.len());
+    if b_end_idx <= with_pos + 1 {
+        return None;
+    }
+    let a_s: usize = toks[1].text_range().start().into();
+    let a_e: usize = toks[with_pos - 1].text_range().end().into();
+    let b_s: usize = toks[with_pos + 1].text_range().start().into();
+    let b_e: usize = toks[b_end_idx - 1].text_range().end().into();
+    let a = text.get(a_s..a_e)?.trim();
+    let b = text.get(b_s..b_e)?.trim();
+    let replacement = if let Some(op) = only_pos
+        && op + 1 < toks.len()
+    {
+        let m_s: usize = toks[op + 1].text_range().start().into();
+        let m_e: usize = toks.last()?.text_range().end().into();
+        let mask = text.get(m_s..m_e)?.trim();
+        format!("{a} = translate( val = {a} from = {mask} to = {b} ).")
+    } else {
+        format!("{a} = replace( val = {a} sub = ' ' with = {b} occ = 0 ).")
+    };
+    Some(QuickFix {
+        title: format!("Replace with `{replacement}`"),
+        start_byte: start_b,
+        end_byte: end_b,
+        start_utf16,
+        end_utf16,
+        replacement,
     })
 }
 

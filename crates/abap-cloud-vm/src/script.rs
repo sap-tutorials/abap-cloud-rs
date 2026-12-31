@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::console::MemoryConsole;
 use crate::http_client::{OutboundHttpRequest, OutboundHttpResponse};
+use crate::rap_exec::RapRaisedEvent;
 use crate::stdlib::SyState;
 use crate::stdlib_classes::{abap_to_json_value, format_json_key, json_to_abap_value};
 use crate::vm::{RuntimeError, Vm, VmSignal};
@@ -27,6 +28,8 @@ pub struct RuntimeContext {
     pub datum: Option<String>,
     #[serde(default)]
     pub uzeit: Option<String>,
+    #[serde(default)]
+    pub timezone: Option<String>,
     #[serde(default)]
     pub langu: Option<String>,
     #[serde(default)]
@@ -64,6 +67,7 @@ impl Default for RuntimeContext {
             mandt: None,
             datum: None,
             uzeit: None,
+            timezone: None,
             langu: None,
             sysid: None,
             system_url: None,
@@ -133,6 +137,8 @@ pub struct ScriptInvokeResult {
     pub plain_console: String,
     pub sy: SyState,
     pub fuel_used: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rap_events: Vec<RapRaisedEvent>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pending_http_request: Option<OutboundHttpRequest>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -371,6 +377,7 @@ impl Vm<'_> {
                     plain_console,
                     sy: self.sy.clone(),
                     fuel_used: self.config.max_fuel.saturating_sub(self.fuel_left),
+                    rap_events: self.rap_events.clone(),
                     pending_http_request: None,
                     runtime_error: None,
                 }
@@ -393,6 +400,7 @@ impl Vm<'_> {
                     plain_console,
                     sy: self.sy.clone(),
                     fuel_used: self.config.max_fuel.saturating_sub(self.fuel_left),
+                    rap_events: self.rap_events.clone(),
                     pending_http_request: pending,
                     runtime_error: rerr,
                 }

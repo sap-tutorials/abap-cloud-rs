@@ -14,6 +14,7 @@ use abap_cloud_value::{AbapType, StructField, StructType};
 use crate::diagnostics::{CloudDiagnostic, Severity, SourceLoc, Utf16Map};
 use crate::dmo_schema::DdicTableSchema;
 use crate::gatekeeper::is_allowed_playground_object_name;
+use crate::model::{DataElementDef, DomainDef, ServiceBindingDef};
 use crate::types_lower::builtin_type_by_name;
 
 /// Parsed `include <struct> [with suffix <suf>];` directive inside a DDIC table or structure.
@@ -125,7 +126,7 @@ pub fn lower_table_files_with_types(
             &u16_map,
             Span::new(0, src.text().len().min(u32::MAX as usize) as u32),
         );
-        match parse_define_table_metadata(src.text()) {
+        match parse_define_table_metadata_with_types(src.text(), known_types) {
             Ok(parsed) => {
                 if !is_allowed_playground_object_name(&parsed.schema.name) {
                     diagnostics.push(CloudDiagnostic {
@@ -221,6 +222,15 @@ pub fn lower_table_files_with_types(
 /// Parse an ADT DDL `define table <name> { ... }` or `define structure <name> { ... }`
 /// definition into detailed schema + `not null` + `include` metadata.
 pub fn parse_define_table_metadata(text: &str) -> Result<ParsedDdicTable, String> {
+    parse_define_table_metadata_with_types(text, &HashMap::new())
+}
+
+/// Parse an ADT DDL `define table` / `define structure` definition while resolving
+/// column types referencing known workspace DDIC data elements, domains, or structures.
+pub fn parse_define_table_metadata_with_types(
+    text: &str,
+    known_types: &HashMap<String, AbapType>,
+) -> Result<ParsedDdicTable, String> {
     let cleaned = strip_ddl_comments(text);
     let open = cleaned
         .find('{')
@@ -333,7 +343,10 @@ pub fn parse_define_table_metadata(text: &str) -> Result<ParsedDdicTable, String
         let is_not_null = has_not_null_modifier(rhs.trim());
         // Strip trailing `not null`, `with foreign key ...`, `with value check`
         let type_token = extract_ddl_type_spec(rhs.trim());
-        let ty = parse_ddl_column_type(&type_token);
+        let ty = known_types
+            .get(&type_token.trim().to_ascii_uppercase())
+            .cloned()
+            .unwrap_or_else(|| parse_ddl_column_type(&type_token));
 
         if is_key && !key_fields.contains(&col_name) {
             key_fields.push(col_name.clone());
@@ -549,6 +562,548 @@ fn strip_leading_annotations(mut s: &str) -> &str {
         }
         s = &s[end..];
     }
+}
+
+// ─── AFF JSON DDIC/Metadata Lowerer (`.doma.json`, `.dtel.json`, `.msag.json`, `.srvb.json`) ──
+
+/// Lowered metadata from AFF JSON objects (`.doma.json`, `.dtel.json`, `.msag.json`, `.srvb.json`).
+#[derive(Debug, Clone, Default)]
+pub struct LoweredAffObjects {
+    pub data_elements: HashMap<String, DataElementDef>,
+    pub domains: HashMap<String, DomainDef>,
+    pub message_classes: HashMap<(String, String), String>,
+    pub service_bindings: Vec<ServiceBindingDef>,
+}
+
+/// Returns `true` if `file_name` is an AFF JSON object whose semantics are lowered into HIR.
+#[must_use]
+pub fn is_lowerable_aff_json_file(file_name: &str) -> bool {
+    let low = file_name.to_ascii_lowercase();
+    low.ends_with(".dtel.json")
+        || low.ends_with(".doma.json")
+        || low.ends_with(".msag.json")
+        || low.ends_with(".srvb.json")
+}
+
+fn aff_stem_upper(file_name: &str, suffix: &str) -> String {
+    let base = file_name.rsplit(['/', '\\']).next().unwrap_or(file_name);
+    let low = base.to_ascii_lowercase();
+    let stem = low.strip_suffix(suffix).unwrap_or(&low);
+    stem.trim().to_ascii_uppercase()
+}
+
+fn aff_scalar_abap_type(
+    data_type: &str,
+    length: Option<usize>,
+    decimals: Option<usize>,
+) -> AbapType {
+    let dt = data_type.trim().to_ascii_uppercase();
+    let clean = dt.strip_prefix("ABAP.").unwrap_or(&dt);
+    let len = length.unwrap_or(1).max(1);
+    let dec = decimals.unwrap_or(0);
+    match clean {
+        "CHAR" | "SSTRING" | "CUKY" | "UNIT" | "CLNT" | "LANG" => AbapType::Char(len),
+        "NUMC" => AbapType::Numc(len),
+        "DEC" | "CURR" | "QUAN" => {
+            let byte_len = len.div_ceil(2).clamp(1, 16) as u8;
+            AbapType::Packed {
+                len: byte_len,
+                decimals: (dec as u8).min(14),
+            }
+        }
+        "INT1" | "INT2" | "INT4" => AbapType::Int4,
+        "INT8" => AbapType::Int8,
+        "FLTP" => AbapType::Float,
+        "DECFLOAT16" => AbapType::DecFloat16,
+        "DECFLOAT34" => AbapType::DecFloat34,
+        "DATS" | "DATN" => AbapType::Date,
+        "TIMS" | "TIMN" => AbapType::Time,
+        "RAW" | "RAWSTRING" | "XSTRING" => AbapType::XString,
+        "STRING" | "UTCLONG" | "TIMESTAMPL" | "TIMESTAMP" => AbapType::String,
+        _ => parse_ddl_column_type(clean),
+    }
+}
+
+/// Parse and lower `.doma.json`, `.dtel.json`, `.msag.json`, and `.srvb.json` AFF files.
+/// Domains are lowered first so Data Elements with `typeKind: "domain"` resolve cleanly.
+pub fn lower_aff_json_files(
+    aff_sources: &[(String, SourceText)],
+    global_types: &mut HashMap<String, AbapType>,
+    diagnostics: &mut Vec<CloudDiagnostic>,
+) -> LoweredAffObjects {
+    let mut out = LoweredAffObjects::default();
+    let mut parsed_entries: Vec<(String, String, JsonVal, SourceLoc)> = Vec::new();
+
+    for (file_name, src) in aff_sources {
+        let u16_map = Utf16Map::new(src.text());
+        let li = LineIndex::new(src.text());
+        let loc = SourceLoc::from_span_utf16(
+            file_name,
+            &li,
+            &u16_map,
+            Span::new(0, src.text().len().min(u32::MAX as usize) as u32),
+        );
+        let low = file_name.to_ascii_lowercase();
+        let kind = if low.ends_with(".doma.json") {
+            "DOMA"
+        } else if low.ends_with(".dtel.json") {
+            "DTEL"
+        } else if low.ends_with(".msag.json") {
+            "MSAG"
+        } else if low.ends_with(".srvb.json") {
+            "SRVB"
+        } else {
+            continue;
+        };
+
+        match parse_json(src.text()) {
+            Ok(jv) => parsed_entries.push((file_name.clone(), kind.to_string(), jv, loc)),
+            Err(msg) => diagnostics.push(CloudDiagnostic {
+                code: "AFF_JSON_ERROR".into(),
+                severity: Severity::Error,
+                message: format!("Invalid AFF JSON in `{file_name}`: {msg}"),
+                loc,
+                quick_fix: None,
+            }),
+        }
+    }
+
+    // Pass 1: `.doma.json` (Domains)
+    for (file_name, kind, jv, loc) in &parsed_entries {
+        if kind != "DOMA" {
+            continue;
+        }
+        let name = aff_stem_upper(file_name, ".doma.json");
+        if !is_allowed_playground_object_name(&name) {
+            diagnostics.push(CloudDiagnostic {
+                code: "CLOUD_SAP_NAMESPACE".into(),
+                severity: Severity::Error,
+                message: format!(
+                    "Declaring DDIC domain `{name}` in an SAP-reserved namespace is forbidden in the ABAP Cloud Playground. Use a customer (`Z*` / `Y*`) or `/DMO/*` name."
+                ),
+                loc: loc.clone(),
+                quick_fix: None,
+            });
+            continue;
+        }
+        let fmt = jv.get("format").unwrap_or(jv);
+        let dt = fmt
+            .get_str("dataType")
+            .or_else(|| jv.get_str("dataType"))
+            .unwrap_or("CHAR");
+        let length = fmt.get_usize("length").or_else(|| jv.get_usize("length"));
+        let decimals = fmt
+            .get_usize("decimals")
+            .or_else(|| jv.get_usize("decimals"));
+        let abap_ty = aff_scalar_abap_type(dt, length, decimals);
+        global_types.insert(name.clone(), abap_ty);
+
+        let description = jv
+            .get("header")
+            .and_then(|h| h.get_str("description"))
+            .map(str::to_string);
+        let mut fixed_values = Vec::new();
+        let fv_arr = jv
+            .get("valueInformation")
+            .and_then(|vi| vi.get("fixedValues"))
+            .or_else(|| jv.get("fixedValues"));
+        if let Some(JsonVal::Array(items)) = fv_arr {
+            for item in items {
+                if let Some(val) = item.get_str("fixedValue").or_else(|| item.get_str("low")) {
+                    let desc = item
+                        .get_str("description")
+                        .or_else(|| item.get_str("text"))
+                        .unwrap_or("")
+                        .to_string();
+                    fixed_values.push((val.to_string(), desc));
+                }
+            }
+        }
+        out.domains.insert(
+            name.clone(),
+            DomainDef {
+                name,
+                description,
+                fixed_values,
+            },
+        );
+    }
+
+    // Pass 2: `.dtel.json` (Data Elements — may reference domains from Pass 1)
+    for (file_name, kind, jv, loc) in &parsed_entries {
+        if kind != "DTEL" {
+            continue;
+        }
+        let name = aff_stem_upper(file_name, ".dtel.json");
+        if !is_allowed_playground_object_name(&name) {
+            diagnostics.push(CloudDiagnostic {
+                code: "CLOUD_SAP_NAMESPACE".into(),
+                severity: Severity::Error,
+                message: format!(
+                    "Declaring DDIC data element `{name}` in an SAP-reserved namespace is forbidden in the ABAP Cloud Playground. Use a customer (`Z*` / `Y*`) or `/DMO/*` name."
+                ),
+                loc: loc.clone(),
+                quick_fix: None,
+            });
+            continue;
+        }
+        let dt_obj = jv.get("dataType").unwrap_or(jv);
+        let type_kind = dt_obj
+            .get_str("typeKind")
+            .or_else(|| jv.get_str("typeKind"))
+            .unwrap_or("predefinedAbapType");
+        let mut domain_ref: Option<String> = None;
+        let abap_ty = if type_kind.eq_ignore_ascii_case("domain") {
+            let dom_name = dt_obj
+                .get_str("typeName")
+                .or_else(|| dt_obj.get_str("domainName"))
+                .or_else(|| jv.get_str("typeName"))
+                .or_else(|| jv.get_str("domainName"))
+                .unwrap_or("")
+                .trim()
+                .to_ascii_uppercase();
+            if !dom_name.is_empty() {
+                domain_ref = Some(dom_name.clone());
+            }
+            global_types
+                .get(&dom_name)
+                .cloned()
+                .or_else(|| builtin_type_by_name(&dom_name))
+                .unwrap_or(AbapType::String)
+        } else {
+            let dt = dt_obj
+                .get_str("dataType")
+                .or_else(|| jv.get_str("dataType"))
+                .unwrap_or("CHAR");
+            let length = dt_obj
+                .get_usize("length")
+                .or_else(|| jv.get_usize("length"));
+            let decimals = dt_obj
+                .get_usize("decimals")
+                .or_else(|| jv.get_usize("decimals"));
+            aff_scalar_abap_type(dt, length, decimals)
+        };
+        global_types.insert(name.clone(), abap_ty);
+
+        let description = jv
+            .get("header")
+            .and_then(|h| h.get_str("description"))
+            .map(str::to_string);
+        let labels = jv.get("fieldLabels");
+        out.data_elements.insert(
+            name.clone(),
+            DataElementDef {
+                name,
+                description,
+                short_label: labels.and_then(|l| l.get_str("short")).map(str::to_string),
+                medium_label: labels.and_then(|l| l.get_str("medium")).map(str::to_string),
+                long_label: labels.and_then(|l| l.get_str("long")).map(str::to_string),
+                heading_label: labels
+                    .and_then(|l| l.get_str("heading"))
+                    .map(str::to_string),
+                domain: domain_ref,
+            },
+        );
+    }
+
+    // Pass 3: `.msag.json` (Message Classes)
+    for (file_name, kind, jv, loc) in &parsed_entries {
+        if kind != "MSAG" {
+            continue;
+        }
+        let msgid = aff_stem_upper(file_name, ".msag.json");
+        if !is_allowed_playground_object_name(&msgid) {
+            diagnostics.push(CloudDiagnostic {
+                code: "CLOUD_SAP_NAMESPACE".into(),
+                severity: Severity::Error,
+                message: format!(
+                    "Declaring message class `{msgid}` in an SAP-reserved namespace is forbidden in the ABAP Cloud Playground. Use a customer (`Z*` / `Y*`) or `/DMO/*` name."
+                ),
+                loc: loc.clone(),
+                quick_fix: None,
+            });
+            continue;
+        }
+        if let Some(JsonVal::Array(msgs)) = jv.get("messages") {
+            for m in msgs {
+                if let (Some(num), Some(text)) = (m.get_str("number"), m.get_str("text")) {
+                    let norm_no = format!("{:0>3}", num.trim());
+                    out.message_classes
+                        .insert((msgid.clone(), norm_no), text.to_string());
+                }
+            }
+        }
+    }
+
+    // Pass 4: `.srvb.json` (Service Bindings)
+    for (file_name, kind, jv, loc) in &parsed_entries {
+        if kind != "SRVB" {
+            continue;
+        }
+        let name = aff_stem_upper(file_name, ".srvb.json");
+        if !is_allowed_playground_object_name(&name) {
+            diagnostics.push(CloudDiagnostic {
+                code: "CLOUD_SAP_NAMESPACE".into(),
+                severity: Severity::Error,
+                message: format!(
+                    "Declaring service binding `{name}` in an SAP-reserved namespace is forbidden in the ABAP Cloud Playground. Use a customer (`Z*` / `Y*`) or `/DMO/*` name."
+                ),
+                loc: loc.clone(),
+                quick_fix: None,
+            });
+            continue;
+        }
+        let binding_type = jv.get_str("bindingType").unwrap_or("odataV4Ui").to_string();
+        let mut added = false;
+        if let Some(JsonVal::Array(svcs)) = jv.get("services") {
+            for s in svcs {
+                if let Some(srvd) = s.get_str("serviceDefinition") {
+                    let version = s.get_str("version").unwrap_or("0001").to_string();
+                    out.service_bindings.push(ServiceBindingDef {
+                        name: name.clone(),
+                        service_definition: srvd.trim().to_ascii_uppercase(),
+                        binding_type: binding_type.clone(),
+                        version,
+                    });
+                    added = true;
+                }
+            }
+        }
+        if !added && let Some(srvd) = jv.get_str("serviceDefinition") {
+            let version = jv.get_str("version").unwrap_or("0001").to_string();
+            out.service_bindings.push(ServiceBindingDef {
+                name,
+                service_definition: srvd.trim().to_ascii_uppercase(),
+                binding_type,
+                version,
+            });
+        }
+    }
+
+    out
+}
+
+#[derive(Debug, Clone)]
+enum JsonVal {
+    Object(Vec<(String, JsonVal)>),
+    Array(Vec<JsonVal>),
+    Str(String),
+    Num(f64),
+    #[allow(dead_code)]
+    Bool(bool),
+    Null,
+}
+
+impl JsonVal {
+    fn get(&self, key: &str) -> Option<&JsonVal> {
+        match self {
+            JsonVal::Object(entries) => entries
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(key))
+                .map(|(_, v)| v),
+            _ => None,
+        }
+    }
+
+    fn get_str(&self, key: &str) -> Option<&str> {
+        match self.get(key)? {
+            JsonVal::Str(s) => Some(s.as_str()),
+            _ => None,
+        }
+    }
+
+    fn get_usize(&self, key: &str) -> Option<usize> {
+        match self.get(key)? {
+            JsonVal::Num(n) if *n >= 0.0 => Some(*n as usize),
+            JsonVal::Str(s) => s.trim().parse::<usize>().ok(),
+            _ => None,
+        }
+    }
+}
+
+struct JsonParser<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> JsonParser<'a> {
+    fn new(src: &'a str) -> Self {
+        Self {
+            bytes: src.as_bytes(),
+            pos: 0,
+        }
+    }
+
+    fn skip_ws(&mut self) {
+        while self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_whitespace() {
+            self.pos += 1;
+        }
+    }
+
+    fn peek(&self) -> Option<u8> {
+        self.bytes.get(self.pos).copied()
+    }
+
+    fn parse_val(&mut self) -> Result<JsonVal, String> {
+        self.skip_ws();
+        match self.peek() {
+            Some(b'{') => self.parse_obj(),
+            Some(b'[') => self.parse_arr(),
+            Some(b'"') => self.parse_str().map(JsonVal::Str),
+            Some(b't') => self.expect_kw(b"true", JsonVal::Bool(true)),
+            Some(b'f') => self.expect_kw(b"false", JsonVal::Bool(false)),
+            Some(b'n') => self.expect_kw(b"null", JsonVal::Null),
+            Some(b'-' | b'0'..=b'9') => self.parse_num(),
+            Some(c) => Err(format!(
+                "Unexpected character `{}` at byte {}",
+                c as char, self.pos
+            )),
+            None => Err("Unexpected end of JSON input".into()),
+        }
+    }
+
+    fn expect_kw(&mut self, kw: &[u8], val: JsonVal) -> Result<JsonVal, String> {
+        if self.bytes[self.pos..].starts_with(kw) {
+            self.pos += kw.len();
+            Ok(val)
+        } else {
+            Err(format!("Invalid JSON token at byte {}", self.pos))
+        }
+    }
+
+    fn parse_str(&mut self) -> Result<String, String> {
+        if self.peek() != Some(b'"') {
+            return Err(format!("Expected `\"` at byte {}", self.pos));
+        }
+        self.pos += 1;
+        let mut out = String::new();
+        while self.pos < self.bytes.len() {
+            let b = self.bytes[self.pos];
+            if b == b'"' {
+                self.pos += 1;
+                return Ok(out);
+            }
+            if b == b'\\' {
+                self.pos += 1;
+                let esc = self.peek().ok_or("Unterminated escape in JSON string")?;
+                self.pos += 1;
+                match esc {
+                    b'"' => out.push('"'),
+                    b'\\' => out.push('\\'),
+                    b'/' => out.push('/'),
+                    b'b' => out.push('\u{0008}'),
+                    b'f' => out.push('\u{000C}'),
+                    b'n' => out.push('\n'),
+                    b'r' => out.push('\r'),
+                    b't' => out.push('\t'),
+                    b'u' => {
+                        let hex = self
+                            .bytes
+                            .get(self.pos..self.pos + 4)
+                            .and_then(|s| std::str::from_utf8(s).ok())
+                            .ok_or("Invalid \\uXXXX escape")?;
+                        let code =
+                            u32::from_str_radix(hex, 16).map_err(|_| "Invalid hex escape")?;
+                        self.pos += 4;
+                        if let Some(ch) = char::from_u32(code) {
+                            out.push(ch);
+                        }
+                    }
+                    other => out.push(other as char),
+                }
+            } else {
+                let s = std::str::from_utf8(&self.bytes[self.pos..])
+                    .map_err(|_| "Invalid UTF-8 in JSON string")?;
+                let ch = s.chars().next().ok_or("Unexpected EOF")?;
+                out.push(ch);
+                self.pos += ch.len_utf8();
+            }
+        }
+        Err("Unterminated JSON string".into())
+    }
+
+    fn parse_num(&mut self) -> Result<JsonVal, String> {
+        let start = self.pos;
+        if self.peek() == Some(b'-') {
+            self.pos += 1;
+        }
+        while self
+            .peek()
+            .is_some_and(|b| b.is_ascii_digit() || matches!(b, b'.' | b'e' | b'E' | b'+' | b'-'))
+        {
+            self.pos += 1;
+        }
+        let slice = std::str::from_utf8(&self.bytes[start..self.pos])
+            .map_err(|_| "Invalid number UTF-8")?;
+        let n = slice
+            .parse::<f64>()
+            .map_err(|_| format!("Invalid JSON number `{slice}`"))?;
+        Ok(JsonVal::Num(n))
+    }
+
+    fn parse_arr(&mut self) -> Result<JsonVal, String> {
+        self.pos += 1; // '['
+        let mut items = Vec::new();
+        loop {
+            self.skip_ws();
+            if self.peek() == Some(b']') {
+                self.pos += 1;
+                return Ok(JsonVal::Array(items));
+            }
+            items.push(self.parse_val()?);
+            self.skip_ws();
+            match self.peek() {
+                Some(b',') => self.pos += 1,
+                Some(b']') => {
+                    self.pos += 1;
+                    return Ok(JsonVal::Array(items));
+                }
+                _ => return Err(format!("Expected `,` or `]` at byte {}", self.pos)),
+            }
+        }
+    }
+
+    fn parse_obj(&mut self) -> Result<JsonVal, String> {
+        self.pos += 1; // '{'
+        let mut entries = Vec::new();
+        loop {
+            self.skip_ws();
+            if self.peek() == Some(b'}') {
+                self.pos += 1;
+                return Ok(JsonVal::Object(entries));
+            }
+            let key = self.parse_str()?;
+            self.skip_ws();
+            if self.peek() != Some(b':') {
+                return Err(format!(
+                    "Expected `:` after key `{key}` at byte {}",
+                    self.pos
+                ));
+            }
+            self.pos += 1;
+            let val = self.parse_val()?;
+            entries.push((key, val));
+            self.skip_ws();
+            match self.peek() {
+                Some(b',') => self.pos += 1,
+                Some(b'}') => {
+                    self.pos += 1;
+                    return Ok(JsonVal::Object(entries));
+                }
+                _ => return Err(format!("Expected `,` or `}}` at byte {}", self.pos)),
+            }
+        }
+    }
+}
+
+fn parse_json(src: &str) -> Result<JsonVal, String> {
+    let mut p = JsonParser::new(src);
+    let val = p.parse_val()?;
+    p.skip_ws();
+    if p.pos < p.bytes.len() {
+        return Err(format!("Trailing JSON content at byte {}", p.pos));
+    }
+    Ok(val)
 }
 
 #[cfg(test)]

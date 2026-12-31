@@ -128,7 +128,7 @@ pub fn lower_bdef_files(
             Ok(Some(bdef)) => {
                 if bdef.is_extension {
                     ext_bdefs.push(bdef);
-                } else if bdef.is_projection {
+                } else if bdef.is_projection || bdef.is_interface {
                     proj_bdefs.push(bdef);
                 } else {
                     base_bdefs.push(bdef);
@@ -703,7 +703,7 @@ fn lower_single_bdef(
     if !is_extension {
         register_bdef_derived_types(
             &root_entity,
-            is_projection,
+            is_projection || is_interface,
             &entities,
             &mapped_response_type,
             &failed_response_type,

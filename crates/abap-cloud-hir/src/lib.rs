@@ -1791,4 +1791,317 @@ define role zi_asp_travel {
             }
         );
     }
+
+    #[test]
+    fn aff_ddic_json_and_structure_lowering_registers_types_messages_and_bindings() {
+        let files = vec![
+            SourceFileInput {
+                name: "zdom_status.doma.json".into(),
+                content: r#"{
+                    "formatVersion": "1",
+                    "header": { "description": "Travel Status Domain" },
+                    "format": { "dataType": "CHAR", "length": 1 },
+                    "fixedValues": [
+                        { "fixedValue": "O", "description": "Open" },
+                        { "fixedValue": "A", "description": "Accepted" }
+                    ]
+                }"#
+                .into(),
+            },
+            SourceFileInput {
+                name: "zdt_status.dtel.json".into(),
+                content: r#"{
+                    "formatVersion": "1",
+                    "header": { "description": "Travel Status" },
+                    "dataType": { "typeKind": "domain", "typeName": "ZDOM_STATUS" },
+                    "fieldLabels": { "short": "Status", "medium": "Travel Status", "long": "Overall Travel Status" }
+                }"#
+                .into(),
+            },
+            SourceFileInput {
+                name: "zdt_amount.dtel.json".into(),
+                content: r#"{
+                    "formatVersion": "1",
+                    "dataType": { "typeKind": "predefinedAbapType", "dataType": "DEC", "length": 11, "decimals": 2 },
+                    "fieldLabels": { "short": "Amt", "long": "Total Amount" }
+                }"#
+                .into(),
+            },
+            SourceFileInput {
+                name: "zmsg_trv.msag.json".into(),
+                content: r#"{
+                    "formatVersion": "1",
+                    "messages": [
+                        { "number": "001", "text": "Travel &1 exceeds limit &2" },
+                        { "number": "42", "text": "Status & is invalid" }
+                    ]
+                }"#
+                .into(),
+            },
+            SourceFileInput {
+                name: "zui_trv_o4.srvb.json".into(),
+                content: r#"{
+                    "formatVersion": "1",
+                    "bindingType": "odataV4Ui",
+                    "services": [
+                        { "serviceDefinition": "ZUI_TRV_SRVD", "version": "0001" }
+                    ]
+                }"#
+                .into(),
+            },
+            SourceFileInput {
+                name: "zst_summary.stru.acds".into(),
+                content: r#"
+@EndUserText.label : 'Summary Structure'
+define structure zst_summary {
+  status : zdt_status;
+  amount : zdt_amount;
+}
+"#
+                .into(),
+            },
+            // Unrelated AFF metadata JSON must be cleanly skipped with 0 errors
+            SourceFileInput {
+                name: "zcl_demo.clas.json".into(),
+                content: r#"{ "formatVersion": "1", "header": { "description": "Demo" } }"#.into(),
+            },
+            SourceFileInput {
+                name: "zi_demo.ddls.json".into(),
+                content: r#"{ "formatVersion": "1" }"#.into(),
+            },
+        ];
+
+        let ws = lower_workspace(&files);
+        assert!(!ws.has_errors(), "unexpected errors: {:?}", ws.diagnostics);
+
+        assert_eq!(
+            ws.global_types.get("ZDOM_STATUS"),
+            Some(&abap_cloud_value::AbapType::Char(1))
+        );
+        assert_eq!(
+            ws.global_types.get("ZDT_STATUS"),
+            Some(&abap_cloud_value::AbapType::Char(1))
+        );
+        assert_eq!(
+            ws.global_types.get("ZDT_AMOUNT"),
+            Some(&abap_cloud_value::AbapType::Packed {
+                len: 6,
+                decimals: 2
+            })
+        );
+        assert_eq!(ws.domains["ZDOM_STATUS"].fixed_values.len(), 2);
+        assert_eq!(
+            ws.data_elements["ZDT_STATUS"].long_label.as_deref(),
+            Some("Overall Travel Status")
+        );
+        assert_eq!(
+            ws.message_classes
+                .get(&("ZMSG_TRV".into(), "001".into()))
+                .map(String::as_str),
+            Some("Travel &1 exceeds limit &2")
+        );
+        assert_eq!(
+            ws.message_classes
+                .get(&("ZMSG_TRV".into(), "042".into()))
+                .map(String::as_str),
+            Some("Status & is invalid")
+        );
+        assert_eq!(ws.service_bindings.len(), 1);
+        assert_eq!(ws.service_bindings[0].name, "ZUI_TRV_O4");
+        assert_eq!(ws.service_bindings[0].service_definition, "ZUI_TRV_SRVD");
+        assert_eq!(ws.service_bindings[0].binding_type, "odataV4Ui");
+
+        let abap_cloud_value::AbapType::Struct(st) =
+            ws.global_types.get("ZST_SUMMARY").expect("ZST_SUMMARY")
+        else {
+            panic!("expected struct");
+        };
+        assert_eq!(st.fields.len(), 2);
+        assert_eq!(st.fields[0].ty, abap_cloud_value::AbapType::Char(1));
+        assert_eq!(
+            st.fields[1].ty,
+            abap_cloud_value::AbapType::Packed {
+                len: 6,
+                decimals: 2
+            }
+        );
+    }
+
+    #[test]
+    fn cds_hover_intelligence_covers_annotations_entities_fields_assocs_ddlx_and_bdef() {
+        let ddls = r#"@AccessControl.authorizationCheck: #NOT_REQUIRED
+@EndUserText.label: 'Hover Travel View'
+@Metadata.allowExtensions: true
+define root view entity ZI_HOV_TRAVEL
+  as select from /dmo/travel
+  association [0..*] to /dmo/booking as _Booking on $projection.TravelId = _Booking.travel_id
+{
+  key travel_id    as TravelId,
+      @Semantics.amount.currencyCode: 'CurrencyCode'
+      total_price  as TotalPrice,
+      currency_code as CurrencyCode,
+      _Booking
+}
+"#;
+        let ddlx = r#"@Metadata.layer: #CORE
+annotate view ZI_HOV_TRAVEL with {
+  @UI.lineItem: [{ position: 10 }]
+  TotalPrice;
+}
+"#;
+        let bdef = r#"managed implementation in class zbp_hov_travel unique;
+strict ( 2 );
+define behavior for ZI_HOV_TRAVEL alias Travel
+persistent table /dmo/travel
+lock master
+etag master lastchangedat
+{
+  create;
+  update;
+  action acceptTravel result [1] $self;
+  function calcSummary result [1] $self;
+  determination setDefaults on modify { create; }
+  validation checkDates on save { create; }
+  event TravelAccepted;
+}
+"#;
+        let files = vec![
+            SourceFileInput {
+                name: "zi_hov_travel.ddls.asddls".into(),
+                content: ddls.into(),
+            },
+            SourceFileInput {
+                name: "zi_hov_travel.ddlx.asddlx".into(),
+                content: ddlx.into(),
+            },
+            SourceFileInput {
+                name: "zi_hov_travel.bdef.asbdef".into(),
+                content: bdef.into(),
+            },
+        ];
+
+        // 1. Annotation hover
+        let ann_pos = ddls.find("authorizationCheck").unwrap() as u32;
+        let h_ann = hover_at(&files, "zi_hov_travel.ddls.asddls", ann_pos).expect("ann hover");
+        assert_eq!(h_ann.category, "annotation");
+        assert!(
+            h_ann
+                .signature
+                .contains("@AccessControl.authorizationCheck")
+        );
+        assert!(h_ann.documentation.unwrap().contains("#NOT_REQUIRED"));
+
+        // 2. CDS view entity & /dmo/travel table hover
+        let view_pos = ddls.find("ZI_HOV_TRAVEL").unwrap() as u32 + 2;
+        let h_view = hover_at(&files, "zi_hov_travel.ddls.asddls", view_pos).expect("view hover");
+        assert!(h_view.category.contains("view entity"));
+        assert!(
+            h_view
+                .documentation
+                .as_deref()
+                .unwrap()
+                .contains("Hover Travel View")
+        );
+        assert!(h_view.fields.iter().any(|(n, _)| n == "TotalPrice"));
+
+        let dmo_pos = ddls.find("/dmo/travel").unwrap() as u32 + 3;
+        let h_dmo = hover_at(&files, "zi_hov_travel.ddls.asddls", dmo_pos).expect("dmo hover");
+        assert_eq!(h_dmo.category, "DDIC table");
+        assert!(h_dmo.fields.iter().any(|(n, _)| n == "travel_id"));
+
+        // 3. Association hover
+        let assoc_pos = ddls.rfind("_Booking").unwrap() as u32 + 2;
+        let h_assoc =
+            hover_at(&files, "zi_hov_travel.ddls.asddls", assoc_pos).expect("assoc hover");
+        assert_eq!(h_assoc.category, "CDS association");
+        assert!(h_assoc.signature.contains("[0..*]"));
+        assert!(h_assoc.signature.contains("/DMO/BOOKING"));
+
+        // 4. Field hover in DDLS & DDLX
+        let fld_pos = ddls.find("TotalPrice").unwrap() as u32 + 2;
+        let h_fld = hover_at(&files, "zi_hov_travel.ddls.asddls", fld_pos).expect("field hover");
+        assert_eq!(h_fld.category, "CDS element");
+        assert!(h_fld.signature.contains("TotalPrice"));
+
+        let ddlx_pos = ddlx.find("TotalPrice").unwrap() as u32 + 2;
+        let h_ddlx = hover_at(&files, "zi_hov_travel.ddlx.asddlx", ddlx_pos).expect("ddlx hover");
+        assert_eq!(h_ddlx.category, "CDS element");
+        assert!(
+            h_ddlx
+                .documentation
+                .unwrap()
+                .contains("@UI.lineItem.position: 10")
+        );
+
+        // 5. BDEF entity / action / function / determination / validation / event hover
+        let act_pos = bdef.find("acceptTravel").unwrap() as u32 + 2;
+        let h_act = hover_at(&files, "zi_hov_travel.bdef.asbdef", act_pos).expect("action hover");
+        assert_eq!(h_act.category, "RAP action");
+        assert!(h_act.signature.contains("result [1] $self"));
+
+        let fn_pos = bdef.find("calcSummary").unwrap() as u32 + 2;
+        let h_fn = hover_at(&files, "zi_hov_travel.bdef.asbdef", fn_pos).expect("fn hover");
+        assert_eq!(h_fn.category, "RAP function");
+
+        let det_pos = bdef.find("setDefaults").unwrap() as u32 + 2;
+        let h_det = hover_at(&files, "zi_hov_travel.bdef.asbdef", det_pos).expect("det hover");
+        assert_eq!(h_det.category, "RAP determination");
+        assert!(h_det.signature.contains("on modify"));
+
+        let val_pos = bdef.find("checkDates").unwrap() as u32 + 2;
+        let h_val = hover_at(&files, "zi_hov_travel.bdef.asbdef", val_pos).expect("val hover");
+        assert_eq!(h_val.category, "RAP validation");
+
+        let ev_pos = bdef.find("TravelAccepted").unwrap() as u32 + 2;
+        let h_ev = hover_at(&files, "zi_hov_travel.bdef.asbdef", ev_pos).expect("event hover");
+        assert_eq!(h_ev.category, "RAP business event");
+    }
+
+    #[test]
+    fn gatekeeper_quick_fixes_for_move_corresponding_compute_and_overlay() {
+        let src = "\
+MOVE-CORRESPONDING ls_src TO ls_dst.
+COMPUTE lv_sum = lv_a + lv_b.
+OVERLAY lv_text WITH lv_mask.
+OVERLAY lv_text WITH lv_mask ONLY 'AB'.
+";
+        let diags = lint_file("demo.abap", src);
+        let mc = diags
+            .iter()
+            .find(|d| d.code == "CLOUD_OBSOLETE_MOVE_CORRESPONDING")
+            .expect("MOVE-CORRESPONDING diag");
+        assert_eq!(
+            mc.quick_fix.as_ref().unwrap().replacement,
+            "ls_dst = CORRESPONDING #( BASE ( ls_dst ) ls_src )."
+        );
+        let comp = diags
+            .iter()
+            .find(|d| d.code == "CLOUD_OBSOLETE_COMPUTE")
+            .expect("COMPUTE diag");
+        assert_eq!(
+            comp.quick_fix.as_ref().unwrap().replacement,
+            "lv_sum = lv_a + lv_b."
+        );
+        let overlays: Vec<&CloudDiagnostic> = diags
+            .iter()
+            .filter(|d| d.code == "CLOUD_OBSOLETE_OVERLAY")
+            .collect();
+        assert_eq!(overlays.len(), 2);
+        assert_eq!(
+            overlays[0].quick_fix.as_ref().unwrap().replacement,
+            "lv_text = replace( val = lv_text sub = ' ' with = lv_mask occ = 0 )."
+        );
+        assert_eq!(
+            overlays[1].quick_fix.as_ref().unwrap().replacement,
+            "lv_text = translate( val = lv_text from = 'AB' to = lv_mask )."
+        );
+
+        let (patched, applied) = apply_quick_fixes(src, &diags, &[]);
+        assert_eq!(applied.len(), 4);
+        let after = lint_file("demo.abap", &patched);
+        assert!(
+            after.is_empty(),
+            "expected 0 diagnostics after fixes: {after:?}"
+        );
+    }
 }
