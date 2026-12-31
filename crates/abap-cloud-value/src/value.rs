@@ -10,7 +10,7 @@ use crate::ValueError;
 use crate::datetime::{abap_int_to_dats, dats_to_abap_int, seconds_to_tims, tims_to_seconds};
 use crate::decfloat::{DecFloat, DecFloatKind};
 use crate::decimal::PackedDecimal;
-use crate::types::{AbapType, StructType, TableKind, TableType};
+use crate::types::{AbapType, GenericKind, StructType, TableKind, TableType};
 
 /// Heap arena index for object instances (`CLASS`) or boxed `REF TO data`.
 pub type HeapId = usize;
@@ -38,6 +38,25 @@ pub struct SortSpec {
     pub descending: bool,
 }
 
+/// Error returned by strict ABAP `APPEND` validation (`ItabData::append_checked`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ItabAppendError {
+    Value(ValueError),
+    HashedTableNotAllowed,
+    SortOrderViolation,
+    DuplicateKey,
+}
+
+/// Result of an internal table lookup, carrying both the physical 1-based row index
+/// (for field-symbol / data-reference live binding) and the 1-based `sy-tabix`
+/// relative to the key used.
+#[derive(Debug, Clone, Copy)]
+pub struct TableLookupHit<'a> {
+    pub physical_1based: usize,
+    pub key_tabix: usize,
+    pub row: &'a AbapValue,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ItabData {
     pub ty: Rc<TableType>,
@@ -45,6 +64,12 @@ pub struct ItabData {
     /// O(1) primary-key lookup index for `TableKind::Hashed` (`canonical_key -> 0-based row idx`).
     #[serde(skip, default)]
     hash_index: HashMap<String, usize>,
+    /// O(1) secondary-key hash indices (`sec_key_name_upper -> (canonical_key -> 0-based row indices)`).
+    #[serde(skip, default)]
+    secondary_hash_indices: HashMap<String, HashMap<String, Vec<usize>>>,
+    /// Cached sorted 0-based row indices for `SORTED` secondary keys (`sec_key_name_upper -> sorted row indices`).
+    #[serde(skip, default)]
+    secondary_sorted_indices: HashMap<String, Vec<usize>>,
 }
 
 impl ItabData {
@@ -54,6 +79,8 @@ impl ItabData {
             ty,
             rows: Vec::new(),
             hash_index: HashMap::new(),
+            secondary_hash_indices: HashMap::new(),
+            secondary_sorted_indices: HashMap::new(),
         }
     }
 
@@ -63,6 +90,8 @@ impl ItabData {
             ty,
             rows,
             hash_index: HashMap::new(),
+            secondary_hash_indices: HashMap::new(),
+            secondary_sorted_indices: HashMap::new(),
         };
         itab.rebuild_hash_index();
         itab
@@ -71,18 +100,53 @@ impl ItabData {
     pub fn clear(&mut self) {
         self.rows.clear();
         self.hash_index.clear();
+        self.secondary_hash_indices.clear();
+        self.secondary_sorted_indices.clear();
     }
 
-    /// Rebuild the O(1) primary-key hash index for `HASHED TABLE` after bulk mutations or `DELETE`.
+    /// Rebuild primary-key hash index and all secondary key indices (both `HASHED` and `SORTED`)
+    /// after bulk mutations, `DELETE`, `MODIFY`, or `SORT`.
     pub fn rebuild_hash_index(&mut self) {
         self.hash_index.clear();
-        if !matches!(self.ty.kind, TableKind::Hashed) {
+        if matches!(self.ty.kind, TableKind::Hashed) {
+            self.hash_index.reserve(self.rows.len());
+            for (idx, row) in self.rows.iter().enumerate() {
+                let key = row_key_fingerprint(row, &self.ty.key_fields);
+                self.hash_index.entry(key).or_insert(idx);
+            }
+        }
+        self.rebuild_secondary_indices();
+    }
+
+    fn rebuild_secondary_indices(&mut self) {
+        self.secondary_hash_indices.clear();
+        self.secondary_sorted_indices.clear();
+        if self.ty.secondary_keys.is_empty() || self.rows.is_empty() {
             return;
         }
-        self.hash_index.reserve(self.rows.len());
-        for (idx, row) in self.rows.iter().enumerate() {
-            let key = row_key_fingerprint(row, &self.ty.key_fields);
-            self.hash_index.entry(key).or_insert(idx);
+        for sk in &self.ty.secondary_keys {
+            match sk.kind {
+                TableKind::Hashed => {
+                    let mut map: HashMap<String, Vec<usize>> =
+                        HashMap::with_capacity(self.rows.len());
+                    for (idx, row) in self.rows.iter().enumerate() {
+                        let fp = row_key_fingerprint(row, &sk.key_fields);
+                        map.entry(fp).or_default().push(idx);
+                    }
+                    self.secondary_hash_indices.insert(sk.name.clone(), map);
+                }
+                TableKind::Sorted => {
+                    let mut indices: Vec<usize> = (0..self.rows.len()).collect();
+                    if !sk.key_fields.is_empty() {
+                        indices.sort_by(|&ia, &ib| {
+                            compare_row_keys(&self.rows[ia], &self.rows[ib], &sk.key_fields)
+                        });
+                    }
+                    self.secondary_sorted_indices
+                        .insert(sk.name.clone(), indices);
+                }
+                TableKind::Standard => {}
+            }
         }
     }
 
@@ -96,38 +160,30 @@ impl ItabData {
         self.rows.is_empty()
     }
 
-    /// `APPEND row TO itab` (1-based `sy-tabix` returned).
-    pub fn append(&mut self, row: AbapValue) -> Result<usize, ValueError> {
-        let coerced = row.convert_to(&self.ty.row_type)?;
-        if matches!(self.ty.kind, TableKind::Sorted | TableKind::Hashed) {
-            return self.insert_by_key(coerced).map(|opt| opt.unwrap_or(0));
+    /// Strict ABAP `APPEND row TO itab` (1-based `sy-tabix` returned):
+    /// - Forbidden on `HASHED TABLE` (`ItabAppendError::HashedTableNotAllowed`).
+    /// - On `SORTED TABLE`, requires the new row's primary key to be `>=` the last row's key
+    ///   (and strictly `>` when `UNIQUE`), raising `SortOrderViolation` / `DuplicateKey` instead
+    ///   of silently reordering.
+    /// - Also enforces any `UNIQUE` secondary keys.
+    pub fn append_checked(&mut self, row: AbapValue) -> Result<usize, ItabAppendError> {
+        if matches!(self.ty.kind, TableKind::Hashed) {
+            return Err(ItabAppendError::HashedTableNotAllowed);
         }
-        self.rows.push(coerced);
-        Ok(self.rows.len())
-    }
+        let coerced = row
+            .convert_to(&self.ty.row_type)
+            .map_err(ItabAppendError::Value)?;
 
-    /// Return 0-based row indices ordered according to a named secondary key (or natural order
-    /// for primary / hashed keys).
-    #[must_use]
-    pub fn row_indices_for_key(&self, key_name: Option<&str>) -> Vec<usize> {
-        let mut indices: Vec<usize> = (0..self.rows.len()).collect();
-        if let Some(kname) = key_name
-            && !kname.eq_ignore_ascii_case("PRIMARY_KEY")
-            && let Some(sk) = self.ty.secondary_key(kname)
-            && matches!(sk.kind, TableKind::Sorted)
-            && !sk.key_fields.is_empty()
+        if matches!(self.ty.kind, TableKind::Sorted)
+            && let Some(last) = self.rows.last()
         {
-            indices.sort_by(|&ia, &ib| {
-                compare_row_keys(&self.rows[ia], &self.rows[ib], &sk.key_fields)
-            });
+            match compare_row_keys(last, &coerced, &self.ty.key_fields) {
+                Ordering::Greater => return Err(ItabAppendError::SortOrderViolation),
+                Ordering::Equal if self.ty.unique => return Err(ItabAppendError::DuplicateKey),
+                _ => {}
+            }
         }
-        indices
-    }
 
-    /// `INSERT row INTO TABLE itab`. Returns `Ok(Some(tabix_1based))` on success,
-    /// `Ok(None)` when `UNIQUE` key rejected a duplicate (`sy-subrc = 4`).
-    pub fn insert_by_key(&mut self, row: AbapValue) -> Result<Option<usize>, ValueError> {
-        let coerced = row.convert_to(&self.ty.row_type)?;
         // Enforce any UNIQUE secondary keys
         for sk in &self.ty.secondary_keys {
             if sk.unique
@@ -137,13 +193,88 @@ impl ItabData {
                     .iter()
                     .any(|ex| compare_row_keys(ex, &coerced, &sk.key_fields).is_eq())
             {
-                return Ok(None);
+                return Err(ItabAppendError::DuplicateKey);
             }
         }
-        match self.ty.kind {
+
+        self.rows.push(coerced);
+        if !self.ty.secondary_keys.is_empty() {
+            self.rebuild_secondary_indices();
+        }
+        Ok(self.rows.len())
+    }
+
+    /// Populate/insert a row into the internal table (used by table constructors `VALUE`,
+    /// `FILTER`, `CORRESPONDING`, and runtime helpers; delegates sorted/hashed tables to `insert_by_key`).
+    pub fn append(&mut self, row: AbapValue) -> Result<usize, ValueError> {
+        let coerced = row.convert_to(&self.ty.row_type)?;
+        if matches!(self.ty.kind, TableKind::Sorted | TableKind::Hashed) {
+            return self.insert_by_key(coerced).map(|opt| opt.unwrap_or(0));
+        }
+        self.rows.push(coerced);
+        if !self.ty.secondary_keys.is_empty() {
+            self.rebuild_secondary_indices();
+        }
+        Ok(self.rows.len())
+    }
+
+    /// Return 0-based row indices ordered according to a named secondary key (or natural order
+    /// for primary / hashed keys).
+    #[must_use]
+    pub fn row_indices_for_key(&self, key_name: Option<&str>) -> Vec<usize> {
+        if let Some(kname) = key_name
+            && !kname.eq_ignore_ascii_case("PRIMARY_KEY")
+            && let Some(sk) = self.ty.secondary_key(kname)
+            && matches!(sk.kind, TableKind::Sorted)
+            && !sk.key_fields.is_empty()
+        {
+            if let Some(cached) = self.secondary_sorted_indices.get(&sk.name)
+                && cached.len() == self.rows.len()
+            {
+                return cached.clone();
+            }
+            let mut indices: Vec<usize> = (0..self.rows.len()).collect();
+            indices.sort_by(|&ia, &ib| {
+                compare_row_keys(&self.rows[ia], &self.rows[ib], &sk.key_fields)
+            });
+            return indices;
+        }
+        (0..self.rows.len()).collect()
+    }
+
+    /// `INSERT row INTO TABLE itab`. Returns `Ok(Some(tabix_1based))` on success,
+    /// `Ok(None)` when `UNIQUE` key rejected a duplicate (`sy-subrc = 4`).
+    pub fn insert_by_key(&mut self, row: AbapValue) -> Result<Option<usize>, ValueError> {
+        let coerced = row.convert_to(&self.ty.row_type)?;
+        // Enforce any UNIQUE secondary keys
+        for sk in &self.ty.secondary_keys {
+            if sk.unique && !sk.key_fields.is_empty() {
+                if matches!(sk.kind, TableKind::Hashed)
+                    && let Some(smap) = self.secondary_hash_indices.get(&sk.name)
+                {
+                    let fp = row_key_fingerprint(&coerced, &sk.key_fields);
+                    if let Some(idxs) = smap.get(&fp)
+                        && idxs.iter().any(|&ex_i| {
+                            self.rows.get(ex_i).is_some_and(|ex| {
+                                compare_row_keys(ex, &coerced, &sk.key_fields).is_eq()
+                            })
+                        })
+                    {
+                        return Ok(None);
+                    }
+                } else if self
+                    .rows
+                    .iter()
+                    .any(|ex| compare_row_keys(ex, &coerced, &sk.key_fields).is_eq())
+                {
+                    return Ok(None);
+                }
+            }
+        }
+        let inserted = match self.ty.kind {
             TableKind::Standard => {
                 self.rows.push(coerced);
-                Ok(Some(self.rows.len()))
+                Some(self.rows.len())
             }
             TableKind::Sorted => {
                 let pos = self.rows.partition_point(|existing| {
@@ -164,7 +295,7 @@ impl ItabData {
                     pos
                 };
                 self.rows.insert(insert_at, coerced);
-                Ok(Some(insert_at + 1))
+                Some(insert_at + 1)
             }
             TableKind::Hashed => {
                 if self.hash_index.len() != self.rows.len() {
@@ -181,9 +312,13 @@ impl ItabData {
                 let new_idx = self.rows.len();
                 self.rows.push(coerced);
                 self.hash_index.insert(fp, new_idx);
-                Ok(Some(new_idx + 1))
+                Some(new_idx + 1)
             }
+        };
+        if inserted.is_some() && !self.ty.secondary_keys.is_empty() {
+            self.rebuild_secondary_indices();
         }
+        Ok(inserted)
     }
 
     /// 1-based index lookup (`lt_tab[ idx ]` or `READ TABLE lt_tab INDEX idx`).
@@ -195,11 +330,138 @@ impl ItabData {
         self.rows.get((idx - 1) as usize)
     }
 
+    /// 1-based index lookup honoring an optional `USING KEY <k>` secondary sorted key.
+    #[must_use]
+    pub fn get_1based_using_key(
+        &self,
+        idx: i64,
+        key_name: Option<&str>,
+    ) -> Option<TableLookupHit<'_>> {
+        if idx <= 0 {
+            return None;
+        }
+        let pos0 = (idx - 1) as usize;
+        if let Some(kname) = key_name
+            && !kname.eq_ignore_ascii_case("PRIMARY_KEY")
+            && let Some(sk) = self.ty.secondary_key(kname)
+        {
+            let order = self.row_indices_for_key(Some(&sk.name));
+            let &phys = order.get(pos0)?;
+            let row = self.rows.get(phys)?;
+            return Some(TableLookupHit {
+                physical_1based: phys + 1,
+                key_tabix: pos0 + 1,
+                row,
+            });
+        }
+        let row = self.rows.get(pos0)?;
+        Some(TableLookupHit {
+            physical_1based: pos0 + 1,
+            key_tabix: pos0 + 1,
+            row,
+        })
+    }
+
     pub fn get_1based_mut(&mut self, idx: i64) -> Option<&mut AbapValue> {
         if idx <= 0 {
             return None;
         }
         self.rows.get_mut((idx - 1) as usize)
+    }
+
+    /// Key lookup honoring an optional `USING KEY <k>` secondary key (`SORTED` or `HASHED`).
+    #[must_use]
+    pub fn find_by_predicates_using_key(
+        &self,
+        predicates: &[(String, AbapValue)],
+        key_name: Option<&str>,
+    ) -> Option<TableLookupHit<'_>> {
+        if let Some(kname) = key_name
+            && !kname.eq_ignore_ascii_case("PRIMARY_KEY")
+            && let Some(sk) = self.ty.secondary_key(kname)
+        {
+            match sk.kind {
+                TableKind::Hashed => {
+                    // O(1) secondary hash index lookup when predicates cover the hashed secondary key
+                    if let Some(smap) = self.secondary_hash_indices.get(&sk.name)
+                        && let Some(fp) = predicates_key_fingerprint(predicates, &sk.key_fields)
+                    {
+                        if let Some(idxs) = smap.get(&fp) {
+                            for &idx in idxs {
+                                if let Some(row) = self.rows.get(idx)
+                                    && row_matches_predicates(row, predicates)
+                                {
+                                    return Some(TableLookupHit {
+                                        physical_1based: idx + 1,
+                                        key_tabix: idx + 1,
+                                        row,
+                                    });
+                                }
+                            }
+                        }
+                        return None;
+                    }
+                    // Fallback linear scan (e.g. partial predicates or freshly deserialized table)
+                    for (i, row) in self.rows.iter().enumerate() {
+                        if row_matches_predicates(row, predicates) {
+                            return Some(TableLookupHit {
+                                physical_1based: i + 1,
+                                key_tabix: i + 1,
+                                row,
+                            });
+                        }
+                    }
+                    return None;
+                }
+                TableKind::Sorted => {
+                    let order = self.row_indices_for_key(Some(&sk.name));
+                    if !order.is_empty()
+                        && let Some(probe_vals) =
+                            extract_ordered_key_preds(predicates, &sk.key_fields)
+                    {
+                        let pos = order.partition_point(|&phys| {
+                            compare_row_to_key_vals(&self.rows[phys], &sk.key_fields, &probe_vals)
+                                .is_lt()
+                        });
+                        let mut kpos = pos;
+                        while let Some(&phys) = order.get(kpos) {
+                            let row = &self.rows[phys];
+                            if !compare_row_to_key_vals(row, &sk.key_fields, &probe_vals).is_eq() {
+                                break;
+                            }
+                            if row_matches_predicates(row, predicates) {
+                                return Some(TableLookupHit {
+                                    physical_1based: phys + 1,
+                                    key_tabix: kpos + 1,
+                                    row,
+                                });
+                            }
+                            kpos += 1;
+                        }
+                        return None;
+                    }
+                    // Partial/free-key scan in sorted secondary key order
+                    for (kpos, &phys) in order.iter().enumerate() {
+                        let row = &self.rows[phys];
+                        if row_matches_predicates(row, predicates) {
+                            return Some(TableLookupHit {
+                                physical_1based: phys + 1,
+                                key_tabix: kpos + 1,
+                                row,
+                            });
+                        }
+                    }
+                    return None;
+                }
+                TableKind::Standard => {}
+            }
+        }
+        self.find_by_predicates(predicates)
+            .map(|(idx, row)| TableLookupHit {
+                physical_1based: idx,
+                key_tabix: idx,
+                row,
+            })
     }
 
     /// Key lookup (`READ TABLE ... WITH KEY k1 = v1 ...` or `lt_tab[ k1 = v1 ]`).
@@ -622,6 +884,38 @@ impl AbapValue {
                 Self::Packed(PackedDecimal::zero(*len, *decimals))
             }
             AbapType::String | AbapType::Any => Self::Str(Rc::from("")),
+            AbapType::Generic(gk) => match gk {
+                GenericKind::Numeric => Self::Int4(0),
+                GenericKind::XSequence => Self::XString(Vec::new()),
+                GenericKind::AnyTable | GenericKind::IndexTable | GenericKind::StandardTable => {
+                    Self::Table(Rc::new(ItabData::new(Rc::new(TableType {
+                        kind: TableKind::Standard,
+                        row_type: AbapType::Any,
+                        key_fields: Vec::new(),
+                        unique: false,
+                        secondary_keys: Vec::new(),
+                    }))))
+                }
+                GenericKind::SortedTable => Self::Table(Rc::new(ItabData::new(Rc::new(TableType {
+                    kind: TableKind::Sorted,
+                    row_type: AbapType::Any,
+                    key_fields: Vec::new(),
+                    unique: false,
+                    secondary_keys: Vec::new(),
+                })))),
+                GenericKind::HashedTable => Self::Table(Rc::new(ItabData::new(Rc::new(TableType {
+                    kind: TableKind::Hashed,
+                    row_type: AbapType::Any,
+                    key_fields: Vec::new(),
+                    unique: true,
+                    secondary_keys: Vec::new(),
+                })))),
+                GenericKind::Any
+                | GenericKind::Data
+                | GenericKind::Simple
+                | GenericKind::Clike
+                | GenericKind::CSequence => Self::Str(Rc::from("")),
+            },
             AbapType::Char(len) => Self::Char {
                 value: String::new(),
                 len: (*len).max(1),
@@ -896,7 +1190,19 @@ impl AbapValue {
     /// Convert `self` to `target` following ABAP assignment / `CONV` conversion rules.
     pub fn convert_to(&self, target: &AbapType) -> Result<Self, ValueError> {
         match target {
-            AbapType::Any => Ok(self.clone()),
+            AbapType::Any | AbapType::Generic(GenericKind::Any | GenericKind::Data) => {
+                Ok(self.clone())
+            }
+            AbapType::Generic(_) => {
+                if self.abap_type().is_compatible_with(target) {
+                    Ok(self.clone())
+                } else {
+                    Err(ValueError::IncompatibleTypes {
+                        from: self.abap_type().label(),
+                        to: target.label(),
+                    })
+                }
+            }
             AbapType::Int1 => {
                 let n = self.to_i64()?;
                 if !(0..=255).contains(&n) {
@@ -1147,7 +1453,7 @@ impl AbapValue {
                     }
                     let mut new_itab = ItabData::new(Rc::clone(target_tt));
                     for row in &src_tt.rows {
-                        new_itab.append(row.clone())?;
+                        let _ = new_itab.insert_by_key(row.clone())?;
                     }
                     Ok(Self::Table(Rc::new(new_itab)))
                 }
@@ -1197,6 +1503,25 @@ impl AbapValue {
         except_fields: &[String],
         discarding_duplicates: bool,
     ) -> Result<(), ValueError> {
+        self.move_corresponding_impl(
+            src,
+            mappings,
+            except_all,
+            except_fields,
+            discarding_duplicates,
+            true,
+        )
+    }
+
+    pub fn move_corresponding_impl(
+        &mut self,
+        src: &AbapValue,
+        mappings: &[(String, String)],
+        except_all: bool,
+        except_fields: &[String],
+        discarding_duplicates: bool,
+        is_deep: bool,
+    ) -> Result<(), ValueError> {
         match (self, src) {
             (Self::Struct(dst_s), Self::Struct(src_s)) => {
                 let dst_fields = dst_s.ty.fields.clone();
@@ -1215,12 +1540,20 @@ impl AbapValue {
                     }
                     let src_name = mapped_src.unwrap_or(df.name.as_str());
                     if let Some(sv) = src_s.get(src_name) {
-                        if (matches!(df.ty, AbapType::Struct(_))
-                            && matches!(sv, AbapValue::Struct(_)))
-                            || (matches!(df.ty, AbapType::Table(_))
-                                && matches!(sv, AbapValue::Table(_)))
+                        if is_deep
+                            && ((matches!(df.ty, AbapType::Struct(_))
+                                && matches!(sv, AbapValue::Struct(_)))
+                                || (matches!(df.ty, AbapType::Table(_))
+                                    && matches!(sv, AbapValue::Table(_))))
                         {
-                            dst_s.fields[idx].move_corresponding_from(sv, &[])?;
+                            dst_s.fields[idx].move_corresponding_impl(
+                                sv,
+                                &[],
+                                false,
+                                &[],
+                                false,
+                                true,
+                            )?;
                         } else {
                             dst_s.fields[idx] = sv.convert_to(&df.ty)?;
                         }
@@ -1233,12 +1566,13 @@ impl AbapValue {
                 dst_tab.clear();
                 for srow in &src_rc.rows {
                     let mut drow = AbapValue::initial_for(&dst_tab.ty.row_type);
-                    drow.move_corresponding_with_options(
+                    drow.move_corresponding_impl(
                         srow,
                         mappings,
                         except_all,
                         except_fields,
                         false,
+                        is_deep,
                     )?;
                     if discarding_duplicates {
                         let is_dup = if dst_tab.ty.key_fields.is_empty() {
@@ -1257,7 +1591,7 @@ impl AbapValue {
                             continue;
                         }
                     }
-                    let _ = dst_tab.append(drow)?;
+                    let _ = dst_tab.insert_by_key(drow)?;
                 }
                 Ok(())
             }
@@ -1386,4 +1720,129 @@ fn cp_match(text: &[char], pat: &[char]) -> bool {
         return cp_match(&text[1..], &pat[1..]);
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::{SecondaryTableKey, StructField};
+
+    #[test]
+    fn append_checked_enforces_sorted_and_hashed_constraints() {
+        let hashed_ty = Rc::new(TableType {
+            kind: TableKind::Hashed,
+            row_type: AbapType::Int4,
+            key_fields: vec!["TABLE_LINE".into()],
+            unique: true,
+            secondary_keys: Vec::new(),
+        });
+        let mut htab = ItabData::new(hashed_ty);
+        assert_eq!(
+            htab.append_checked(AbapValue::Int4(1)),
+            Err(ItabAppendError::HashedTableNotAllowed)
+        );
+
+        let sorted_unique_ty = Rc::new(TableType {
+            kind: TableKind::Sorted,
+            row_type: AbapType::Int4,
+            key_fields: vec!["TABLE_LINE".into()],
+            unique: true,
+            secondary_keys: Vec::new(),
+        });
+        let mut stab = ItabData::new(sorted_unique_ty);
+        assert_eq!(stab.append_checked(AbapValue::Int4(10)), Ok(1));
+        assert_eq!(stab.append_checked(AbapValue::Int4(20)), Ok(2));
+        assert_eq!(
+            stab.append_checked(AbapValue::Int4(20)),
+            Err(ItabAppendError::DuplicateKey)
+        );
+        assert_eq!(
+            stab.append_checked(AbapValue::Int4(15)),
+            Err(ItabAppendError::SortOrderViolation)
+        );
+
+        let sorted_nonunique_ty = Rc::new(TableType {
+            kind: TableKind::Sorted,
+            row_type: AbapType::Int4,
+            key_fields: vec!["TABLE_LINE".into()],
+            unique: false,
+            secondary_keys: Vec::new(),
+        });
+        let mut snu = ItabData::new(sorted_nonunique_ty);
+        assert_eq!(snu.append_checked(AbapValue::Int4(10)), Ok(1));
+        assert_eq!(snu.append_checked(AbapValue::Int4(10)), Ok(2));
+        assert_eq!(
+            snu.append_checked(AbapValue::Int4(5)),
+            Err(ItabAppendError::SortOrderViolation)
+        );
+    }
+
+    #[test]
+    fn secondary_sorted_and_hashed_key_lookups_work() {
+        let st = Rc::new(StructType {
+            name: Some("TY_ITEM".into()),
+            fields: vec![
+                StructField {
+                    name: "CODE".into(),
+                    ty: AbapType::String,
+                },
+                StructField {
+                    name: "PRICE".into(),
+                    ty: AbapType::Int4,
+                },
+            ],
+        });
+        let tt = Rc::new(TableType {
+            kind: TableKind::Standard,
+            row_type: AbapType::Struct(Rc::clone(&st)),
+            key_fields: Vec::new(),
+            unique: false,
+            secondary_keys: vec![
+                SecondaryTableKey {
+                    name: "BY_PRICE".into(),
+                    kind: TableKind::Sorted,
+                    key_fields: vec!["PRICE".into()],
+                    unique: false,
+                },
+                SecondaryTableKey {
+                    name: "BY_CODE".into(),
+                    kind: TableKind::Hashed,
+                    key_fields: vec!["CODE".into()],
+                    unique: true,
+                },
+            ],
+        });
+        let mk = |code: &str, price: i32| {
+            AbapValue::Struct(Box::new(StructValue {
+                ty: Rc::clone(&st),
+                fields: vec![AbapValue::Str(Rc::from(code)), AbapValue::Int4(price)],
+            }))
+        };
+        let mut tab = ItabData::new(tt);
+        tab.append_checked(mk("C3", 300)).unwrap();
+        tab.append_checked(mk("A1", 100)).unwrap();
+        tab.append_checked(mk("B2", 200)).unwrap();
+        // Duplicate on unique hashed secondary key rejected!
+        assert_eq!(
+            tab.append_checked(mk("B2", 999)),
+            Err(ItabAppendError::DuplicateKey)
+        );
+
+        let first_by_price = tab.get_1based_using_key(1, Some("BY_PRICE")).unwrap();
+        assert_eq!(first_by_price.key_tabix, 1);
+        assert_eq!(first_by_price.physical_1based, 2);
+        assert_eq!(
+            first_by_price.row.field("CODE").unwrap().to_abap_string(),
+            "A1"
+        );
+
+        let by_code = tab
+            .find_by_predicates_using_key(
+                &[("CODE".into(), AbapValue::Str(Rc::from("B2")))],
+                Some("BY_CODE"),
+            )
+            .unwrap();
+        assert_eq!(by_code.physical_1based, 3);
+        assert_eq!(by_code.row.field("PRICE").unwrap().to_i64().unwrap(), 200);
+    }
 }

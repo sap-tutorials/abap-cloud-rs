@@ -6,14 +6,14 @@ use std::rc::Rc;
 use abap_cloud_syntax::abap::SyntaxKind as K;
 use abap_cloud_syntax::abap::SyntaxToken;
 use abap_cloud_value::{
-    AbapType, AbapValue, DecFloat, DecFloatKind, PackedDecimal, TableKind, TableType,
+    AbapType, AbapValue, DecFloat, DecFloatKind, PackedDecimal, types::GenericKind,
 };
 
 use crate::model::{
     BinOp, CallReceiver, CompatibleTarget, CorrespondingMapping, HirCallArg, HirExpr, HirForClause,
     HirPlace, HirTemplatePart, HirValueRow, RaiseMessageSpec, TableLookup, TemplateAlign,
-    TemplateCase, TemplateDateFormat, TemplateNumberFormat, TemplateTimeFormat,
-    TemplateTimestampFormat, UnaryOp,
+    TemplateAlpha, TemplateCase, TemplateDateFormat, TemplateExtraOptions, TemplateNumberFormat,
+    TemplateSign, TemplateTimeFormat, TemplateTimestampFormat, UnaryOp,
 };
 use crate::types_lower::{TypeScope, kw_at, parse_type_spec_tokens, read_qualified_name};
 
@@ -369,15 +369,9 @@ impl<'a, 's> ExprParser<'a, 's> {
                 .is_some_and(|t| t.text().eq_ignore_ascii_case("TABLE"))
         {
             self.pos += 2;
-            return Ok(CompatibleTarget::Type(AbapType::Table(Rc::new(
-                TableType {
-                    kind: TableKind::Standard,
-                    row_type: AbapType::Any,
-                    key_fields: vec!["__ANY_TABLE".into()],
-                    unique: false,
-                    secondary_keys: Vec::new(),
-                },
-            ))));
+            return Ok(CompatibleTarget::Type(AbapType::Generic(
+                GenericKind::AnyTable,
+            )));
         }
         if self.at_kw("INDEX")
             && self
@@ -385,15 +379,9 @@ impl<'a, 's> ExprParser<'a, 's> {
                 .is_some_and(|t| t.text().eq_ignore_ascii_case("TABLE"))
         {
             self.pos += 2;
-            return Ok(CompatibleTarget::Type(AbapType::Table(Rc::new(
-                TableType {
-                    kind: TableKind::Standard,
-                    row_type: AbapType::Any,
-                    key_fields: vec!["__INDEX_TABLE".into()],
-                    unique: false,
-                    secondary_keys: Vec::new(),
-                },
-            ))));
+            return Ok(CompatibleTarget::Type(AbapType::Generic(
+                GenericKind::IndexTable,
+            )));
         }
         if (self.at_kw("SORTED") || self.at_kw("HASHED") || self.at_kw("STANDARD"))
             && self
@@ -403,23 +391,15 @@ impl<'a, 's> ExprParser<'a, 's> {
                 .peek_n(2)
                 .is_some_and(|t| t.text().eq_ignore_ascii_case("OF"))
         {
-            let kind = if self.at_kw("SORTED") {
-                TableKind::Sorted
+            let gk = if self.at_kw("SORTED") {
+                GenericKind::SortedTable
             } else if self.at_kw("HASHED") {
-                TableKind::Hashed
+                GenericKind::HashedTable
             } else {
-                TableKind::Standard
+                GenericKind::StandardTable
             };
             self.pos += 2;
-            return Ok(CompatibleTarget::Type(AbapType::Table(Rc::new(
-                TableType {
-                    kind,
-                    row_type: AbapType::Any,
-                    key_fields: Vec::new(),
-                    unique: false,
-                    secondary_keys: Vec::new(),
-                },
-            ))));
+            return Ok(CompatibleTarget::Type(AbapType::Generic(gk)));
         }
         if self.at_kw("TABLE")
             && !self
@@ -427,15 +407,9 @@ impl<'a, 's> ExprParser<'a, 's> {
                 .is_some_and(|t| t.text().eq_ignore_ascii_case("OF"))
         {
             self.pos += 1;
-            return Ok(CompatibleTarget::Type(AbapType::Table(Rc::new(
-                TableType {
-                    kind: TableKind::Standard,
-                    row_type: AbapType::Any,
-                    key_fields: Vec::new(),
-                    unique: false,
-                    secondary_keys: Vec::new(),
-                },
-            ))));
+            return Ok(CompatibleTarget::Type(AbapType::Generic(
+                GenericKind::StandardTable,
+            )));
         }
 
         let start_pos = self.pos;
@@ -1335,12 +1309,24 @@ impl<'a, 's> ExprParser<'a, 's> {
     }
 
     fn looks_like_constructor_expr(&self) -> bool {
-        // `KEYWORD #( ... )` or `KEYWORD ty_name( ... )`
+        // `KEYWORD #( ... )`, `KEYWORD ty_name( ... )`, or `CAST REF TO ty( ... )`
         let Some(next) = self.peek_n(1) else {
             return false;
         };
         if next.text() == "#" {
             return self.peek_n(2).is_some_and(|t| t.kind() == K::LParen);
+        }
+        if next.text().eq_ignore_ascii_case("REF")
+            && self
+                .peek_n(2)
+                .is_some_and(|t| t.text().eq_ignore_ascii_case("TO"))
+        {
+            let (_, after_name) = read_qualified_name(self.toks, self.pos + 3);
+            return after_name > self.pos + 3
+                && self
+                    .toks
+                    .get(after_name)
+                    .is_some_and(|t| t.kind() == K::LParen);
         }
         let (_, after_name) = read_qualified_name(self.toks, self.pos + 1);
         after_name > self.pos + 1
@@ -1357,6 +1343,20 @@ impl<'a, 's> ExprParser<'a, 's> {
         if self.peek().is_some_and(|t| t.text() == "#") {
             self.pos += 1;
             return Ok((None, None));
+        }
+        if self.at_kw("REF")
+            && self
+                .peek_n(1)
+                .is_some_and(|t| t.text().eq_ignore_ascii_case("TO"))
+        {
+            let (ty, next_i) = parse_type_spec_tokens(self.toks, self.pos, self.scope);
+            let name = match &ty {
+                AbapType::ObjRef(c) => c.clone(),
+                AbapType::DataRef(inner) => inner.label().to_ascii_uppercase(),
+                other => other.label().to_ascii_uppercase(),
+            };
+            self.pos = next_i;
+            return Ok((Some(name), Some(ty)));
         }
         let (name, next_i) = read_qualified_name(self.toks, self.pos);
         self.pos = next_i;
@@ -1403,7 +1403,8 @@ impl<'a, 's> ExprParser<'a, 's> {
             "CAST" => {
                 let inner = self.parse_expr()?;
                 HirExpr::Cast {
-                    type_name: type_name.unwrap_or_else(|| "OBJECT".into()),
+                    type_name: type_name.unwrap_or_else(|| "#".into()),
+                    type_spec,
                     expr: Box::new(inner),
                 }
             }
@@ -2251,9 +2252,20 @@ impl<'a, 's> ExprParser<'a, 's> {
             let mut number = None;
             let mut xsd = None;
             let mut country = None;
+            let mut decimals = None;
+            let mut sign = None;
+            let mut zero = None;
+            let mut alpha = None;
+            let mut exponent = None;
+            let mut style = None;
+            let mut currency = None;
+            let mut timezone = None;
+            let mut unknown_options = Vec::new();
 
-            // Optional embedded formatting options before closing segment
-            // (`WIDTH = 10 ALIGN = RIGHT PAD = '0' CASE = UPPER DATE = ISO TIME = ISO TIMESTAMP = ISO NUMBER = USER XSD = YES COUNTRY = 'DE'`)
+            // Optional embedded formatting options before closing segment:
+            // `WIDTH`, `ALIGN`, `PAD`, `CASE`, `SIGN`, `EXPONENT`, `DECIMALS`, `ZERO`, `STYLE`,
+            // `CURRENCY`, `NUMBER`, `DATE`, `TIME`, `TIMESTAMP`, `TIMEZONE`, `COUNTRY`, `ALPHA`,
+            // `XSD`, `RAW`, `ENVIRONMENT`.
             while !self.is_eof()
                 && !matches!(
                     self.peek().map(SyntaxToken::kind),
@@ -2287,6 +2299,43 @@ impl<'a, 's> ExprParser<'a, 's> {
                             _ => None,
                         };
                     }
+                } else if self.eat_kw("SIGN") && self.eat_eq() {
+                    if let Some(t) = self.bump() {
+                        sign = Some(match t.text().to_ascii_uppercase().as_str() {
+                            "LEFTPLUS" => TemplateSign::LeftPlus,
+                            "LEFTSPACE" => TemplateSign::LeftSpace,
+                            "RIGHT" => TemplateSign::Right,
+                            "RIGHTPLUS" => TemplateSign::RightPlus,
+                            "RIGHTSPACE" => TemplateSign::RightSpace,
+                            _ => TemplateSign::Left,
+                        });
+                    }
+                } else if self.eat_kw("EXPONENT") && self.eat_eq() {
+                    let neg = self.peek().is_some_and(|t| t.text() == "-");
+                    if neg {
+                        self.pos += 1;
+                    }
+                    if let Some(t) = self.bump()
+                        && let Ok(n) = t.text().parse::<i32>()
+                    {
+                        exponent = Some(if neg { -n } else { n });
+                    }
+                } else if self.eat_kw("DECIMALS") && self.eat_eq() {
+                    if let Some(t) = self.bump() {
+                        decimals = t.text().parse::<usize>().ok();
+                    }
+                } else if self.eat_kw("ZERO") && self.eat_eq() {
+                    if let Some(t) = self.bump() {
+                        zero = Some(!t.text().eq_ignore_ascii_case("NO"));
+                    }
+                } else if self.eat_kw("STYLE") && self.eat_eq() {
+                    if let Some(t) = self.bump() {
+                        style = Some(t.text().to_ascii_uppercase());
+                    }
+                } else if self.eat_kw("CURRENCY") && self.eat_eq() {
+                    if let Ok(c_expr) = self.parse_expr() {
+                        currency = Some(Box::new(c_expr));
+                    }
                 } else if self.eat_kw("DATE") && self.eat_eq() {
                     if let Some(t) = self.bump() {
                         date = Some(match t.text().to_ascii_uppercase().as_str() {
@@ -2314,12 +2363,24 @@ impl<'a, 's> ExprParser<'a, 's> {
                             _ => TemplateTimestampFormat::Space,
                         });
                     }
+                } else if self.eat_kw("TIMEZONE") && self.eat_eq() {
+                    if let Ok(tz_expr) = self.parse_expr() {
+                        timezone = Some(Box::new(tz_expr));
+                    }
                 } else if self.eat_kw("NUMBER") && self.eat_eq() {
                     if let Some(t) = self.bump() {
                         number = Some(match t.text().to_ascii_uppercase().as_str() {
                             "USER" => TemplateNumberFormat::User,
                             "ENVIRONMENT" => TemplateNumberFormat::Environment,
                             _ => TemplateNumberFormat::Raw,
+                        });
+                    }
+                } else if self.eat_kw("ALPHA") && self.eat_eq() {
+                    if let Some(t) = self.bump() {
+                        alpha = Some(match t.text().to_ascii_uppercase().as_str() {
+                            "IN" => TemplateAlpha::In,
+                            "OUT" => TemplateAlpha::Out,
+                            _ => TemplateAlpha::Raw,
                         });
                     }
                 } else if self.eat_kw("XSD") && self.eat_eq() {
@@ -2330,14 +2391,54 @@ impl<'a, 's> ExprParser<'a, 's> {
                     if let Ok(c_expr) = self.parse_expr() {
                         country = Some(Box::new(c_expr));
                     }
+                } else if self.eat_kw("RAW") {
+                    if self.eat_eq() {
+                        let _ = self.bump();
+                    }
+                    date.get_or_insert(TemplateDateFormat::Raw);
+                    time.get_or_insert(TemplateTimeFormat::Raw);
+                    number.get_or_insert(TemplateNumberFormat::Raw);
+                } else if self.eat_kw("ENVIRONMENT") {
+                    if self.eat_eq() {
+                        let _ = self.bump();
+                    }
+                    date.get_or_insert(TemplateDateFormat::Environment);
+                    time.get_or_insert(TemplateTimeFormat::Environment);
+                    number.get_or_insert(TemplateNumberFormat::Environment);
                 } else {
-                    // Skip unfamiliar formatting option token gracefully
-                    self.pos += 1;
+                    // Record unknown formatting option for structured CloudDiagnostic reporting
+                    let bad_opt = self
+                        .bump()
+                        .map(|t| t.text().to_ascii_uppercase())
+                        .unwrap_or_default();
+                    if !bad_opt.is_empty() {
+                        unknown_options.push(bad_opt);
+                    }
+                    if self.eat_eq()
+                        && !self.is_eof()
+                        && !matches!(
+                            self.peek().map(SyntaxToken::kind),
+                            Some(K::TemplateMiddle | K::TemplateTail)
+                        )
+                    {
+                        self.pos += 1;
+                    }
                 }
             }
 
+            let extra_opts = TemplateExtraOptions {
+                decimals,
+                sign,
+                zero,
+                alpha,
+                exponent,
+                style,
+                currency,
+                timezone,
+                unknown_options,
+            };
             parts.push(HirTemplatePart::Embed {
-                expr: embed_expr,
+                expr: Box::new(embed_expr),
                 width,
                 align,
                 pad,
@@ -2348,6 +2449,7 @@ impl<'a, 's> ExprParser<'a, 's> {
                 number,
                 xsd,
                 country,
+                extra: (!extra_opts.is_empty()).then(|| Box::new(extra_opts)),
             });
 
             let Some(seg) = self.bump() else {
@@ -2448,9 +2550,19 @@ impl<'a, 's> ExprParser<'a, 's> {
 
     pub fn parse_table_bracket_lookup(&mut self) -> Result<TableLookup, String> {
         // Optional `KEY <sec_key_name> [COMPONENTS]`
+        let mut using_key = None;
         if self.eat_kw("KEY") {
-            let _ = self.bump();
+            if let Some(kt) = self.bump() {
+                using_key = Some(kt.text().to_ascii_uppercase());
+            }
             let _ = self.eat_kw("COMPONENTS");
+        }
+        if self.eat_kw("INDEX") {
+            let idx_expr = self.parse_expr()?;
+            return Ok(TableLookup::Index {
+                index: Box::new(idx_expr),
+                using_key,
+            });
         }
         if self.looks_like_named_field_assign() {
             let mut keys = Vec::new();
@@ -2459,10 +2571,13 @@ impl<'a, 's> ExprParser<'a, 's> {
                 let kval = self.parse_expr()?;
                 keys.push((kname, kval));
             }
-            Ok(TableLookup::Keys(keys))
+            Ok(TableLookup::Keys { keys, using_key })
         } else {
             let idx_expr = self.parse_expr()?;
-            Ok(TableLookup::Index(Box::new(idx_expr)))
+            Ok(TableLookup::Index {
+                index: Box::new(idx_expr),
+                using_key,
+            })
         }
     }
 

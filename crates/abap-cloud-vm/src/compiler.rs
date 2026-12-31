@@ -701,14 +701,19 @@ impl<'a> MethodSlotTable<'a> {
             HirStmtKind::DeleteTable { table, selector } => {
                 self.collect_place(table);
                 match selector {
-                    abap_cloud_hir::DeleteSelector::Index(e)
-                    | abap_cloud_hir::DeleteSelector::Where(e) => self.collect_expr(e),
-                    abap_cloud_hir::DeleteSelector::Range { from, to } => {
+                    abap_cloud_hir::DeleteSelector::Index { index: e, .. }
+                    | abap_cloud_hir::DeleteSelector::Where { cond: e, .. } => self.collect_expr(e),
+                    abap_cloud_hir::DeleteSelector::Range { from, to, .. } => {
                         if let Some(fe) = from {
                             self.collect_expr(fe);
                         }
                         if let Some(te) = to {
                             self.collect_expr(te);
+                        }
+                    }
+                    abap_cloud_hir::DeleteSelector::TableKey { keys, .. } => {
+                        for (_, ke) in keys {
+                            self.collect_expr(ke);
                         }
                     }
                     _ => {}
@@ -940,8 +945,8 @@ impl<'a> MethodSlotTable<'a> {
 
     fn collect_lookup(&mut self, lookup: &TableLookup) {
         match lookup {
-            TableLookup::Index(e) => self.collect_expr(e),
-            TableLookup::Keys(ks) => {
+            TableLookup::Index { index: e, .. } => self.collect_expr(e),
+            TableLookup::Keys { keys: ks, .. } => {
                 for (_, e) in ks {
                     self.collect_expr(e);
                 }
@@ -1024,12 +1029,23 @@ impl<'a> MethodSlotTable<'a> {
             HirExpr::Template(parts) => {
                 for p in parts {
                     if let HirTemplatePart::Embed {
-                        expr: e, country, ..
+                        expr: e,
+                        country,
+                        extra,
+                        ..
                     } = p
                     {
                         self.collect_expr(e);
                         if let Some(c_expr) = country {
                             self.collect_expr(c_expr);
+                        }
+                        if let Some(ex) = extra {
+                            if let Some(cur_expr) = &ex.currency {
+                                self.collect_expr(cur_expr);
+                            }
+                            if let Some(tz_expr) = &ex.timezone {
+                                self.collect_expr(tz_expr);
+                            }
                         }
                     }
                 }
@@ -1736,6 +1752,21 @@ impl<'s, 'a> ChunkBuilder<'s, 'a> {
                 self.chunk.emit(Op::CallBuiltin(bidx), loc.clone());
             }
             HirExpr::Template(parts) => {
+                let has_extended = parts.iter().any(|p| {
+                    matches!(
+                        p,
+                        HirTemplatePart::Embed {
+                            extra: Some(ex),
+                            ..
+                        } if ex.has_runtime_options()
+                    )
+                });
+                if has_extended {
+                    let eidx = self.chunk.exprs.len() as u32;
+                    self.chunk.exprs.push(expr.clone());
+                    self.chunk.emit(Op::EvalExpr(eidx), loc.clone());
+                    return;
+                }
                 let mut segments = Vec::with_capacity(parts.len());
                 let mut embed_count = 0usize;
                 let mut static_len = 0usize;
@@ -1757,6 +1788,7 @@ impl<'s, 'a> ChunkBuilder<'s, 'a> {
                             number,
                             xsd,
                             country,
+                            ..
                         } => {
                             self.emit_expr(inner, loc);
                             embed_count += 1;
@@ -1797,11 +1829,21 @@ impl<'s, 'a> ChunkBuilder<'s, 'a> {
                 default,
             } if default
                 .as_deref()
-                .is_none_or(|d| !needs_target_type_inference(d)) =>
+                .is_none_or(|d| !needs_target_type_inference(d))
+                && matches!(
+                    lookup,
+                    TableLookup::Index {
+                        using_key: None,
+                        ..
+                    } | TableLookup::Keys {
+                        using_key: None,
+                        ..
+                    }
+                ) =>
             {
                 self.emit_expr(table, loc);
                 match lookup {
-                    TableLookup::Index(ie) => {
+                    TableLookup::Index { index: ie, .. } => {
                         self.emit_expr(ie, loc);
                         if let Some(def_e) = default {
                             let lookup_ip = self.chunk.emit(
@@ -1827,7 +1869,7 @@ impl<'s, 'a> ChunkBuilder<'s, 'a> {
                             );
                         }
                     }
-                    TableLookup::Keys(kexprs) => {
+                    TableLookup::Keys { keys: kexprs, .. } => {
                         let mut keys = Vec::with_capacity(kexprs.len());
                         for (k, ke) in kexprs {
                             self.emit_expr(ke, loc);
@@ -3057,6 +3099,9 @@ fn rewrite_where_for_row(expr: &HirExpr, row_var: &str, row_st: &StructType) -> 
 fn needs_target_type_inference(expr: &HirExpr) -> bool {
     if let HirExpr::Let { body, .. } = expr {
         return needs_target_type_inference(body);
+    }
+    if let HirExpr::Cast { type_name, .. } = expr {
+        return type_name == "#" || type_name.is_empty();
     }
     matches!(
         expr,

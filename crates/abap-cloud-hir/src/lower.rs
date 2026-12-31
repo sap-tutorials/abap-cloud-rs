@@ -1097,6 +1097,73 @@ fn lower_interface_block(
     }
 }
 
+/// Find the exclusive end token index of a multi-token `DEFAULT <expr>` in a `METHODS` / `EVENTS` signature.
+fn find_default_expr_end(toks: &[abap_cloud_syntax::abap::SyntaxToken], start: usize) -> usize {
+    let mut i = start;
+    let mut depth = 0usize;
+    while i < toks.len() {
+        let t = &toks[i];
+        match t.kind() {
+            K::LParen | K::LBracket => {
+                depth += 1;
+                i += 1;
+                continue;
+            }
+            K::RParen | K::RBracket => {
+                if depth == 0 {
+                    break;
+                }
+                depth -= 1;
+                i += 1;
+                continue;
+            }
+            K::Comma | K::Period if depth == 0 => break,
+            _ => {}
+        }
+        if depth == 0 && i > start {
+            let txt = t.text();
+            if txt.eq_ignore_ascii_case("IMPORTING")
+                || txt.eq_ignore_ascii_case("EXPORTING")
+                || txt.eq_ignore_ascii_case("CHANGING")
+                || txt.eq_ignore_ascii_case("RETURNING")
+                || txt.eq_ignore_ascii_case("RAISING")
+                || txt.eq_ignore_ascii_case("EXCEPTIONS")
+                || txt.eq_ignore_ascii_case("OPTIONAL")
+                || txt.eq_ignore_ascii_case("PREFERRED")
+                || txt.eq_ignore_ascii_case("TYPE")
+                || txt.eq_ignore_ascii_case("LIKE")
+                || txt.eq_ignore_ascii_case("FOR")
+                || txt.eq_ignore_ascii_case("FINAL")
+                || txt.eq_ignore_ascii_case("ABSTRACT")
+                || txt.eq_ignore_ascii_case("REDEFINITION")
+            {
+                break;
+            }
+            // Start of next parameter: `VALUE(p)` or `REFERENCE(p)` (distinct from `VALUE #( ... )`)
+            if (txt.eq_ignore_ascii_case("VALUE") || txt.eq_ignore_ascii_case("REFERENCE"))
+                && toks.get(i + 1).is_some_and(|nt| nt.kind() == K::LParen)
+            {
+                break;
+            }
+            // Start of next parameter: `<pname> TYPE|LIKE ...` or `!<pname> TYPE|LIKE ...`
+            if toks.get(i + 1).is_some_and(|nt| {
+                nt.text().eq_ignore_ascii_case("TYPE") || nt.text().eq_ignore_ascii_case("LIKE")
+            }) {
+                break;
+            }
+            if txt == "!"
+                && toks.get(i + 2).is_some_and(|nt| {
+                    nt.text().eq_ignore_ascii_case("TYPE") || nt.text().eq_ignore_ascii_case("LIKE")
+                })
+            {
+                break;
+            }
+        }
+        i += 1;
+    }
+    i
+}
+
 fn parse_event_decl_stmt(
     s: &Statement,
     is_static: bool,
@@ -1146,11 +1213,12 @@ fn parse_event_decl_stmt(
         } else if kw_at(&toks, cur, "DEFAULT") && cur + 1 < toks.len() {
             is_optional = true;
             cur += 1;
-            let mut ep = ExprParser::new(&toks[cur..cur + 1], scope);
+            let end = find_default_expr_end(&toks, cur);
+            let mut ep = ExprParser::new(&toks[cur..end], scope);
             if let Ok(e) = ep.parse_expr() {
                 default_expr = Some(e);
             }
-            cur += 1;
+            cur = end;
         }
         params.push(HirParam {
             name: pname,
@@ -2355,11 +2423,12 @@ fn parse_method_sig_stmt(
         {
             is_optional = true;
             cur += 1;
-            let mut ep = ExprParser::new(&toks[cur..cur + 1], scope);
+            let end = find_default_expr_end(&toks, cur);
+            let mut ep = ExprParser::new(&toks[cur..end], scope);
             if let Ok(e) = ep.parse_expr() {
                 default_expr = Some(e);
             }
-            cur += 1;
+            cur = end;
         }
 
         params.push(HirParam {
@@ -3848,7 +3917,8 @@ fn lower_single_stmt(stmt: &Statement, ctx: &mut MethodLowerCtx<'_>) -> Option<H
             };
             let value = if is_cast_assign && !matches!(value, HirExpr::Cast { .. }) {
                 HirExpr::Cast {
-                    type_name: "OBJECT".into(),
+                    type_name: "#".into(),
+                    type_spec: None,
                     expr: Box::new(value),
                 }
             } else {
@@ -4771,23 +4841,31 @@ fn lower_read_table_stmt(
     loc: SourceLoc,
     scope: &TypeScope<'_>,
 ) -> Option<HirStmt> {
-    // `READ TABLE <table> (INDEX <idx> | WITH [TABLE] KEY k1 = v1 ...) (INTO <place> | ASSIGNING <fs> | TRANSPORTING NO FIELDS)`
+    // `READ TABLE <table> (INDEX <idx> | WITH [TABLE] KEY [<k> COMPONENTS] k1 = v1 ...) [USING KEY <k>] (INTO <place> | ASSIGNING <fs> | REFERENCE INTO <place> | TRANSPORTING NO FIELDS)`
     let mut ep = ExprParser::new(&toks[2..], scope);
     let table = ep.parse_expr().ok()?;
     let mut cur = 2 + ep.pos();
 
-    let mut lookup = TableLookup::Index(Box::new(HirExpr::Literal(
-        abap_cloud_value::AbapValue::Int4(1),
-    )));
+    let mut lookup = TableLookup::Index {
+        index: Box::new(HirExpr::Literal(abap_cloud_value::AbapValue::Int4(1))),
+        using_key: None,
+    };
+    let mut using_key: Option<String> = None;
     let mut target = ReadTarget::TransportingNoFields;
 
     while cur < toks.len() {
-        if kw_at(toks, cur, "INDEX") {
+        if kw_at(toks, cur, "USING") && kw_at(toks, cur + 1, "KEY") && cur + 2 < toks.len() {
+            using_key = Some(toks[cur + 2].text().to_ascii_uppercase());
+            cur += 3;
+        } else if kw_at(toks, cur, "INDEX") {
             cur += 1;
             let mut iep = ExprParser::new(&toks[cur..], scope);
             let idx_e = iep.parse_expr().ok()?;
             cur += iep.pos();
-            lookup = TableLookup::Index(Box::new(idx_e));
+            lookup = TableLookup::Index {
+                index: Box::new(idx_e),
+                using_key: None,
+            };
         } else if kw_at(toks, cur, "WITH") {
             cur += 1;
             if kw_at(toks, cur, "TABLE") {
@@ -4796,6 +4874,14 @@ fn lower_read_table_stmt(
             if kw_at(toks, cur, "KEY") {
                 cur += 1;
             }
+            // Optional secondary key specifier: `WITH [TABLE] KEY <sec_key> COMPONENTS f1 = v1 ...`
+            if cur + 1 < toks.len()
+                && toks[cur + 1].text() != "="
+                && kw_at(toks, cur + 1, "COMPONENTS")
+            {
+                using_key = Some(toks[cur].text().to_ascii_uppercase());
+                cur += 2;
+            }
             let mut keys = Vec::new();
             while cur < toks.len()
                 && !kw_at(toks, cur, "INTO")
@@ -4803,6 +4889,7 @@ fn lower_read_table_stmt(
                 && !kw_at(toks, cur, "REFERENCE")
                 && !kw_at(toks, cur, "TRANSPORTING")
                 && !kw_at(toks, cur, "BINARY")
+                && !kw_at(toks, cur, "USING")
             {
                 let fname = toks[cur].text().to_ascii_uppercase();
                 if toks.get(cur + 1).is_some_and(|t| t.text() == "=") {
@@ -4815,7 +4902,10 @@ fn lower_read_table_stmt(
                     cur += 1;
                 }
             }
-            lookup = TableLookup::Keys(keys);
+            lookup = TableLookup::Keys {
+                keys,
+                using_key: None,
+            };
         } else if kw_at(toks, cur, "REFERENCE") && kw_at(toks, cur + 1, "INTO") {
             cur += 2;
             let mut pep = ExprParser::new(&toks[cur..], scope);
@@ -4859,6 +4949,12 @@ fn lower_read_table_stmt(
             cur += 3;
         } else {
             cur += 1;
+        }
+    }
+
+    match &mut lookup {
+        TableLookup::Index { using_key: uk, .. } | TableLookup::Keys { using_key: uk, .. } => {
+            *uk = using_key;
         }
     }
 
@@ -4948,7 +5044,7 @@ fn lower_delete_table_stmt(
     loc: SourceLoc,
     scope: &TypeScope<'_>,
 ) -> Option<HirStmt> {
-    // `DELETE [ADJACENT] DUPLICATES FROM <itab> [USING KEY <k>] [COMPARING ALL FIELDS | f1 f2 ...]`
+    // `DELETE [ADJACENT] DUPLICATES FROM <itab> [USING KEY <k>] [COMPARING ALL FIELDS | f1 f2 ...] [USING KEY <k>]`
     let is_adj =
         kw_at(toks, 1, "ADJACENT") && kw_at(toks, 2, "DUPLICATES") && kw_at(toks, 3, "FROM");
     let is_non_adj = kw_at(toks, 1, "DUPLICATES") && kw_at(toks, 2, "FROM");
@@ -4957,26 +5053,40 @@ fn lower_delete_table_stmt(
         let mut tep = ExprParser::new(&toks[start..], scope);
         let table = tep.parse_place().ok()?;
         let mut cur = start + tep.pos();
-        if kw_at(toks, cur, "USING") && kw_at(toks, cur + 1, "KEY") {
-            cur += 3;
-        }
+        let mut using_key = None;
         let mut fields = Vec::new();
         let mut all_fields = false;
-        if kw_at(toks, cur, "COMPARING") {
-            cur += 1;
-            if kw_at(toks, cur, "ALL") && kw_at(toks, cur + 1, "FIELDS") {
-                all_fields = true;
-            } else {
-                while cur < toks.len() && !kw_at(toks, cur, "USING") {
-                    fields.push(toks[cur].text().to_ascii_uppercase());
-                    cur += 1;
+        while cur < toks.len() {
+            if kw_at(toks, cur, "USING") && kw_at(toks, cur + 1, "KEY") && cur + 2 < toks.len() {
+                using_key = Some(toks[cur + 2].text().to_ascii_uppercase());
+                cur += 3;
+            } else if kw_at(toks, cur, "COMPARING") {
+                cur += 1;
+                if kw_at(toks, cur, "ALL") && kw_at(toks, cur + 1, "FIELDS") {
+                    all_fields = true;
+                    cur += 2;
+                } else {
+                    while cur < toks.len() && !kw_at(toks, cur, "USING") {
+                        fields.push(toks[cur].text().to_ascii_uppercase());
+                        cur += 1;
+                    }
                 }
+            } else {
+                cur += 1;
             }
         }
         let selector = if is_adj {
-            DeleteSelector::AdjacentDuplicates(fields)
+            DeleteSelector::AdjacentDuplicates {
+                fields,
+                all_fields,
+                using_key,
+            }
         } else {
-            DeleteSelector::Duplicates { fields, all_fields }
+            DeleteSelector::Duplicates {
+                fields,
+                all_fields,
+                using_key,
+            }
         };
         return Some(HirStmt {
             kind: HirStmtKind::DeleteTable { table, selector },
@@ -4984,7 +5094,7 @@ fn lower_delete_table_stmt(
         });
     }
 
-    // `DELETE <itab> INDEX <idx> | WHERE <cond>`
+    // `DELETE [TABLE] <itab> [USING KEY <k>] (INDEX <idx> | FROM <f> [TO <t>] | WHERE <cond> | WITH TABLE KEY [<k> COMPONENTS] f1 = v1 ...) [USING KEY <k>]`
     let mut cur = 1;
     if kw_at(toks, cur, "TABLE") {
         cur += 1;
@@ -4993,24 +5103,84 @@ fn lower_delete_table_stmt(
     let table = tep.parse_place().ok()?;
     cur += tep.pos();
 
+    let mut using_key = None;
+    if kw_at(toks, cur, "USING") && kw_at(toks, cur + 1, "KEY") && cur + 2 < toks.len() {
+        using_key = Some(toks[cur + 2].text().to_ascii_uppercase());
+        cur += 3;
+    }
+
     if kw_at(toks, cur, "INDEX") {
-        let mut iep = ExprParser::new(&toks[cur + 1..], scope);
+        cur += 1;
+        let mut iep = ExprParser::new(&toks[cur..], scope);
         let idx = iep.parse_expr().ok()?;
+        cur += iep.pos();
+        if kw_at(toks, cur, "USING") && kw_at(toks, cur + 1, "KEY") && cur + 2 < toks.len() {
+            using_key = Some(toks[cur + 2].text().to_ascii_uppercase());
+        }
         return Some(HirStmt {
             kind: HirStmtKind::DeleteTable {
                 table,
-                selector: DeleteSelector::Index(idx),
+                selector: DeleteSelector::Index {
+                    index: idx,
+                    using_key,
+                },
+            },
+            loc,
+        });
+    }
+    if kw_at(toks, cur, "WITH") {
+        cur += 1;
+        if kw_at(toks, cur, "TABLE") {
+            cur += 1;
+        }
+        if kw_at(toks, cur, "KEY") {
+            cur += 1;
+        }
+        if cur + 1 < toks.len()
+            && toks[cur + 1].text() != "="
+            && kw_at(toks, cur + 1, "COMPONENTS")
+        {
+            using_key = Some(toks[cur].text().to_ascii_uppercase());
+            cur += 2;
+        }
+        let mut keys = Vec::new();
+        while cur < toks.len() && !kw_at(toks, cur, "USING") {
+            let fname = toks[cur].text().to_ascii_uppercase();
+            if toks.get(cur + 1).is_some_and(|t| t.text() == "=") {
+                cur += 2;
+                let mut kep = ExprParser::new(&toks[cur..], scope);
+                let kv = kep.parse_expr().ok()?;
+                cur += kep.pos();
+                keys.push((fname, kv));
+            } else {
+                cur += 1;
+            }
+        }
+        if kw_at(toks, cur, "USING") && kw_at(toks, cur + 1, "KEY") && cur + 2 < toks.len() {
+            using_key = Some(toks[cur + 2].text().to_ascii_uppercase());
+        }
+        return Some(HirStmt {
+            kind: HirStmtKind::DeleteTable {
+                table,
+                selector: DeleteSelector::TableKey { keys, using_key },
             },
             loc,
         });
     }
     if kw_at(toks, cur, "WHERE") {
-        let mut wep = ExprParser::new(&toks[cur + 1..], scope);
+        let where_end = find_top_level_kw(toks, cur + 1, "USING").unwrap_or(toks.len());
+        let mut wep = ExprParser::new(&toks[cur + 1..where_end], scope);
         let cond = wep.parse_cond().ok()?;
+        if where_end + 2 < toks.len()
+            && kw_at(toks, where_end, "USING")
+            && kw_at(toks, where_end + 1, "KEY")
+        {
+            using_key = Some(toks[where_end + 2].text().to_ascii_uppercase());
+        }
         return Some(HirStmt {
             kind: HirStmtKind::DeleteTable {
                 table,
-                selector: DeleteSelector::Where(cond),
+                selector: DeleteSelector::Where { cond, using_key },
             },
             loc,
         });
@@ -5031,6 +5201,12 @@ fn lower_delete_table_stmt(
                 let te = tep.parse_expr().ok()?;
                 to = Some(te);
                 cur += tep.pos();
+            } else if kw_at(toks, cur, "USING")
+                && kw_at(toks, cur + 1, "KEY")
+                && cur + 2 < toks.len()
+            {
+                using_key = Some(toks[cur + 2].text().to_ascii_uppercase());
+                cur += 3;
             } else {
                 break;
             }
@@ -5038,7 +5214,11 @@ fn lower_delete_table_stmt(
         return Some(HirStmt {
             kind: HirStmtKind::DeleteTable {
                 table,
-                selector: DeleteSelector::Range { from, to },
+                selector: DeleteSelector::Range {
+                    from,
+                    to,
+                    using_key,
+                },
             },
             loc,
         });
