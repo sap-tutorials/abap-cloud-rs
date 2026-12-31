@@ -4,12 +4,13 @@
 //! `MAX_WORKSPACE_SOURCE_BYTES`, `CLOUD_SAP_NAMESPACE`), active/inactive source buffers,
 //! ETag versioning, and ADT edit lock handles.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use abap_cloud_aff::{AffObjectType, parse_aff_file_name, scaffold_object};
 use abap_cloud_hir::{
     MAX_WORKSPACE_FILES, MAX_WORKSPACE_SOURCE_BYTES, SourceFileInput,
     is_allowed_playground_object_name,
@@ -17,7 +18,9 @@ use abap_cloud_hir::{
 use uuid::Uuid;
 
 use crate::hmac::sha256_hex;
-use crate::remote::{RemoteCapBackend, RemoteCapConfig, RemoteFlushError, RemoteWorkspaceFile};
+use crate::remote::{
+    RemoteCapBackend, RemoteCapConfig, RemoteFetchError, RemoteFlushError, RemoteWorkspaceFile,
+};
 use crate::starter::{STARTER_FLIGHT_DDLS, STARTER_HELLO_CLASS_MAIN, STARTER_HELLO_CLASS_TESTS};
 
 pub const DEFAULT_SYSTEM_ID: &str = "PLG";
@@ -33,7 +36,7 @@ pub const MAX_EPHEMERAL_SESSIONS: usize = 256;
 /// Idle TTL for ephemeral cloud ADT sessions (30 minutes).
 pub const SESSION_IDLE_TTL: Duration = Duration::from_secs(1800);
 
-/// Supported ABAP Cloud Playground ADT repository object types.
+/// Supported ABAP Cloud Playground ADT repository object types (all 13 AFF types).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum AdtObjectType {
     Clas,
@@ -43,10 +46,76 @@ pub enum AdtObjectType {
     Srvd,
     Ddlx,
     Dcls,
+    Tabl,
+    Dtel,
+    Doma,
+    Stru,
+    Msag,
+    Srvb,
 }
 
 impl AdtObjectType {
-    /// Full ADT subtype code (e.g. `CLAS/OC`, `DDLS/DF`).
+    /// All 13 ABAP Cloud AFF object types supported by the ADT server.
+    #[must_use]
+    pub const fn all() -> &'static [Self] {
+        &[
+            Self::Clas,
+            Self::Intf,
+            Self::Ddls,
+            Self::Bdef,
+            Self::Srvd,
+            Self::Ddlx,
+            Self::Dcls,
+            Self::Tabl,
+            Self::Dtel,
+            Self::Doma,
+            Self::Stru,
+            Self::Msag,
+            Self::Srvb,
+        ]
+    }
+
+    /// Convert to the corresponding [`abap_cloud_aff::AffObjectType`].
+    #[must_use]
+    pub const fn to_aff_type(self) -> AffObjectType {
+        match self {
+            Self::Clas => AffObjectType::Clas,
+            Self::Intf => AffObjectType::Intf,
+            Self::Ddls => AffObjectType::Ddls,
+            Self::Bdef => AffObjectType::Bdef,
+            Self::Srvd => AffObjectType::Srvd,
+            Self::Ddlx => AffObjectType::Ddlx,
+            Self::Dcls => AffObjectType::Dcls,
+            Self::Tabl => AffObjectType::Tabl,
+            Self::Dtel => AffObjectType::Dtel,
+            Self::Doma => AffObjectType::Doma,
+            Self::Stru => AffObjectType::Stru,
+            Self::Msag => AffObjectType::Msag,
+            Self::Srvb => AffObjectType::Srvb,
+        }
+    }
+
+    /// Convert from [`abap_cloud_aff::AffObjectType`].
+    #[must_use]
+    pub const fn from_aff_type(aff: AffObjectType) -> Self {
+        match aff {
+            AffObjectType::Clas => Self::Clas,
+            AffObjectType::Intf => Self::Intf,
+            AffObjectType::Ddls => Self::Ddls,
+            AffObjectType::Bdef => Self::Bdef,
+            AffObjectType::Srvd => Self::Srvd,
+            AffObjectType::Ddlx => Self::Ddlx,
+            AffObjectType::Dcls => Self::Dcls,
+            AffObjectType::Tabl => Self::Tabl,
+            AffObjectType::Dtel => Self::Dtel,
+            AffObjectType::Doma => Self::Doma,
+            AffObjectType::Stru => Self::Stru,
+            AffObjectType::Msag => Self::Msag,
+            AffObjectType::Srvb => Self::Srvb,
+        }
+    }
+
+    /// Full ADT subtype code (e.g. `CLAS/OC`, `DDLS/DF`, `TABL/DT`, `TABL/DS`, `SRVB/SVB`).
     #[must_use]
     pub const fn adt_type(self) -> &'static str {
         match self {
@@ -57,6 +126,12 @@ impl AdtObjectType {
             Self::Srvd => "SRVD/SRV",
             Self::Ddlx => "DDLX/EX",
             Self::Dcls => "DCLS/DL",
+            Self::Tabl => "TABL/DT",
+            Self::Dtel => "DTEL/DE",
+            Self::Doma => "DOMA/DO",
+            Self::Stru => "TABL/DS",
+            Self::Msag => "MSAG/N",
+            Self::Srvb => "SRVB/SVB",
         }
     }
 
@@ -71,6 +146,12 @@ impl AdtObjectType {
             Self::Srvd => "SRVD",
             Self::Ddlx => "DDLX",
             Self::Dcls => "DCLS",
+            Self::Tabl => "TABL",
+            Self::Dtel => "DTEL",
+            Self::Doma => "DOMA",
+            Self::Stru => "STRU",
+            Self::Msag => "MSAG",
+            Self::Srvb => "SRVB",
         }
     }
 
@@ -78,7 +159,10 @@ impl AdtObjectType {
     pub const fn category_tag(self) -> &'static str {
         match self {
             Self::Clas | Self::Intf => "source_library",
-            Self::Ddls | Self::Bdef | Self::Srvd | Self::Ddlx | Self::Dcls => "core_data_services",
+            Self::Ddls | Self::Bdef | Self::Ddlx | Self::Dcls => "core_data_services",
+            Self::Srvd | Self::Srvb => "business_services",
+            Self::Tabl | Self::Dtel | Self::Doma | Self::Stru => "dictionary",
+            Self::Msag => "texts",
         }
     }
 
@@ -86,7 +170,29 @@ impl AdtObjectType {
     pub const fn category_label(self) -> &'static str {
         match self {
             Self::Clas | Self::Intf => "Source Code Library",
-            Self::Ddls | Self::Bdef | Self::Srvd | Self::Ddlx | Self::Dcls => "Core Data Services",
+            Self::Ddls | Self::Bdef | Self::Ddlx | Self::Dcls => "Core Data Services",
+            Self::Srvd | Self::Srvb => "Business Services",
+            Self::Tabl | Self::Dtel | Self::Doma | Self::Stru => "Dictionary",
+            Self::Msag => "Texts",
+        }
+    }
+
+    #[must_use]
+    pub const fn singular_label(self) -> &'static str {
+        match self {
+            Self::Clas => "Class",
+            Self::Intf => "Interface",
+            Self::Ddls => "Data Definition",
+            Self::Bdef => "Behavior Definition",
+            Self::Srvd => "Service Definition",
+            Self::Ddlx => "Metadata Extension",
+            Self::Dcls => "Access Control",
+            Self::Tabl => "Database Table",
+            Self::Dtel => "Data Element",
+            Self::Doma => "Domain",
+            Self::Stru => "Structure",
+            Self::Msag => "Message Class",
+            Self::Srvb => "Service Binding",
         }
     }
 
@@ -100,6 +206,12 @@ impl AdtObjectType {
             Self::Srvd => "Service Definitions",
             Self::Ddlx => "Metadata Extensions",
             Self::Dcls => "Access Controls",
+            Self::Tabl => "Database Tables",
+            Self::Dtel => "Data Elements",
+            Self::Doma => "Domains",
+            Self::Stru => "Structures",
+            Self::Msag => "Message Classes",
+            Self::Srvb => "Service Bindings",
         }
     }
 
@@ -113,74 +225,59 @@ impl AdtObjectType {
             Self::Srvd => "000005",
             Self::Ddlx => "000006",
             Self::Dcls => "000007",
+            Self::Tabl => "000010",
+            Self::Dtel => "000011",
+            Self::Doma => "000012",
+            Self::Stru => "000013",
+            Self::Msag => "000014",
+            Self::Srvb => "000015",
+        }
+    }
+
+    #[must_use]
+    pub const fn uri_template(self) -> &'static str {
+        match self {
+            Self::Clas => "/sap/bc/adt/oo/classes/{name}",
+            Self::Intf => "/sap/bc/adt/oo/interfaces/{name}",
+            Self::Ddls => "/sap/bc/adt/ddic/ddl/sources/{name}",
+            Self::Bdef => "/sap/bc/adt/bo/behaviordefinitions/{name}",
+            Self::Srvd => "/sap/bc/adt/ddic/srvd/sources/{name}",
+            Self::Ddlx => "/sap/bc/adt/ddic/ddlx/sources/{name}",
+            Self::Dcls => "/sap/bc/adt/acm/dcl/sources/{name}",
+            Self::Tabl => "/sap/bc/adt/ddic/tables/{name}",
+            Self::Dtel => "/sap/bc/adt/ddic/dataelements/{name}",
+            Self::Doma => "/sap/bc/adt/ddic/domains/{name}",
+            Self::Stru => "/sap/bc/adt/ddic/structures/{name}",
+            Self::Msag => "/sap/bc/adt/messageclass/{name}",
+            Self::Srvb => "/sap/bc/adt/businessservices/bindings/{name}",
         }
     }
 
     #[must_use]
     pub fn object_uri(self, name: &str) -> String {
-        let low = name.trim().to_ascii_lowercase();
-        match self {
-            Self::Clas => format!("/sap/bc/adt/oo/classes/{low}"),
-            Self::Intf => format!("/sap/bc/adt/oo/interfaces/{low}"),
-            Self::Ddls => format!("/sap/bc/adt/ddic/ddl/sources/{low}"),
-            Self::Bdef => format!("/sap/bc/adt/bo/behaviordefinitions/{low}"),
-            Self::Srvd => format!("/sap/bc/adt/ddic/srvd/sources/{low}"),
-            Self::Ddlx => format!("/sap/bc/adt/ddic/ddlx/sources/{low}"),
-            Self::Dcls => format!("/sap/bc/adt/acm/dcl/sources/{low}"),
-        }
+        let encoded = name.trim().to_ascii_lowercase().replace('/', "%2f");
+        self.uri_template().replace("{name}", &encoded)
     }
 
     #[must_use]
     pub fn aff_main_filename(self, name: &str) -> String {
-        let low = name.trim().to_ascii_lowercase();
-        match self {
-            Self::Clas => format!("{low}.clas.abap"),
-            Self::Intf => format!("{low}.intf.abap"),
-            Self::Ddls => format!("{low}.ddls.asddls"),
-            Self::Bdef => format!("{low}.bdef.asbdef"),
-            Self::Srvd => format!("{low}.srvd.assrvd"),
-            Self::Ddlx => format!("{low}.ddlx.asddlx"),
-            Self::Dcls => format!("{low}.dcls.asdcls"),
-        }
+        self.to_aff_type().main_file_name(name, false)
     }
 
     #[must_use]
     pub fn from_type_str(raw: &str) -> Option<Self> {
-        match raw.trim().to_ascii_uppercase().as_str() {
-            "CLAS" | "CLAS/OC" => Some(Self::Clas),
-            "INTF" | "INTF/OI" => Some(Self::Intf),
-            "DDLS" | "DDLS/DF" => Some(Self::Ddls),
-            "BDEF" | "BDEF/BDO" => Some(Self::Bdef),
-            "SRVD" | "SRVD/SRV" => Some(Self::Srvd),
-            "DDLX" | "DDLX/EX" => Some(Self::Ddlx),
-            "DCLS" | "DCLS/DL" => Some(Self::Dcls),
-            _ => None,
-        }
+        AffObjectType::parse(raw).map(Self::from_aff_type)
     }
 
+    /// Generate a clean ABAP Cloud AFF skeleton using [`abap_cloud_aff::scaffold_object`].
     #[must_use]
     pub fn default_template(self, name: &str) -> String {
-        let low = name.trim().to_ascii_lowercase();
         let up = name.trim().to_ascii_uppercase();
-        match self {
-            Self::Clas => format!(
-                "CLASS {low} DEFINITION\n  PUBLIC\n  FINAL\n  CREATE PUBLIC.\n\n  PUBLIC SECTION.\n    INTERFACES if_oo_adt_classrun.\nENDCLASS.\n\nCLASS {low} IMPLEMENTATION.\n  METHOD if_oo_adt_classrun~main.\n    out->write( |Hello from {up}!| ).\n  ENDMETHOD.\nENDCLASS.\n"
-            ),
-            Self::Intf => format!("INTERFACE {low}\n  PUBLIC.\nENDINTERFACE.\n"),
-            Self::Ddls => format!(
-                "@AccessControl.authorizationCheck: #NOT_REQUIRED\n@EndUserText.label: '{up}'\ndefine view entity {up}\n  as select from /dmo/flight\n{{\n  key carrier_id    as CarrierId,\n  key connection_id as ConnectionId,\n  key flight_date   as FlightDate,\n      price         as Price,\n      currency_code as CurrencyCode\n}}\n"
-            ),
-            Self::Bdef => format!(
-                "managed implementation in class zbp_{low} unique;\nstrict ( 2 );\n\ndefine behavior for {up}\n{{\n  create;\n  update;\n  delete;\n}}\n"
-            ),
-            Self::Srvd => format!(
-                "@EndUserText.label: '{up}'\ndefine service {up} {{\n  expose ZI_DEMO_FLIGHT as Flights;\n}}\n"
-            ),
-            Self::Ddlx => "@Metadata.layer: #CORE\nannotate entity ZI_DEMO_FLIGHT with\n{\n  @UI.lineItem: [{ position: 10 }]\n  CarrierId;\n}\n".to_owned(),
-            Self::Dcls => format!(
-                "@EndUserText.label: 'Access control for {up}'\n@MappingRole: true\ndefine role {up} {{\n  grant select on ZI_DEMO_FLIGHT;\n}}\n"
-            ),
-        }
+        scaffold_object(self.to_aff_type(), &up, None, &[], false, false)
+            .into_iter()
+            .next()
+            .map(|f| f.content)
+            .unwrap_or_default()
     }
 }
 
@@ -213,6 +310,29 @@ impl IncludeKind {
             Self::TestClasses => format!("{low}.clas.testclasses.abap"),
             Self::LocalsDef => format!("{low}.clas.locals_def.abap"),
             Self::LocalsImp => format!("{low}.clas.locals_imp.abap"),
+        }
+    }
+}
+
+/// Result of verifying an incoming ADT `lockHandle` against an object's active lock.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LockCheckError {
+    /// Object holds an active lock, and the request omitted `lockHandle`.
+    Missing { object_name: String },
+    /// Object holds an active lock, and the request supplied a different `lockHandle`.
+    Mismatch { object_name: String },
+}
+
+impl LockCheckError {
+    #[must_use]
+    pub fn message(&self) -> String {
+        match self {
+            Self::Missing { object_name } => format!(
+                "Object `{object_name}` is currently locked; a valid `lockHandle` query parameter is required."
+            ),
+            Self::Mismatch { object_name } => format!(
+                "Invalid lock handle for object `{object_name}`: object is locked with a different handle."
+            ),
         }
     }
 }
@@ -288,6 +408,27 @@ impl AdtObject {
     #[must_use]
     pub fn uri(&self) -> String {
         self.obj_type.object_uri(&self.name)
+    }
+
+    /// Enforce an active ADT lock handle on mutating operations (`PUT`, `DELETE`).
+    ///
+    /// - When the object is unlocked (`lock_handle == None`), mutations succeed (preserving
+    ///   compatibility with direct `PUT`/`DELETE` clients that do not acquire a lock first).
+    /// - When the object holds an active lock handle, callers MUST supply the exact matching
+    ///   `lockHandle`; missing or mismatched handles return [`LockCheckError`].
+    pub fn verify_lock_handle(&self, provided: Option<&str>) -> Result<(), LockCheckError> {
+        let Some(ref active) = self.lock_handle else {
+            return Ok(());
+        };
+        match provided.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(h) if h == active => Ok(()),
+            Some(_) => Err(LockCheckError::Mismatch {
+                object_name: self.name.clone(),
+            }),
+            None => Err(LockCheckError::Missing {
+                object_name: self.name.clone(),
+            }),
+        }
     }
 
     /// Read an include buffer (`prefer_inactive = true` returns the working/inactive version if present).
@@ -422,8 +563,13 @@ pub struct AdtSession {
     pub atc_worklists: HashMap<String, Vec<AtcStoredFinding>>,
     pub pretty_printer_indentation: bool,
     pub pretty_printer_style: String,
-    /// Authenticated BTP user ID when backed by remote CAP persistence (`None` for anonymous/local).
+    /// Authenticated user ID (`None` for anonymous sessions).
     pub user_id: Option<String>,
+    /// Whether this session is permitted to flush mutations back to CAP.
+    ///
+    /// Remains `false` when CAP hydration fails due to a transient `5xx`/network error
+    /// so degraded fallback sessions never overwrite a persisted remote workspace with rev `0`.
+    pub remote_sync_enabled: bool,
     /// Last known optimistic-concurrency revision stored in CAP.
     pub remote_revision: Option<i64>,
     /// SHA-256 hex digest of the last serialized workspace payload flushed to (or hydrated from) CAP.
@@ -434,6 +580,10 @@ pub struct AdtSession {
     pub flush_generation: u64,
     /// Optional per-session debounce override returned by CAP `limits.debounceMs`.
     pub remote_debounce_ms: Option<u64>,
+    /// Relative paths inside a local `--workspace` directory for loaded AFF files (e.g. `src/zcl_foo.clas.abap`).
+    local_paths: HashMap<String, PathBuf>,
+    /// Relative AFF file paths currently synced on disk for local workspace deletion cleanup.
+    synced_local_files: HashSet<PathBuf>,
 }
 
 impl AdtSession {
@@ -448,12 +598,32 @@ impl AdtSession {
             pretty_printer_indentation: true,
             pretty_printer_style: "keywordUpper".to_owned(),
             user_id: None,
+            remote_sync_enabled: false,
             remote_revision: None,
             last_flushed_sha256: None,
             dirty: false,
             flush_generation: 0,
             remote_debounce_ms: None,
+            local_paths: HashMap::new(),
+            synced_local_files: HashSet::new(),
         }
+    }
+
+    /// Effective ABAP `sy-uname` for this session (authenticated user ID, or `DEFAULT_USER`).
+    #[must_use]
+    pub fn effective_uname(&self) -> String {
+        self.user_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(DEFAULT_USER)
+            .to_owned()
+    }
+
+    /// Returns `true` when this session has an authenticated remote user AND healthy CAP hydration.
+    #[must_use]
+    pub fn can_flush_remote(&self) -> bool {
+        self.remote_sync_enabled && self.user_id.is_some()
     }
 
     #[must_use]
@@ -494,6 +664,7 @@ impl AdtSession {
     ) -> Self {
         let mut session = Self::new_empty(id);
         session.user_id = Some(user_id);
+        session.remote_sync_enabled = true;
         session.remote_revision = revision;
         session.remote_debounce_ms = remote_debounce_ms;
 
@@ -794,7 +965,7 @@ struct FlushSnapshot {
 }
 
 fn snapshot_if_dirty(session: &mut AdtSession) -> Option<FlushSnapshot> {
-    if !session.dirty {
+    if !session.dirty || !session.remote_sync_enabled {
         return None;
     }
     let user_id = session.user_id.clone()?;
@@ -971,7 +1142,7 @@ impl SessionStore {
         let (sid, user_id) = self.resolve_new_session_id(ticket, cookie_sid);
 
         // 3. Authenticated remote session: enforce per-user cap, flush evicted, hydrate outside lock.
-        if let (Some(uid), Some(remote)) = (user_id, self.remote.clone()) {
+        if let (Some(uid), Some(remote)) = (user_id.clone(), self.remote.clone()) {
             let evicted_for_user = {
                 let mut sessions = self
                     .sessions
@@ -1006,12 +1177,13 @@ impl SessionStore {
             return (sid, csrf);
         }
 
-        // 4. Local or anonymous ephemeral session.
-        let session = if let Some(ref dir) = self.local_dir {
+        // 4. Local or anonymous ephemeral session (still preserves ticket-bound `user_id` for `sy-uname`).
+        let mut session = if let Some(ref dir) = self.local_dir {
             load_local_workspace_session(sid.clone(), dir)
         } else {
             AdtSession::new_seeded(sid.clone())
         };
+        session.user_id = user_id;
         let csrf = session.csrf_token.clone();
         let overflow = {
             let mut sessions = self
@@ -1058,7 +1230,7 @@ impl SessionStore {
 
         let (sid, user_id) = self.resolve_new_session_id(ticket, cookie_sid);
 
-        if let (Some(uid), Some(remote)) = (user_id, self.remote.clone()) {
+        if let (Some(uid), Some(remote)) = (user_id.clone(), self.remote.clone()) {
             let evicted_for_user = {
                 let mut sessions = self
                     .sessions
@@ -1071,9 +1243,14 @@ impl SessionStore {
                 )
             };
             for mut ev in evicted_for_user {
-                if let Some(snap) = snapshot_if_dirty(&mut ev) {
-                    let _ =
-                        remote.put_workspace(&snap.user_id, &snap.files, snap.expected_revision);
+                if let Some(snap) = snapshot_if_dirty(&mut ev)
+                    && let Err(err) =
+                        remote.put_workspace(&snap.user_id, &snap.files, snap.expected_revision)
+                {
+                    eprintln!(
+                        "[abap-cloud-adt] sync cap-evicted flush failed for user {}: {err}",
+                        snap.user_id
+                    );
                 }
             }
             let fetch_res = Ok(remote.fetch_workspace(&uid));
@@ -1092,11 +1269,12 @@ impl SessionStore {
             return (sid, csrf);
         }
 
-        let session = if let Some(ref dir) = self.local_dir {
+        let mut session = if let Some(ref dir) = self.local_dir {
             load_local_workspace_session(sid.clone(), dir)
         } else {
             AdtSession::new_seeded(sid.clone())
         };
+        session.user_id = user_id;
         let csrf = session.csrf_token.clone();
         let overflow = {
             let mut sessions = self
@@ -1135,6 +1313,9 @@ impl SessionStore {
     }
 
     /// Execute a closure with mutable access to the caller's session (auto-creating if needed).
+    ///
+    /// In local `--workspace` mode, syncs live AFF files and cleans up deleted AFF files on disk,
+    /// logging any I/O failure to stderr instead of silently swallowing it.
     pub fn with_session<F, R>(&self, cookie_sid: Option<&str>, f: F) -> R
     where
         F: FnOnce(&mut AdtSession) -> R,
@@ -1147,10 +1328,31 @@ impl SessionStore {
         let session = sessions.get_mut(&sid).expect("session just ensured");
         session.last_touched = Instant::now();
         let result = f(session);
-        if let Some(ref dir) = self.local_dir {
-            let _ = sync_session_to_local_dir(session, dir);
+        if let Some(ref dir) = self.local_dir
+            && let Err(err) = sync_session_to_local_dir(session, dir)
+        {
+            eprintln!(
+                "[abap-cloud-adt] failed to sync local workspace `{}`: {err}",
+                dir.display()
+            );
         }
         result
+    }
+
+    /// Explicitly sync a local workspace session to disk and return any I/O error to the caller.
+    pub fn try_sync_local(&self, cookie_sid: Option<&str>) -> std::io::Result<()> {
+        let Some(ref dir) = self.local_dir else {
+            return Ok(());
+        };
+        let (sid, _) = self.ensure_session(None, cookie_sid);
+        let mut sessions = self
+            .sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(session) = sessions.get_mut(&sid) {
+            sync_session_to_local_dir(session, dir)?;
+        }
+        Ok(())
     }
 
     /// Schedule a debounced write-behind flush for `sid` if its `flush_generation` still matches
@@ -1244,8 +1446,17 @@ impl SessionStore {
                     }
                 }
             }
-            Ok(Err(RemoteFlushError::Conflict(_) | RemoteFlushError::Rejected { .. })) => {
-                // Already logged in RemoteCapBackend::put_workspace; fail open.
+            Ok(Err(RemoteFlushError::Conflict(current_rev))) => {
+                eprintln!(
+                    "[abap-cloud-adt] skipping remote workspace overwrite after 409 Conflict for user {} (remote currentRevision={current_rev})",
+                    snap.user_id
+                );
+            }
+            Ok(Err(RemoteFlushError::Rejected { status, message })) => {
+                eprintln!(
+                    "[abap-cloud-adt] remote workspace flush rejected for user {} (HTTP {status}): {message}",
+                    snap.user_id
+                );
             }
             Ok(Err(RemoteFlushError::Transport(err))) => {
                 eprintln!(
@@ -1470,14 +1681,17 @@ fn build_hydrated_session(
     sid: String,
     user_id: String,
     fetch_res: Result<
-        Result<crate::remote::RemoteWorkspaceFetchResponse, String>,
+        Result<crate::remote::RemoteWorkspaceFetchResponse, RemoteFetchError>,
         tokio::task::JoinError,
     >,
 ) -> AdtSession {
     match fetch_res {
         Ok(Ok(resp)) if !resp.enabled => {
-            // CAP persistence disabled via feature flag: fall back to anonymous ephemeral session.
-            AdtSession::new_seeded(sid)
+            // CAP persistence disabled via feature flag: fall back to non-syncing starter session.
+            let mut s = AdtSession::new_seeded(sid);
+            s.user_id = Some(user_id);
+            s.remote_sync_enabled = false;
+            s
         }
         Ok(Ok(resp)) if resp.exists => {
             let files = resp.files.unwrap_or_default();
@@ -1485,61 +1699,136 @@ fn build_hydrated_session(
             AdtSession::from_remote_files(sid, user_id, resp.revision, &files, debounce_override)
         }
         Ok(Ok(resp)) => {
+            // Genuine empty workspace (`exists: false`): seed starter objects at revision 0 and allow syncing.
             let mut s = AdtSession::new_seeded(sid);
             s.user_id = Some(user_id);
-            s.remote_revision = Some(0);
+            s.remote_sync_enabled = true;
+            s.remote_revision = Some(resp.revision.unwrap_or(0));
             s.remote_debounce_ms = resp.limits.and_then(|l| l.debounce_ms);
             s
         }
+        Ok(Err(RemoteFetchError::NotFound)) => {
+            // Genuine empty workspace (HTTP 404): seed starter objects at revision 0 and allow syncing.
+            let mut s = AdtSession::new_seeded(sid);
+            s.user_id = Some(user_id);
+            s.remote_sync_enabled = true;
+            s.remote_revision = Some(0);
+            s
+        }
         Ok(Err(err)) => {
+            // Transient 5xx / network / non-404 rejection: fail open with a local starter workspace,
+            // but DISABLE remote flushing for this session so we never overwrite an existing remote
+            // workspace with revision 0!
             eprintln!(
-                "[abap-cloud-adt] remote workspace fetch failed for user {user_id}: {err}; seeding starter workspace"
+                "[abap-cloud-adt] remote workspace fetch failed for user {user_id}: {err}; seeding read-local starter workspace (remote flush suspended to prevent revision-0 overwrite)"
             );
             let mut s = AdtSession::new_seeded(sid);
             s.user_id = Some(user_id);
-            s.remote_revision = Some(0);
+            s.remote_sync_enabled = false;
+            s.remote_revision = None;
             s
         }
         Err(join_err) => {
             eprintln!(
-                "[abap-cloud-adt] remote workspace fetch task failed for user {user_id}: {join_err}; seeding starter workspace"
+                "[abap-cloud-adt] remote workspace fetch task failed for user {user_id}: {join_err}; seeding read-local starter workspace (remote flush suspended)"
             );
             let mut s = AdtSession::new_seeded(sid);
             s.user_id = Some(user_id);
-            s.remote_revision = Some(0);
+            s.remote_sync_enabled = false;
+            s.remote_revision = None;
             s
         }
     }
 }
 
-fn load_local_workspace_session(sid: String, dir: &Path) -> AdtSession {
-    let mut session = AdtSession::new_empty(sid);
+/// Directory names skipped during recursive local AFF workspace discovery.
+const IGNORED_LOCAL_DIRS: &[&str] = &[".git", "target", "node_modules"];
+const MAX_LOCAL_WALK_DEPTH: usize = 16;
 
-    let Ok(entries) = fs::read_dir(dir) else {
-        return AdtSession::new_seeded(session.id);
-    };
+/// Recursively discover AFF source files under `dir` (including `src/` subdirectories),
+/// skipping `.git`, `target`, and `node_modules`.
+///
+/// Returns sorted `(relative_path, file_name, utf8_content)` tuples.
+pub fn load_from_dir(dir: &Path) -> std::io::Result<Vec<(PathBuf, String, String)>> {
+    let mut out = Vec::new();
+    walk_aff_dir(dir, dir, 0, &mut out)?;
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(out)
+}
 
-    let mut files: Vec<(String, String)> = Vec::new();
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if !path.is_file() {
+fn walk_aff_dir(
+    root: &Path,
+    current: &Path,
+    depth: usize,
+    out: &mut Vec<(PathBuf, String, String)>,
+) -> std::io::Result<()> {
+    if depth > MAX_LOCAL_WALK_DEPTH {
+        return Ok(());
+    }
+    let mut entries: Vec<fs::DirEntry> = fs::read_dir(current)?.filter_map(Result::ok).collect();
+    entries.sort_by_key(|e| e.file_name());
+
+    for entry in entries {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() {
             continue;
         }
+        let path = entry.path();
         let Some(fname) = path.file_name().and_then(|s| s.to_str()) else {
             continue;
         };
-        if let Ok(content) = fs::read_to_string(&path) {
-            files.push((fname.to_owned(), content));
+        if ft.is_dir() {
+            if IGNORED_LOCAL_DIRS
+                .iter()
+                .any(|ignored| fname.eq_ignore_ascii_case(ignored))
+            {
+                continue;
+            }
+            walk_aff_dir(root, &path, depth + 1, out)?;
+        } else if ft.is_file() {
+            if parse_aff_filename(fname).is_none() {
+                continue;
+            }
+            if let Ok(content) = fs::read_to_string(&path) {
+                let rel = path
+                    .strip_prefix(root)
+                    .map(Path::to_path_buf)
+                    .unwrap_or_else(|_| PathBuf::from(fname));
+                out.push((rel, fname.to_owned(), content));
+            }
         }
     }
+    Ok(())
+}
+
+fn load_local_workspace_session(sid: String, dir: &Path) -> AdtSession {
+    let mut session = AdtSession::new_empty(sid);
+
+    let files = match load_from_dir(dir) {
+        Ok(f) => f,
+        Err(err) => {
+            eprintln!(
+                "[abap-cloud-adt] failed to read local workspace dir `{}`: {err}; seeding starter workspace",
+                dir.display()
+            );
+            return AdtSession::new_seeded(session.id);
+        }
+    };
 
     if files.is_empty() {
         return AdtSession::new_seeded(session.id);
     }
 
     // Pass 1: main object files
-    for (fname, content) in &files {
+    for (rel, fname, content) in &files {
         if let Some((obj_type, name, IncludeKind::Main)) = parse_aff_filename(fname) {
+            let aff_key = IncludeKind::Main
+                .aff_filename(obj_type, &name)
+                .to_ascii_lowercase();
+            session.local_paths.insert(aff_key, rel.clone());
+            session.synced_local_files.insert(rel.clone());
             session.insert_object(AdtObject::new(
                 obj_type,
                 &name,
@@ -1550,7 +1839,7 @@ fn load_local_workspace_session(sid: String, dir: &Path) -> AdtSession {
         }
     }
     // Pass 2: class includes
-    for (fname, content) in &files {
+    for (rel, fname, content) in &files {
         if let Some((AdtObjectType::Clas, name, kind)) = parse_aff_filename(fname)
             && kind != IncludeKind::Main
             && let Some(obj) = session.get_object_mut(AdtObjectType::Clas, &name)
@@ -1561,16 +1850,36 @@ fn load_local_workspace_session(sid: String, dir: &Path) -> AdtSession {
                 IncludeKind::LocalsImp => obj.active_locals_imp = Some(content.clone()),
                 IncludeKind::Main => {}
             }
+            let aff_key = kind
+                .aff_filename(AdtObjectType::Clas, &name)
+                .to_ascii_lowercase();
+            session.local_paths.insert(aff_key, rel.clone());
+            session.synced_local_files.insert(rel.clone());
         }
     }
 
     session
 }
 
-fn sync_session_to_local_dir(session: &AdtSession, dir: &Path) -> std::io::Result<()> {
+fn sync_session_to_local_dir(session: &mut AdtSession, dir: &Path) -> std::io::Result<()> {
+    let mut desired: HashSet<PathBuf> = HashSet::new();
+    let mut writes: Vec<(String, PathBuf, String)> = Vec::new();
+
     for obj in session.objects.values() {
-        let main_path = dir.join(IncludeKind::Main.aff_filename(obj.obj_type, &obj.name));
-        fs::write(main_path, obj.read_include(IncludeKind::Main, true))?;
+        let main_aff = IncludeKind::Main.aff_filename(obj.obj_type, &obj.name);
+        let main_key = main_aff.to_ascii_lowercase();
+        let main_rel = session
+            .local_paths
+            .get(&main_key)
+            .cloned()
+            .unwrap_or_else(|| PathBuf::from(&main_aff));
+        desired.insert(main_rel.clone());
+        writes.push((
+            main_key,
+            main_rel,
+            obj.read_include(IncludeKind::Main, true),
+        ));
+
         if obj.obj_type == AdtObjectType::Clas {
             for inc in [
                 IncludeKind::TestClasses,
@@ -1579,101 +1888,113 @@ fn sync_session_to_local_dir(session: &AdtSession, dir: &Path) -> std::io::Resul
             ] {
                 let text = obj.read_include(inc, true);
                 if !text.trim().is_empty() {
-                    fs::write(dir.join(inc.aff_filename(obj.obj_type, &obj.name)), text)?;
+                    let inc_aff = inc.aff_filename(obj.obj_type, &obj.name);
+                    let inc_key = inc_aff.to_ascii_lowercase();
+                    let inc_rel = session
+                        .local_paths
+                        .get(&inc_key)
+                        .cloned()
+                        .unwrap_or_else(|| {
+                            // Keep class includes alongside their main class file when inside `src/`.
+                            let main_key_lookup = IncludeKind::Main
+                                .aff_filename(obj.obj_type, &obj.name)
+                                .to_ascii_lowercase();
+                            session
+                                .local_paths
+                                .get(&main_key_lookup)
+                                .and_then(|p| p.parent())
+                                .filter(|p| !p.as_os_str().is_empty())
+                                .map(|parent| parent.join(&inc_aff))
+                                .unwrap_or_else(|| PathBuf::from(&inc_aff))
+                        });
+                    desired.insert(inc_rel.clone());
+                    writes.push((inc_key, inc_rel, text));
                 }
             }
         }
+    }
+
+    for (key, rel, content) in writes {
+        let full_path = dir.join(&rel);
+        if let Some(parent) = full_path.parent()
+            && !parent.exists()
+        {
+            fs::create_dir_all(parent)?;
+        }
+        fs::write(&full_path, content)?;
+        session.local_paths.insert(key, rel);
+    }
+
+    // Clean up any previously synced AFF files whose objects/includes were deleted.
+    let stale: Vec<PathBuf> = session
+        .synced_local_files
+        .difference(&desired)
+        .cloned()
+        .collect();
+    let mut first_err: Option<std::io::Error> = None;
+    for rel in stale {
+        let full_path = dir.join(&rel);
+        match fs::remove_file(&full_path) {
+            Ok(()) => {
+                session.local_paths.retain(|_, p| p != &rel);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                session.local_paths.retain(|_, p| p != &rel);
+            }
+            Err(e) => {
+                if first_err.is_none() {
+                    first_err = Some(e);
+                }
+            }
+        }
+    }
+
+    session.synced_local_files = desired;
+    if let Some(err) = first_err {
+        return Err(err);
     }
     Ok(())
 }
 
 #[must_use]
 pub fn parse_aff_filename(fname: &str) -> Option<(AdtObjectType, String, IncludeKind)> {
-    let low = fname.to_ascii_lowercase();
-    if let Some(stem) = low.strip_suffix(".clas.testclasses.abap") {
-        return Some((
-            AdtObjectType::Clas,
-            stem.to_ascii_uppercase(),
-            IncludeKind::TestClasses,
-        ));
+    let low = fname.trim().to_ascii_lowercase();
+    // Preserve `/dmo/*` namespace stems rather than treating `/dmo/` as a filesystem directory.
+    if low.starts_with("/dmo/") {
+        if let Some(stem) = low
+            .strip_suffix(".tabl.abap")
+            .or_else(|| low.strip_suffix(".tabl.acds"))
+            .or_else(|| low.strip_suffix(".astabl"))
+        {
+            return Some((
+                AdtObjectType::Tabl,
+                stem.to_ascii_uppercase(),
+                IncludeKind::Main,
+            ));
+        }
+        return None;
     }
-    if let Some(stem) = low.strip_suffix(".clas.locals_def.abap") {
-        return Some((
-            AdtObjectType::Clas,
-            stem.to_ascii_uppercase(),
-            IncludeKind::LocalsDef,
-        ));
+
+    let info = parse_aff_file_name(fname)?;
+    let base = Path::new(fname)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(fname)
+        .to_ascii_lowercase();
+    // Require an explicit AFF object-type segment (avoid sweeping arbitrary bare `.abap`/`.acds` files
+    // unless they carry a known AFF suffix like `.clas.abap`, `.tabl.abap`, `.ddls.acds`, `.asddls`, etc.).
+    let has_aff_suffix = base.matches('.').count() >= 2
+        || base.ends_with(".asddls")
+        || base.ends_with(".asbdef")
+        || base.ends_with(".assrvd")
+        || base.ends_with(".asddlx")
+        || base.ends_with(".asdcls")
+        || base.ends_with(".astabl")
+        || base.ends_with(".asstru");
+    if !has_aff_suffix {
+        return None;
     }
-    if let Some(stem) = low.strip_suffix(".clas.locals_imp.abap") {
-        return Some((
-            AdtObjectType::Clas,
-            stem.to_ascii_uppercase(),
-            IncludeKind::LocalsImp,
-        ));
-    }
-    if let Some(stem) = low.strip_suffix(".clas.abap") {
-        return Some((
-            AdtObjectType::Clas,
-            stem.to_ascii_uppercase(),
-            IncludeKind::Main,
-        ));
-    }
-    if let Some(stem) = low.strip_suffix(".intf.abap") {
-        return Some((
-            AdtObjectType::Intf,
-            stem.to_ascii_uppercase(),
-            IncludeKind::Main,
-        ));
-    }
-    if let Some(stem) = low
-        .strip_suffix(".ddls.asddls")
-        .or_else(|| low.strip_suffix(".ddls.acds"))
-    {
-        return Some((
-            AdtObjectType::Ddls,
-            stem.to_ascii_uppercase(),
-            IncludeKind::Main,
-        ));
-    }
-    if let Some(stem) = low
-        .strip_suffix(".bdef.asbdef")
-        .or_else(|| low.strip_suffix(".bdef.acds"))
-    {
-        return Some((
-            AdtObjectType::Bdef,
-            stem.to_ascii_uppercase(),
-            IncludeKind::Main,
-        ));
-    }
-    if let Some(stem) = low
-        .strip_suffix(".srvd.assrvd")
-        .or_else(|| low.strip_suffix(".srvd.acds"))
-    {
-        return Some((
-            AdtObjectType::Srvd,
-            stem.to_ascii_uppercase(),
-            IncludeKind::Main,
-        ));
-    }
-    if let Some(stem) = low
-        .strip_suffix(".ddlx.asddlx")
-        .or_else(|| low.strip_suffix(".ddlx.acds"))
-    {
-        return Some((
-            AdtObjectType::Ddlx,
-            stem.to_ascii_uppercase(),
-            IncludeKind::Main,
-        ));
-    }
-    if let Some(stem) = low
-        .strip_suffix(".dcls.asdcls")
-        .or_else(|| low.strip_suffix(".dcls.acds"))
-    {
-        return Some((
-            AdtObjectType::Dcls,
-            stem.to_ascii_uppercase(),
-            IncludeKind::Main,
-        ));
-    }
-    None
+    let obj_type = AdtObjectType::from_type_str(&info.object_type)?;
+    let include = IncludeKind::from_adt_segment(&info.include_kind)?;
+    Some((obj_type, info.object_name, include))
 }

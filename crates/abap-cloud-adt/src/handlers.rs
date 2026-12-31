@@ -6,33 +6,37 @@ use std::sync::Arc;
 use abap_cloud_hir::{
     CloudDiagnostic, Severity, SourceFileInput, builtin_dmo_schemas, complete_at, document_symbols,
     find_definition_at, find_references_at, format_source, hover_at, lower_workspace,
+    signature_help_at,
 };
-use abap_cloud_vm::{Vm, VmConfig, compile_workspace};
+use abap_cloud_vm::{
+    HttpRequestData, JsonKeyMode, RuntimeContext, Vm, VmConfig, compile_workspace,
+};
 use axum::body::Bytes;
 use axum::extract::{Path, Query, State};
-use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use serde_json::json;
 use tokio::sync::Semaphore;
 use uuid::Uuid;
 
 use crate::store::{
-    AdtObject, AdtObjectType, AtcStoredFinding, DEFAULT_CLIENT, DEFAULT_LANGUAGE, DEFAULT_PACKAGE,
-    DEFAULT_SYSTEM_ID, DEFAULT_USER, DEFAULT_USER_FULL_NAME, IncludeKind, SessionStore,
-    parse_aff_filename, validate_object_name,
+    AdtObject, AdtObjectType, AdtSession, AtcStoredFinding, DEFAULT_CLIENT, DEFAULT_LANGUAGE,
+    DEFAULT_PACKAGE, DEFAULT_SYSTEM_ID, DEFAULT_USER_FULL_NAME, IncludeKind, LockCheckError,
+    SessionStore, parse_aff_filename, validate_object_name,
 };
 use crate::xml::{
     UsageReferenceEntry, abapunit_result_xml, activation_xml, atc_background_run_status_xml,
     atc_customizing_xml, atc_run_xml, atc_variants_xml, atc_worklist_xml, check_reporters_xml,
     checkruns_xml, compatibility_graph_xml, completion_proposals_xml, datapreview_xml,
     discovery_xml, dmo_table_ddl_source, dmo_table_metadata_xml, elementinfo_xml, empty_feeds_xml,
-    extract_all_xml_attrs, extract_xml_attr, extract_xml_tag_text, http_session_xml,
-    inactive_objects_xml, lock_result_xml, navigation_target_xml, nodestructure_dmo_tables_xml,
-    nodestructure_objects_xml, nodestructure_packages_xml, object_metadata_xml,
-    objectstructure_xml, package_metadata_xml, prettyprinter_settings_xml, quickfix_evaluation_xml,
-    quickfix_mutation_xml, quicksearch_xml, repository_nodepath_xml, repository_typestructure_xml,
-    srvd_sourcetypes_xml, syntax_check_result_xml, transportchecks_xml, usage_references_xml,
-    validation_ok_xml, xml_unescape,
+    exception_resource_xml, extract_all_xml_attrs, extract_xml_attr, extract_xml_tag_text,
+    http_session_xml, inactive_objects_xml, lock_result_xml, navigation_target_xml,
+    nodestructure_dmo_tables_xml, nodestructure_objects_xml, nodestructure_packages_xml,
+    object_metadata_xml, objectstructure_xml, package_metadata_xml, prettyprinter_settings_xml,
+    quickfix_evaluation_xml, quickfix_mutation_xml, quicksearch_xml, repository_nodepath_xml,
+    repository_typestructure_xml, signature_help_xml, srvd_sourcetypes_xml,
+    syntax_check_result_xml, transportchecks_xml, usage_references_xml, validation_ok_xml,
+    xml_unescape,
 };
 
 /// Shared ADT server state.
@@ -131,6 +135,64 @@ fn xml_response(
 
 fn plain_response(status: StatusCode, body: String, csrf: &str, etag: Option<&str>) -> Response {
     xml_response(status, "text/plain; charset=utf-8", body, csrf, etag)
+}
+
+fn adt_exception_response(
+    status: StatusCode,
+    exc_type: &str,
+    message: &str,
+    csrf: &str,
+) -> Response {
+    xml_response(
+        status,
+        "application/xml; charset=utf-8",
+        exception_resource_xml(exc_type, message),
+        csrf,
+        None,
+    )
+}
+
+fn lock_error_response(err: LockCheckError, csrf: &str) -> Response {
+    match err {
+        LockCheckError::Missing { .. } => adt_exception_response(
+            StatusCode::LOCKED,
+            "ExceptionResourceLockError",
+            &err.message(),
+            csrf,
+        ),
+        LockCheckError::Mismatch { .. } => adt_exception_response(
+            StatusCode::FORBIDDEN,
+            "ExceptionResourceInvalidLockHandle",
+            &err.message(),
+            csrf,
+        ),
+    }
+}
+
+fn extract_lock_handle(params: &HashMap<String, String>) -> Option<&str> {
+    params
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("lockHandle"))
+        .map(|(_, v)| v.as_str())
+}
+
+fn session_runtime_context(session: &AdtSession, headers: &HeaderMap) -> RuntimeContext {
+    let mut roles = Vec::new();
+    if let Some(raw_roles) = headers.get("x-roles").and_then(|v| v.to_str().ok()) {
+        for part in raw_roles.split([';', ',']) {
+            let trimmed = part.trim();
+            if !trimmed.is_empty() {
+                roles.push(trimmed.to_owned());
+            }
+        }
+    }
+    RuntimeContext {
+        uname: Some(session.effective_uname()),
+        mandt: Some(DEFAULT_CLIENT.to_owned()),
+        sysid: Some(DEFAULT_SYSTEM_ID.to_owned()),
+        roles,
+        ..RuntimeContext::default()
+    }
 }
 
 fn decode_adt_name(raw: &str) -> String {
@@ -331,10 +393,12 @@ pub async fn systeminformation_handler(
     headers: HeaderMap,
 ) -> Response {
     let cookie_sid = extract_session_cookie(&headers);
-    let (_, csrf) = state.store.ensure_session(None, cookie_sid.as_deref());
+    let (csrf, uname) = state.store.with_session(cookie_sid.as_deref(), |session| {
+        (session.csrf_token.clone(), session.effective_uname())
+    });
     let body = json!({
         "systemID": DEFAULT_SYSTEM_ID,
-        "userName": DEFAULT_USER,
+        "userName": uname,
         "userFullName": DEFAULT_USER_FULL_NAME,
         "client": DEFAULT_CLIENT,
         "language": DEFAULT_LANGUAGE,
@@ -582,14 +646,6 @@ pub async fn nodepath_handler(
     let found = state.store.with_session(cookie_sid.as_deref(), |session| {
         let csrf = session.csrf_token.clone();
         if let Some(obj) = session.find_by_uri(raw_uri) {
-            let cat = match obj.obj_type {
-                AdtObjectType::Clas | AdtObjectType::Intf => "source_library",
-                AdtObjectType::Srvd => "business_services",
-                AdtObjectType::Ddls
-                | AdtObjectType::Bdef
-                | AdtObjectType::Ddlx
-                | AdtObjectType::Dcls => "core_data_services",
-            };
             return Some((
                 csrf,
                 repository_nodepath_xml(
@@ -597,7 +653,7 @@ pub async fn nodepath_handler(
                     &obj.uri(),
                     obj.obj_type.adt_type(),
                     &obj.name,
-                    cat,
+                    obj.obj_type.category_tag(),
                 ),
             ));
         }
@@ -782,7 +838,7 @@ pub async fn create_object_typed(
         let etag = obj.etag();
         let location = obj.uri();
         session.insert_object(obj);
-        let flush_info = session.user_id.is_some().then(|| {
+        let flush_info = session.can_flush_remote().then(|| {
             let flush_gen = session.mark_dirty();
             (session.id.clone(), flush_gen, session.remote_debounce_ms)
         });
@@ -847,10 +903,15 @@ pub async fn post_object_action_typed(
         .map(|s| s.to_ascii_uppercase())
         .unwrap_or_default();
 
+    let provided_lock = extract_lock_handle(params).map(str::to_owned);
+
     let res = state.store.with_session(cookie_sid.as_deref(), |session| {
         let csrf = session.csrf_token.clone();
         let Some(obj) = session.get_object_mut(obj_type, &name) else {
-            return Err((StatusCode::NOT_FOUND, format!("Object `{name}` not found.")));
+            return Err(Err((
+                StatusCode::NOT_FOUND,
+                format!("Object `{name}` not found."),
+            )));
         };
         match action.as_str() {
             "LOCK" => {
@@ -863,19 +924,25 @@ pub async fn post_object_action_typed(
                 ))
             }
             "UNLOCK" => {
+                if let Some(ref provided) = provided_lock
+                    && let Err(lock_err) = obj.verify_lock_handle(Some(provided.as_str()))
+                {
+                    return Err(Ok((csrf, lock_err)));
+                }
                 obj.lock_handle = None;
                 Ok((csrf, "text/plain; charset=utf-8", String::new()))
             }
-            other => Err((
+            other => Err(Err((
                 StatusCode::BAD_REQUEST,
                 format!("Unsupported ADT object action `{other}`."),
-            )),
+            ))),
         }
     });
 
     match res {
         Ok((csrf, ct, body)) => xml_response(StatusCode::OK, ct, body, &csrf, None),
-        Err((status, msg)) => (status, msg).into_response(),
+        Err(Ok((csrf, lock_err))) => lock_error_response(lock_err, &csrf),
+        Err(Err((status, msg))) => (status, msg).into_response(),
     }
 }
 
@@ -884,21 +951,32 @@ pub async fn delete_object_typed(
     headers: &HeaderMap,
     obj_type: AdtObjectType,
     raw_name: &str,
+    params: &HashMap<String, String>,
 ) -> Response {
     let cookie_sid = extract_session_cookie(headers);
     let name = decode_adt_name(raw_name);
-    let removed = state.store.with_session(cookie_sid.as_deref(), |session| {
+    let provided_lock = extract_lock_handle(params).map(str::to_owned);
+
+    let res = state.store.with_session(cookie_sid.as_deref(), |session| {
         let csrf = session.csrf_token.clone();
-        session.remove_object(obj_type, &name).map(|_| {
-            let flush_info = session.user_id.is_some().then(|| {
-                let flush_gen = session.mark_dirty();
-                (session.id.clone(), flush_gen, session.remote_debounce_ms)
-            });
-            (csrf, flush_info)
-        })
+        let Some(obj) = session.get_object(obj_type, &name) else {
+            return Err(Err((
+                StatusCode::NOT_FOUND,
+                format!("Object `{name}` not found."),
+            )));
+        };
+        if let Err(lock_err) = obj.verify_lock_handle(provided_lock.as_deref()) {
+            return Err(Ok((csrf, lock_err)));
+        }
+        session.remove_object(obj_type, &name);
+        let flush_info = session.can_flush_remote().then(|| {
+            let flush_gen = session.mark_dirty();
+            (session.id.clone(), flush_gen, session.remote_debounce_ms)
+        });
+        Ok((csrf, flush_info))
     });
-    match removed {
-        Some((csrf, flush_info)) => {
+    match res {
+        Ok((csrf, flush_info)) => {
             if let Some((sid, flush_gen, debounce_ms)) = flush_info {
                 state
                     .store
@@ -906,7 +984,8 @@ pub async fn delete_object_typed(
             }
             plain_response(StatusCode::OK, String::new(), &csrf, None)
         }
-        None => (StatusCode::NOT_FOUND, format!("Object `{name}` not found.")).into_response(),
+        Err(Ok((csrf, lock_err))) => lock_error_response(lock_err, &csrf),
+        Err(Err((status, msg))) => (status, msg).into_response(),
     }
 }
 
@@ -944,10 +1023,12 @@ pub async fn put_source_typed(
     obj_type: AdtObjectType,
     raw_name: &str,
     include: IncludeKind,
+    params: &HashMap<String, String>,
     body: Bytes,
 ) -> Response {
     let cookie_sid = extract_session_cookie(headers);
     let name = decode_adt_name(raw_name);
+    let provided_lock = extract_lock_handle(params).map(str::to_owned);
     let content = match String::from_utf8(body.to_vec()) {
         Ok(s) => s,
         Err(_) => return (StatusCode::BAD_REQUEST, "Source must be valid UTF-8.").into_response(),
@@ -955,15 +1036,21 @@ pub async fn put_source_typed(
 
     let res = state.store.with_session(cookie_sid.as_deref(), |session| {
         if let Err(limit_err) = session.check_sandbox_limits(0, content.len()) {
-            return Err((StatusCode::PAYLOAD_TOO_LARGE, limit_err));
+            return Err(Err((StatusCode::PAYLOAD_TOO_LARGE, limit_err)));
         }
         let csrf = session.csrf_token.clone();
         let Some(obj) = session.get_object_mut(obj_type, &name) else {
-            return Err((StatusCode::NOT_FOUND, format!("Object `{name}` not found.")));
+            return Err(Err((
+                StatusCode::NOT_FOUND,
+                format!("Object `{name}` not found."),
+            )));
         };
+        if let Err(lock_err) = obj.verify_lock_handle(provided_lock.as_deref()) {
+            return Err(Ok((csrf, lock_err)));
+        }
         obj.write_include(include, content);
         let etag = obj.etag();
-        let flush_info = session.user_id.is_some().then(|| {
+        let flush_info = session.can_flush_remote().then(|| {
             let flush_gen = session.mark_dirty();
             (session.id.clone(), flush_gen, session.remote_debounce_ms)
         });
@@ -979,7 +1066,8 @@ pub async fn put_source_typed(
             }
             plain_response(StatusCode::OK, String::new(), &csrf, Some(&etag))
         }
-        Err((status, msg)) => (status, msg).into_response(),
+        Err(Ok((csrf, lock_err))) => lock_error_response(lock_err, &csrf),
+        Err(Err((status, msg))) => (status, msg).into_response(),
     }
 }
 
@@ -1072,8 +1160,9 @@ pub async fn clas_delete(
     State(st): State<AdtState>,
     h: HeaderMap,
     Path(n): Path<String>,
+    Query(q): Query<HashMap<String, String>>,
 ) -> Response {
-    delete_object_typed(&st, &h, AdtObjectType::Clas, &n).await
+    delete_object_typed(&st, &h, AdtObjectType::Clas, &n, &q).await
 }
 pub async fn clas_get_main(
     State(st): State<AdtState>,
@@ -1087,9 +1176,10 @@ pub async fn clas_put_main(
     State(st): State<AdtState>,
     h: HeaderMap,
     Path(n): Path<String>,
+    Query(q): Query<HashMap<String, String>>,
     b: Bytes,
 ) -> Response {
-    put_source_typed(&st, &h, AdtObjectType::Clas, &n, IncludeKind::Main, b).await
+    put_source_typed(&st, &h, AdtObjectType::Clas, &n, IncludeKind::Main, &q, b).await
 }
 pub async fn clas_post_main(
     State(st): State<AdtState>,
@@ -1115,12 +1205,13 @@ pub async fn clas_put_include(
     State(st): State<AdtState>,
     h: HeaderMap,
     Path((n, inc)): Path<(String, String)>,
+    Query(q): Query<HashMap<String, String>>,
     b: Bytes,
 ) -> Response {
     let Some(kind) = IncludeKind::from_adt_segment(&inc) else {
         return (StatusCode::NOT_FOUND, format!("Unknown include `{inc}`.")).into_response();
     };
-    put_source_typed(&st, &h, AdtObjectType::Clas, &n, kind, b).await
+    put_source_typed(&st, &h, AdtObjectType::Clas, &n, kind, &q, b).await
 }
 pub async fn clas_post_include(
     State(st): State<AdtState>,
@@ -1135,298 +1226,221 @@ pub async fn clas_post_include(
     post_source_action_typed(&st, &h, AdtObjectType::Clas, &n, kind, &q, b).await
 }
 
-// Explicit non-macro thin wrappers (zero extra proc-macro dependencies!)
-pub async fn intf_create(State(st): State<AdtState>, h: HeaderMap, b: Bytes) -> Response {
-    create_object_typed(&st, &h, AdtObjectType::Intf, b).await
-}
-pub async fn intf_get(State(st): State<AdtState>, h: HeaderMap, Path(n): Path<String>) -> Response {
-    get_object_typed(&st, &h, AdtObjectType::Intf, &n).await
-}
-pub async fn intf_post(
-    State(st): State<AdtState>,
-    h: HeaderMap,
-    Path(n): Path<String>,
-    Query(q): Query<HashMap<String, String>>,
-) -> Response {
-    post_object_action_typed(&st, &h, AdtObjectType::Intf, &n, &q).await
-}
-pub async fn intf_delete(
-    State(st): State<AdtState>,
-    h: HeaderMap,
-    Path(n): Path<String>,
-) -> Response {
-    delete_object_typed(&st, &h, AdtObjectType::Intf, &n).await
-}
-pub async fn intf_get_main(
-    State(st): State<AdtState>,
-    h: HeaderMap,
-    Path(n): Path<String>,
-    Query(q): Query<HashMap<String, String>>,
-) -> Response {
-    get_source_typed(&st, &h, AdtObjectType::Intf, &n, IncludeKind::Main, &q).await
-}
-pub async fn intf_put_main(
-    State(st): State<AdtState>,
-    h: HeaderMap,
-    Path(n): Path<String>,
-    b: Bytes,
-) -> Response {
-    put_source_typed(&st, &h, AdtObjectType::Intf, &n, IncludeKind::Main, b).await
-}
-pub async fn intf_post_main(
-    State(st): State<AdtState>,
-    h: HeaderMap,
-    Path(n): Path<String>,
-    Query(q): Query<HashMap<String, String>>,
-    b: Bytes,
-) -> Response {
-    post_source_action_typed(&st, &h, AdtObjectType::Intf, &n, IncludeKind::Main, &q, b).await
-}
-
-pub async fn ddls_create(State(st): State<AdtState>, h: HeaderMap, b: Bytes) -> Response {
-    create_object_typed(&st, &h, AdtObjectType::Ddls, b).await
-}
-pub async fn ddls_get(State(st): State<AdtState>, h: HeaderMap, Path(n): Path<String>) -> Response {
-    get_object_typed(&st, &h, AdtObjectType::Ddls, &n).await
-}
-pub async fn ddls_post(
-    State(st): State<AdtState>,
-    h: HeaderMap,
-    Path(n): Path<String>,
-    Query(q): Query<HashMap<String, String>>,
-) -> Response {
-    post_object_action_typed(&st, &h, AdtObjectType::Ddls, &n, &q).await
-}
-pub async fn ddls_delete(
-    State(st): State<AdtState>,
-    h: HeaderMap,
-    Path(n): Path<String>,
-) -> Response {
-    delete_object_typed(&st, &h, AdtObjectType::Ddls, &n).await
-}
-pub async fn ddls_get_main(
-    State(st): State<AdtState>,
-    h: HeaderMap,
-    Path(n): Path<String>,
-    Query(q): Query<HashMap<String, String>>,
-) -> Response {
-    get_source_typed(&st, &h, AdtObjectType::Ddls, &n, IncludeKind::Main, &q).await
-}
-pub async fn ddls_put_main(
-    State(st): State<AdtState>,
-    h: HeaderMap,
-    Path(n): Path<String>,
-    b: Bytes,
-) -> Response {
-    put_source_typed(&st, &h, AdtObjectType::Ddls, &n, IncludeKind::Main, b).await
-}
-pub async fn ddls_post_main(
-    State(st): State<AdtState>,
-    h: HeaderMap,
-    Path(n): Path<String>,
-    Query(q): Query<HashMap<String, String>>,
-    b: Bytes,
-) -> Response {
-    post_source_action_typed(&st, &h, AdtObjectType::Ddls, &n, IncludeKind::Main, &q, b).await
+macro_rules! define_adt_object_handlers {
+    (
+        $create:ident, $get:ident, $post:ident, $delete:ident,
+        $get_main:ident, $put_main:ident, $post_main:ident, $objectstructure:ident,
+        $variant:expr
+    ) => {
+        pub async fn $create(State(st): State<AdtState>, h: HeaderMap, b: Bytes) -> Response {
+            create_object_typed(&st, &h, $variant, b).await
+        }
+        pub async fn $get(
+            State(st): State<AdtState>,
+            h: HeaderMap,
+            Path(n): Path<String>,
+        ) -> Response {
+            get_object_typed(&st, &h, $variant, &n).await
+        }
+        pub async fn $post(
+            State(st): State<AdtState>,
+            h: HeaderMap,
+            Path(n): Path<String>,
+            Query(q): Query<HashMap<String, String>>,
+        ) -> Response {
+            post_object_action_typed(&st, &h, $variant, &n, &q).await
+        }
+        pub async fn $delete(
+            State(st): State<AdtState>,
+            h: HeaderMap,
+            Path(n): Path<String>,
+            Query(q): Query<HashMap<String, String>>,
+        ) -> Response {
+            delete_object_typed(&st, &h, $variant, &n, &q).await
+        }
+        pub async fn $get_main(
+            State(st): State<AdtState>,
+            h: HeaderMap,
+            Path(n): Path<String>,
+            Query(q): Query<HashMap<String, String>>,
+        ) -> Response {
+            get_source_typed(&st, &h, $variant, &n, IncludeKind::Main, &q).await
+        }
+        pub async fn $put_main(
+            State(st): State<AdtState>,
+            h: HeaderMap,
+            Path(n): Path<String>,
+            Query(q): Query<HashMap<String, String>>,
+            b: Bytes,
+        ) -> Response {
+            put_source_typed(&st, &h, $variant, &n, IncludeKind::Main, &q, b).await
+        }
+        pub async fn $post_main(
+            State(st): State<AdtState>,
+            h: HeaderMap,
+            Path(n): Path<String>,
+            Query(q): Query<HashMap<String, String>>,
+            b: Bytes,
+        ) -> Response {
+            post_source_action_typed(&st, &h, $variant, &n, IncludeKind::Main, &q, b).await
+        }
+        pub async fn $objectstructure(
+            State(st): State<AdtState>,
+            h: HeaderMap,
+            Path(n): Path<String>,
+            Query(q): Query<HashMap<String, String>>,
+        ) -> Response {
+            objectstructure_typed(&st, &h, $variant, &n, &q).await
+        }
+    };
 }
 
-pub async fn bdef_create(State(st): State<AdtState>, h: HeaderMap, b: Bytes) -> Response {
-    create_object_typed(&st, &h, AdtObjectType::Bdef, b).await
-}
-pub async fn bdef_get(State(st): State<AdtState>, h: HeaderMap, Path(n): Path<String>) -> Response {
-    get_object_typed(&st, &h, AdtObjectType::Bdef, &n).await
-}
-pub async fn bdef_post(
-    State(st): State<AdtState>,
-    h: HeaderMap,
-    Path(n): Path<String>,
-    Query(q): Query<HashMap<String, String>>,
-) -> Response {
-    post_object_action_typed(&st, &h, AdtObjectType::Bdef, &n, &q).await
-}
-pub async fn bdef_delete(
-    State(st): State<AdtState>,
-    h: HeaderMap,
-    Path(n): Path<String>,
-) -> Response {
-    delete_object_typed(&st, &h, AdtObjectType::Bdef, &n).await
-}
-pub async fn bdef_get_main(
-    State(st): State<AdtState>,
-    h: HeaderMap,
-    Path(n): Path<String>,
-    Query(q): Query<HashMap<String, String>>,
-) -> Response {
-    get_source_typed(&st, &h, AdtObjectType::Bdef, &n, IncludeKind::Main, &q).await
-}
-pub async fn bdef_put_main(
-    State(st): State<AdtState>,
-    h: HeaderMap,
-    Path(n): Path<String>,
-    b: Bytes,
-) -> Response {
-    put_source_typed(&st, &h, AdtObjectType::Bdef, &n, IncludeKind::Main, b).await
-}
-pub async fn bdef_post_main(
-    State(st): State<AdtState>,
-    h: HeaderMap,
-    Path(n): Path<String>,
-    Query(q): Query<HashMap<String, String>>,
-    b: Bytes,
-) -> Response {
-    post_source_action_typed(&st, &h, AdtObjectType::Bdef, &n, IncludeKind::Main, &q, b).await
+define_adt_object_handlers!(
+    intf_create,
+    intf_get,
+    intf_post,
+    intf_delete,
+    intf_get_main,
+    intf_put_main,
+    intf_post_main,
+    intf_objectstructure_handler,
+    AdtObjectType::Intf
+);
+define_adt_object_handlers!(
+    ddls_create,
+    ddls_get,
+    ddls_post,
+    ddls_delete,
+    ddls_get_main,
+    ddls_put_main,
+    ddls_post_main,
+    ddls_objectstructure_handler,
+    AdtObjectType::Ddls
+);
+define_adt_object_handlers!(
+    bdef_create,
+    bdef_get,
+    bdef_post,
+    bdef_delete,
+    bdef_get_main,
+    bdef_put_main,
+    bdef_post_main,
+    bdef_objectstructure_handler,
+    AdtObjectType::Bdef
+);
+define_adt_object_handlers!(
+    srvd_create,
+    srvd_get,
+    srvd_post,
+    srvd_delete,
+    srvd_get_main,
+    srvd_put_main,
+    srvd_post_main,
+    srvd_objectstructure_handler,
+    AdtObjectType::Srvd
+);
+define_adt_object_handlers!(
+    ddlx_create,
+    ddlx_get,
+    ddlx_post,
+    ddlx_delete,
+    ddlx_get_main,
+    ddlx_put_main,
+    ddlx_post_main,
+    ddlx_objectstructure_handler,
+    AdtObjectType::Ddlx
+);
+define_adt_object_handlers!(
+    dcls_create,
+    dcls_get,
+    dcls_post,
+    dcls_delete,
+    dcls_get_main,
+    dcls_put_main,
+    dcls_post_main,
+    dcls_objectstructure_handler,
+    AdtObjectType::Dcls
+);
+define_adt_object_handlers!(
+    dtel_create,
+    dtel_get,
+    dtel_post,
+    dtel_delete,
+    dtel_get_main,
+    dtel_put_main,
+    dtel_post_main,
+    dtel_objectstructure_handler,
+    AdtObjectType::Dtel
+);
+define_adt_object_handlers!(
+    doma_create,
+    doma_get,
+    doma_post,
+    doma_delete,
+    doma_get_main,
+    doma_put_main,
+    doma_post_main,
+    doma_objectstructure_handler,
+    AdtObjectType::Doma
+);
+define_adt_object_handlers!(
+    stru_create,
+    stru_get,
+    stru_post,
+    stru_delete,
+    stru_get_main,
+    stru_put_main,
+    stru_post_main,
+    stru_objectstructure_handler,
+    AdtObjectType::Stru
+);
+define_adt_object_handlers!(
+    msag_create,
+    msag_get,
+    msag_post,
+    msag_delete,
+    msag_get_main,
+    msag_put_main,
+    msag_post_main,
+    msag_objectstructure_handler,
+    AdtObjectType::Msag
+);
+define_adt_object_handlers!(
+    srvb_create,
+    srvb_get,
+    srvb_post,
+    srvb_delete,
+    srvb_get_main,
+    srvb_put_main,
+    srvb_post_main,
+    srvb_objectstructure_handler,
+    AdtObjectType::Srvb
+);
+
+// DDIC Database Tables (`TABL`): full CRUD for customer `Z*`/`Y*` tables + seamless read-only fallback for built-in `/DMO/*` reference tables.
+
+pub async fn tabl_create(State(st): State<AdtState>, h: HeaderMap, b: Bytes) -> Response {
+    create_object_typed(&st, &h, AdtObjectType::Tabl, b).await
 }
 
-pub async fn srvd_create(State(st): State<AdtState>, h: HeaderMap, b: Bytes) -> Response {
-    create_object_typed(&st, &h, AdtObjectType::Srvd, b).await
-}
-pub async fn srvd_get(State(st): State<AdtState>, h: HeaderMap, Path(n): Path<String>) -> Response {
-    get_object_typed(&st, &h, AdtObjectType::Srvd, &n).await
-}
-pub async fn srvd_post(
-    State(st): State<AdtState>,
-    h: HeaderMap,
-    Path(n): Path<String>,
-    Query(q): Query<HashMap<String, String>>,
-) -> Response {
-    post_object_action_typed(&st, &h, AdtObjectType::Srvd, &n, &q).await
-}
-pub async fn srvd_delete(
-    State(st): State<AdtState>,
-    h: HeaderMap,
-    Path(n): Path<String>,
-) -> Response {
-    delete_object_typed(&st, &h, AdtObjectType::Srvd, &n).await
-}
-pub async fn srvd_get_main(
-    State(st): State<AdtState>,
-    h: HeaderMap,
-    Path(n): Path<String>,
-    Query(q): Query<HashMap<String, String>>,
-) -> Response {
-    get_source_typed(&st, &h, AdtObjectType::Srvd, &n, IncludeKind::Main, &q).await
-}
-pub async fn srvd_put_main(
-    State(st): State<AdtState>,
-    h: HeaderMap,
-    Path(n): Path<String>,
-    b: Bytes,
-) -> Response {
-    put_source_typed(&st, &h, AdtObjectType::Srvd, &n, IncludeKind::Main, b).await
-}
-pub async fn srvd_post_main(
-    State(st): State<AdtState>,
-    h: HeaderMap,
-    Path(n): Path<String>,
-    Query(q): Query<HashMap<String, String>>,
-    b: Bytes,
-) -> Response {
-    post_source_action_typed(&st, &h, AdtObjectType::Srvd, &n, IncludeKind::Main, &q, b).await
-}
-
-pub async fn ddlx_create(State(st): State<AdtState>, h: HeaderMap, b: Bytes) -> Response {
-    create_object_typed(&st, &h, AdtObjectType::Ddlx, b).await
-}
-pub async fn ddlx_get(State(st): State<AdtState>, h: HeaderMap, Path(n): Path<String>) -> Response {
-    get_object_typed(&st, &h, AdtObjectType::Ddlx, &n).await
-}
-pub async fn ddlx_post(
-    State(st): State<AdtState>,
-    h: HeaderMap,
-    Path(n): Path<String>,
-    Query(q): Query<HashMap<String, String>>,
-) -> Response {
-    post_object_action_typed(&st, &h, AdtObjectType::Ddlx, &n, &q).await
-}
-pub async fn ddlx_delete(
-    State(st): State<AdtState>,
-    h: HeaderMap,
-    Path(n): Path<String>,
-) -> Response {
-    delete_object_typed(&st, &h, AdtObjectType::Ddlx, &n).await
-}
-pub async fn ddlx_get_main(
-    State(st): State<AdtState>,
-    h: HeaderMap,
-    Path(n): Path<String>,
-    Query(q): Query<HashMap<String, String>>,
-) -> Response {
-    get_source_typed(&st, &h, AdtObjectType::Ddlx, &n, IncludeKind::Main, &q).await
-}
-pub async fn ddlx_put_main(
-    State(st): State<AdtState>,
-    h: HeaderMap,
-    Path(n): Path<String>,
-    b: Bytes,
-) -> Response {
-    put_source_typed(&st, &h, AdtObjectType::Ddlx, &n, IncludeKind::Main, b).await
-}
-pub async fn ddlx_post_main(
-    State(st): State<AdtState>,
-    h: HeaderMap,
-    Path(n): Path<String>,
-    Query(q): Query<HashMap<String, String>>,
-    b: Bytes,
-) -> Response {
-    post_source_action_typed(&st, &h, AdtObjectType::Ddlx, &n, IncludeKind::Main, &q, b).await
-}
-
-pub async fn dcls_create(State(st): State<AdtState>, h: HeaderMap, b: Bytes) -> Response {
-    create_object_typed(&st, &h, AdtObjectType::Dcls, b).await
-}
-pub async fn dcls_get(State(st): State<AdtState>, h: HeaderMap, Path(n): Path<String>) -> Response {
-    get_object_typed(&st, &h, AdtObjectType::Dcls, &n).await
-}
-pub async fn dcls_post(
-    State(st): State<AdtState>,
-    h: HeaderMap,
-    Path(n): Path<String>,
-    Query(q): Query<HashMap<String, String>>,
-) -> Response {
-    post_object_action_typed(&st, &h, AdtObjectType::Dcls, &n, &q).await
-}
-pub async fn dcls_delete(
-    State(st): State<AdtState>,
-    h: HeaderMap,
-    Path(n): Path<String>,
-) -> Response {
-    delete_object_typed(&st, &h, AdtObjectType::Dcls, &n).await
-}
-pub async fn dcls_get_main(
-    State(st): State<AdtState>,
-    h: HeaderMap,
-    Path(n): Path<String>,
-    Query(q): Query<HashMap<String, String>>,
-) -> Response {
-    get_source_typed(&st, &h, AdtObjectType::Dcls, &n, IncludeKind::Main, &q).await
-}
-pub async fn dcls_put_main(
-    State(st): State<AdtState>,
-    h: HeaderMap,
-    Path(n): Path<String>,
-    b: Bytes,
-) -> Response {
-    put_source_typed(&st, &h, AdtObjectType::Dcls, &n, IncludeKind::Main, b).await
-}
-pub async fn dcls_post_main(
-    State(st): State<AdtState>,
-    h: HeaderMap,
-    Path(n): Path<String>,
-    Query(q): Query<HashMap<String, String>>,
-    b: Bytes,
-) -> Response {
-    post_source_action_typed(&st, &h, AdtObjectType::Dcls, &n, IncludeKind::Main, &q, b).await
-}
-
-/// Read-only `/DMO/*` DDIC tables metadata (`GET /sap/bc/adt/ddic/tables/{name}`)
+/// Customer `Z*`/`Y*` `TABL` or read-only `/DMO/*` DDIC table metadata (`GET /sap/bc/adt/ddic/tables/{name}`).
 pub async fn ddic_table_get(
     State(state): State<AdtState>,
     headers: HeaderMap,
     Path(raw_name): Path<String>,
 ) -> Response {
     let cookie_sid = extract_session_cookie(&headers);
-    let (_, csrf) = state.store.ensure_session(None, cookie_sid.as_deref());
     let name = decode_adt_name(&raw_name);
+    let (csrf, custom_found) = state.store.with_session(cookie_sid.as_deref(), |session| {
+        let found = session.get_object(AdtObjectType::Tabl, &name).map(|obj| {
+            let (ct, xml) = object_metadata_xml(obj);
+            (ct, xml, obj.etag())
+        });
+        (session.csrf_token.clone(), found)
+    });
+    if let Some((ct, xml, etag)) = custom_found {
+        return xml_response(StatusCode::OK, ct, xml, &csrf, Some(&etag));
+    }
     let Some(schema) = builtin_dmo_schemas().into_iter().find(|s| s.name == name) else {
         return (StatusCode::NOT_FOUND, format!("Table `{name}` not found.")).into_response();
     };
@@ -1439,15 +1453,93 @@ pub async fn ddic_table_get(
     )
 }
 
-/// Read-only `/DMO/*` DDIC tables DDL source (`GET /sap/bc/adt/ddic/tables/{name}/source/main`)
+pub async fn tabl_post(
+    State(state): State<AdtState>,
+    headers: HeaderMap,
+    Path(raw_name): Path<String>,
+    Query(params): Query<HashMap<String, String>>,
+) -> Response {
+    let cookie_sid = extract_session_cookie(&headers);
+    let name = decode_adt_name(&raw_name);
+    let (csrf, has_custom) = state.store.with_session(cookie_sid.as_deref(), |session| {
+        (
+            session.csrf_token.clone(),
+            session.get_object(AdtObjectType::Tabl, &name).is_some(),
+        )
+    });
+    if has_custom {
+        return post_object_action_typed(&state, &headers, AdtObjectType::Tabl, &raw_name, &params)
+            .await;
+    }
+    if builtin_dmo_schemas().iter().any(|s| s.name == name) {
+        return adt_exception_response(
+            StatusCode::FORBIDDEN,
+            "ExceptionResourceReadOnly",
+            &format!("Built-in `/DMO/*` reference table `{name}` is read-only."),
+            &csrf,
+        );
+    }
+    (StatusCode::NOT_FOUND, format!("Table `{name}` not found.")).into_response()
+}
+
+pub async fn tabl_delete(
+    State(state): State<AdtState>,
+    headers: HeaderMap,
+    Path(raw_name): Path<String>,
+    Query(params): Query<HashMap<String, String>>,
+) -> Response {
+    let cookie_sid = extract_session_cookie(&headers);
+    let name = decode_adt_name(&raw_name);
+    let (csrf, has_custom) = state.store.with_session(cookie_sid.as_deref(), |session| {
+        (
+            session.csrf_token.clone(),
+            session.get_object(AdtObjectType::Tabl, &name).is_some(),
+        )
+    });
+    if has_custom {
+        return delete_object_typed(&state, &headers, AdtObjectType::Tabl, &raw_name, &params)
+            .await;
+    }
+    if builtin_dmo_schemas().iter().any(|s| s.name == name) {
+        return adt_exception_response(
+            StatusCode::FORBIDDEN,
+            "ExceptionResourceReadOnly",
+            &format!(
+                "Built-in `/DMO/*` reference table `{name}` is read-only and cannot be deleted."
+            ),
+            &csrf,
+        );
+    }
+    (StatusCode::NOT_FOUND, format!("Table `{name}` not found.")).into_response()
+}
+
+/// Customer `Z*`/`Y*` `TABL` or read-only `/DMO/*` DDIC table DDL source (`GET /sap/bc/adt/ddic/tables/{name}/source/main`).
 pub async fn ddic_table_get_main(
     State(state): State<AdtState>,
     headers: HeaderMap,
     Path(raw_name): Path<String>,
+    Query(params): Query<HashMap<String, String>>,
 ) -> Response {
     let cookie_sid = extract_session_cookie(&headers);
-    let (_, csrf) = state.store.ensure_session(None, cookie_sid.as_deref());
     let name = decode_adt_name(&raw_name);
+    let version = params
+        .get("version")
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_else(|| "workingarea".to_owned());
+    let prefer_inactive = version != "active";
+
+    let (csrf, custom_found) = state.store.with_session(cookie_sid.as_deref(), |session| {
+        let found = session.get_object(AdtObjectType::Tabl, &name).map(|obj| {
+            (
+                obj.read_include(IncludeKind::Main, prefer_inactive),
+                obj.etag(),
+            )
+        });
+        (session.csrf_token.clone(), found)
+    });
+    if let Some((text, etag)) = custom_found {
+        return plain_response(StatusCode::OK, text, &csrf, Some(&etag));
+    }
     let Some(schema) = builtin_dmo_schemas().into_iter().find(|s| s.name == name) else {
         return (StatusCode::NOT_FOUND, format!("Table `{name}` not found.")).into_response();
     };
@@ -1459,15 +1551,72 @@ pub async fn ddic_table_get_main(
     )
 }
 
-/// Read-only `/DMO/*` DDIC tables syntax check (`POST /sap/bc/adt/ddic/tables/{name}/source/main?_action=CHECK`)
+pub async fn tabl_put_main(
+    State(state): State<AdtState>,
+    headers: HeaderMap,
+    Path(raw_name): Path<String>,
+    Query(params): Query<HashMap<String, String>>,
+    body: Bytes,
+) -> Response {
+    let cookie_sid = extract_session_cookie(&headers);
+    let name = decode_adt_name(&raw_name);
+    let (csrf, has_custom) = state.store.with_session(cookie_sid.as_deref(), |session| {
+        (
+            session.csrf_token.clone(),
+            session.get_object(AdtObjectType::Tabl, &name).is_some(),
+        )
+    });
+    if has_custom {
+        return put_source_typed(
+            &state,
+            &headers,
+            AdtObjectType::Tabl,
+            &raw_name,
+            IncludeKind::Main,
+            &params,
+            body,
+        )
+        .await;
+    }
+    if builtin_dmo_schemas().iter().any(|s| s.name == name) {
+        return adt_exception_response(
+            StatusCode::FORBIDDEN,
+            "ExceptionResourceReadOnly",
+            &format!("Built-in `/DMO/*` reference table `{name}` is read-only."),
+            &csrf,
+        );
+    }
+    (StatusCode::NOT_FOUND, format!("Table `{name}` not found.")).into_response()
+}
+
+/// Customer `Z*`/`Y*` `TABL` or read-only `/DMO/*` DDIC table syntax check (`POST /sap/bc/adt/ddic/tables/{name}/source/main?_action=CHECK`).
 pub async fn ddic_table_post_main(
     State(state): State<AdtState>,
     headers: HeaderMap,
     Path(raw_name): Path<String>,
     Query(params): Query<HashMap<String, String>>,
+    body: Bytes,
 ) -> Response {
     let cookie_sid = extract_session_cookie(&headers);
-    let (_, csrf) = state.store.ensure_session(None, cookie_sid.as_deref());
+    let name = decode_adt_name(&raw_name);
+    let (csrf, has_custom) = state.store.with_session(cookie_sid.as_deref(), |session| {
+        (
+            session.csrf_token.clone(),
+            session.get_object(AdtObjectType::Tabl, &name).is_some(),
+        )
+    });
+    if has_custom {
+        return post_source_action_typed(
+            &state,
+            &headers,
+            AdtObjectType::Tabl,
+            &raw_name,
+            IncludeKind::Main,
+            &params,
+            body,
+        )
+        .await;
+    }
     let action = params
         .get("_action")
         .map(|s| s.to_ascii_uppercase())
@@ -1479,7 +1628,6 @@ pub async fn ddic_table_post_main(
         )
             .into_response();
     }
-    let name = decode_adt_name(&raw_name);
     let Some(schema) = builtin_dmo_schemas().into_iter().find(|s| s.name == name) else {
         return (StatusCode::NOT_FOUND, format!("Table `{name}` not found.")).into_response();
     };
@@ -1492,6 +1640,15 @@ pub async fn ddic_table_post_main(
         &csrf,
         None,
     )
+}
+
+pub async fn tabl_objectstructure_handler(
+    State(st): State<AdtState>,
+    h: HeaderMap,
+    Path(n): Path<String>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Response {
+    objectstructure_typed(&st, &h, AdtObjectType::Tabl, &n, &q).await
 }
 
 // ---------------------------------------------------------------------------
@@ -1620,7 +1777,7 @@ pub async fn activation_handler(
                     }
                 }
             }
-            if session.user_id.is_some() {
+            if session.can_flush_remote() {
                 session.mark_dirty();
                 Some(session.id.clone())
             } else {
@@ -1650,16 +1807,18 @@ pub async fn classrun_handler(
     let cookie_sid = extract_session_cookie(&headers);
     let target_class = decode_adt_name(&raw_name);
 
-    let (csrf, files, exists) = state.store.with_session(cookie_sid.as_deref(), |session| {
-        let exists = session
-            .get_object(AdtObjectType::Clas, &target_class)
-            .is_some();
-        (
-            session.csrf_token.clone(),
-            session.collect_source_files(true),
-            exists,
-        )
-    });
+    let (csrf, files, exists, runtime_ctx) =
+        state.store.with_session(cookie_sid.as_deref(), |session| {
+            let exists = session
+                .get_object(AdtObjectType::Clas, &target_class)
+                .is_some();
+            (
+                session.csrf_token.clone(),
+                session.collect_source_files(true),
+                exists,
+                session_runtime_context(session, &headers),
+            )
+        });
 
     if !exists {
         return (
@@ -1686,7 +1845,7 @@ pub async fn classrun_handler(
         }
         ws.entrypoint_class = Some(target_class);
         let prog = compile_workspace(&ws);
-        let mut vm = Vm::new(&prog, VmConfig::default());
+        let mut vm = Vm::with_context(&prog, VmConfig::default(), &runtime_ctx);
         let exec = vm.execute(false);
         let mut out = exec.console.plain_text();
         if let Some(rt_err) = exec.runtime_error {
@@ -1720,7 +1879,7 @@ pub async fn abapunit_handler(
     let target_uri = extract_xml_attr(&body_str, "uri")
         .unwrap_or_else(|| "/sap/bc/adt/oo/classes/zcl_demo_hello".to_owned());
 
-    let (csrf, files, program_uri, program_name) =
+    let (csrf, files, program_uri, program_name, runtime_ctx) =
         state.store.with_session(cookie_sid.as_deref(), |session| {
             let (uri, name) = session
                 .find_by_uri(&target_uri)
@@ -1731,6 +1890,7 @@ pub async fn abapunit_handler(
                 session.collect_source_files(true),
                 uri,
                 name,
+                session_runtime_context(session, &headers),
             )
         });
 
@@ -1743,7 +1903,7 @@ pub async fn abapunit_handler(
             return Vec::new();
         }
         let prog = compile_workspace(&ws);
-        let mut vm = Vm::new(&prog, VmConfig::default());
+        let mut vm = Vm::with_context(&prog, VmConfig::default(), &runtime_ctx);
         let exec = vm.execute(true);
         exec.unit_tests
     })
@@ -2001,6 +2161,80 @@ pub async fn codecompletion_elementinfo_handler(
     }
 }
 
+/// `POST /sap/bc/adt/abapsource/signaturehelp?uri=...#start=L,C` — parameter info / signature help
+/// backed by [`abap_cloud_hir::signature_help_at`].
+pub async fn signature_help_handler(
+    State(state): State<AdtState>,
+    headers: HeaderMap,
+    Query(params): Query<HashMap<String, String>>,
+    body: Bytes,
+) -> Response {
+    let cookie_sid = extract_session_cookie(&headers);
+    let uri = params.get("uri").map(String::as_str).unwrap_or("");
+    let body_src = String::from_utf8_lossy(&body).into_owned();
+    let (base_uri, parsed_line, parsed_col) = parse_adt_uri_position(uri);
+
+    let line = params
+        .get("line")
+        .and_then(|s| s.parse::<u32>().ok())
+        .unwrap_or(parsed_line.max(1) as u32)
+        .max(1);
+    let col_1based = params
+        .get("column")
+        .and_then(|s| s.parse::<u32>().ok())
+        .unwrap_or((parsed_col + 1) as u32)
+        .max(1);
+
+    let (csrf, mut files, active_file) =
+        state.store.with_session(cookie_sid.as_deref(), |session| {
+            let active = resolve_active_aff_name(session, &base_uri);
+            (
+                session.csrf_token.clone(),
+                session.collect_source_files(true),
+                active,
+            )
+        });
+
+    let trimmed_body = body_src.trim_start();
+    if !trimmed_body.is_empty() && !trimmed_body.starts_with('<') {
+        override_workspace_file(&mut files, &active_file, body_src);
+    }
+
+    let Ok(_permit) = state.exec_semaphore.clone().acquire_owned().await else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    let sig = tokio::task::spawn_blocking(move || {
+        signature_help_at(&files, &active_file, line, col_1based)
+    })
+    .await
+    .ok()
+    .flatten();
+
+    let wants_json = headers
+        .get(header::ACCEPT)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|a| a.contains("application/json"));
+
+    if wants_json {
+        let json_body = serde_json::to_string(&sig).unwrap_or_else(|_| "null".to_owned());
+        return xml_response(
+            StatusCode::OK,
+            "application/json; charset=utf-8",
+            json_body,
+            &csrf,
+            None,
+        );
+    }
+
+    xml_response(
+        StatusCode::OK,
+        "application/vnd.sap.adt.abapsource.signaturehelp.v1+xml; charset=utf-8",
+        signature_help_xml(sig.as_ref()),
+        &csrf,
+        None,
+    )
+}
+
 /// `POST /sap/bc/adt/navigation/target?uri=...#start=L,C` — `F3` Go-to-Definition.
 pub async fn navigation_target_handler(
     State(state): State<AdtState>,
@@ -2164,6 +2398,29 @@ fn aff_file_to_adt_meta(
     symbol: &str,
     kind: &str,
 ) -> (String, String, String, String, String) {
+    let low = file.to_ascii_lowercase();
+    if low.starts_with("/dmo/")
+        || (kind == "table" && symbol.to_ascii_uppercase().starts_with("/DMO/"))
+    {
+        let tbl_name = if !symbol.is_empty() && kind == "table" {
+            symbol.to_ascii_uppercase()
+        } else {
+            low.trim_end_matches(".tabl.abap")
+                .trim_end_matches(".tabl.acds")
+                .trim_end_matches(".astabl")
+                .to_ascii_uppercase()
+        };
+        let encoded = tbl_name.to_ascii_lowercase().replace('/', "%2f");
+        let obj_uri = format!("/sap/bc/adt/ddic/tables/{encoded}");
+        return (
+            format!("{obj_uri}/source/main"),
+            obj_uri,
+            "TABL/DT".to_owned(),
+            tbl_name,
+            "/DMO/FLIGHT".to_owned(),
+        );
+    }
+
     if let Some((obj_type, obj_name, include)) = parse_aff_filename(file) {
         let obj_uri = obj_type.object_uri(&obj_name);
         let source_uri = match include {
@@ -2185,7 +2442,6 @@ fn aff_file_to_adt_meta(
         );
     }
 
-    let low = file.to_ascii_lowercase();
     if kind == "table" || low.ends_with(".tabl.abap") || low.ends_with(".astabl") {
         let tbl_name = if !symbol.is_empty() && kind == "table" {
             symbol.to_ascii_uppercase()
@@ -2233,16 +2489,6 @@ pub async fn clas_objectstructure_handler(
     Query(params): Query<HashMap<String, String>>,
 ) -> Response {
     objectstructure_typed(&state, &headers, AdtObjectType::Clas, &raw_name, &params).await
-}
-
-/// `GET /sap/bc/adt/oo/interfaces/{name}/objectstructure`
-pub async fn intf_objectstructure_handler(
-    State(state): State<AdtState>,
-    headers: HeaderMap,
-    Path(raw_name): Path<String>,
-    Query(params): Query<HashMap<String, String>>,
-) -> Response {
-    objectstructure_typed(&state, &headers, AdtObjectType::Intf, &raw_name, &params).await
 }
 
 async fn objectstructure_typed(
@@ -2627,7 +2873,7 @@ pub async fn quickfixes_mutation_handler(
     let flush_info = state.store.with_session(cookie_sid.as_deref(), |session| {
         if let Some(obj) = session.find_by_uri_mut(&base_uri) {
             obj.write_include(IncludeKind::Main, patched.clone());
-            if session.user_id.is_some() {
+            if session.can_flush_remote() {
                 let flush_gen = session.mark_dirty();
                 return Some((session.id.clone(), flush_gen, session.remote_debounce_ms));
             }
@@ -2841,10 +3087,11 @@ async fn datapreview_execute(
         "application/vnd.sap.adt.datapreview.table.v1+xml; charset=utf-8"
     };
 
-    let (csrf, files) = state.store.with_session(cookie_sid.as_deref(), |session| {
+    let (csrf, files, runtime_ctx) = state.store.with_session(cookie_sid.as_deref(), |session| {
         (
             session.csrf_token.clone(),
             session.collect_source_files(true),
+            session_runtime_context(session, headers),
         )
     });
 
@@ -2854,7 +3101,7 @@ async fn datapreview_execute(
     let preview = tokio::task::spawn_blocking(move || {
         let ws = lower_workspace(&files);
         let prog = compile_workspace(&ws);
-        let mut vm = Vm::new(&prog, VmConfig::default());
+        let mut vm = Vm::with_context(&prog, VmConfig::default(), &runtime_ctx);
         vm.preview_entity(&entity_name, &HashMap::new(), max_rows)
             .map_err(|e| e.message)
     })
@@ -2869,6 +3116,228 @@ async fn datapreview_execute(
             None,
         ),
         Ok(Err(msg)) => (StatusCode::BAD_REQUEST, msg).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, format!("{e}")).into_response(),
+    }
+}
+
+/// `GET /sap/bc/adt/playground/odata` — lists exposed OData V4 services (`SRVD`) in the active workspace.
+pub async fn odata_preview_root_handler(
+    State(state): State<AdtState>,
+    headers: HeaderMap,
+) -> Response {
+    let cookie_sid = extract_session_cookie(&headers);
+    let (csrf, files) = state.store.with_session(cookie_sid.as_deref(), |session| {
+        (
+            session.csrf_token.clone(),
+            session.collect_source_files(true),
+        )
+    });
+
+    let Ok(_permit) = state.exec_semaphore.clone().acquire_owned().await else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    let listing = tokio::task::spawn_blocking(move || {
+        let ws = lower_workspace(&files);
+        if ws.has_errors() {
+            let diags: Vec<serde_json::Value> = ws
+                .diagnostics
+                .iter()
+                .map(|d| {
+                    json!({
+                        "file": d.loc.file,
+                        "line": d.loc.line,
+                        "column": d.loc.column,
+                        "code": d.code,
+                        "message": d.message,
+                    })
+                })
+                .collect();
+            return Err(json!({
+                "error": {
+                    "code": "COMPILATION_FAILED",
+                    "message": "Workspace contains compilation errors",
+                    "diagnostics": diags,
+                }
+            }));
+        }
+        let prog = compile_workspace(&ws);
+        let services = prog.odata_services();
+        Ok(json!({ "services": services }))
+    })
+    .await;
+
+    match listing {
+        Ok(Ok(val)) => xml_response(
+            StatusCode::OK,
+            "application/json; charset=utf-8",
+            val.to_string(),
+            &csrf,
+            None,
+        ),
+        Ok(Err(val)) => xml_response(
+            StatusCode::BAD_REQUEST,
+            "application/json; charset=utf-8",
+            val.to_string(),
+            &csrf,
+            None,
+        ),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, format!("{e}")).into_response(),
+    }
+}
+
+/// `ANY /sap/bc/adt/playground/odata/{*path}` — OData V4 live preview backed by
+/// [`abap_cloud_vm::Vm::handle_odata_request`] against the active ADT workspace.
+pub async fn odata_preview_handler(
+    State(state): State<AdtState>,
+    method: Method,
+    headers: HeaderMap,
+    Path(raw_path): Path<String>,
+    Query(query): Query<HashMap<String, String>>,
+    body: Bytes,
+) -> Response {
+    let cookie_sid = extract_session_cookie(&headers);
+    let body_str = String::from_utf8_lossy(&body).into_owned();
+
+    let mut req_headers: HashMap<String, String> = HashMap::new();
+    for (k, v) in &headers {
+        if let Ok(s) = v.to_str() {
+            req_headers.insert(k.as_str().to_owned(), s.to_owned());
+        }
+    }
+
+    let (csrf, files, srvb_bindings, runtime_ctx) =
+        state.store.with_session(cookie_sid.as_deref(), |session| {
+            // Map any `SRVB` object names in the session to their bound `SRVD` name so clients
+            // can invoke either `/odata/<SRVD>/...` or `/odata/<SRVB>/...`.
+            let mut bindings: HashMap<String, String> = HashMap::new();
+            for obj in session.objects.values() {
+                if obj.obj_type == AdtObjectType::Srvb {
+                    let src = obj.read_include(IncludeKind::Main, true);
+                    if let Ok(val) = serde_json::from_str::<serde_json::Value>(&src)
+                        && let Some(srvd_name) = val
+                            .get("services")
+                            .and_then(|s| s.as_array())
+                            .and_then(|arr| arr.first())
+                            .and_then(|first| first.get("serviceDefinition"))
+                            .and_then(serde_json::Value::as_str)
+                    {
+                        bindings.insert(obj.name.clone(), srvd_name.trim().to_ascii_uppercase());
+                    }
+                }
+            }
+            (
+                session.csrf_token.clone(),
+                session.collect_source_files(true),
+                bindings,
+                session_runtime_context(session, &headers),
+            )
+        });
+
+    let Ok(_permit) = state.exec_semaphore.clone().acquire_owned().await else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+
+    let method_str = method.as_str().to_owned();
+    let result = tokio::task::spawn_blocking(move || {
+        let ws = lower_workspace(&files);
+        if ws.has_errors() {
+            let diags: Vec<serde_json::Value> = ws
+                .diagnostics
+                .iter()
+                .map(|d| {
+                    json!({
+                        "file": d.loc.file,
+                        "line": d.loc.line,
+                        "column": d.loc.column,
+                        "code": d.code,
+                        "message": d.message,
+                    })
+                })
+                .collect();
+            return Err(json!({
+                "error": {
+                    "code": "COMPILATION_FAILED",
+                    "message": "Workspace contains compilation errors",
+                    "diagnostics": diags,
+                }
+            }));
+        }
+        let prog = compile_workspace(&ws);
+
+        // Normalize path: strip optional leading `/` or `v4/` prefix.
+        let trimmed = raw_path.trim_start_matches('/');
+        let without_v4 = trimmed
+            .strip_prefix("v4/")
+            .or_else(|| trimmed.strip_prefix("V4/"))
+            .unwrap_or(trimmed);
+
+        let mut segs = without_v4.splitn(2, '/');
+        let first_seg = segs.next().unwrap_or("");
+        let rest = segs.next().unwrap_or("");
+        let first_up = decode_adt_name(first_seg);
+
+        let (explicit_srv, odata_path) = if first_seg.is_empty()
+            || first_seg.eq_ignore_ascii_case("$metadata")
+            || first_seg.eq_ignore_ascii_case("$batch")
+        {
+            (None, format!("/{without_v4}"))
+        } else if prog.services.contains_key(&first_up) {
+            (Some(first_up), format!("/{rest}"))
+        } else if let Some(bound_srvd) = srvb_bindings.get(&first_up)
+            && prog.services.contains_key(bound_srvd)
+        {
+            (Some(bound_srvd.clone()), format!("/{rest}"))
+        } else {
+            (Some(first_up), format!("/{rest}"))
+        };
+
+        let req_data = HttpRequestData {
+            method: method_str,
+            path: odata_path,
+            query,
+            headers: req_headers,
+            body: body_str,
+        };
+        let mut vm = Vm::with_context(&prog, VmConfig::default(), &runtime_ctx);
+        Ok(vm.handle_odata_request(explicit_srv.as_deref(), &req_data, JsonKeyMode::CamelCase))
+    })
+    .await;
+
+    match result {
+        Ok(Ok(invoke)) => {
+            let status = StatusCode::from_u16(invoke.response.status)
+                .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+            let mut resp = (status, invoke.response.body).into_response();
+            let mut has_ct = false;
+            for (k, v) in invoke.response.headers {
+                if let (Ok(name), Ok(val)) = (
+                    axum::http::HeaderName::from_bytes(k.as_bytes()),
+                    HeaderValue::from_str(&v),
+                ) {
+                    if name == header::CONTENT_TYPE {
+                        has_ct = true;
+                    }
+                    resp.headers_mut().insert(name, val);
+                }
+            }
+            if !has_ct {
+                resp.headers_mut().insert(
+                    header::CONTENT_TYPE,
+                    HeaderValue::from_static("application/json; charset=utf-8"),
+                );
+            }
+            if let Ok(v) = HeaderValue::from_str(&csrf) {
+                resp.headers_mut().insert("x-csrf-token", v);
+            }
+            resp
+        }
+        Ok(Err(val)) => xml_response(
+            StatusCode::BAD_REQUEST,
+            "application/json; charset=utf-8",
+            val.to_string(),
+            &csrf,
+            None,
+        ),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, format!("{e}")).into_response(),
     }
 }
