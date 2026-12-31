@@ -707,7 +707,9 @@ impl<'p> Vm<'p> {
             ))),
             offset: None,
             unions: Vec::new(),
-            privileged_access: false,
+            // ADT F8 Data Preview is a developer inspection tool (no PFCG user context).
+            // ABAP SQL `SELECT` and OData V4 enforce DCL unless `WITH PRIVILEGED ACCESS` / `roles: ['*']`.
+            privileged_access: true,
         };
 
         // Ensure a dummy frame exists in case a default expression needs evaluation
