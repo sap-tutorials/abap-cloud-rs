@@ -1069,6 +1069,40 @@ fn infer_select_row_type(query: &QueryPlan, ws: &HirWorkspace, env: &MethodEnv) 
                 },
                 _ => None,
             },
+            SqlSourceKind::Hierarchy(hspec) => {
+                let mut fields = match &hspec.source.kind {
+                    SqlSourceKind::NamedEntity { name, .. } => match ws.global_types.get(name) {
+                        Some(AbapType::Struct(st)) => st.fields.clone(),
+                        _ => Vec::new(),
+                    },
+                    SqlSourceKind::HostTable(hexpr) => match infer_expr_type(hexpr, ws, env) {
+                        AbapType::Table(tt) => match &tt.row_type {
+                            AbapType::Struct(st) => st.fields.clone(),
+                            _ => Vec::new(),
+                        },
+                        _ => Vec::new(),
+                    },
+                    SqlSourceKind::Hierarchy(_) => Vec::new(),
+                };
+                for hcol in [
+                    "HIERARCHY_RANK",
+                    "HIERARCHY_LEVEL",
+                    "HIERARCHY_PARENT_RANK",
+                    "HIERARCHY_TREE_SIZE",
+                    "HIERARCHY_IS_ORPHAN",
+                ] {
+                    if !fields.iter().any(|f| f.name == hcol) {
+                        fields.push(abap_cloud_value::StructField {
+                            name: hcol.into(),
+                            ty: AbapType::Int4,
+                        });
+                    }
+                }
+                Some(Rc::new(StructType {
+                    name: Some("HIERARCHY".into()),
+                    fields,
+                }))
+            }
         }
     };
 

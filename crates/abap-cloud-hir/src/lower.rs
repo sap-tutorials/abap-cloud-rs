@@ -26,7 +26,10 @@ use crate::model::{
     LoopGroupBySpec, LoopTarget, ParamKind, RapHandlerKind, RapPrecheckOp, ReadTarget,
     SourceFileInput, TableLookup, Visibility,
 };
-use crate::sql_lower::{lower_abap_db_dml, lower_abap_select, lower_abap_with_select};
+use crate::sql_lower::{
+    lower_abap_db_dml, lower_abap_select, lower_abap_with_select, lower_close_cursor,
+    lower_fetch_cursor, lower_open_cursor,
+};
 use crate::srvd_dcl_lower::{lower_dcl_files, lower_srvd_files};
 use crate::table_lower::{is_ddic_table_file, lower_table_files};
 use crate::types_lower::{
@@ -3606,6 +3609,43 @@ fn lower_single_stmt(stmt: &Statement, ctx: &mut MethodLowerCtx<'_>) -> Option<H
         K::WithStmt => match lower_abap_with_select(&toks, &scope, Vec::new(), false) {
             Ok(sel) => Some(HirStmt {
                 kind: HirStmtKind::Select(Box::new(sel)),
+                loc,
+            }),
+            Err(err) => {
+                ctx.report_err(loc, err);
+                None
+            }
+        },
+        K::OpenCursorStmt => match lower_open_cursor(&toks, &scope) {
+            Ok((cursor, sel)) => Some(HirStmt {
+                kind: HirStmtKind::OpenCursor {
+                    cursor,
+                    select: Box::new(sel),
+                },
+                loc,
+            }),
+            Err(err) => {
+                ctx.report_err(loc, err);
+                None
+            }
+        },
+        K::FetchCursorStmt => match lower_fetch_cursor(&toks, &scope) {
+            Ok((cursor, target, package_size)) => Some(HirStmt {
+                kind: HirStmtKind::FetchNextCursor {
+                    cursor,
+                    target,
+                    package_size,
+                },
+                loc,
+            }),
+            Err(err) => {
+                ctx.report_err(loc, err);
+                None
+            }
+        },
+        K::CloseCursorStmt => match lower_close_cursor(&toks, &scope) {
+            Ok(cursor) => Some(HirStmt {
+                kind: HirStmtKind::CloseCursor { cursor },
                 loc,
             }),
             Err(err) => {

@@ -11,7 +11,7 @@ use crate::dmo_schema::DdicTableSchema;
 use crate::rap_ir::{
     HirEmlCommit, HirEmlGetPermissions, HirEmlModify, HirEmlRead, HirEmlSetLocks, RapBdef,
 };
-use crate::sql_ir::{CdsViewDef, DbDmlKind, HirSelect};
+use crate::sql_ir::{CdsViewDef, DbDmlKind, HirSelect, SelectIntoTarget, SqlExpr};
 use crate::srvd_dcl_lower::{DclRoleDef, ServiceDefinition};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -477,6 +477,18 @@ pub enum HirStmtKind {
     },
     Assert(HirExpr),
     Select(Box<HirSelect>),
+    OpenCursor {
+        cursor: HirPlace,
+        select: Box<HirSelect>,
+    },
+    FetchNextCursor {
+        cursor: HirExpr,
+        target: SelectIntoTarget,
+        package_size: Option<SqlExpr>,
+    },
+    CloseCursor {
+        cursor: HirExpr,
+    },
     DbDml(Box<DbDmlKind>),
     EmlModify(Box<HirEmlModify>),
     EmlRead(Box<HirEmlRead>),

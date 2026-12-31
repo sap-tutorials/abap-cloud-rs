@@ -2394,6 +2394,7 @@ impl Vm<'_> {
             up_to_rows: None,
             offset: None,
             unions: Vec::new(),
+            privileged_access: true,
         };
         let mut rows = self.eval_query_plan(&plan, &HashMap::new(), loc, 0)?.rows;
 

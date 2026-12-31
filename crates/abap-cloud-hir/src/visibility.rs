@@ -1877,6 +1877,26 @@ fn check_stmts(
                 }
                 check_stmts(caller_cls, &sel.loop_body, env, ctx, diagnostics);
             }
+            HirStmtKind::OpenCursor { cursor, .. } => {
+                record_place_decls(cursor, env);
+            }
+            HirStmtKind::FetchNextCursor { cursor, target, .. } => {
+                check_expr(caller_cls, cursor, None, loc, env, ctx, diagnostics);
+                match target {
+                    crate::sql_ir::SelectIntoTarget::Table { place, .. }
+                    | crate::sql_ir::SelectIntoTarget::WorkArea { place, .. } => {
+                        record_place_decls(place, env);
+                    }
+                    crate::sql_ir::SelectIntoTarget::ScalarList(list) => {
+                        for p in list {
+                            record_place_decls(p, env);
+                        }
+                    }
+                }
+            }
+            HirStmtKind::CloseCursor { cursor } => {
+                check_expr(caller_cls, cursor, None, loc, env, ctx, diagnostics);
+            }
             HirStmtKind::EmlModify(m) => {
                 for p in [&m.mapped_target, &m.failed_target, &m.reported_target]
                     .into_iter()

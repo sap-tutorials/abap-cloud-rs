@@ -171,6 +171,13 @@ enum VmSignalKind {
 }
 
 #[derive(Debug, Clone)]
+pub(crate) struct SqlCursorState {
+    pub(crate) rel: crate::sql_exec::RelationResult,
+    pub(crate) offset: usize,
+    pub(crate) single_scalar_proj: bool,
+}
+
+#[derive(Debug, Clone)]
 struct BeforeUnwindHandler {
     try_id: u64,
     frame_depth: usize,
@@ -386,6 +393,8 @@ pub struct Vm<'p> {
     pub(crate) outbound_transport: Option<Box<dyn crate::http_client::OutboundHttpTransport>>,
     pub(crate) pending_http_request: Option<crate::http_client::OutboundHttpRequest>,
     pub(crate) db: InMemoryDb,
+    pub(crate) sql_cursors: HashMap<i32, SqlCursorState>,
+    next_sql_cursor_id: i32,
     pub(crate) rap_buffer: RapTransactionalBuffer,
     /// Committed RAP business events flushed on `COMMIT ENTITIES`.
     pub rap_events: Vec<RapRaisedEvent>,
@@ -471,6 +480,8 @@ impl<'p> Vm<'p> {
             outbound_transport: None,
             pending_http_request: None,
             db,
+            sql_cursors: HashMap::new(),
+            next_sql_cursor_id: 1,
             rap_buffer: RapTransactionalBuffer::default(),
             rap_events: Vec::new(),
             rap_pending_events: Vec::new(),
@@ -654,6 +665,7 @@ impl<'p> Vm<'p> {
             ))),
             offset: None,
             unions: Vec::new(),
+            privileged_access: false,
         };
 
         // Ensure a dummy frame exists in case a default expression needs evaluation
@@ -4668,6 +4680,22 @@ impl<'p> Vm<'p> {
                 }
                 Ok(FlowOutcome::Normal)
             }
+            HirStmtKind::OpenCursor { cursor, select } => {
+                self.exec_open_cursor(cursor, select, loc)?;
+                Ok(FlowOutcome::Normal)
+            }
+            HirStmtKind::FetchNextCursor {
+                cursor,
+                target,
+                package_size,
+            } => {
+                self.exec_fetch_next_cursor(cursor, target, package_size.as_ref(), loc)?;
+                Ok(FlowOutcome::Normal)
+            }
+            HirStmtKind::CloseCursor { cursor } => {
+                self.exec_close_cursor(cursor, loc)?;
+                Ok(FlowOutcome::Normal)
+            }
             HirStmtKind::DbDml(dml) => {
                 self.exec_db_dml(dml, loc)?;
                 Ok(FlowOutcome::Normal)
@@ -5657,9 +5685,181 @@ impl<'p> Vm<'p> {
         Ok(FlowOutcome::Normal)
     }
 
+    fn exec_open_cursor(
+        &mut self,
+        cursor: &HirPlace,
+        select: &abap_cloud_hir::HirSelect,
+        loc: &SourceLoc,
+    ) -> Result<(), VmSignal> {
+        let rel = self.eval_query_plan(&select.query, &HashMap::new(), loc, 0)?;
+        let handle = self.next_sql_cursor_id.max(1);
+        self.next_sql_cursor_id = handle.saturating_add(1);
+        let single_scalar_proj = select.query.projections.len() == 1
+            && matches!(select.query.projections[0], SelectItem::Expr { .. });
+        self.sql_cursors.insert(
+            handle,
+            SqlCursorState {
+                rel,
+                offset: 0,
+                single_scalar_proj,
+            },
+        );
+        self.write_place(cursor, AssignOp::Assign, AbapValue::Int4(handle), loc)?;
+        self.sy.subrc = 0;
+        self.sy.dbcnt = 0;
+        Ok(())
+    }
+
+    fn exec_fetch_next_cursor(
+        &mut self,
+        cursor_expr: &HirExpr,
+        target: &SelectIntoTarget,
+        package_size: Option<&abap_cloud_hir::SqlExpr>,
+        loc: &SourceLoc,
+    ) -> Result<(), VmSignal> {
+        let handle_val = self.eval_expr(cursor_expr, None, loc)?;
+        let handle = handle_val.to_i64().unwrap_or(0) as i32;
+
+        let Some(cur_state) = self.sql_cursors.get(&handle).cloned() else {
+            return Err(self.raise_system_exception(
+                "CX_SY_OPEN_SQL_DB",
+                format!("Invalid or closed database cursor handle `{handle}`"),
+                loc,
+            ));
+        };
+
+        let total_rows = cur_state.rel.rows.len();
+        let start = cur_state.offset;
+
+        match target {
+            SelectIntoTarget::Table { appending, .. } => {
+                let pkg_n = if let Some(pkg_expr) = package_size {
+                    let v = match pkg_expr {
+                        abap_cloud_hir::SqlExpr::ColumnPath { segments } if segments.len() == 1 => {
+                            self.eval_expr(&HirExpr::Var(segments[0].name.clone()), None, loc)
+                                .unwrap_or(AbapValue::Int4(0))
+                        }
+                        other => self.eval_sql_expr_scalar(other, loc)?,
+                    };
+                    let n = v.to_i64().unwrap_or(0);
+                    if n <= 0 {
+                        total_rows.saturating_sub(start)
+                    } else {
+                        n as usize
+                    }
+                } else {
+                    total_rows.saturating_sub(start)
+                };
+
+                if start >= total_rows {
+                    // Exhausted: clear non-appending table target (or initialize inline target as empty)
+                    if !*appending {
+                        self.write_target_table_batch(
+                            target,
+                            None,
+                            &cur_state.rel.row_type,
+                            &[],
+                            &[],
+                            loc,
+                        )?;
+                    }
+                    self.sy.subrc = 4;
+                    self.sy.dbcnt = start as i32;
+                    return Ok(());
+                }
+
+                let end = (start + pkg_n).min(total_rows);
+                let batch_rows = &cur_state.rel.rows[start..end];
+                let batch_nulls = if end <= cur_state.rel.null_flags.len() {
+                    &cur_state.rel.null_flags[start..end]
+                } else {
+                    &[]
+                };
+                self.write_target_table_batch(
+                    target,
+                    None,
+                    &cur_state.rel.row_type,
+                    batch_rows,
+                    batch_nulls,
+                    loc,
+                )?;
+                if let Some(st) = self.sql_cursors.get_mut(&handle) {
+                    st.offset = end;
+                }
+                self.sy.subrc = 0;
+                self.sy.dbcnt = end as i32;
+            }
+            SelectIntoTarget::WorkArea { .. } | SelectIntoTarget::ScalarList(_) => {
+                if start >= total_rows {
+                    self.sy.subrc = 4;
+                    self.sy.dbcnt = start as i32;
+                    return Ok(());
+                }
+                let row = cur_state.rel.rows[start].clone();
+                let row_nulls = cur_state
+                    .rel
+                    .null_flags
+                    .get(start)
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
+                self.write_target_row(
+                    target,
+                    None,
+                    cur_state.single_scalar_proj,
+                    &cur_state.rel.row_type,
+                    AbapValue::Struct(Box::new(row)),
+                    row_nulls,
+                    loc,
+                )?;
+                let next_offset = start + 1;
+                if let Some(st) = self.sql_cursors.get_mut(&handle) {
+                    st.offset = next_offset;
+                }
+                self.sy.subrc = 0;
+                self.sy.dbcnt = next_offset as i32;
+            }
+        }
+
+        Ok(())
+    }
+
+    fn exec_close_cursor(
+        &mut self,
+        cursor_expr: &HirExpr,
+        loc: &SourceLoc,
+    ) -> Result<(), VmSignal> {
+        let handle_val = self.eval_expr(cursor_expr, None, loc)?;
+        let handle = handle_val.to_i64().unwrap_or(0) as i32;
+        self.sql_cursors.remove(&handle);
+        if let Some(place) = expr_to_assignable_place(cursor_expr) {
+            self.write_place(&place, AssignOp::Assign, AbapValue::Int4(0), loc)?;
+        }
+        self.sy.subrc = 0;
+        Ok(())
+    }
+
     fn write_select_table_batch(
         &mut self,
         desc: &SelectDescriptor,
+        src_row_ty: &Rc<StructType>,
+        batch_rows: &[StructValue],
+        batch_nulls: &[Vec<bool>],
+        loc: &SourceLoc,
+    ) -> Result<(), VmSignal> {
+        self.write_target_table_batch(
+            &desc.spec.target,
+            desc.spec.indicators.as_ref(),
+            src_row_ty,
+            batch_rows,
+            batch_nulls,
+            loc,
+        )
+    }
+
+    fn write_target_table_batch(
+        &mut self,
+        target: &SelectIntoTarget,
+        indicators: Option<&SqlIndicatorsSpec>,
         src_row_ty: &Rc<StructType>,
         batch_rows: &[StructValue],
         batch_nulls: &[Vec<bool>],
@@ -5669,7 +5869,7 @@ impl<'p> Vm<'p> {
             place,
             corresponding,
             appending,
-        } = &desc.spec.target
+        } = target
         else {
             return Ok(());
         };
@@ -5680,7 +5880,10 @@ impl<'p> Vm<'p> {
                 ..
             }
         );
-        if is_inline {
+        let inline_append_existing = is_inline
+            && *appending
+            && matches!(self.read_place(place, loc), Ok(AbapValue::Table(_)));
+        if is_inline && !inline_append_existing {
             let tt = Rc::new(TableType {
                 kind: TableKind::Standard,
                 row_type: AbapType::Struct(Rc::clone(src_row_ty)),
@@ -5691,7 +5894,7 @@ impl<'p> Vm<'p> {
             let mut itab = ItabData::new(tt);
             for (ridx, r) in batch_rows.iter().enumerate() {
                 let mut row_val = AbapValue::Struct(Box::new(r.clone()));
-                if let Some(ind_spec) = &desc.spec.indicators {
+                if let Some(ind_spec) = indicators {
                     let row_nulls = batch_nulls.get(ridx).map(Vec::as_slice).unwrap_or(&[]);
                     apply_indicators(&mut row_val, src_row_ty, row_nulls, ind_spec);
                 }
@@ -5741,7 +5944,7 @@ impl<'p> Vm<'p> {
                         .convert_to(&target_row_ty)
                         .map_err(|e| self.raise_value_error(e, loc))?
                 };
-                if let Some(ind_spec) = &desc.spec.indicators {
+                if let Some(ind_spec) = indicators {
                     let row_nulls = batch_nulls.get(ridx).map(Vec::as_slice).unwrap_or(&[]);
                     apply_indicators(&mut coerced, src_row_ty, row_nulls, ind_spec);
                 }
@@ -5762,7 +5965,30 @@ impl<'p> Vm<'p> {
         row_nulls: &[bool],
         loc: &SourceLoc,
     ) -> Result<(), VmSignal> {
-        let target = &desc.spec.target;
+        let single_scalar_proj = desc.spec.query.projections.len() == 1
+            && matches!(desc.spec.query.projections[0], SelectItem::Expr { .. });
+        self.write_target_row(
+            &desc.spec.target,
+            desc.spec.indicators.as_ref(),
+            single_scalar_proj,
+            src_row_ty,
+            src_row,
+            row_nulls,
+            loc,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn write_target_row(
+        &mut self,
+        target: &SelectIntoTarget,
+        indicators: Option<&SqlIndicatorsSpec>,
+        single_scalar_proj: bool,
+        src_row_ty: &StructType,
+        src_row: AbapValue,
+        row_nulls: &[bool],
+        loc: &SourceLoc,
+    ) -> Result<(), VmSignal> {
         match target {
             SelectIntoTarget::WorkArea {
                 place,
@@ -5775,8 +6001,6 @@ impl<'p> Vm<'p> {
                         ..
                     }
                 );
-                let single_scalar_proj = desc.spec.query.projections.len() == 1
-                    && matches!(desc.spec.query.projections[0], SelectItem::Expr { .. });
                 if is_inline {
                     if single_scalar_proj
                         && let AbapValue::Struct(s) = &src_row
@@ -5785,7 +6009,7 @@ impl<'p> Vm<'p> {
                         self.write_place(place, AssignOp::Assign, s.fields[0].clone(), loc)?;
                     } else {
                         let mut out_val = src_row;
-                        if let Some(ind_spec) = &desc.spec.indicators {
+                        if let Some(ind_spec) = indicators {
                             apply_indicators(&mut out_val, src_row_ty, row_nulls, ind_spec);
                         }
                         self.write_place(place, AssignOp::Assign, out_val, loc)?;
@@ -5796,13 +6020,13 @@ impl<'p> Vm<'p> {
                         let mut dst = AbapValue::initial_for(&cur.abap_type());
                         if *corresponding || dst.move_corresponding_from(&src_row, &[]).is_ok() {
                             let _ = dst.move_corresponding_from(&src_row, &[]);
-                            if let Some(ind_spec) = &desc.spec.indicators {
+                            if let Some(ind_spec) = indicators {
                                 apply_indicators(&mut dst, src_row_ty, row_nulls, ind_spec);
                             }
                             self.write_place(place, AssignOp::Assign, dst, loc)?;
                         } else {
                             let mut out_val = src_row;
-                            if let Some(ind_spec) = &desc.spec.indicators {
+                            if let Some(ind_spec) = indicators {
                                 apply_indicators(&mut out_val, src_row_ty, row_nulls, ind_spec);
                             }
                             self.write_place(place, AssignOp::Assign, out_val, loc)?;
@@ -5912,7 +6136,12 @@ impl<'p> Vm<'p> {
                 self.sy.dbcnt = affected;
                 self.sy.subrc = if had_dup || affected == 0 { 4 } else { 0 };
             }
-            DbDmlKind::Insert { table, source } | DbDmlKind::Modify { table, source } => {
+            DbDmlKind::Insert {
+                table,
+                source,
+                accepting_duplicate_keys: _,
+            }
+            | DbDmlKind::Modify { table, source } => {
                 let is_modify = matches!(dml, DbDmlKind::Modify { .. });
                 let val = self.eval_expr(source, None, loc)?;
                 let Some(store) = self.db.get_table_mut(table) else {
@@ -6047,6 +6276,7 @@ impl<'p> Vm<'p> {
                         up_to_rows: None,
                         offset: None,
                         unions: Vec::new(),
+                        privileged_access: false,
                     };
                     let matched = self.eval_query_plan(&plan, &HashMap::new(), loc, 0)?;
                     if let Some(store) = self.db.get_table_mut(table) {
@@ -10088,6 +10318,21 @@ fn replace_substring_with_info(
         }
     }
     (out, count, last_off, last_len)
+}
+
+fn expr_to_assignable_place(expr: &HirExpr) -> Option<HirPlace> {
+    match expr {
+        HirExpr::Var(name) => Some(HirPlace::Ident {
+            name: name.clone(),
+            inline_decl: false,
+            is_final: false,
+        }),
+        HirExpr::Field { base, field } => Some(HirPlace::Field {
+            base: Box::new(expr_to_assignable_place(base)?),
+            field: field.clone(),
+        }),
+        _ => None,
+    }
 }
 
 fn apply_indicators(

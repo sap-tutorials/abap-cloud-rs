@@ -58,7 +58,7 @@ pub fn builtin_type_by_name(up: &str) -> Option<AbapType> {
     match up {
         "INT1" => Some(AbapType::Int1),
         "INT2" => Some(AbapType::Int2),
-        "I" | "INT4" => Some(AbapType::Int4),
+        "I" | "INT4" | "CURSOR" => Some(AbapType::Int4),
         "INT8" => Some(AbapType::Int8),
         "F" => Some(AbapType::Float),
         "DECFLOAT16" => Some(AbapType::DecFloat16),

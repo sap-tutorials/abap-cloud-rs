@@ -756,6 +756,24 @@ impl<'a> MethodSlotTable<'a> {
                     self.collect_stmt(s);
                 }
             }
+            HirStmtKind::OpenCursor { cursor, .. } => {
+                self.collect_place(cursor);
+            }
+            HirStmtKind::FetchNextCursor { cursor, target, .. } => {
+                self.collect_expr(cursor);
+                match target {
+                    SelectIntoTarget::Table { place, .. }
+                    | SelectIntoTarget::WorkArea { place, .. } => self.collect_place(place),
+                    SelectIntoTarget::ScalarList(places) => {
+                        for p in places {
+                            self.collect_place(p);
+                        }
+                    }
+                }
+            }
+            HirStmtKind::CloseCursor { cursor } => {
+                self.collect_expr(cursor);
+            }
             HirStmtKind::EmlModify(eml) => {
                 for p in [&eml.mapped_target, &eml.failed_target, &eml.reported_target]
                     .into_iter()

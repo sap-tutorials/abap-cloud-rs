@@ -244,6 +244,11 @@ pub enum SyntaxKind {
     ReadReportStmt,
     SystemCallStmt,
 
+    // ABAP SQL cursor statements
+    OpenCursorStmt,
+    FetchCursorStmt,
+    CloseCursorStmt,
+
     #[doc(hidden)]
     __Last,
 }
@@ -537,6 +542,9 @@ const fn kind_from_u16(v: u16) -> SyntaxKind {
         213 => SyntaxKind::InsertReportStmt,
         214 => SyntaxKind::ReadReportStmt,
         215 => SyntaxKind::SystemCallStmt,
+        216 => SyntaxKind::OpenCursorStmt,
+        217 => SyntaxKind::FetchCursorStmt,
+        218 => SyntaxKind::CloseCursorStmt,
         _ => SyntaxKind::UnknownToken,
     }
 }

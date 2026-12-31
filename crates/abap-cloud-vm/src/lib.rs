@@ -9505,4 +9505,573 @@ ENDCLASS.
         );
         assert_eq!(res.console.plain_text(), "sub:Y:0:42");
     }
+
+    // ─── Swarm 2 / WT4: DCL on SELECT, SQL Cursors, DML Polish, Inline HIERARCHY, STRING_AGG & Builtins ──
+
+    #[test]
+    fn s2_wt4_01_dcl_row_auth_on_select_and_with_privileged_access() {
+        let tbl = r#"
+@EndUserText.label : 'DCL Test Docs'
+define table zdoc_s2 {
+  key client   : abap.clnt not null;
+  key doc_id   : abap.char(4) not null;
+  owner_user   : abap.char(12);
+  status       : abap.char(1);
+  region       : abap.char(4);
+}
+"#;
+        let cds_base = r#"
+@AccessControl.authorizationCheck: #CHECK
+@EndUserText.label: 'Base Docs View'
+define view entity ZI_S2_DOC
+  as select from zdoc_s2
+{
+  key doc_id     as DocId,
+      owner_user as OwnerUser,
+      status     as Status,
+      region     as Region
+}
+"#;
+        let cds_child = r#"
+@AccessControl.authorizationCheck: #CHECK
+@EndUserText.label: 'Projected Docs View'
+define view entity ZC_S2_DOC
+  as select from ZI_S2_DOC
+{
+  key DocId,
+      OwnerUser,
+      Status,
+      Region
+}
+"#;
+        let cds_open = r#"
+@AccessControl.authorizationCheck: #NOT_REQUIRED
+@EndUserText.label: 'Unrestricted Docs View'
+define view entity ZI_S2_DOC_OPEN
+  as select from zdoc_s2
+{
+  key doc_id     as DocId,
+      owner_user as OwnerUser,
+      status     as Status
+}
+"#;
+        // DCL on ZI_S2_DOC: owner = aspect user OR (status = 'P' AND NOT status = 'X')
+        let dcl_base = r#"
+@MappingRole: true
+define role ZR_S2_DOC {
+  grant select on ZI_S2_DOC
+    where OwnerUser = aspect user or ( Status = 'P' and not ( Region = 'SEC' ) );
+}
+"#;
+        // DCL on ZC_S2_DOC: inherits ZI_S2_DOC AND requires Region = 'EMEA'
+        let dcl_child = r#"
+@MappingRole: true
+define role ZR_S2_DOC_CHILD {
+  grant select on ZC_S2_DOC
+    where inheriting conditions from entity ZI_S2_DOC and Region = 'EMEA';
+}
+"#;
+        // DCL targeting ZI_S2_DOC_OPEN (which has #NOT_REQUIRED -> must be skipped!)
+        let dcl_open = r#"
+@MappingRole: true
+define role ZR_S2_DOC_OPEN {
+  grant select on ZI_S2_DOC_OPEN
+    where Status = 'NEVER';
+}
+"#;
+        let runner = r#"
+CLASS zcl_s2_dcl_demo DEFINITION PUBLIC FINAL CREATE PUBLIC.
+  PUBLIC SECTION.
+    INTERFACES if_oo_adt_classrun.
+ENDCLASS.
+CLASS zcl_s2_dcl_demo IMPLEMENTATION.
+  METHOD if_oo_adt_classrun~main.
+    DATA lt_seed TYPE STANDARD TABLE OF zdoc_s2 WITH EMPTY KEY.
+    lt_seed = VALUE #(
+      ( doc_id = 'D1' owner_user = 'ALICE' status = 'D' region = 'EMEA' )
+      ( doc_id = 'D2' owner_user = 'BOB'   status = 'D' region = 'EMEA' )
+      ( doc_id = 'D3' owner_user = 'BOB'   status = 'P' region = 'EMEA' )
+      ( doc_id = 'D4' owner_user = 'BOB'   status = 'P' region = 'SEC'  )
+      ( doc_id = 'D5' owner_user = 'ALICE' status = 'P' region = 'AMER' )
+    ).
+    INSERT zdoc_s2 FROM TABLE @lt_seed.
+
+    " 1. DCL-filtered SELECT on ZI_S2_DOC
+    SELECT DocId FROM zi_s2_doc ORDER BY DocId INTO TABLE @FINAL(lt_base).
+    " 2. Privileged SELECT (clause right after FROM)
+    SELECT DocId FROM zi_s2_doc WITH PRIVILEGED ACCESS ORDER BY DocId INTO TABLE @FINAL(lt_priv1).
+    " 3. Privileged SELECT (clause at tail after INTO)
+    SELECT DocId FROM zi_s2_doc ORDER BY DocId INTO TABLE @FINAL(lt_priv2) WITH PRIVILEGED ACCESS.
+    " 4. Inherited DCL SELECT on ZC_S2_DOC + privileged bypass
+    SELECT DocId FROM zc_s2_doc ORDER BY DocId INTO TABLE @FINAL(lt_child).
+    SELECT DocId FROM zc_s2_doc WITH PRIVILEGED ACCESS ORDER BY DocId INTO TABLE @FINAL(lt_child_priv).
+    " 5. #NOT_REQUIRED view ignores DCL role
+    SELECT DocId FROM zi_s2_doc_open ORDER BY DocId INTO TABLE @FINAL(lt_open).
+
+    DATA(lv_base) = REDUCE string( INIT s = `` FOR r IN lt_base NEXT s = COND #( WHEN s IS INITIAL THEN r-docid ELSE |{ s },{ r-docid }| ) ).
+    DATA(lv_child) = REDUCE string( INIT s = `` FOR r IN lt_child NEXT s = COND #( WHEN s IS INITIAL THEN r-docid ELSE |{ s },{ r-docid }| ) ).
+    out->write( |user={ sy-uname } base={ lv_base } priv={ lines( lt_priv1 ) }/{ lines( lt_priv2 ) } child={ lv_child } cpriv={ lines( lt_child_priv ) } open={ lines( lt_open ) }| ).
+  ENDMETHOD.
+ENDCLASS.
+"#;
+        let files = vec![
+            SourceFileInput {
+                name: "zdoc_s2.tabl.astabl".into(),
+                content: tbl.into(),
+            },
+            SourceFileInput {
+                name: "zi_s2_doc.ddls.asddls".into(),
+                content: cds_base.into(),
+            },
+            SourceFileInput {
+                name: "zc_s2_doc.ddls.asddls".into(),
+                content: cds_child.into(),
+            },
+            SourceFileInput {
+                name: "zi_s2_doc_open.ddls.asddls".into(),
+                content: cds_open.into(),
+            },
+            SourceFileInput {
+                name: "zr_s2_doc.dcls.asdcls".into(),
+                content: dcl_base.into(),
+            },
+            SourceFileInput {
+                name: "zr_s2_doc_child.dcls.asdcls".into(),
+                content: dcl_child.into(),
+            },
+            SourceFileInput {
+                name: "zr_s2_doc_open.dcls.asdcls".into(),
+                content: dcl_open.into(),
+            },
+            SourceFileInput {
+                name: "zcl_s2_dcl_demo.clas.abap".into(),
+                content: runner.into(),
+            },
+        ];
+
+        let ws = lower_workspace(&files);
+        assert!(
+            !ws.has_errors(),
+            "DCL workspace errors: {:?}",
+            ws.diagnostics
+        );
+        let prog = compile_workspace(&ws);
+
+        // Run as ALICE: sees D1 (own), D3 (published & non-SEC), D5 (own); child (EMEA) sees D1, D3
+        let ctx_alice = RuntimeContext {
+            uname: Some("ALICE".into()),
+            ..RuntimeContext::default()
+        };
+        let mut vm_a = Vm::with_context(&prog, VmConfig::default(), &ctx_alice);
+        let res_a = vm_a.execute(false);
+        assert!(res_a.runtime_error.is_none(), "{:?}", res_a.runtime_error);
+        assert_eq!(
+            res_a.console.plain_text(),
+            "user=ALICE base=D1,D3,D5 priv=5/5 child=D1,D3 cpriv=5 open=5"
+        );
+
+        // Run as BOB: sees D2 (own), D3 (own/pub), D4 (own), D5 (pub & non-SEC); child (EMEA) sees D2, D3
+        let ctx_bob = RuntimeContext {
+            uname: Some("BOB".into()),
+            ..RuntimeContext::default()
+        };
+        let mut vm_b = Vm::with_context(&prog, VmConfig::default(), &ctx_bob);
+        let res_b = vm_b.execute(false);
+        assert!(res_b.runtime_error.is_none(), "{:?}", res_b.runtime_error);
+        assert_eq!(
+            res_b.console.plain_text(),
+            "user=BOB base=D2,D3,D4,D5 priv=5/5 child=D2,D3 cpriv=5 open=5"
+        );
+    }
+
+    #[test]
+    fn s2_wt4_02_open_fetch_close_cursor_work_area_and_package_size() {
+        let code = r#"
+CLASS zcl_s2_cursor_demo DEFINITION PUBLIC FINAL CREATE PUBLIC.
+  PUBLIC SECTION.
+    INTERFACES if_oo_adt_classrun.
+ENDCLASS.
+CLASS zcl_s2_cursor_demo IMPLEMENTATION.
+  METHOD if_oo_adt_classrun~main.
+    " 1. Work-area cursor with explicit `TYPE cursor` + `WITH HOLD`
+    DATA lv_cur TYPE cursor.
+    OPEN CURSOR WITH HOLD @lv_cur FOR
+      SELECT carrier_id, name
+        FROM /dmo/carrier
+        WHERE carrier_id IN ( 'AA', 'LH', 'SQ' )
+        ORDER BY carrier_id ASCENDING.
+    FINAL(lv_open_rc) = sy-subrc.
+    FINAL(lv_open_handle) = lv_cur.
+
+    DATA lv_wa_trace TYPE string.
+    DO.
+      FETCH NEXT CURSOR @lv_cur INTO @DATA(ls_c).
+      IF sy-subrc <> 0.
+        lv_wa_trace = |{ lv_wa_trace }EOF:{ sy-subrc }/{ sy-dbcnt }|.
+        EXIT.
+      ENDIF.
+      lv_wa_trace = |{ lv_wa_trace }{ ls_c-carrier_id }:{ sy-dbcnt };|.
+    ENDDO.
+    CLOSE CURSOR @lv_cur.
+    FINAL(lv_after_close) = lv_cur.
+
+    " 2. Inline cursor declaration + PACKAGE SIZE batching
+    OPEN CURSOR @DATA(lv_c2) FOR
+      SELECT carrier_id
+        FROM /dmo/carrier
+        WHERE carrier_id IN ( 'AA', 'BA', 'JL', 'LH', 'SQ' )
+        ORDER BY carrier_id ASCENDING.
+
+    DATA lv_pkg_trace TYPE string.
+    DATA lv_psize TYPE i VALUE 2.
+    DO.
+      FETCH NEXT CURSOR @lv_c2 INTO TABLE @DATA(lt_batch) PACKAGE SIZE @lv_psize.
+      IF sy-subrc <> 0.
+        lv_pkg_trace = |{ lv_pkg_trace }EOF:{ sy-subrc }/{ sy-dbcnt }/{ lines( lt_batch ) }|.
+        EXIT.
+      ENDIF.
+      lv_pkg_trace = |{ lv_pkg_trace }{ lines( lt_batch ) }({ sy-dbcnt });|.
+    ENDDO.
+    CLOSE CURSOR @lv_c2.
+
+    " 3. Scalar list target on FETCH NEXT CURSOR
+    OPEN CURSOR @DATA(lv_c3) FOR
+      SELECT carrier_id, currency_code
+        FROM /dmo/carrier
+        WHERE carrier_id = 'LH'.
+    FETCH NEXT CURSOR @lv_c3 INTO (@DATA(lv_cid), @DATA(lv_curr)).
+    FINAL(lv_sc_rc) = sy-subrc.
+    CLOSE CURSOR @lv_c3.
+
+    out->write( |open={ lv_open_rc }/{ COND i( WHEN lv_open_handle >= 1 THEN 1 ELSE 0 ) }/{ lv_after_close }| ).
+    out->write( |wa={ lv_wa_trace }| ).
+    out->write( |pkg={ lv_pkg_trace }/c2={ lv_c2 }| ).
+    out->write( |sc={ lv_sc_rc }/{ lv_cid }/{ lv_curr }/c3={ lv_c3 }| ).
+  ENDMETHOD.
+ENDCLASS.
+"#;
+        let (_, res) = run_wt1_adt("zcl_s2_cursor_demo.clas.abap", code);
+        assert!(res.runtime_error.is_none(), "{:?}", res.runtime_error);
+        assert_eq!(
+            res.console.plain_text(),
+            "open=0/1/0\nwa=AA:1;LH:2;SQ:3;EOF:4/3\npkg=2(2);2(4);1(5);EOF:4/5/0/c2=0\nsc=0/LH/EUR/c3=0"
+        );
+    }
+
+    #[test]
+    fn s2_wt4_03_update_set_compound_plus_minus_and_insert_accepting_duplicate_keys() {
+        let code = r#"
+CLASS zcl_s2_dml_demo DEFINITION PUBLIC FINAL CREATE PUBLIC.
+  PUBLIC SECTION.
+    INTERFACES if_oo_adt_classrun.
+ENDCLASS.
+CLASS zcl_s2_dml_demo IMPLEMENTATION.
+  METHOD if_oo_adt_classrun~main.
+    " 1. UPDATE SET col += expr, col -= expr
+    SELECT SINGLE price, seats_occupied
+      FROM /dmo/flight
+      WHERE carrier_id = 'LH' AND connection_id = '0400'
+      INTO (@FINAL(lv_p0), @FINAL(lv_s0)).
+
+    DATA lv_bump TYPE i VALUE 25.
+    UPDATE /dmo/flight
+      SET price += @lv_bump + 75,
+          seats_occupied -= 3
+      WHERE carrier_id = 'LH' AND connection_id = '0400'.
+    FINAL(lv_upd_rc) = sy-subrc.
+    FINAL(lv_upd_cnt) = sy-dbcnt.
+
+    SELECT SINGLE price, seats_occupied
+      FROM /dmo/flight
+      WHERE carrier_id = 'LH' AND connection_id = '0400'
+      INTO (@FINAL(lv_p1), @FINAL(lv_s1)).
+
+    " 2. INSERT dbtab FROM TABLE @lt ACCEPTING DUPLICATE KEYS (mixed dup + new)
+    DATA lt_mix TYPE STANDARD TABLE OF /dmo/carrier WITH EMPTY KEY.
+    lt_mix = VALUE #(
+      ( carrier_id = 'LH' name = 'DupLufthansa' currency_code = 'USD' )
+      ( carrier_id = 'Z1' name = 'Zeta One'     currency_code = 'EUR' )
+      ( carrier_id = 'AA' name = 'DupAmerican'  currency_code = 'EUR' )
+      ( carrier_id = 'Z2' name = 'Zeta Two'     currency_code = 'CHF' )
+    ).
+    INSERT /dmo/carrier FROM TABLE @lt_mix ACCEPTING DUPLICATE KEYS.
+    FINAL(lv_ins1_rc) = sy-subrc.
+    FINAL(lv_ins1_cnt) = sy-dbcnt.
+
+    " Verify LH was untouched and Z1/Z2 were inserted
+    SELECT SINGLE name FROM /dmo/carrier WHERE carrier_id = 'LH' INTO @FINAL(lv_lh).
+    SELECT SINGLE name FROM /dmo/carrier WHERE carrier_id = 'Z1' INTO @FINAL(lv_z1).
+    SELECT SINGLE name FROM /dmo/carrier WHERE carrier_id = 'Z2' INTO @FINAL(lv_z2).
+
+    " 3. INSERT ... ACCEPTING DUPLICATE KEYS with zero duplicates -> sy-subrc = 0
+    DATA lt_fresh TYPE STANDARD TABLE OF /dmo/carrier WITH EMPTY KEY.
+    lt_fresh = VALUE #(
+      ( carrier_id = 'Z3' name = 'Zeta Three' currency_code = 'USD' )
+    ).
+    INSERT /dmo/carrier FROM TABLE @lt_fresh ACCEPTING DUPLICATE KEYS.
+    FINAL(lv_ins2_rc) = sy-subrc.
+    FINAL(lv_ins2_cnt) = sy-dbcnt.
+
+    out->write( |upd={ lv_upd_rc }/{ COND i( WHEN lv_upd_cnt >= 1 THEN 1 ELSE 0 ) }/dp={ lv_p1 - lv_p0 }/ds={ lv_s1 - lv_s0 }| ).
+    out->write( |ins1={ lv_ins1_rc }/{ lv_ins1_cnt }/{ lv_lh }/{ lv_z1 }/{ lv_z2 }| ).
+    out->write( |ins2={ lv_ins2_rc }/{ lv_ins2_cnt }| ).
+  ENDMETHOD.
+ENDCLASS.
+"#;
+        let (_, res) = run_wt1_adt("zcl_s2_dml_demo.clas.abap", code);
+        assert!(res.runtime_error.is_none(), "{:?}", res.runtime_error);
+        assert_eq!(
+            res.console.plain_text(),
+            "upd=0/1/dp=100.00/ds=-3\nins1=4/2/Lufthansa/Zeta One/Zeta Two\nins2=0/1"
+        );
+    }
+
+    #[test]
+    fn s2_wt4_04_inline_from_hierarchy_traversal_and_node_attributes() {
+        let ws = lower_workspace(&[
+            SourceFileInput {
+                name: "zemp_s2_hier.tabl.astabl".into(),
+                content: r#"
+@EndUserText.label : 'Employee Org Inline Hierarchy'
+define table zemp_s2_hier {
+  key client   : abap.clnt not null;
+  key emp_id   : abap.char(4) not null;
+  mgr_id       : abap.char(4);
+  emp_name     : abap.char(20);
+}
+"#
+                .into(),
+            },
+            SourceFileInput {
+                name: "zi_s2_emp.ddls.asddls".into(),
+                content: r#"
+@AccessControl.authorizationCheck: #NOT_REQUIRED
+@EndUserText.label: 'Employee Source View'
+define view entity ZI_S2_EMP
+  as select from zemp_s2_hier
+  association [0..1] to ZI_S2_EMP as _Manager
+    on $projection.ManagerId = _Manager.EmpId
+{
+  key emp_id   as EmpId,
+      mgr_id   as ManagerId,
+      emp_name as EmpName,
+      _Manager
+}
+"#
+                .into(),
+            },
+            SourceFileInput {
+                name: "zcl_s2_inline_hier.clas.abap".into(),
+                content: r#"
+CLASS zcl_s2_inline_hier DEFINITION PUBLIC FINAL CREATE PUBLIC.
+  PUBLIC SECTION.
+    INTERFACES if_oo_adt_classrun.
+ENDCLASS.
+CLASS zcl_s2_inline_hier IMPLEMENTATION.
+  METHOD if_oo_adt_classrun~main.
+    DATA lt_seed TYPE STANDARD TABLE OF zemp_s2_hier WITH EMPTY KEY.
+    lt_seed = VALUE #(
+      ( emp_id = 'E1' mgr_id = ''   emp_name = 'CEO' )
+      ( emp_id = 'E2' mgr_id = 'E1' emp_name = 'VP_A' )
+      ( emp_id = 'E3' mgr_id = 'E1' emp_name = 'VP_B' )
+      ( emp_id = 'E4' mgr_id = 'E2' emp_name = 'DEV_1' )
+      ( emp_id = 'E9' mgr_id = 'XX' emp_name = 'ORPHAN' )
+    ).
+    INSERT zemp_s2_hier FROM TABLE @lt_seed.
+
+    SELECT h~EmpId,
+           h~EmpName,
+           h~hierarchy_rank,
+           h~hierarchy_level,
+           h~hierarchy_parent_rank,
+           h~hierarchy_tree_size,
+           h~hierarchy_is_orphan
+      FROM HIERARCHY(
+        SOURCE zi_s2_emp
+        CHILD TO PARENT ASSOCIATION _Manager
+        START WHERE ManagerId IS INITIAL
+        SIBLINGS ORDER BY EmpId ASCENDING
+        ORPHANS ROOT
+      ) AS h
+      INTO TABLE @FINAL(lt_all).
+
+    SELECT EmpId, hierarchy_level
+      FROM HIERARCHY(
+        SOURCE zi_s2_emp
+        CHILD TO PARENT ASSOCIATION \_Manager
+        START WHERE ManagerId IS INITIAL
+        SIBLINGS ORDER BY EmpId ASCENDING
+      )
+      WHERE hierarchy_level <= 2
+      INTO TABLE @FINAL(lt_top).
+
+    DATA(lv_all) = ||.
+    LOOP AT lt_all INTO FINAL(ls_r).
+      IF lv_all IS NOT INITIAL.
+        lv_all = lv_all && `;`.
+      ENDIF.
+      lv_all = lv_all && |{ ls_r-empid }({ ls_r-empname }):r{ ls_r-hierarchy_rank }/l{ ls_r-hierarchy_level }/p{ ls_r-hierarchy_parent_rank }/s{ ls_r-hierarchy_tree_size }/o{ ls_r-hierarchy_is_orphan }|.
+    ENDLOOP.
+
+    DATA(lv_top) = REDUCE string( INIT s = `` FOR r IN lt_top NEXT s = COND #( WHEN s IS INITIAL THEN r-empid ELSE |{ s },{ r-empid }| ) ).
+    out->write( lv_all ).
+    out->write( |top={ lv_top }| ).
+  ENDMETHOD.
+ENDCLASS.
+"#
+                .into(),
+            },
+        ]);
+        assert!(!ws.has_errors(), "{:?}", ws.diagnostics);
+        let prog = compile_workspace(&ws);
+        let mut vm = Vm::new(&prog, VmConfig::default());
+        let exec = vm.execute(false);
+        assert!(exec.runtime_error.is_none(), "{:?}", exec.runtime_error);
+        assert_eq!(
+            exec.console.plain_text(),
+            "E1(CEO):r1/l1/p0/s4/o0;E2(VP_A):r2/l2/p1/s2/o0;E4(DEV_1):r3/l3/p2/s1/o0;E3(VP_B):r4/l2/p1/s1/o0;E9(ORPHAN):r5/l1/p0/s1/o1\ntop=E1,E2,E3"
+        );
+    }
+
+    #[test]
+    fn s2_wt4_05_string_agg_and_timestamp_utclong_uuid_hex_sql_builtins() {
+        let code = r#"
+CLASS zcl_s2_builtins_demo DEFINITION PUBLIC FINAL CREATE PUBLIC.
+  PUBLIC SECTION.
+    INTERFACES if_oo_adt_classrun.
+ENDCLASS.
+CLASS zcl_s2_builtins_demo IMPLEMENTATION.
+  METHOD if_oo_adt_classrun~main.
+    " 1. STRING_AGG with ORDER BY ASCENDING and DESCENDING + GROUP BY
+    SELECT airport_from_id,
+           STRING_AGG( carrier_id, ',' ORDER BY carrier_id ASCENDING ) AS asc_list,
+           STRING_AGG( carrier_id, `-` ORDER BY carrier_id DESCENDING ) AS desc_list
+      FROM /dmo/connection
+      WHERE airport_from_id IN ( 'FRA', 'JFK' )
+      GROUP BY airport_from_id
+      ORDER BY airport_from_id ASCENDING
+      INTO TABLE @FINAL(lt_agg).
+
+    DATA(lv_agg) = ||.
+    LOOP AT lt_agg INTO FINAL(ls_a).
+      IF lv_agg IS NOT INITIAL.
+        lv_agg = lv_agg && `;`.
+      ENDIF.
+      lv_agg = lv_agg && |{ ls_a-airport_from_id }:{ ls_a-asc_list }/{ ls_a-desc_list }|.
+    ENDLOOP.
+
+    " 2. TSTMP_IS_VALID, TSTMP_SECONDS_BETWEEN (positional & named), TSTMP_ADD_SECONDS (positional & named)
+    SELECT SINGLE
+           TSTMP_IS_VALID( '20260615143000' ) AS v_ok,
+           TSTMP_IS_VALID( '20260230120000' ) AS v_bad_date,
+           TSTMP_IS_VALID( '20260615250000' ) AS v_bad_time,
+           TSTMP_SECONDS_BETWEEN( '20260615100000', '20260615100130' ) AS sec_pos,
+           TSTMP_SECONDS_BETWEEN( tstmp1 => '20260615100000', tstmp2 => '20260615110000' ) AS sec_named,
+           TSTMP_ADD_SECONDS( '20260615235930', 90 ) AS add_pos,
+           TSTMP_ADD_SECONDS( tstmp => '20260615100000', seconds => -60 ) AS add_named
+      FROM /dmo/carrier
+      WHERE carrier_id = 'LH'
+      INTO @FINAL(ls_ts).
+
+    " 3. UTCLONG_ADD & UTCLONG_DIFF (both named and positional)
+    SELECT SINGLE
+           UTCLONG_ADD( val => '2026-06-15T10:00:00.0000000', days => 1, hours => 2, minutes => 30, seconds => 15 ) AS u_add_n,
+           UTCLONG_ADD( '2026-06-15T10:00:00.0000000', 0, 1, 0, 0 ) AS u_add_p,
+           UTCLONG_DIFF( high => '2026-06-15T12:30:15.0000000', low => '2026-06-15T10:00:00.0000000' ) AS u_diff_n,
+           UTCLONG_DIFF( '2026-06-15T10:01:00.0000000', '2026-06-15T10:00:00.0000000' ) AS u_diff_p
+      FROM /dmo/carrier
+      WHERE carrier_id = 'LH'
+      INTO @FINAL(ls_u).
+
+    " 4. UUID(), HEXTOBIN(), BINTOHEX()
+    SELECT SINGLE
+           UUID( ) AS u1,
+           UUID( ) AS u2,
+           HEXTOBIN( '48656C6C6F' ) AS bin_hello,
+           BINTOHEX( HEXTOBIN( '48656c6c6f' ) ) AS hex_rt,
+           BINTOHEX( UUID( ) ) AS uuid_hex
+      FROM /dmo/carrier
+      WHERE carrier_id = 'LH'
+      INTO @FINAL(ls_bin).
+
+    FINAL(lv_u_distinct) = COND i( WHEN ls_bin-u1 <> ls_bin-u2 THEN 1 ELSE 0 ).
+    out->write( |agg={ lv_agg }| ).
+    out->write( |ts={ ls_ts-v_ok }/{ ls_ts-v_bad_date }/{ ls_ts-v_bad_time }/{ ls_ts-sec_pos }/{ ls_ts-sec_named }/{ ls_ts-add_pos }/{ ls_ts-add_named }| ).
+    out->write( |utc={ ls_u-u_add_n }/{ ls_u-u_add_p }/{ ls_u-u_diff_n }/{ ls_u-u_diff_p }| ).
+    out->write( |bin={ xstrlen( ls_bin-u1 ) }/{ lv_u_distinct }/{ xstrlen( ls_bin-bin_hello ) }/{ ls_bin-hex_rt }/{ strlen( ls_bin-uuid_hex ) }| ).
+  ENDMETHOD.
+ENDCLASS.
+"#;
+        let (ws, res) = run_wt1_adt("zcl_s2_builtins_demo.clas.abap", code);
+        assert!(res.runtime_error.is_none(), "{:?}", res.runtime_error);
+        assert_eq!(
+            res.console.plain_text(),
+            concat!(
+                "agg=FRA:JL,LH,SQ/SQ-LH-JL;JFK:AA,LH/LH-AA\n",
+                "ts=1/0/0/90/3600/20260616000100/20260615095900\n",
+                "utc=2026-06-16T12:30:15.0000000/2026-06-15T11:00:00.0000000/9015/60\n",
+                "bin=16/1/5/48656C6C6F/32"
+            )
+        );
+
+        // 5. Verify multi-dialect SQL compilation of STRING_AGG, UUID, HEXTOBIN, BINTOHEX!
+        let main_stmts = &ws.classes[0].methods[0].body;
+        let agg_plan = match &main_stmts[0].kind {
+            abap_cloud_hir::HirStmtKind::Select(s) => &s.query,
+            other => panic!("expected Select, got {other:?}"),
+        };
+        let empty = std::collections::HashMap::new();
+        let hana_sql = compile_query_plan_to_sql(agg_plan, SqlDialect::Hana, &empty).unwrap();
+        let pg_sql = compile_query_plan_to_sql(agg_plan, SqlDialect::Postgres, &empty).unwrap();
+        let sqlite_sql = compile_query_plan_to_sql(agg_plan, SqlDialect::Sqlite, &empty).unwrap();
+        assert!(
+            hana_sql.sql.contains("STRING_AGG("),
+            "HANA SQL: {}",
+            hana_sql.sql
+        );
+        assert!(
+            pg_sql.sql.contains("STRING_AGG("),
+            "Postgres SQL: {}",
+            pg_sql.sql
+        );
+        assert!(
+            sqlite_sql.sql.contains("GROUP_CONCAT("),
+            "SQLite SQL: {}",
+            sqlite_sql.sql
+        );
+
+        // Also check UUID / HEXTOBIN / BINTOHEX SQL compilation across dialects
+        let bin_plan = main_stmts
+            .iter()
+            .filter_map(|st| match &st.kind {
+                abap_cloud_hir::HirStmtKind::Select(s) => Some(&s.query),
+                _ => None,
+            })
+            .next_back()
+            .expect("expected bin Select");
+        let hana_bin = compile_query_plan_to_sql(bin_plan, SqlDialect::Hana, &empty).unwrap();
+        let pg_bin = compile_query_plan_to_sql(bin_plan, SqlDialect::Postgres, &empty).unwrap();
+        let sqlite_bin = compile_query_plan_to_sql(bin_plan, SqlDialect::Sqlite, &empty).unwrap();
+        assert!(
+            hana_bin.sql.contains("SYSUUID")
+                && hana_bin.sql.contains("HEXTOBIN(")
+                && hana_bin.sql.contains("BINTOHEX("),
+            "HANA bin SQL: {}",
+            hana_bin.sql
+        );
+        assert!(
+            pg_bin.sql.contains("GEN_RANDOM_UUID()")
+                && pg_bin.sql.contains("DECODE(")
+                && pg_bin.sql.contains("UPPER(ENCODE("),
+            "Postgres bin SQL: {}",
+            pg_bin.sql
+        );
+        assert!(
+            sqlite_bin.sql.contains("RANDOMBLOB(16)")
+                && sqlite_bin.sql.contains("UNHEX(")
+                && sqlite_bin.sql.contains("HEX("),
+            "SQLite bin SQL: {}",
+            sqlite_bin.sql
+        );
+    }
 }

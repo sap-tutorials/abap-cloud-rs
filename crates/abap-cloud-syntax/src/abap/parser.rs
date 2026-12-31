@@ -543,6 +543,14 @@ fn classify_statement(src: &str, sig: &[RawToken]) -> SyntaxKind {
         "ENDSELECT" => SyntaxKind::EndSelectStmt,
         "WITH" => SyntaxKind::WithStmt,
         "ENDWITH" => SyntaxKind::EndWithStmt,
+        "OPEN" if w1.as_deref() == Some("CURSOR") => SyntaxKind::OpenCursorStmt,
+        "FETCH"
+            if (w1.as_deref() == Some("NEXT") && w2.as_deref() == Some("CURSOR"))
+                || w1.as_deref() == Some("CURSOR") =>
+        {
+            SyntaxKind::FetchCursorStmt
+        }
+        "CLOSE" if w1.as_deref() == Some("CURSOR") => SyntaxKind::CloseCursorStmt,
         "INSERT" => classify_insert(src, sig),
         "UPDATE" => SyntaxKind::UpdateDatabaseStmt,
         "MODIFY" => classify_modify(src, sig),
@@ -1619,6 +1627,8 @@ fn emit_classified_tokens(
                     | SyntaxKind::ClassMethodsStmt
                     | SyntaxKind::SelectStmt
                     | SyntaxKind::WithStmt
+                    | SyntaxKind::OpenCursorStmt
+                    | SyntaxKind::FetchCursorStmt
             )
         {
             roles[ti] = Role::Ident;
@@ -1835,6 +1845,9 @@ fn is_contextual_keyword(
             | "ORDER" | "HAVING" | "UNION" | "INTERSECT" | "EXISTS" | "ESCAPE"
             | "NULL" | "ENTRIES" | "SET" | "VALUES" | "UPDATE" | "OVER" | "PARTITION"
             | "ACCEPTING" | "CLIENT" | "SPECIFIED" | "PRIVILEGED" | "ACCESS"
+            | "OPEN" | "FETCH" | "CLOSE" | "CURSOR" | "HOLD" | "PACKAGE" | "SIZE"
+            | "HIERARCHY" | "SIBLINGS" | "ORPHANS" | "ROOT" | "CHILD" | "PARENT"
+            | "ASSOCIATION" | "START"
         // RAP EML & Behavior handlers
             | "ENTITIES" | "ENTITY" | "COMMIT" | "ROLLBACK" | "EXECUTE" | "MAPPED" | "FAILED"
             | "REPORTED" | "LINK" | "FULL" | "REQUEST" | "RESPONSE" | "LOCK"

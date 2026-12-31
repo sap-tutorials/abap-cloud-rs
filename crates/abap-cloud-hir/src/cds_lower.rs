@@ -72,6 +72,7 @@ pub fn lower_cds_files(
 
         let sf = abap_cloud_syntax::cds::ast::SourceFile::from_node(parse.syntax());
         let header_label = extract_end_user_label(sf.annotations());
+        let header_auth_not_required = extract_auth_check_not_required(sf.annotations());
         let query_provider =
             extract_abap_class_annotation(sf.annotations(), "ObjectModel.query.implementedBy");
 
@@ -103,9 +104,14 @@ pub fn lower_cds_files(
                     }
                 }
                 K::CustomEntityDef => {
+                    let def_auth_not_required = header_auth_not_required
+                        || extract_auth_check_not_required(
+                            def.syntax().children().filter_map(Annotation::cast),
+                        );
                     match lower_custom_entity(
                         &def,
                         header_label.clone(),
+                        def_auth_not_required,
                         query_provider.clone(),
                         loc.clone(),
                     ) {
@@ -139,7 +145,16 @@ pub fn lower_cds_files(
                     }
                 }
                 K::HierarchyDef => {
-                    match lower_hierarchy_def(&def, header_label.clone(), loc.clone()) {
+                    let def_auth_not_required = header_auth_not_required
+                        || extract_auth_check_not_required(
+                            def.syntax().children().filter_map(Annotation::cast),
+                        );
+                    match lower_hierarchy_def(
+                        &def,
+                        header_label.clone(),
+                        def_auth_not_required,
+                        loc.clone(),
+                    ) {
                         Ok(v) => {
                             if !crate::gatekeeper::is_allowed_playground_object_name(&v.name) {
                                 diagnostics.push(CloudDiagnostic {
@@ -220,7 +235,16 @@ pub fn lower_cds_files(
                     }
                 }
                 K::ViewEntityDef | K::ViewDef => {
-                    match lower_view_def(&def, header_label.clone(), loc.clone()) {
+                    let def_auth_not_required = header_auth_not_required
+                        || extract_auth_check_not_required(
+                            def.syntax().children().filter_map(Annotation::cast),
+                        );
+                    match lower_view_def(
+                        &def,
+                        header_label.clone(),
+                        def_auth_not_required,
+                        loc.clone(),
+                    ) {
                         Ok((v, redirs)) => {
                             if !crate::gatekeeper::is_allowed_playground_object_name(&v.name) {
                                 diagnostics.push(CloudDiagnostic {
@@ -314,7 +338,7 @@ pub fn lower_cds_files(
         // Inherit exposed associations from base view if `AS PROJECTION ON` or `ExposeAssociation`
         let base_entity = match &v.query.from.kind {
             SqlSourceKind::NamedEntity { name, .. } => Some(name.clone()),
-            SqlSourceKind::HostTable(_) => None,
+            SqlSourceKind::HostTable(_) | SqlSourceKind::Hierarchy(_) => None,
         };
         if let Some(bname) = &base_entity
             && let Some(base_assocs) = assoc_map.get(bname)
@@ -470,6 +494,22 @@ fn extract_end_user_label(annos: impl Iterator<Item = Annotation>) -> Option<Str
     None
 }
 
+fn extract_auth_check_not_required(annos: impl Iterator<Item = Annotation>) -> bool {
+    for a in annos {
+        if a.name()
+            .eq_ignore_ascii_case("AccessControl.authorizationCheck")
+            && let Some(v) = a.value()
+        {
+            let raw = v.text().to_string();
+            let trimmed = raw.trim().trim_start_matches('#');
+            if trimmed.eq_ignore_ascii_case("NOT_REQUIRED") {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn extract_abap_class_annotation(
     annos: impl Iterator<Item = Annotation>,
     target_name: &str,
@@ -518,6 +558,7 @@ fn lower_cds_params(def: &Definition) -> Vec<CdsParamDef> {
 fn lower_custom_entity(
     def: &Definition,
     label: Option<String>,
+    authorization_check_not_required: bool,
     query_provider: Option<String>,
     loc: SourceLoc,
 ) -> Result<CdsViewDef, String> {
@@ -599,6 +640,7 @@ fn lower_custom_entity(
         up_to_rows: None,
         offset: None,
         unions: Vec::new(),
+        privileged_access: false,
     };
 
     Ok(CdsViewDef {
@@ -606,6 +648,7 @@ fn lower_custom_entity(
         label,
         is_root,
         is_custom_entity: true,
+        authorization_check_not_required,
         custom_query_provider: query_provider,
         hierarchy: None,
         virtual_elements: Vec::new(),
@@ -620,6 +663,7 @@ fn lower_custom_entity(
 fn lower_hierarchy_def(
     def: &Definition,
     label: Option<String>,
+    authorization_check_not_required: bool,
     loc: SourceLoc,
 ) -> Result<CdsViewDef, String> {
     let raw_name = def.name().ok_or("CDS hierarchy is missing a name")?;
@@ -716,6 +760,7 @@ fn lower_hierarchy_def(
         up_to_rows: None,
         offset: None,
         unions: Vec::new(),
+        privileged_access: false,
     };
 
     let placeholder_row = Rc::new(StructType {
@@ -728,6 +773,7 @@ fn lower_hierarchy_def(
         label,
         is_root,
         is_custom_entity: false,
+        authorization_check_not_required,
         custom_query_provider: None,
         hierarchy: Some(CdsHierarchySpec {
             source,
@@ -869,6 +915,7 @@ fn try_lower_virtual_element(elem: &Element) -> Option<(SelectItem, Option<Virtu
 fn lower_view_def(
     def: &Definition,
     label: Option<String>,
+    authorization_check_not_required: bool,
     loc: SourceLoc,
 ) -> Result<(CdsViewDef, Vec<AssocRedirection>), String> {
     let raw_name = def.name().ok_or("CDS view entity is missing a name")?;
@@ -1024,6 +1071,7 @@ fn lower_view_def(
         up_to_rows: None,
         offset: None,
         unions,
+        privileged_access: false,
     };
 
     let placeholder_row = Rc::new(StructType {
@@ -1037,6 +1085,7 @@ fn lower_view_def(
             label,
             is_root,
             is_custom_entity: false,
+            authorization_check_not_required,
             custom_query_provider: None,
             hierarchy: None,
             virtual_elements,
@@ -1230,6 +1279,7 @@ fn lower_union_branch(unode: &SyntaxNode) -> Result<Option<QueryPlan>, String> {
         up_to_rows: None,
         offset: None,
         unions: Vec::new(),
+        privileged_access: false,
     }))
 }
 
@@ -1393,6 +1443,8 @@ fn lower_cds_call_expr(node: &SyntaxNode) -> SqlExpr {
                 SqlExpr::Aggregate {
                     func: SqlAggFn::CountAll,
                     arg: None,
+                    separator: None,
+                    order_by: Vec::new(),
                 }
             } else {
                 SqlExpr::Aggregate {
@@ -1402,25 +1454,46 @@ fn lower_cds_call_expr(node: &SyntaxNode) -> SqlExpr {
                         SqlAggFn::CountAll
                     },
                     arg: args.into_iter().next().map(Box::new),
+                    separator: None,
+                    order_by: Vec::new(),
                 }
             }
         }
         "SUM" => SqlExpr::Aggregate {
             func: SqlAggFn::Sum,
             arg: args.into_iter().next().map(Box::new),
+            separator: None,
+            order_by: Vec::new(),
         },
         "AVG" => SqlExpr::Aggregate {
             func: SqlAggFn::Avg,
             arg: args.into_iter().next().map(Box::new),
+            separator: None,
+            order_by: Vec::new(),
         },
         "MIN" => SqlExpr::Aggregate {
             func: SqlAggFn::Min,
             arg: args.into_iter().next().map(Box::new),
+            separator: None,
+            order_by: Vec::new(),
         },
         "MAX" => SqlExpr::Aggregate {
             func: SqlAggFn::Max,
             arg: args.into_iter().next().map(Box::new),
+            separator: None,
+            order_by: Vec::new(),
         },
+        "STRING_AGG" => {
+            let mut it = args.into_iter();
+            let arg = it.next().map(Box::new);
+            let separator = it.next().map(Box::new);
+            SqlExpr::Aggregate {
+                func: SqlAggFn::StringAgg,
+                arg,
+                separator,
+                order_by: Vec::new(),
+            }
+        }
         _ => SqlExpr::FuncCall { name: fname, args },
     }
 }
@@ -2060,8 +2133,9 @@ pub fn infer_sql_expr_type(
             }
         }
         SqlExpr::Cast { target_type, .. } => target_type.clone(),
-        SqlExpr::Aggregate { func, arg } => match func {
+        SqlExpr::Aggregate { func, arg, .. } => match func {
             SqlAggFn::CountAll | SqlAggFn::CountDistinct | SqlAggFn::Grouping => AbapType::Int4,
+            SqlAggFn::StringAgg => AbapType::String,
             SqlAggFn::Avg => AbapType::Packed {
                 len: 8,
                 decimals: 2,
@@ -2090,7 +2164,10 @@ pub fn infer_sql_expr_type(
         }
         SqlExpr::FuncCall { name, args } => match name.as_str() {
             "LENGTH" | "INSTR" | "DATS_DAYS_BETWEEN" | "DATS_IS_VALID" | "TIMS_IS_VALID"
-            | "DIV" | "MOD" => AbapType::Int4,
+            | "TSTMP_IS_VALID" | "DIV" | "MOD" => AbapType::Int4,
+            "TSTMP_SECONDS_BETWEEN" => AbapType::Int8,
+            "UTCLONG_DIFF" => AbapType::Any,
+            "UUID" | "HEXTOBIN" => AbapType::XString,
             "DATS_ADD_DAYS" => AbapType::Date,
             "DIVISION" | "CURRENCY_CONVERSION" => AbapType::Packed {
                 len: 8,
@@ -2114,7 +2191,10 @@ pub fn infer_sql_expr_type(
                 decimals: 2,
             },
             "DATS_ADD_DAYS" => AbapType::Date,
-            "DATS_DAYS_BETWEEN" | "DATS_IS_VALID" => AbapType::Int4,
+            "DATS_DAYS_BETWEEN" | "DATS_IS_VALID" | "TSTMP_IS_VALID" => AbapType::Int4,
+            "TSTMP_SECONDS_BETWEEN" => AbapType::Int8,
+            "UTCLONG_DIFF" => AbapType::Any,
+            "HEXTOBIN" => AbapType::XString,
             _ => AbapType::String,
         },
         SqlExpr::Window { func, arg, .. } => match func {
@@ -2133,6 +2213,7 @@ pub fn infer_sql_expr_type(
             crate::sql_ir::SqlWindowFn::Agg(
                 SqlAggFn::CountAll | SqlAggFn::CountDistinct | SqlAggFn::Grouping,
             ) => AbapType::Int4,
+            crate::sql_ir::SqlWindowFn::Agg(SqlAggFn::StringAgg) => AbapType::String,
             crate::sql_ir::SqlWindowFn::Agg(SqlAggFn::Avg) => AbapType::Packed {
                 len: 8,
                 decimals: 2,

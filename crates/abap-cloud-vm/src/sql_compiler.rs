@@ -141,6 +141,9 @@ fn collect_chunk_access(
                     }
                 }
             },
+            HirStmtKind::OpenCursor { select, .. } => {
+                collect_query_reads(prog, &select.query, reads, visited_views);
+            }
             HirStmtKind::EmlRead(eml) => {
                 if let Some(root) = &eml.root_bdef {
                     collect_bdef_tables(prog, root, reads, false);
@@ -213,18 +216,24 @@ fn collect_source_reads(
     reads: &mut BTreeSet<String>,
     visited_views: &mut BTreeSet<String>,
 ) {
-    if let SqlSourceKind::NamedEntity { name, .. } = &src.kind {
-        let up = name.to_ascii_uppercase();
-        if cte_names.contains(&up) {
-            return;
-        }
-        if let Some(view) = prog.cds_views.get(&up) {
-            if visited_views.insert(up) {
-                collect_query_reads(prog, &view.query, reads, visited_views);
+    match &src.kind {
+        SqlSourceKind::NamedEntity { name, .. } => {
+            let up = name.to_ascii_uppercase();
+            if cte_names.contains(&up) {
+                return;
             }
-        } else {
-            reads.insert(up);
+            if let Some(view) = prog.cds_views.get(&up) {
+                if visited_views.insert(up) {
+                    collect_query_reads(prog, &view.query, reads, visited_views);
+                }
+            } else {
+                reads.insert(up);
+            }
         }
+        SqlSourceKind::Hierarchy(hspec) => {
+            collect_source_reads(prog, &hspec.source, cte_names, reads, visited_views);
+        }
+        SqlSourceKind::HostTable(_) => {}
     }
 }
 
@@ -532,6 +541,9 @@ impl<'a> SqlBuilder<'a> {
                 "SELECT FROM @itab (in-memory host table) cannot be pushed down directly to SQL"
                     .into(),
             ),
+            SqlSourceKind::Hierarchy(_) => {
+                Err("Inline ABAP SQL HIERARCHY(...) cannot be pushed down directly to SQL".into())
+            }
         }
     }
 
@@ -772,6 +784,54 @@ impl<'a> SqlBuilder<'a> {
                     self.out.push(')');
                     return Ok(());
                 }
+                if fn_up == "UUID" && args.is_empty() {
+                    match self.dialect {
+                        SqlDialect::Hana => self.out.push_str("SYSUUID"),
+                        SqlDialect::Postgres => self.out.push_str("GEN_RANDOM_UUID()"),
+                        SqlDialect::Sqlite => self.out.push_str("RANDOMBLOB(16)"),
+                    }
+                    return Ok(());
+                }
+                if fn_up == "HEXTOBIN" && args.len() == 1 {
+                    match self.dialect {
+                        SqlDialect::Hana => {
+                            self.out.push_str("HEXTOBIN(");
+                            self.emit_expr(&args[0])?;
+                            self.out.push(')');
+                        }
+                        SqlDialect::Postgres => {
+                            self.out.push_str("DECODE(");
+                            self.emit_expr(&args[0])?;
+                            self.out.push_str(", 'hex')");
+                        }
+                        SqlDialect::Sqlite => {
+                            self.out.push_str("UNHEX(");
+                            self.emit_expr(&args[0])?;
+                            self.out.push(')');
+                        }
+                    }
+                    return Ok(());
+                }
+                if fn_up == "BINTOHEX" && args.len() == 1 {
+                    match self.dialect {
+                        SqlDialect::Hana => {
+                            self.out.push_str("BINTOHEX(");
+                            self.emit_expr(&args[0])?;
+                            self.out.push(')');
+                        }
+                        SqlDialect::Postgres => {
+                            self.out.push_str("UPPER(ENCODE(");
+                            self.emit_expr(&args[0])?;
+                            self.out.push_str(", 'hex'))");
+                        }
+                        SqlDialect::Sqlite => {
+                            self.out.push_str("HEX(");
+                            self.emit_expr(&args[0])?;
+                            self.out.push(')');
+                        }
+                    }
+                    return Ok(());
+                }
                 let mapped = match fn_up.as_str() {
                     "SUBSTRING" if self.dialect == SqlDialect::Sqlite => "SUBSTR",
                     "UPPER" | "LOWER" | "COALESCE" | "ABS" | "ROUND" | "CEIL" | "FLOOR"
@@ -793,7 +853,12 @@ impl<'a> SqlBuilder<'a> {
             SqlExpr::NamedFuncCall { name, .. } => Err(format!(
                 "ABAP named SQL function `{name}( ... )` requires in-VM evaluation"
             )),
-            SqlExpr::Aggregate { func, arg } => self.emit_agg(*func, arg.as_deref()),
+            SqlExpr::Aggregate {
+                func,
+                arg,
+                separator,
+                order_by,
+            } => self.emit_agg(*func, arg.as_deref(), separator.as_deref(), order_by),
             SqlExpr::Window {
                 func,
                 arg,
@@ -834,7 +899,9 @@ impl<'a> SqlBuilder<'a> {
                         }
                         self.out.push(')');
                     }
-                    SqlWindowFn::Agg(a) => self.emit_agg(*a, arg.as_deref())?,
+                    SqlWindowFn::Agg(a) => {
+                        self.emit_agg(*a, arg.as_deref(), extra_args.first(), &[])?;
+                    }
                 }
                 self.out.push_str(" OVER (");
                 let mut need_space = false;
@@ -923,7 +990,13 @@ impl<'a> SqlBuilder<'a> {
         }
     }
 
-    fn emit_agg(&mut self, func: SqlAggFn, arg: Option<&SqlExpr>) -> Result<(), String> {
+    fn emit_agg(
+        &mut self,
+        func: SqlAggFn,
+        arg: Option<&SqlExpr>,
+        separator: Option<&SqlExpr>,
+        order_by: &[OrderByItem],
+    ) -> Result<(), String> {
         match func {
             SqlAggFn::CountAll => {
                 self.out.push_str("COUNT(*)");
@@ -935,6 +1008,32 @@ impl<'a> SqlBuilder<'a> {
                     self.emit_expr(a)?;
                 } else {
                     self.out.push('*');
+                }
+                self.out.push(')');
+                Ok(())
+            }
+            SqlAggFn::StringAgg => {
+                match self.dialect {
+                    SqlDialect::Hana | SqlDialect::Postgres => self.out.push_str("STRING_AGG("),
+                    SqlDialect::Sqlite => self.out.push_str("GROUP_CONCAT("),
+                }
+                if let Some(a) = arg {
+                    self.emit_expr(a)?;
+                }
+                self.out.push_str(", ");
+                if let Some(sep) = separator {
+                    self.emit_expr(sep)?;
+                } else {
+                    self.out.push_str("''");
+                }
+                if !order_by.is_empty() {
+                    self.out.push_str(" ORDER BY ");
+                    for (i, ob) in order_by.iter().enumerate() {
+                        if i > 0 {
+                            self.out.push_str(", ");
+                        }
+                        self.emit_order_item(ob)?;
+                    }
                 }
                 self.out.push(')');
                 Ok(())
