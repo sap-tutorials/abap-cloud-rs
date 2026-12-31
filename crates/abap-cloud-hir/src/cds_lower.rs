@@ -1402,6 +1402,17 @@ fn lower_hierarchy_def(
     let orphans_as_root = grp_toks.windows(2).any(|w| {
         w[0].text().eq_ignore_ascii_case("orphans") && w[1].text().eq_ignore_ascii_case("root")
     });
+    let multiple_parents = grp_toks.windows(3).any(|w| {
+        w[0].text().eq_ignore_ascii_case("multiple")
+            && w[1].text().eq_ignore_ascii_case("parents")
+            && w[2].text().eq_ignore_ascii_case("allowed")
+    });
+    let spantree = grp_toks
+        .iter()
+        .any(|t| t.text().eq_ignore_ascii_case("spantree"));
+    let cycles_breakup = grp_toks.windows(2).any(|w| {
+        w[0].text().eq_ignore_ascii_case("cycles") && w[1].text().eq_ignore_ascii_case("breakup")
+    });
 
     let mut projections = Vec::new();
     let mut field_display_names = HashMap::new();
@@ -1455,6 +1466,9 @@ fn lower_hierarchy_def(
             start_where,
             siblings_order_by,
             orphans_as_root,
+            multiple_parents,
+            spantree,
+            cycles_breakup,
         }),
         virtual_elements: Vec::new(),
         localized_fields: Vec::new(),
@@ -2916,6 +2930,10 @@ fn derive_cds_row_type(
                     name: "HIERARCHY_IS_ORPHAN".into(),
                     ty: AbapType::Int4,
                 },
+                StructField {
+                    name: "HIERARCHY_IS_CYCLE".into(),
+                    ty: AbapType::Int4,
+                },
             ],
         });
         source_structs.insert("$NODE".into(), hnode_st);
@@ -2967,6 +2985,7 @@ fn derive_cds_row_type(
             "HIERARCHY_PARENT_RANK",
             "HIERARCHY_TREE_SIZE",
             "HIERARCHY_IS_ORPHAN",
+            "HIERARCHY_IS_CYCLE",
         ] {
             if !fields.iter().any(|f| f.name == hcol) {
                 fields.push(StructField {

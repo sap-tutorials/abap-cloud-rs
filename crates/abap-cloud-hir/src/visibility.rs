@@ -372,6 +372,7 @@ fn is_known_stdlib_nominal(name_upper: &str) -> bool {
             | "CX_NO_CHECK"
             | "CL_ABAP_BEHAVIOR_HANDLER"
             | "CL_ABAP_BEHAVIOR_SAVER"
+            | "CL_ABAP_BEHV_EVENT_HANDLER"
             | "IF_ABAP_BEHV_MESSAGE"
             | "IF_ABAP_BEHV"
             | "CL_CSV_WRITER"

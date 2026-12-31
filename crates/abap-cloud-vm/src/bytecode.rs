@@ -343,6 +343,8 @@ pub struct CompiledProgram {
     pub ui_metadata: HashMap<String, abap_cloud_hir::EntityUiMetadata>,
     pub extra_tables: Vec<DdicTableSchema>,
     pub global_types: HashMap<String, AbapType>,
+    pub message_classes: HashMap<(String, String), String>,
+    pub service_bindings: Vec<abap_cloud_hir::ServiceBindingDef>,
     pub mesh_associations: HashMap<String, Vec<MeshAssociation>>,
     pub struct_groups: HashMap<String, Vec<StructGroup>>,
 }

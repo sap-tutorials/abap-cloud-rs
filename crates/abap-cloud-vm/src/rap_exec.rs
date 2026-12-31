@@ -390,6 +390,7 @@ impl Vm<'_> {
         if let Some(base_name) = &eb.base_entity_name {
             for b in self.program.bdefs.values() {
                 if !b.is_projection
+                    && !b.is_interface
                     && let Some(base_eb) = b.find_entity(base_name)
                 {
                     return base_eb.clone();
@@ -483,6 +484,20 @@ impl Vm<'_> {
                     let rows_val = self.eval_expr(rows, Some(&expected_tab), loc)?;
                     let mut incoming = extract_input_rows(&rows_val);
                     let mut effective_fields = fields.clone();
+
+                    // 0a. Interface BDEF contract enforcement (`use create;` required!)
+                    if bdef.is_interface && !eml.in_local_mode && !proj_eb.has_create {
+                        for in_row in &incoming {
+                            let cid = in_row
+                                .field("%CID")
+                                .map(AbapValue::to_abap_string)
+                                .unwrap_or_default();
+                            let kps = extract_keys_from_input(in_row, &eb);
+                            let is_d = bdef.with_draft && extract_is_draft(in_row);
+                            append_failed_entry(failed, &proj_eb, &cid, &kps, is_d, "DISABLED");
+                        }
+                        continue;
+                    }
 
                     // 0. RAP Projection `use create ( augment )` / `FOR AUGMENT` handler (before base BO!)
                     if !eml.in_local_mode
@@ -775,6 +790,9 @@ impl Vm<'_> {
                         }
 
                         append_mapped_entry_with_pid(mapped, &eb, &cid, &pid, &key_pairs, is_draft);
+                        if eb.etag_master.is_none() && eb.etag_dependent_by.is_some() {
+                            self.stamp_dependent_master_etag(bdef, &eb, &key_pairs, is_draft, loc)?;
+                        }
                         touched_create
                             .entry(eb.alias.clone())
                             .or_default()
@@ -794,12 +812,23 @@ impl Vm<'_> {
                     let Some(assoc_def) = parent_eb.find_assoc(assoc).cloned() else {
                         continue;
                     };
-                    let Some(child_eb) = bdef.find_entity(&assoc_def.target_entity).cloned() else {
+                    let Some(child_eb_raw) = bdef.find_entity(&assoc_def.target_entity).cloned()
+                    else {
                         continue;
                     };
+                    let child_eb = self.resolve_handler_eb(&child_eb_raw);
 
                     let expected_tab = std_tab_ty(&assoc_def.create_by_assoc_row);
                     let rows_val = self.eval_expr(rows, Some(&expected_tab), loc)?;
+
+                    if bdef.is_interface && !eml.in_local_mode && !assoc_def.has_create {
+                        for wrapper in extract_input_rows(&rows_val) {
+                            let pkeys = extract_keys_from_input(&wrapper, &parent_eb);
+                            let is_d = bdef.with_draft && extract_is_draft(&wrapper);
+                            append_failed_entry(failed, &parent_eb, "", &pkeys, is_d, "DISABLED");
+                        }
+                        continue;
+                    }
 
                     // Unmanaged `CREATE BY \_Assoc` dispatch directly to `FOR MODIFY ... FOR CREATE <Parent>\<Assoc>`
                     if parent_eb.is_unmanaged || child_eb.is_unmanaged || bdef.is_unmanaged {
@@ -918,6 +947,17 @@ impl Vm<'_> {
                             }
 
                             let child_keys = extract_keys_from_struct(&new_child, &child_eb);
+                            if child_eb.etag_master.is_none()
+                                && child_eb.etag_dependent_by.is_some()
+                            {
+                                self.stamp_dependent_master_etag(
+                                    bdef,
+                                    &child_eb,
+                                    &child_keys,
+                                    is_draft,
+                                    loc,
+                                )?;
+                            }
                             let child_buf = self
                                 .rap_buffer
                                 .entities
@@ -964,10 +1004,41 @@ impl Vm<'_> {
                     };
                     let eb = self.resolve_handler_eb(&proj_eb);
                     let buf_key = eb.entity_name.clone();
-                    let expected_tab = std_tab_ty(&eb.derived.update_row);
+                    let mut update_row_st = Rc::clone(&eb.derived.update_row);
+                    if eb.etag_master.is_none()
+                        && let Some((master_eb, _)) = self.resolve_etag_master_entity(bdef, &eb)
+                        && let Some(m_ef) = &master_eb.etag_master
+                        && !update_row_st.fields.iter().any(|f| f.name == *m_ef)
+                    {
+                        let m_ty = master_eb
+                            .all_fields
+                            .iter()
+                            .find(|(n, _)| n == m_ef)
+                            .map_or(AbapType::String, |(_, t)| t.clone());
+                        let mut fields = update_row_st.fields.clone();
+                        fields.push(StructField {
+                            name: m_ef.clone(),
+                            ty: m_ty,
+                        });
+                        update_row_st = Rc::new(StructType {
+                            name: update_row_st.name.clone(),
+                            fields,
+                        });
+                    }
+                    let expected_tab = std_tab_ty(&update_row_st);
                     let rows_val = self.eval_expr(rows, Some(&expected_tab), loc)?;
                     let mut incoming = extract_input_rows(&rows_val);
                     let mut effective_fields = fields.clone();
+
+                    // 0a. Interface BDEF contract enforcement (`use update;` required!)
+                    if bdef.is_interface && !eml.in_local_mode && !proj_eb.has_update {
+                        for in_row in &incoming {
+                            let kps = extract_keys_from_input(in_row, &eb);
+                            let is_d = bdef.with_draft && extract_is_draft(in_row);
+                            append_failed_entry(failed, &proj_eb, "", &kps, is_d, "DISABLED");
+                        }
+                        continue;
+                    }
 
                     // 0. RAP Projection `use update ( augment )` / `FOR AUGMENT` handler (before base BO!)
                     if !eml.in_local_mode
@@ -1141,7 +1212,12 @@ impl Vm<'_> {
                                 );
                                 continue;
                             }
-                            if !eml.in_local_mode && is_etag_conflict(&eb, &in_row, &cur_draft) {
+                            if !eml.in_local_mode
+                                && (is_etag_conflict(&eb, &in_row, &cur_draft)
+                                    || self.is_dependent_etag_conflict(
+                                        bdef, &eb, &key_pairs, &in_row, true, loc,
+                                    )?)
+                            {
                                 append_failed_entry(failed, &eb, "", &key_pairs, true, "CONFLICT");
                                 continue;
                             }
@@ -1161,6 +1237,8 @@ impl Vm<'_> {
                                         .is_some_and(|ef| !chg_set.contains(ef)))
                             {
                                 self.stamp_etag_field(&eb, &mut updated_draft, &mut chg_set);
+                            } else if eb.etag_master.is_none() && eb.etag_dependent_by.is_some() {
+                                self.stamp_dependent_master_etag(bdef, &eb, &key_pairs, true, loc)?;
                             }
                             let ent_buf =
                                 self.rap_buffer.entities.entry(buf_key.clone()).or_default();
@@ -1201,7 +1279,12 @@ impl Vm<'_> {
                         }
 
                         // Enforce ETag optimistic concurrency on external UPDATE!
-                        if !eml.in_local_mode && is_etag_conflict(&eb, &in_row, &target_cds) {
+                        if !eml.in_local_mode
+                            && (is_etag_conflict(&eb, &in_row, &target_cds)
+                                || self.is_dependent_etag_conflict(
+                                    bdef, &eb, &key_pairs, &in_row, false, loc,
+                                )?)
+                        {
                             append_failed_entry(failed, &eb, "", &key_pairs, false, "CONFLICT");
                             continue;
                         }
@@ -1221,6 +1304,8 @@ impl Vm<'_> {
                                     .is_some_and(|ef| !chg_set.contains(ef)))
                         {
                             self.stamp_etag_field(&eb, &mut target_cds, &mut chg_set);
+                        } else if eb.etag_master.is_none() && eb.etag_dependent_by.is_some() {
+                            self.stamp_dependent_master_etag(bdef, &eb, &key_pairs, false, loc)?;
                         }
 
                         let ent_buf = self.rap_buffer.entities.entry(buf_key.clone()).or_default();
@@ -1588,6 +1673,16 @@ impl Vm<'_> {
                     let keys_val = self.eval_expr(keys, Some(&expected_tab), loc)?;
                     let mut incoming = extract_input_rows(&keys_val);
 
+                    // 0a. Interface BDEF contract enforcement (`use delete;` required!)
+                    if bdef.is_interface && !eml.in_local_mode && !proj_eb.has_delete {
+                        for krow in &incoming {
+                            let kps = extract_keys_from_input(krow, &eb);
+                            let is_d = bdef.with_draft && extract_is_draft(krow);
+                            append_failed_entry(failed, &proj_eb, "", &kps, is_d, "DISABLED");
+                        }
+                        continue;
+                    }
+
                     // 1. Global authorization check (external non-privileged EML only)
                     if !bypass_auth
                         && !self.check_global_authorization(
@@ -1660,6 +1755,14 @@ impl Vm<'_> {
                             append_failed_entry(failed, &eb, "", &key_pairs, is_draft, "LOCKED");
                             continue;
                         }
+                        if !eml.in_local_mode
+                            && self.is_dependent_etag_conflict(
+                                bdef, &eb, &key_pairs, &krow, is_draft, loc,
+                            )?
+                        {
+                            append_failed_entry(failed, &eb, "", &key_pairs, is_draft, "CONFLICT");
+                            continue;
+                        }
                         if let Some(ref rows_dcl) = active_for_dcl {
                             let existing_row: Option<StructValue> = if is_draft {
                                 self.rap_buffer.entities.get(&buf_key).and_then(|b| {
@@ -1721,6 +1824,9 @@ impl Vm<'_> {
                                 ent_buf.deleted_keys.push(key_pairs.clone());
                             }
                         }
+                        if eb.etag_master.is_none() && eb.etag_dependent_by.is_some() {
+                            self.stamp_dependent_master_etag(bdef, &eb, &key_pairs, is_draft, loc)?;
+                        }
                         touched_delete
                             .entry(eb.alias.clone())
                             .or_default()
@@ -1762,11 +1868,25 @@ impl Vm<'_> {
                         .unwrap_or_else(|| std_tab_ty(&eb.derived.key_row));
                     let keys_val = self.eval_expr(keys, Some(&expected_tab), loc)?;
 
-                    let act_result = if bdef.with_draft
+                    let is_draft_std_action = bdef.with_draft
                         && matches!(
                             act_up.as_str(),
                             "EDIT" | "PREPARE" | "ACTIVATE" | "DISCARD" | "RESUME"
-                        ) {
+                        );
+                    if bdef.is_interface
+                        && !eml.in_local_mode
+                        && !is_draft_std_action
+                        && proj_eb.find_action(&act_up).is_none()
+                    {
+                        for krow in extract_input_rows(&keys_val) {
+                            let kps = extract_keys_from_input(&krow, &eb);
+                            let is_d = bdef.with_draft && extract_is_draft(&krow);
+                            append_failed_entry(failed, &proj_eb, "", &kps, is_d, "DISABLED");
+                        }
+                        continue;
+                    }
+
+                    let act_result = if is_draft_std_action {
                         self.exec_builtin_draft_action(
                             bdef, &eb, &act_up, &keys_val, mapped, failed, reported, loc,
                         )?
@@ -1832,13 +1952,27 @@ impl Vm<'_> {
                             };
                             let filtered_tab =
                                 AbapValue::Table(Rc::new(ItabData::from_rows(tab_ty, incoming)));
-                            let normalized_keys = self.normalize_action_keys_table(
+                            let mut normalized_keys = self.normalize_action_keys_table(
                                 &filtered_tab,
                                 &eb,
                                 &buf_key,
                                 &expected_tab,
                                 bdef.with_draft,
                             );
+                            if let Some(df_name) = act_meta
+                                .as_ref()
+                                .and_then(|a| a.default_function.as_deref())
+                            {
+                                normalized_keys = self.apply_action_default_function(
+                                    bdef,
+                                    &eb,
+                                    df_name,
+                                    normalized_keys,
+                                    failed,
+                                    reported,
+                                    loc,
+                                )?;
+                            }
                             self.invoke_rap_action_handler(
                                 bdef,
                                 &eb,
@@ -2152,6 +2286,17 @@ impl Vm<'_> {
                     .cloned()
                     .unwrap_or_else(|| std_tab_ty(&eb.derived.key_row));
                 let keys_val = self.eval_expr(&rd.keys, Some(&expected_tab), loc)?;
+                if bdef.is_interface
+                    && !eml.in_local_mode
+                    && proj_eb.find_function(&func_up).is_none()
+                {
+                    for krow in extract_input_rows(&keys_val) {
+                        let kps = extract_keys_from_input(&krow, &eb);
+                        let is_d = bdef.with_draft && extract_is_draft(&krow);
+                        append_failed_entry(&mut failed, &proj_eb, "", &kps, is_d, "DISABLED");
+                    }
+                    continue;
+                }
                 let norm_keys = self.normalize_action_keys_table(
                     &keys_val,
                     &eb,
@@ -3006,7 +3151,7 @@ impl Vm<'_> {
                 .program
                 .bdefs
                 .values()
-                .filter(|b| !b.is_projection)
+                .filter(|b| !b.is_projection && !b.is_interface)
                 .cloned()
                 .collect();
             if bases.is_empty() {
@@ -3301,14 +3446,20 @@ impl Vm<'_> {
             }
         }
 
-        // 4. Flush pending RAP business events into committed `self.rap_events` and notify listeners!
+        // 4. Flush pending RAP business events into committed `self.rap_events`, notify listeners,
+        //    and dispatch workspace `CL_ABAP_BEHV_EVENT_HANDLER` (`FOR ENTITY EVENT`) handlers!
+        let mut newly_committed: Vec<RapRaisedEvent> = Vec::new();
         for mut ev in self.rap_pending_events.drain(..) {
             ev.committed = true;
             for listener in &mut self.rap_event_listeners {
                 listener(&ev);
             }
             self.rap_buffer.committed_events.push(ev.clone());
-            self.rap_events.push(ev);
+            self.rap_events.push(ev.clone());
+            newly_committed.push(ev);
+        }
+        if !newly_committed.is_empty() {
+            self.dispatch_rap_entity_event_handlers(&newly_committed, loc)?;
         }
         self.rap_buffer.locked_keys.clear();
         self.rap_buffer.draft_db_snapshots.clear();
@@ -3507,7 +3658,8 @@ impl Vm<'_> {
             let mut res_struct = initial_struct_value(&eb.derived.permissions_result_struct);
 
             // 1. Global Permissions (static BDEF capabilities + `get_global_features` + `get_global_authorizations`)
-            let mut global_struct = build_static_permissions_global(&eb);
+            let static_perm_eb = if bdef.is_interface { &proj_eb } else { &eb };
+            let mut global_struct = build_static_permissions_global(static_perm_eb);
             if eml.scope != EmlPermissionsScope::OnlyInstance
                 && eml.aspect != EmlPermissionsAspect::Authorization
                 && let Some(g_feat) = self.invoke_global_features_handler(
@@ -3605,7 +3757,7 @@ impl Vm<'_> {
                         &bdef,
                         &eb,
                         &instances,
-                        req_val,
+                        req_val.clone(),
                         &mut failed,
                         &mut reported,
                         loc,
@@ -3633,6 +3785,42 @@ impl Vm<'_> {
                 }
                 if let Some(islot) = res_struct.get_mut("INSTANCES") {
                     *islot = AbapValue::Table(Rc::new(inst_itab));
+                }
+
+                // 3. Invoke `default function` for any requested action declaring `{ default function <Name>; }`!
+                for act in &eb.actions {
+                    if let Some(df_name) = &act.default_function
+                        && is_action_requested_in_permissions(&req_val, &act.name)
+                    {
+                        let def_keys = build_keys_table_from_instances(&eb, &instances);
+                        let _ = self.invoke_rap_function_handler(
+                            &bdef,
+                            &eb,
+                            df_name,
+                            def_keys,
+                            &mut failed,
+                            &mut reported,
+                            loc,
+                        )?;
+                    }
+                }
+            } else {
+                // Global-only `GET PERMISSIONS`: invoke `default function` for requested static/global actions
+                for act in &eb.actions {
+                    if let Some(df_name) = &act.default_function
+                        && is_action_requested_in_permissions(&req_val, &act.name)
+                    {
+                        let empty_keys = AbapValue::initial_for(&std_tab_ty(&eb.derived.key_row));
+                        let _ = self.invoke_rap_function_handler(
+                            &bdef,
+                            &eb,
+                            df_name,
+                            empty_keys,
+                            &mut failed,
+                            &mut reported,
+                            loc,
+                        )?;
+                    }
                 }
             }
 
@@ -4292,6 +4480,333 @@ impl Vm<'_> {
             *slot = stamped;
             changed_fields.insert(etag_field.clone());
         }
+    }
+
+    fn resolve_etag_master_entity(
+        &self,
+        bdef: &RapBdef,
+        eb: &RapEntityBehavior,
+    ) -> Option<(RapEntityBehavior, Vec<RapAssocDef>)> {
+        let mut cur = eb.clone();
+        let mut chain = Vec::new();
+        for _ in 0..4 {
+            let assoc_name = cur.etag_dependent_by.as_deref()?;
+            let assoc = cur.find_assoc(assoc_name)?.clone();
+            let target = self.resolve_assoc_target_eb(bdef, &assoc)?;
+            chain.push(assoc);
+            if target.etag_master.is_some() {
+                return Some((target, chain));
+            }
+            cur = target;
+        }
+        None
+    }
+
+    fn resolve_auth_master_entity(
+        &self,
+        bdef: &RapBdef,
+        eb: &RapEntityBehavior,
+    ) -> Option<(RapEntityBehavior, Vec<RapAssocDef>)> {
+        let mut cur = eb.clone();
+        let mut chain = Vec::new();
+        for _ in 0..4 {
+            let assoc_name = cur.auth_dependent_by.as_deref()?;
+            let assoc = cur.find_assoc(assoc_name)?.clone();
+            let target = self.resolve_assoc_target_eb(bdef, &assoc)?;
+            chain.push(assoc);
+            if target.global_authorization
+                || target.instance_authorization
+                || target.auth_dependent_by.is_none()
+            {
+                return Some((target, chain));
+            }
+            cur = target;
+        }
+        None
+    }
+
+    fn map_keys_to_master(
+        child_keys: &KeyPairs,
+        master_eb: &RapEntityBehavior,
+        assoc_chain: &[RapAssocDef],
+    ) -> KeyPairs {
+        let mut cur_keys = child_keys.clone();
+        for assoc in assoc_chain {
+            let mut next_keys = Vec::new();
+            for (src_col, tgt_col) in &assoc.join_keys {
+                if let Some((_, val)) = cur_keys.iter().find(|(k, _)| k == src_col) {
+                    next_keys.push((tgt_col.clone(), val.clone()));
+                }
+            }
+            if !next_keys.is_empty() {
+                cur_keys = next_keys;
+            }
+        }
+        let mut out = Vec::new();
+        for mk in &master_eb.key_fields {
+            if let Some((_, val)) = cur_keys
+                .iter()
+                .find(|(k, _)| k == mk)
+                .or_else(|| child_keys.iter().find(|(k, _)| k == mk))
+            {
+                out.push((mk.clone(), val.clone()));
+            }
+        }
+        out
+    }
+
+    fn is_dependent_etag_conflict(
+        &mut self,
+        bdef: &RapBdef,
+        eb: &RapEntityBehavior,
+        child_keys: &KeyPairs,
+        in_row: &AbapValue,
+        is_draft: bool,
+        loc: &SourceLoc,
+    ) -> Result<bool, VmSignal> {
+        if eb.etag_master.is_some() {
+            return Ok(false);
+        }
+        let Some((master_eb, chain)) = self.resolve_etag_master_entity(bdef, eb) else {
+            return Ok(false);
+        };
+        let master_keys = Self::map_keys_to_master(child_keys, &master_eb, &chain);
+        if master_keys.is_empty() {
+            return Ok(false);
+        }
+        let master_row = if is_draft {
+            self.rap_buffer
+                .entities
+                .get(&master_eb.entity_name)
+                .and_then(|b| {
+                    b.drafts
+                        .iter()
+                        .find(|d| keys_eq(&d.key_pairs, &master_keys))
+                        .map(|d| d.cds_row.clone())
+                })
+        } else {
+            self.read_transactional_entity_rows(&master_eb, loc)?
+                .into_iter()
+                .find(|r| row_matches_keys(r, &master_keys))
+        };
+        let Some(mrow) = master_row else {
+            return Ok(false);
+        };
+        Ok(is_etag_conflict(&master_eb, in_row, &mrow))
+    }
+
+    fn stamp_dependent_master_etag(
+        &mut self,
+        bdef: &RapBdef,
+        eb: &RapEntityBehavior,
+        child_keys: &KeyPairs,
+        is_draft: bool,
+        loc: &SourceLoc,
+    ) -> Result<(), VmSignal> {
+        let Some((master_eb, chain)) = self.resolve_etag_master_entity(bdef, eb) else {
+            return Ok(());
+        };
+        let master_keys = Self::map_keys_to_master(child_keys, &master_eb, &chain);
+        if master_keys.is_empty() {
+            return Ok(());
+        }
+        let master_buf_key = master_eb.entity_name.clone();
+        if is_draft {
+            let cur_draft = self.rap_buffer.entities.get(&master_buf_key).and_then(|b| {
+                b.drafts
+                    .iter()
+                    .find(|d| keys_eq(&d.key_pairs, &master_keys))
+                    .map(|d| d.cds_row.clone())
+            });
+            if let Some(mut mrow) = cur_draft {
+                let mut chg = HashSet::new();
+                self.stamp_etag_field(&master_eb, &mut mrow, &mut chg);
+                let ent_buf = self
+                    .rap_buffer
+                    .entities
+                    .entry(master_buf_key.clone())
+                    .or_default();
+                if let Some(slot) = ent_buf
+                    .drafts
+                    .iter_mut()
+                    .find(|d| keys_eq(&d.key_pairs, &master_keys))
+                {
+                    slot.cds_row = mrow;
+                    slot.changed_fields.extend(chg);
+                }
+                self.sync_draft_table_in_db(&master_eb, &master_buf_key);
+            }
+            return Ok(());
+        }
+
+        let current_rows = self.read_transactional_entity_rows(&master_eb, loc)?;
+        let Some(mut mrow) = current_rows
+            .into_iter()
+            .find(|r| row_matches_keys(r, &master_keys))
+        else {
+            return Ok(());
+        };
+        let mut chg = HashSet::new();
+        self.stamp_etag_field(&master_eb, &mut mrow, &mut chg);
+        let ent_buf = self.rap_buffer.entities.entry(master_buf_key).or_default();
+        if let Some(slot) = ent_buf
+            .created
+            .iter_mut()
+            .find(|c| keys_eq(&c.key_pairs, &master_keys))
+        {
+            slot.cds_row = mrow;
+            slot.changed_fields.extend(chg);
+        } else if let Some(slot) = ent_buf
+            .updated
+            .iter_mut()
+            .find(|u| keys_eq(&u.key_pairs, &master_keys))
+        {
+            slot.cds_row = mrow;
+            slot.changed_fields.extend(chg);
+        } else {
+            ent_buf.updated.push(BufferedEntityInstance {
+                cid: String::new(),
+                pid: String::new(),
+                key_pairs: master_keys,
+                cds_row: mrow,
+                changed_fields: chg,
+            });
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_action_default_function(
+        &mut self,
+        bdef: &RapBdef,
+        eb: &RapEntityBehavior,
+        default_func_name: &str,
+        keys_tab: AbapValue,
+        failed: &mut AbapValue,
+        reported: &mut AbapValue,
+        loc: &SourceLoc,
+    ) -> Result<AbapValue, VmSignal> {
+        let AbapValue::Table(rc_tab) = &keys_tab else {
+            return Ok(keys_tab);
+        };
+        let needs_defaults = rc_tab
+            .rows
+            .iter()
+            .any(|r| r.field("%PARAM").is_some_and(AbapValue::is_initial));
+        if !needs_defaults {
+            return Ok(keys_tab);
+        }
+        let def_res = self.invoke_rap_function_handler(
+            bdef,
+            eb,
+            default_func_name,
+            keys_tab.clone(),
+            failed,
+            reported,
+            loc,
+        )?;
+        let AbapValue::Table(def_tab) = def_res else {
+            return Ok(keys_tab);
+        };
+        if def_tab.rows.is_empty() {
+            return Ok(keys_tab);
+        }
+        let mut updated_rows = rc_tab.rows.clone();
+        for (idx, row) in updated_rows.iter_mut().enumerate() {
+            if let AbapValue::Struct(sv) = row
+                && let Some(pslot) = sv.get_mut("%PARAM")
+                && pslot.is_initial()
+                && let Some(drow) = def_tab.rows.get(idx).or_else(|| def_tab.rows.first())
+            {
+                let src = drow.field("%PARAM").unwrap_or(drow);
+                let _ = pslot.move_corresponding_from(src, &[]);
+            }
+        }
+        Ok(AbapValue::Table(Rc::new(ItabData::from_rows(
+            Rc::clone(&rc_tab.ty),
+            updated_rows,
+        ))))
+    }
+
+    fn dispatch_rap_entity_event_handlers(
+        &mut self,
+        events: &[RapRaisedEvent],
+        loc: &SourceLoc,
+    ) -> Result<(), VmSignal> {
+        let mut handlers: Vec<(String, String, String, String, bool, Option<String>)> = Vec::new();
+        for cname in &self.program.class_order {
+            let Some(cls) = self.program.classes.get(cname) else {
+                continue;
+            };
+            let is_event_handler_cls = self.is_subtype_of(cname, "CL_ABAP_BEHV_EVENT_HANDLER");
+            for mname in &cls.method_order {
+                let Some(m) = cls.methods.get(mname) else {
+                    continue;
+                };
+                if let Some((entity, event)) = &m.sig.rap_event_handler
+                    && (is_event_handler_cls || cls.superclass.is_none())
+                {
+                    let imp_param = m
+                        .sig
+                        .params
+                        .iter()
+                        .find(|p| p.kind == abap_cloud_hir::ParamKind::Importing)
+                        .map(|p| p.name.clone());
+                    handlers.push((
+                        cname.clone(),
+                        mname.clone(),
+                        entity.clone(),
+                        event.clone(),
+                        m.sig.is_static,
+                        imp_param,
+                    ));
+                }
+            }
+        }
+        if handlers.is_empty() {
+            return Ok(());
+        }
+
+        for ev in events {
+            let ev_ent_up = ev.entity.to_ascii_uppercase();
+            let ev_name_up = ev.event.to_ascii_uppercase();
+            let mut matching_names = vec![ev_ent_up.clone()];
+            if let Some(bdef) = self.find_bdef_for(Some(&ev_ent_up))
+                && let Some(eb) = bdef.find_entity(&ev_ent_up)
+            {
+                if !matching_names.contains(&eb.entity_name) {
+                    matching_names.push(eb.entity_name.clone());
+                }
+                if !matching_names.contains(&eb.alias) {
+                    matching_names.push(eb.alias.clone());
+                }
+            }
+
+            let payload_tab = build_rap_event_payload_table(&ev.payloads);
+            for (hcls, hmeth, hent, hevt, is_static, imp_param) in &handlers {
+                if !matching_names.iter().any(|n| n.eq_ignore_ascii_case(hent))
+                    || !hevt.eq_ignore_ascii_case(&ev_name_up)
+                {
+                    continue;
+                }
+                self.ensure_class_initialized(hcls, loc)?;
+                let me_id = if *is_static {
+                    None
+                } else {
+                    Some(self.instantiate_object(hcls, &[], loc)?)
+                };
+                let mut call_args = Vec::new();
+                if let Some(pname) = imp_param {
+                    call_args.push(HirCallArg {
+                        name: Some(pname.clone()),
+                        expr: HirExpr::Literal(payload_tab.clone()),
+                        target_place: None,
+                    });
+                }
+                let _ = self.invoke_method(me_id, hcls, hcls, hmeth, &call_args, loc)?;
+            }
+        }
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -5530,6 +6045,32 @@ impl Vm<'_> {
             loc,
         )?
         else {
+            if let Some((master_eb, _)) = self.resolve_auth_master_entity(bdef, eb) {
+                let master_op = if op_field == "%ACTION" {
+                    "%ACTION"
+                } else {
+                    "%UPDATE"
+                };
+                let mut m_req = initial_struct_value(&master_eb.derived.requested_features_struct);
+                set_requested_op_flag(&mut m_req, op_field, action_name);
+                set_requested_op_flag(&mut m_req, master_op, action_name);
+                let m_before = count_failed_rows(failed, &master_eb.alias);
+                if let Some(m_res) = self.invoke_global_auth_handler(
+                    bdef,
+                    &master_eb,
+                    AbapValue::Struct(Box::new(m_req)),
+                    failed,
+                    reported,
+                    loc,
+                )? {
+                    if count_failed_rows(failed, &master_eb.alias) > m_before {
+                        return Ok(false);
+                    }
+                    let denied = extract_flag_disabled(&m_res, op_field, action_name)
+                        || extract_flag_disabled(&m_res, master_op, action_name);
+                    return Ok(!denied);
+                }
+            }
             return Ok(true);
         };
         if count_failed_rows(failed, &eb.alias) > before_fail_len {
@@ -5763,6 +6304,60 @@ impl Vm<'_> {
             loc,
         )?
         else {
+            if let Some((master_eb, chain)) = self.resolve_auth_master_entity(bdef, eb) {
+                let master_instances: Vec<TouchedInstance> = instances
+                    .iter()
+                    .map(|(kps, is_d)| (Self::map_keys_to_master(kps, &master_eb, &chain), *is_d))
+                    .collect();
+                let master_op = if op_field == "%ACTION" {
+                    "%ACTION"
+                } else {
+                    "%UPDATE"
+                };
+                let mut m_req = initial_struct_value(&master_eb.derived.requested_features_struct);
+                set_requested_op_flag(&mut m_req, op_field, action_name);
+                set_requested_op_flag(&mut m_req, master_op, action_name);
+                if let Some(m_res) = self.invoke_instance_auth_raw(
+                    bdef,
+                    &master_eb,
+                    &master_instances,
+                    AbapValue::Struct(Box::new(m_req)),
+                    failed,
+                    reported,
+                    loc,
+                )? {
+                    let mut allowed = vec![true; incoming.len()];
+                    if let AbapValue::Table(res_tab) = m_res {
+                        for rrow in &res_tab.rows {
+                            let rkeys = extract_keys_from_input(rrow, &master_eb);
+                            let rdraft = bdef.with_draft && extract_is_draft(rrow);
+                            let denied = extract_flag_disabled(rrow, op_field, action_name)
+                                || extract_flag_disabled(rrow, master_op, action_name);
+                            if denied {
+                                for (idx, (mk, id)) in master_instances.iter().enumerate() {
+                                    if *id == rdraft && keys_eq(mk, &rkeys) {
+                                        allowed[idx] = false;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    let mut kept = Vec::with_capacity(incoming.len());
+                    for (idx, row) in incoming.into_iter().enumerate() {
+                        let (kps, is_d) = &instances[idx];
+                        let (mkps, _) = &master_instances[idx];
+                        if !allowed[idx] || response_entity_has_key(failed, &master_eb.alias, mkps)
+                        {
+                            if !response_entity_has_key(failed, &eb.alias, kps) {
+                                append_failed_entry(failed, eb, "", kps, *is_d, "UNAUTHORIZED");
+                            }
+                        } else if !response_entity_has_key(failed, &eb.alias, kps) {
+                            kept.push(row);
+                        }
+                    }
+                    return Ok(kept);
+                }
+            }
             return Ok(incoming);
         };
 
@@ -7581,6 +8176,80 @@ fn clear_suppressed_fields(row: &mut StructValue, suppressed: &[String]) {
     }
 }
 
+fn is_action_requested_in_permissions(req_val: &AbapValue, action_name: &str) -> bool {
+    let act_up = action_name.to_ascii_uppercase();
+    if let Some(act_struct) = req_val.field("%ACTION")
+        && let Some(flag) = act_struct.field(&act_up)
+    {
+        return !flag.is_initial() && flag.to_abap_string().trim() != "00";
+    }
+    false
+}
+
+fn build_rap_event_payload_table(payloads: &[serde_json::Value]) -> AbapValue {
+    let mut col_names: Vec<String> = Vec::new();
+    for p in payloads {
+        if let Some(obj) = p.as_object() {
+            for k in obj.keys() {
+                let up = k.to_ascii_uppercase();
+                if !col_names.contains(&up) {
+                    col_names.push(up);
+                }
+            }
+        }
+    }
+    if col_names.is_empty() {
+        col_names.push("PAYLOAD".into());
+    }
+    let fields: Vec<StructField> = col_names
+        .iter()
+        .map(|n| StructField {
+            name: n.clone(),
+            ty: AbapType::Any,
+        })
+        .collect();
+    let st = Rc::new(StructType {
+        name: Some("RAP_EVENT_PAYLOAD".into()),
+        fields,
+    });
+    let tt = Rc::new(TableType {
+        kind: TableKind::Standard,
+        row_type: AbapType::Struct(Rc::clone(&st)),
+        key_fields: Vec::new(),
+        unique: false,
+        secondary_keys: Vec::new(),
+    });
+    let mut rows = Vec::with_capacity(payloads.len());
+    for p in payloads {
+        let mut fvals = Vec::with_capacity(col_names.len());
+        for col in &col_names {
+            let v = p
+                .as_object()
+                .and_then(|o| {
+                    o.get(col).or_else(|| {
+                        o.iter()
+                            .find(|(k, _)| k.eq_ignore_ascii_case(col))
+                            .map(|(_, v)| v)
+                    })
+                })
+                .map(|jv| crate::stdlib_classes::json_to_abap_value(jv, &AbapType::Any))
+                .unwrap_or_else(|| {
+                    if col == "PAYLOAD" && !p.is_object() {
+                        crate::stdlib_classes::json_to_abap_value(p, &AbapType::Any)
+                    } else {
+                        AbapValue::Str(Rc::from(""))
+                    }
+                });
+            fvals.push(v);
+        }
+        rows.push(AbapValue::Struct(Box::new(StructValue {
+            ty: Rc::clone(&st),
+            fields: fvals,
+        })));
+    }
+    AbapValue::Table(Rc::new(ItabData::from_rows(tt, rows)))
+}
+
 fn is_etag_conflict(eb: &RapEntityBehavior, in_row: &AbapValue, current_row: &StructValue) -> bool {
     let Some(ef) = &eb.etag_master else {
         return false;
@@ -8722,5 +9391,388 @@ ENDCLASS.
         let r5 = call_str(&mut vm, "ZCL_LUW_RUNNER", "TEST_LOCK_CONFLICT");
         assert_eq!(r5, "LK_CAUSE=LOCKED UPD_CAUSE=LOCKED");
         vm.clear_rap_lock_conflicts();
+    }
+
+    #[test]
+    fn rap_bdef_enforcement_interface_etag_auth_dep_default_fn_events_and_debug_trace() {
+        let files = vec![
+            SourceFileInput {
+                name: "z_enf_trv.tabl.abap".into(),
+                content: r#"
+define table z_enf_trv {
+  key travel_id   : /dmo/travel_id not null;
+      description : /dmo/description;
+      status      : abap.char(1);
+      etag_ver    : abap.int4;
+}
+"#
+                .into(),
+            },
+            SourceFileInput {
+                name: "z_enf_bkg.tabl.abap".into(),
+                content: r#"
+define table z_enf_bkg {
+  key travel_id  : /dmo/travel_id not null;
+  key booking_id : /dmo/booking_id not null;
+      carrier_id : /dmo/carrier_id;
+}
+"#
+                .into(),
+            },
+            SourceFileInput {
+                name: "za_note_param.ddls.asddls".into(),
+                content: r#"
+@EndUserText.label: 'Note Param'
+define abstract entity ZA_NOTE_PARAM {
+  note : abap.char(40);
+}
+"#
+                .into(),
+            },
+            SourceFileInput {
+                name: "zi_enf_trv.ddls.asddls".into(),
+                content: r#"
+@AccessControl.authorizationCheck: #NOT_REQUIRED
+define root view entity ZI_ENF_TRV
+  as select from z_enf_trv
+  composition [0..*] of ZI_ENF_BKG as _Booking
+{
+  key travel_id   as TravelId,
+      description as Description,
+      status      as Status,
+      etag_ver    as EtagVer,
+      _Booking
+}
+"#
+                .into(),
+            },
+            SourceFileInput {
+                name: "zi_enf_bkg.ddls.asddls".into(),
+                content: r#"
+@AccessControl.authorizationCheck: #NOT_REQUIRED
+define view entity ZI_ENF_BKG
+  as select from z_enf_bkg
+  association to parent ZI_ENF_TRV as _Travel on $projection.TravelId = _Travel.TravelId
+{
+  key travel_id  as TravelId,
+  key booking_id as BookingId,
+      carrier_id as CarrierId,
+      _Travel
+}
+"#
+                .into(),
+            },
+            SourceFileInput {
+                name: "zi_enf_trv.bdef.asbdef".into(),
+                content: r#"
+managed implementation in class zbp_enf_trv unique;
+strict ( 2 );
+
+define behavior for ZI_ENF_TRV alias Travel
+persistent table z_enf_trv
+lock master
+authorization master ( global, instance )
+etag master EtagVer
+{
+  create;
+  update;
+  delete;
+  field ( numbering : managed, readonly ) TravelId;
+  action approve parameter ZA_NOTE_PARAM { default function getApproveDefaults; } result [1] $self;
+  action secretAction result [1] $self;
+  function getApproveDefaults result [1] ZA_NOTE_PARAM;
+  function secretFunc result [1] $self;
+  event TravelApproved parameter ZA_NOTE_PARAM;
+  association _Booking { create; }
+  mapping for z_enf_trv
+  {
+    TravelId    = travel_id;
+    Description = description;
+    Status      = status;
+    EtagVer     = etag_ver;
+  }
+}
+
+define behavior for ZI_ENF_BKG alias Booking
+persistent table z_enf_bkg
+lock dependent by _Travel
+authorization dependent by _Travel
+etag dependent by _Travel
+{
+  update;
+  delete;
+  field ( readonly ) TravelId;
+  field ( numbering : managed, readonly ) BookingId;
+  association _Travel;
+  mapping for z_enf_bkg
+  {
+    TravelId  = travel_id;
+    BookingId = booking_id;
+    CarrierId = carrier_id;
+  }
+}
+"#
+                .into(),
+            },
+            SourceFileInput {
+                name: "zi_enf_trv_i.ddls.asddls".into(),
+                content: r#"
+@AccessControl.authorizationCheck: #NOT_REQUIRED
+define root view entity ZI_ENF_TRV_I
+  provider contract transactional_interface
+  as projection on ZI_ENF_TRV
+{
+  key TravelId,
+      Description,
+      Status,
+      EtagVer
+}
+"#
+                .into(),
+            },
+            SourceFileInput {
+                name: "zi_enf_trv_i.bdef.asbdef".into(),
+                content: r#"
+interface;
+strict ( 2 );
+
+define behavior for ZI_ENF_TRV_I alias Travel
+{
+  use create;
+  use action approve;
+}
+"#
+                .into(),
+            },
+            SourceFileInput {
+                name: "zbp_enf_trv.clas.abap".into(),
+                content: r#"
+CLASS zbp_enf_trv DEFINITION PUBLIC ABSTRACT FINAL FOR BEHAVIOR OF zi_enf_trv.
+  PUBLIC SECTION.
+    CLASS-DATA gv_block_auth TYPE abap_bool VALUE abap_false.
+    CLASS-DATA gv_default_fn_calls TYPE i VALUE 0.
+    CLASS-DATA gv_event_log TYPE string VALUE ''.
+ENDCLASS.
+CLASS zbp_enf_trv IMPLEMENTATION.
+ENDCLASS.
+
+CLASS lhc_enf_trv DEFINITION INHERITING FROM cl_abap_behavior_handler.
+  PRIVATE SECTION.
+    METHODS get_global_authorizations FOR GLOBAL AUTHORIZATION
+      IMPORTING REQUEST requested_authorizations FOR Travel RESULT result.
+    METHODS get_instance_authorizations FOR INSTANCE AUTHORIZATION
+      IMPORTING keys REQUEST requested_authorizations FOR Travel RESULT result.
+    METHODS approve FOR MODIFY
+      IMPORTING keys FOR ACTION Travel~approve RESULT result.
+    METHODS getApproveDefaults FOR READ
+      IMPORTING keys FOR FUNCTION Travel~getApproveDefaults RESULT result.
+ENDCLASS.
+
+CLASS lhc_enf_trv IMPLEMENTATION.
+  METHOD get_global_authorizations.
+    IF zbp_enf_trv=>gv_block_auth = abap_true.
+      result-%update = if_abap_behv=>auth-unauthorized.
+    ENDIF.
+  ENDMETHOD.
+  METHOD get_instance_authorizations.
+    LOOP AT keys INTO DATA(ls_k).
+      READ ENTITIES OF zi_enf_trv IN LOCAL MODE
+        ENTITY Travel ALL FIELDS WITH VALUE #( ( TravelId = ls_k-TravelId ) )
+        RESULT DATA(lt_t).
+      IF lt_t IS NOT INITIAL AND lt_t[ 1 ]-Status = 'L'.
+        APPEND VALUE #(
+          TravelId = ls_k-TravelId
+          %update = if_abap_behv=>auth-unauthorized
+        ) TO result.
+      ENDIF.
+    ENDLOOP.
+  ENDMETHOD.
+  METHOD getApproveDefaults.
+    zbp_enf_trv=>gv_default_fn_calls += 1.
+    LOOP AT keys INTO DATA(ls_k).
+      APPEND VALUE #( TravelId = ls_k-TravelId %param-note = 'AUTO_DEFAULT_NOTE' ) TO result.
+    ENDLOOP.
+  ENDMETHOD.
+  METHOD approve.
+    LOOP AT keys INTO DATA(ls_k).
+      MODIFY ENTITIES OF zi_enf_trv IN LOCAL MODE
+        ENTITY Travel UPDATE FIELDS ( Status Description )
+        WITH VALUE #( ( TravelId = ls_k-TravelId Status = 'A' Description = ls_k-%param-note ) ).
+      RAISE ENTITY EVENT zi_enf_trv~TravelApproved
+        FROM VALUE #( ( note = ls_k-%param-note ) ).
+    ENDLOOP.
+    READ ENTITIES OF zi_enf_trv IN LOCAL MODE
+      ENTITY Travel ALL FIELDS WITH CORRESPONDING #( keys )
+      RESULT DATA(lt_travels).
+    result = VALUE #( FOR ls_t IN lt_travels ( %tky = ls_t-%tky %param = ls_t ) ).
+  ENDMETHOD.
+ENDCLASS.
+
+CLASS zcl_enf_ev_handler DEFINITION PUBLIC FINAL INHERITING FROM cl_abap_behv_event_handler.
+  PRIVATE SECTION.
+    METHODS on_approved FOR ENTITY EVENT approved FOR Travel~TravelApproved.
+ENDCLASS.
+CLASS zcl_enf_ev_handler IMPLEMENTATION.
+  METHOD on_approved.
+    LOOP AT approved INTO DATA(ls_ev).
+      zbp_enf_trv=>gv_event_log = |EVT:{ ls_ev-note }|.
+    ENDLOOP.
+  ENDMETHOD.
+ENDCLASS.
+
+CLASS zcl_enf_runner DEFINITION PUBLIC FINAL CREATE PUBLIC.
+  PUBLIC SECTION.
+    INTERFACES if_oo_adt_classrun.
+    CLASS-METHODS run_checks RETURNING VALUE(rv_out) TYPE string.
+ENDCLASS.
+CLASS zcl_enf_runner IMPLEMENTATION.
+  METHOD if_oo_adt_classrun~main.
+    out->write( run_checks( ) ).
+  ENDMETHOD.
+  METHOD run_checks.
+    " 1. Interface BDEF allows `create` and `approve`, rejects `update`, `delete`, `secretAction`, `secretFunc`
+    MODIFY ENTITIES OF zi_enf_trv_i
+      ENTITY Travel CREATE FIELDS ( Description Status )
+      WITH VALUE #( ( %cid = 'C1' Description = 'Init' Status = 'O' ) )
+      MAPPED DATA(m_i) FAILED DATA(f_i_create).
+    FINAL(lv_id) = m_i-travel[ 1 ]-TravelId.
+    COMMIT ENTITIES.
+
+    MODIFY ENTITIES OF zi_enf_trv_i
+      ENTITY Travel UPDATE FIELDS ( Description )
+      WITH VALUE #( ( TravelId = lv_id Description = 'Blocked' ) )
+      FAILED DATA(f_i_upd).
+    MODIFY ENTITIES OF zi_enf_trv_i
+      ENTITY Travel DELETE FROM VALUE #( ( TravelId = lv_id ) )
+      FAILED DATA(f_i_del).
+    MODIFY ENTITIES OF zi_enf_trv_i
+      ENTITY Travel EXECUTE secretAction FROM VALUE #( ( TravelId = lv_id ) )
+      FAILED DATA(f_i_act).
+    READ ENTITIES OF zi_enf_trv_i
+      ENTITY Travel EXECUTE secretFunc FROM VALUE #( ( TravelId = lv_id ) )
+      RESULT DATA(r_i_fn) FAILED DATA(f_i_fn).
+
+    " 2. Create child Booking, check ETag dependent by _Travel (stamping + stale conflict!)
+    MODIFY ENTITIES OF zi_enf_trv
+      ENTITY Travel CREATE BY \_Booking FIELDS ( CarrierId )
+      WITH VALUE #( ( TravelId = lv_id %target = VALUE #( ( %cid = 'B1' CarrierId = 'LH' ) ) ) )
+      MAPPED DATA(m_b).
+    FINAL(lv_bid) = m_b-booking[ 1 ]-BookingId.
+    COMMIT ENTITIES.
+
+    READ ENTITIES OF zi_enf_trv ENTITY Travel ALL FIELDS WITH VALUE #( ( TravelId = lv_id ) ) RESULT DATA(r_t1).
+    FINAL(lv_et1) = r_t1[ 1 ]-EtagVer.
+
+    " Child update advances parent Travel's ETag!
+    MODIFY ENTITIES OF zi_enf_trv
+      ENTITY Booking UPDATE FIELDS ( CarrierId )
+      WITH VALUE #( ( TravelId = lv_id BookingId = lv_bid CarrierId = 'AA' ) )
+      FAILED DATA(f_b_ok).
+    READ ENTITIES OF zi_enf_trv ENTITY Travel ALL FIELDS WITH VALUE #( ( TravelId = lv_id ) ) RESULT DATA(r_t2).
+    FINAL(lv_et2) = r_t2[ 1 ]-EtagVer.
+
+    " Stale parent ETag on child update fails with CONFLICT!
+    MODIFY ENTITIES OF zi_enf_trv
+      ENTITY Booking UPDATE FIELDS ( CarrierId )
+      WITH VALUE #( ( TravelId = lv_id BookingId = lv_bid CarrierId = 'UA' EtagVer = lv_et1 ) )
+      FAILED DATA(f_b_stale).
+    COMMIT ENTITIES.
+
+    " 3. Auth dependent by _Travel: global auth block on Travel denies Booking update!
+    zbp_enf_trv=>gv_block_auth = abap_true.
+    MODIFY ENTITIES OF zi_enf_trv
+      ENTITY Booking UPDATE FIELDS ( CarrierId )
+      WITH VALUE #( ( TravelId = lv_id BookingId = lv_bid CarrierId = 'BA' ) )
+      FAILED DATA(f_b_gauth).
+    zbp_enf_trv=>gv_block_auth = abap_false.
+
+    " Instance auth: lock Travel (Status='L') -> child Booking update is denied with UNAUTHORIZED!
+    MODIFY ENTITIES OF zi_enf_trv IN LOCAL MODE
+      ENTITY Travel UPDATE FIELDS ( Status )
+      WITH VALUE #( ( TravelId = lv_id Status = 'L' ) ).
+    MODIFY ENTITIES OF zi_enf_trv
+      ENTITY Booking UPDATE FIELDS ( CarrierId )
+      WITH VALUE #( ( TravelId = lv_id BookingId = lv_bid CarrierId = 'BA' ) )
+      FAILED DATA(f_b_iauth).
+
+    " 4. GET PERMISSIONS invokes default_function, and EXECUTE approve fills default %param & raises event!
+    GET PERMISSIONS OF zi_enf_trv
+      ENTITY Travel FROM VALUE #( ( TravelId = lv_id ) )
+      REQUEST VALUE #( %action-approve = if_abap_behv=>mk-on )
+      RESULT DATA(perm_res).
+
+    SET LOCKS OF zi_enf_trv ENTITY Travel FROM VALUE #( ( TravelId = lv_id ) ).
+    MODIFY ENTITIES OF zi_enf_trv_i
+      ENTITY Travel EXECUTE approve FROM VALUE #( ( TravelId = lv_id ) )
+      RESULT DATA(act_res) FAILED DATA(f_i_app).
+    COMMIT ENTITIES.
+
+    rv_out = |IC={ lines( f_i_create-travel ) } IU={ f_i_upd-travel[ 1 ]-%fail-cause } ID={ f_i_del-travel[ 1 ]-%fail-cause } IA={ f_i_act-travel[ 1 ]-%fail-cause } IF={ f_i_fn-travel[ 1 ]-%fail-cause } ETADV={ COND i( WHEN lv_et2 > lv_et1 THEN 1 ELSE 0 ) } BCON={ f_b_stale-booking[ 1 ]-%fail-cause } GAUTH={ f_b_gauth-booking[ 1 ]-%fail-cause } IAUTH={ f_b_iauth-booking[ 1 ]-%fail-cause } DFN={ zbp_enf_trv=>gv_default_fn_calls } APP={ act_res[ 1 ]-%param-Description } { zbp_enf_trv=>gv_event_log }|.
+  ENDMETHOD.
+ENDCLASS.
+"#
+                .into(),
+            },
+        ];
+
+        let ws = lower_workspace(&files);
+        assert!(
+            !ws.has_errors(),
+            "unexpected diagnostics: {:?}",
+            ws.diagnostics
+        );
+        let prog = compile_workspace(&ws);
+
+        // A. Script invocation exposes committed `rap_events`!
+        let mut vm = Vm::new(&prog, VmConfig::default());
+        let sc = vm.invoke_script_method(
+            "ZCL_ENF_RUNNER",
+            "RUN_CHECKS",
+            &HashMap::new(),
+            JsonKeyMode::CamelCase,
+        );
+        assert!(sc.ok, "script err: {:?}", sc.runtime_error);
+        let out = sc.returning.unwrap().as_str().unwrap().to_string();
+        assert!(
+            out.contains("IC=0 IU=DISABLED ID=DISABLED IA=DISABLED IF=DISABLED"),
+            "interface BDEF enforcement failed: {out}"
+        );
+        assert!(
+            out.contains("ETADV=1 BCON=CONFLICT"),
+            "etag_dependent_by failed: {out}"
+        );
+        assert!(
+            out.contains("GAUTH=UNAUTHORIZED IAUTH=UNAUTHORIZED"),
+            "auth_dependent_by failed: {out}"
+        );
+        assert!(
+            out.contains("DFN=2 APP=AUTO_DEFAULT_NOTE EVT:AUTO_DEFAULT_NOTE"),
+            "default_function / FOR ENTITY EVENT failed: {out}"
+        );
+        assert_eq!(
+            sc.rap_events.len(),
+            1,
+            "ScriptInvokeResult must expose committed rap_events"
+        );
+        assert_eq!(sc.rap_events[0].event, "TRAVELAPPROVED");
+
+        // B. Time-Travel Debugger trace exposes `locked_keys` and `rap_events` inside `RapBufferEntitySnapshot`!
+        let mut vm_dbg = Vm::new(&prog, VmConfig::default());
+        let trace = vm_dbg.execute_with_trace(false, 4000);
+        assert!(trace.execution.runtime_error.is_none());
+        assert!(
+            trace
+                .steps
+                .iter()
+                .any(|s| s.rap_buffer.iter().any(|b| !b.locked_keys.is_empty())),
+            "expected debugger RapBufferEntitySnapshot to capture live locked_keys"
+        );
+        assert!(
+            trace
+                .steps
+                .iter()
+                .any(|s| s.rap_buffer.iter().any(|b| !b.rap_events.is_empty())),
+            "expected debugger RapBufferEntitySnapshot to capture entity rap_events"
+        );
     }
 }

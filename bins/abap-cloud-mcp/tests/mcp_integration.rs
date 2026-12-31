@@ -11,10 +11,15 @@ use serde_json::{Value, json};
 use tower::ServiceExt;
 
 fn stateless_state(token: Option<String>, rpm: u32) -> McpState {
+    stateless_state_with_proxy(token, rpm, false)
+}
+
+fn stateless_state_with_proxy(token: Option<String>, rpm: u32, trust_proxy: bool) -> McpState {
     McpState {
         runtime: Arc::new(ToolRuntime::new(WorkspaceStore::stateless(), false, 4)),
         bearer_token: token,
         rate_limiter: Arc::new(RateLimiter::new(rpm)),
+        trust_proxy,
     }
 }
 
@@ -131,7 +136,11 @@ async fn health_initialize_sse_and_notifications_work() {
 
 #[tokio::test]
 async fn bearer_token_and_rate_limiter_enforced() {
-    let app = build_router(stateless_state(Some("secret-adt-token".into()), 2));
+    let app = build_router(stateless_state_with_proxy(
+        Some("secret-adt-token".into()),
+        2,
+        true,
+    ));
 
     // Missing token -> 401
     let (status, _, _) = post_rpc(
@@ -458,6 +467,7 @@ async fn local_workspace_adt_tdd_loop_and_path_traversal_protection() {
         runtime: Arc::new(ToolRuntime::new(ws, true, 4)),
         bearer_token: None,
         rate_limiter: Arc::new(RateLimiter::new(0)),
+        trust_proxy: false,
     };
     let app = build_router(state);
 
@@ -632,5 +642,528 @@ fn stdio_transport_initialize_and_run_roundtrip() {
     assert_eq!(
         run["result"]["structuredContent"]["plainConsole"],
         "Stdio OK: 42"
+    );
+}
+
+#[tokio::test]
+async fn mcp_odata_hover_complete_runtime_context_and_13_aff_types() {
+    let app = build_router(stateless_state(None, 0));
+
+    // 1. All 13 AFF object types in creatable types + abap://aff/conventions + abap://stdlib/catalog
+    let types_res = call_tool(
+        &app,
+        "/mcp",
+        "abap_repository_list_creatable_types",
+        json!({}),
+    )
+    .await;
+    let type_codes: Vec<&str> = types_res["structuredContent"]["types"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|t| t["type"].as_str())
+        .collect();
+    for expected in [
+        "CLAS", "INTF", "DDLS", "BDEF", "DDLX", "DCLS", "SRVD", "TABL", "DTEL", "DOMA", "STRU",
+        "MSAG", "SRVB",
+    ] {
+        assert!(
+            type_codes.contains(&expected),
+            "missing AFF type {expected} in {type_codes:?}"
+        );
+    }
+    assert_eq!(type_codes.len(), 13);
+
+    let (_, res_list_raw, _) = post_rpc(
+        &app,
+        "/mcp",
+        json!({ "jsonrpc": "2.0", "id": 10, "method": "resources/list" }),
+        &[],
+    )
+    .await;
+    let res_list: Value = serde_json::from_str(&res_list_raw).unwrap();
+    let uris: Vec<&str> = res_list["result"]["resources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|r| r["uri"].as_str())
+        .collect();
+    assert!(uris.contains(&"abap://aff/conventions"));
+    assert!(uris.contains(&"abap://stdlib/catalog"));
+
+    let (_, aff_raw, _) = post_rpc(
+        &app,
+        "/mcp",
+        json!({ "jsonrpc": "2.0", "id": 11, "method": "resources/read", "params": { "uri": "abap://aff/conventions" } }),
+        &[],
+    )
+    .await;
+    let aff_val: Value = serde_json::from_str(&aff_raw).unwrap();
+    let aff_json: Value =
+        serde_json::from_str(aff_val["result"]["contents"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(aff_json["objectTypes"].as_array().unwrap().len(), 13);
+
+    let (_, stdlib_raw, _) = post_rpc(
+        &app,
+        "/mcp",
+        json!({ "jsonrpc": "2.0", "id": 12, "method": "resources/read", "params": { "uri": "abap://stdlib/catalog" } }),
+        &[],
+    )
+    .await;
+    let stdlib_val: Value = serde_json::from_str(&stdlib_raw).unwrap();
+    let stdlib_json: Value = serde_json::from_str(
+        stdlib_val["result"]["contents"][0]["text"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    let stdlib_objs = stdlib_json["objects"].as_array().unwrap();
+    assert!(stdlib_objs.iter().any(|o| o["name"] == "/UI2/CL_JSON"));
+    assert!(stdlib_objs.iter().any(|o| o["name"] == "CL_ABAP_REGEX"));
+    assert!(
+        stdlib_objs
+            .iter()
+            .any(|o| o["name"] == "IF_OO_ADT_CLASSRUN")
+    );
+
+    // 2. abap_playground_odata: $metadata, collection query with $search, and POST create
+    let odata_files = json!([
+        {
+            "name": "zi_mcp_travel.ddls.asddls",
+            "content": "@AccessControl.authorizationCheck: #CHECK\ndefine root view entity ZI_MCP_Travel as select from /dmo/travel {\n  key travel_id as TravelId,\n      agency_id as AgencyId,\n      customer_id as CustomerId,\n      begin_date as BeginDate,\n      end_date as EndDate,\n      total_price as TotalPrice,\n      currency_code as CurrencyCode,\n      description as Description,\n      overall_status as OverallStatus\n}\n"
+        },
+        {
+            "name": "zi_mcp_travel.dcls.asdcls",
+            "content": "@MappingRole: true\ndefine role ZI_MCP_Travel_Role {\n  grant select on ZI_MCP_Travel\n    where ( AgencyId ) = aspect pfcg_auth( ZAGENCY, AGENCY, ACTVT = '03' );\n}\n"
+        },
+        {
+            "name": "zi_mcp_travel.bdef.asbdef",
+            "content": "managed implementation in class zbp_i_mcp_travel unique;\nstrict ( 2 );\ndefine behavior for ZI_MCP_Travel alias Travel\npersistent table /dmo/travel\nlock master\nauthorization master ( instance )\n{\n  create;\n  update;\n  delete;\n  field ( readonly, numbering : managed ) TravelId;\n  mapping for /dmo/travel {\n    TravelId = travel_id;\n    AgencyId = agency_id;\n    CustomerId = customer_id;\n    BeginDate = begin_date;\n    EndDate = end_date;\n    TotalPrice = total_price;\n    CurrencyCode = currency_code;\n    Description = description;\n    OverallStatus = overall_status;\n  }\n}\n"
+        },
+        {
+            "name": "zui_mcp_travel.srvd.assrvd",
+            "content": "define service ZUI_MCP_Travel {\n  expose ZI_MCP_Travel as Travel;\n}\n"
+        }
+    ]);
+
+    let meta = call_tool(
+        &app,
+        "/mcp",
+        "abap_playground_odata",
+        json!({
+            "method": "GET",
+            "path": "/odata/v4/ZUI_MCP_TRAVEL/$metadata",
+            "files": odata_files
+        }),
+    )
+    .await;
+    assert_eq!(meta["isError"], false, "meta: {meta}");
+    assert_eq!(meta["structuredContent"]["status"], 200);
+    assert!(
+        meta["structuredContent"]["body"]
+            .as_str()
+            .unwrap()
+            .contains("EntitySet Name=\"Travel\"")
+    );
+    assert!(meta["structuredContent"].get("json").is_none());
+
+    // DCL enforced on OData: without matching role -> 0 rows; with matching agency role -> filtered rows!
+    let odata_no_role = call_tool(
+        &app,
+        "/mcp",
+        "abap_playground_odata",
+        json!({
+            "method": "GET",
+            "path": "/odata/v4/ZUI_MCP_TRAVEL/Travel",
+            "files": odata_files
+        }),
+    )
+    .await;
+    assert_eq!(odata_no_role["structuredContent"]["status"], 200);
+    assert_eq!(
+        odata_no_role["structuredContent"]["json"]["value"]
+            .as_array()
+            .unwrap()
+            .len(),
+        0
+    );
+
+    let odata_with_role = call_tool(
+        &app,
+        "/mcp",
+        "abap_playground_odata",
+        json!({
+            "method": "GET",
+            "path": "/odata/v4/ZUI_MCP_TRAVEL/Travel?$search=TechEd",
+            "roles": ["ZAGENCY:AGENCY=070001,ACTVT=03"],
+            "files": odata_files
+        }),
+    )
+    .await;
+    assert_eq!(odata_with_role["structuredContent"]["status"], 200);
+    let rows = odata_with_role["structuredContent"]["json"]["value"]
+        .as_array()
+        .unwrap();
+    assert!(
+        !rows.is_empty(),
+        "expected TechEd travel for agency 070001: {odata_with_role}"
+    );
+    assert!(odata_with_role["structuredContent"]["rapEvents"].is_array());
+    assert!(odata_with_role["structuredContent"]["tableDeltas"].is_array());
+
+    // 3. abap_playground_preview_entity with privilegedAccess=true vs false + roles
+    let prev_priv = call_tool(
+        &app,
+        "/mcp",
+        "abap_playground_preview_entity",
+        json!({
+            "entityName": "ZI_MCP_TRAVEL",
+            "files": odata_files
+        }),
+    )
+    .await;
+    assert_eq!(prev_priv["structuredContent"]["ok"], true);
+    let total_rows = prev_priv["structuredContent"]["preview"]["rowCount"]
+        .as_u64()
+        .unwrap();
+    assert!(total_rows > 1);
+
+    let prev_dcl_denied = call_tool(
+        &app,
+        "/mcp",
+        "abap_playground_preview_entity",
+        json!({
+            "entityName": "ZI_MCP_TRAVEL",
+            "privilegedAccess": false,
+            "files": odata_files
+        }),
+    )
+    .await;
+    assert_eq!(prev_dcl_denied["structuredContent"]["ok"], true);
+    assert_eq!(
+        prev_dcl_denied["structuredContent"]["preview"]["rowCount"],
+        0
+    );
+
+    let prev_dcl_granted = call_tool(
+        &app,
+        "/mcp",
+        "abap_playground_preview_entity",
+        json!({
+            "entityName": "ZI_MCP_TRAVEL",
+            "privilegedAccess": false,
+            "roles": ["ZAGENCY:AGENCY=070001,ACTVT=03"],
+            "files": odata_files
+        }),
+    )
+    .await;
+    assert_eq!(prev_dcl_granted["structuredContent"]["ok"], true);
+    let granted_rows = prev_dcl_granted["structuredContent"]["preview"]["rowCount"]
+        .as_u64()
+        .unwrap();
+    assert!(granted_rows > 0 && granted_rows < total_rows);
+
+    // 4. abap_object_hover & abap_object_complete
+    let intel_src = concat!(
+        "TYPES: BEGIN OF ty_flight,\n",
+        "         carrid TYPE c LENGTH 3,\n",
+        "         price  TYPE p LENGTH 8 DECIMALS 2,\n",
+        "       END OF ty_flight.\n",
+        "TYPES ty_flights TYPE STANDARD TABLE OF ty_flight WITH EMPTY KEY.\n",
+        "FINAL(lt_flights) = VALUE ty_flights( ( carrid = 'LH' price = '400.00' ) ).\n",
+        "out->\n",
+    );
+    let hov = call_tool(
+        &app,
+        "/mcp",
+        "abap_object_hover",
+        json!({
+            "code": intel_src,
+            "fileName": "demo.abap",
+            "line": 6,
+            "column": 9
+        }),
+    )
+    .await;
+    assert_eq!(hov["isError"], false);
+    assert_eq!(hov["structuredContent"]["found"], true);
+    assert!(
+        hov["structuredContent"]["hover"]["signature"]
+            .as_str()
+            .unwrap()
+            .contains("lt_flights")
+    );
+    assert_eq!(
+        hov["structuredContent"]["hover"]["fields"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+
+    let comp = call_tool(
+        &app,
+        "/mcp",
+        "abap_object_complete",
+        json!({
+            "code": intel_src,
+            "fileName": "demo.abap",
+            "line": 7,
+            "column": 6
+        }),
+    )
+    .await;
+    assert_eq!(comp["isError"], false);
+    assert!(
+        comp["structuredContent"]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|i| i["label"] == "write")
+    );
+
+    // 5. RuntimeContext (user, date, timezone) on run (including CDS $session.user_date & $session.user_timezone), debug_trace, and testMethod filter on unit tests
+    let ctx_run = call_tool(
+        &app,
+        "/mcp",
+        "abap_playground_run",
+        json!({
+            "files": [
+                {
+                    "name": "zi_ctx_sess.ddls.asddls",
+                    "content": "@AccessControl.authorizationCheck: #NOT_REQUIRED\ndefine view entity ZI_Ctx_Sess as select from /dmo/carrier {\n  key carrier_id as CarrierId,\n      $session.user as SessUser,\n      $session.user_date as SessDate,\n      $session.user_timezone as SessTz\n}\n"
+                },
+                {
+                    "name": "zcl_ctx_run.abap",
+                    "content": "SELECT SINGLE SessUser, SessDate, SessTz FROM ZI_Ctx_Sess INTO @FINAL(ls_s).\nout->write( |{ sy-uname }/{ sy-datum }/{ ls_s-sessuser }/{ ls_s-sessdate }/{ ls_s-sesstz }| ).\n"
+                }
+            ],
+            "user": "ALICE_DEV",
+            "date": "20270515",
+            "timezone": "CET"
+        }),
+    )
+    .await;
+    assert_eq!(
+        ctx_run["structuredContent"]["ok"], true,
+        "ctx_run: {ctx_run}"
+    );
+    assert_eq!(
+        ctx_run["structuredContent"]["plainConsole"],
+        "ALICE_DEV/20270515/ALICE_DEV/20270515/CET"
+    );
+    assert!(ctx_run["structuredContent"]["rapEvents"].is_array());
+
+    let ctx_dbg = call_tool(
+        &app,
+        "/mcp",
+        "abap_playground_debug_trace",
+        json!({
+            "code": "FINAL(lv_u) = sy-uname.",
+            "user": "BOB_DBG",
+            "date": "20270601",
+            "timezone": "EST"
+        }),
+    )
+    .await;
+    assert_eq!(ctx_dbg["structuredContent"]["ok"], true);
+    assert_eq!(
+        ctx_dbg["structuredContent"]["trace"]["execution"]["sy"]["uname"],
+        "BOB_DBG"
+    );
+
+    let unit_src = concat!(
+        "CLASS ltcl_filter DEFINITION FOR TESTING RISK LEVEL HARMLESS DURATION SHORT.\n",
+        "  PRIVATE SECTION.\n",
+        "    METHODS test_alpha FOR TESTING.\n",
+        "    METHODS test_beta FOR TESTING.\n",
+        "ENDCLASS.\n",
+        "CLASS ltcl_filter IMPLEMENTATION.\n",
+        "  METHOD test_alpha.\n",
+        "    cl_abap_unit_assert=>assert_equals( act = sy-uname exp = 'UNIT_USR' ).\n",
+        "  ENDMETHOD.\n",
+        "  METHOD test_beta.\n",
+        "    cl_abap_unit_assert=>assert_equals( act = 1 exp = 2 ).\n",
+        "  ENDMETHOD.\n",
+        "ENDCLASS.\n",
+    );
+    let unit_filtered = call_tool(
+        &app,
+        "/mcp",
+        "abap_unit_run_tests",
+        json!({
+            "code": unit_src,
+            "fileName": "ltcl_filter.clas.testclasses.abap",
+            "testMethod": "alpha",
+            "user": "UNIT_USR"
+        }),
+    )
+    .await;
+    assert_eq!(unit_filtered["structuredContent"]["ok"], true);
+    assert_eq!(unit_filtered["structuredContent"]["totalTests"], 1);
+    assert_eq!(unit_filtered["structuredContent"]["passed"], 1);
+    assert_eq!(
+        unit_filtered["structuredContent"]["unitTests"][0]["methodName"],
+        "TEST_ALPHA"
+    );
+}
+
+#[tokio::test]
+async fn mcp_protocol_negotiation_cancelled_peer_ip_and_adt_rate_limiting() {
+    use axum::extract::ConnectInfo;
+    use std::net::SocketAddr;
+
+    let adt_state = abap_cloud_adt::AdtState::new(abap_cloud_adt::SessionStore::ephemeral(), 4);
+    let app = abap_cloud_mcp::build_router_with_adt(
+        stateless_state_with_proxy(None, 2, false),
+        Some(adt_state),
+    );
+
+    // 1. Protocol version negotiation (2024-11-05 echoed, unsupported falls back to 2025-03-26)
+    let init_old = Request::builder()
+        .method("POST")
+        .uri("/mcp")
+        .header(header::CONTENT_TYPE, "application/json")
+        .extension(ConnectInfo(SocketAddr::from(([10, 1, 0, 1], 40001))))
+        .body(Body::from(
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": { "protocolVersion": "2024-11-05" }
+            })
+            .to_string(),
+        ))
+        .unwrap();
+    let resp_old = app.clone().oneshot(init_old).await.unwrap();
+    assert_eq!(resp_old.status(), StatusCode::OK);
+    let v_old: Value =
+        serde_json::from_slice(&resp_old.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(v_old["result"]["protocolVersion"], "2024-11-05");
+
+    let init_unknown = Request::builder()
+        .method("POST")
+        .uri("/mcp")
+        .header(header::CONTENT_TYPE, "application/json")
+        .extension(ConnectInfo(SocketAddr::from(([10, 1, 0, 2], 40002))))
+        .body(Body::from(
+            json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "initialize",
+                "params": { "protocolVersion": "1999-01-01" }
+            })
+            .to_string(),
+        ))
+        .unwrap();
+    let resp_unk = app.clone().oneshot(init_unknown).await.unwrap();
+    assert_eq!(resp_unk.status(), StatusCode::OK);
+    let v_unk: Value =
+        serde_json::from_slice(&resp_unk.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(v_unk["result"]["protocolVersion"], "2025-03-26");
+
+    // 2. notifications/cancelled handled cleanly (both as notification -> 202 and with id -> 200)
+    let cancel_notif = Request::builder()
+        .method("POST")
+        .uri("/mcp")
+        .header(header::CONTENT_TYPE, "application/json")
+        .extension(ConnectInfo(SocketAddr::from(([10, 1, 0, 3], 40003))))
+        .body(Body::from(
+            json!({
+                "jsonrpc": "2.0",
+                "method": "notifications/cancelled",
+                "params": { "requestId": 99, "reason": "user cancelled" }
+            })
+            .to_string(),
+        ))
+        .unwrap();
+    assert_eq!(
+        app.clone().oneshot(cancel_notif).await.unwrap().status(),
+        StatusCode::ACCEPTED
+    );
+
+    // 3. trust_proxy=false ignores spoofed X-Forwarded-For and keys on real ConnectInfo peer IP!
+    let peer_a = ConnectInfo(SocketAddr::from(([10, 2, 0, 10], 50001)));
+    let peer_b = ConnectInfo(SocketAddr::from(([10, 2, 0, 20], 50002)));
+    for (idx, spoofed) in [(1, "198.51.100.1"), (2, "198.51.100.2")] {
+        let req = Request::builder()
+            .method("POST")
+            .uri("/mcp")
+            .header(header::CONTENT_TYPE, "application/json")
+            .header("x-forwarded-for", spoofed)
+            .extension(peer_a)
+            .body(Body::from(
+                json!({ "jsonrpc": "2.0", "id": idx, "method": "ping" }).to_string(),
+            ))
+            .unwrap();
+        assert_eq!(
+            app.clone().oneshot(req).await.unwrap().status(),
+            StatusCode::OK
+        );
+    }
+    // 3rd request from same peer_a with a DIFFERENT spoofed XFF must still be throttled (429)!
+    let req_throttled = Request::builder()
+        .method("POST")
+        .uri("/mcp")
+        .header(header::CONTENT_TYPE, "application/json")
+        .header("x-forwarded-for", "198.51.100.3")
+        .extension(peer_a)
+        .body(Body::from(
+            json!({ "jsonrpc": "2.0", "id": 3, "method": "ping" }).to_string(),
+        ))
+        .unwrap();
+    assert_eq!(
+        app.clone().oneshot(req_throttled).await.unwrap().status(),
+        StatusCode::TOO_MANY_REQUESTS
+    );
+    // Meanwhile peer_b still has its own fresh quota!
+    let req_peer_b = Request::builder()
+        .method("POST")
+        .uri("/mcp")
+        .header(header::CONTENT_TYPE, "application/json")
+        .extension(peer_b)
+        .body(Body::from(
+            json!({ "jsonrpc": "2.0", "id": 4, "method": "ping" }).to_string(),
+        ))
+        .unwrap();
+    assert_eq!(
+        app.clone().oneshot(req_peer_b).await.unwrap().status(),
+        StatusCode::OK
+    );
+
+    // 4. Merged ADT router (/sap/bc/adt/discovery) is ALSO protected by rate limiting, while /health/ready stays exempt!
+    let adt_peer = ConnectInfo(SocketAddr::from(([10, 3, 0, 99], 60001)));
+    for _ in 0..2 {
+        let adt_req = Request::builder()
+            .method("GET")
+            .uri("/sap/bc/adt/discovery")
+            .extension(adt_peer)
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(
+            app.clone().oneshot(adt_req).await.unwrap().status(),
+            StatusCode::OK
+        );
+    }
+    let adt_throttled = Request::builder()
+        .method("GET")
+        .uri("/sap/bc/adt/discovery")
+        .extension(adt_peer)
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(
+        app.clone().oneshot(adt_throttled).await.unwrap().status(),
+        StatusCode::TOO_MANY_REQUESTS
+    );
+
+    let health_req = Request::builder()
+        .method("GET")
+        .uri("/health/ready")
+        .extension(adt_peer)
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(
+        app.clone().oneshot(health_req).await.unwrap().status(),
+        StatusCode::OK
     );
 }

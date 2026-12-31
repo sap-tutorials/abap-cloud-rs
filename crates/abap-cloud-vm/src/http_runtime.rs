@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::console::MemoryConsole;
 use crate::http_client::OutboundHttpRequest;
+use crate::rap_exec::RapRaisedEvent;
 use crate::script::{JsonKeyMode, TableDelta};
 use crate::stdlib::SyState;
 use crate::vm::{RuntimeError, Vm, VmSignal};
@@ -85,6 +86,8 @@ pub struct HttpInvokeResult {
     pub plain_console: String,
     pub sy: SyState,
     pub fuel_used: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rap_events: Vec<RapRaisedEvent>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pending_http_request: Option<OutboundHttpRequest>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -181,6 +184,7 @@ impl Vm<'_> {
                 plain_console: self.console.plain_text(),
                 sy: self.sy.clone(),
                 fuel_used: self.config.max_fuel.saturating_sub(self.fuel_left),
+                rap_events: self.rap_events.clone(),
                 pending_http_request: None,
                 runtime_error: Some(err),
             };
@@ -279,6 +283,7 @@ impl Vm<'_> {
                     plain_console,
                     sy: self.sy.clone(),
                     fuel_used: self.config.max_fuel.saturating_sub(self.fuel_left),
+                    rap_events: self.rap_events.clone(),
                     pending_http_request: None,
                     runtime_error: None,
                 }
@@ -321,6 +326,7 @@ impl Vm<'_> {
                     plain_console,
                     sy: self.sy.clone(),
                     fuel_used: self.config.max_fuel.saturating_sub(self.fuel_left),
+                    rap_events: self.rap_events.clone(),
                     pending_http_request: pending,
                     runtime_error: rerr,
                 }

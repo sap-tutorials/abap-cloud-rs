@@ -14,7 +14,9 @@ pub mod sql_compiler;
 pub mod sql_exec;
 pub mod stdlib;
 pub mod stdlib_classes;
+mod stdlib_cloud;
 pub mod vm;
+mod xco;
 
 use abap_cloud_hir::{SourceFileInput, lower_workspace};
 
@@ -34,8 +36,9 @@ pub use rap_exec::{InstanceFeatureFlags, RapRaisedEvent};
 pub use script::{JsonKeyMode, RuntimeContext, ScriptInvokeResult, TableDelta, TableSnapshot};
 pub use sql_compiler::{
     CompiledSql, MethodTableAccess, SqlDialect, SqlParam, analyze_method_table_access,
-    compile_create_table_ddl, compile_dml_delta_to_sql, compile_query_plan_to_sql,
-    compile_query_plan_with_string_params, quote_ident,
+    compile_cds_view_to_sql, compile_create_table_ddl, compile_dml_delta_to_sql,
+    compile_query_plan_to_sql, compile_query_plan_with_string_params, expand_cds_views_as_ctes,
+    quote_ident,
 };
 pub use stdlib::SyState;
 pub use vm::{

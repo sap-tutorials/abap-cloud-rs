@@ -295,6 +295,94 @@ function stripKeys(entityDef, row) {
 }
 
 /**
+ * Forward non-fatal ABAP warnings, info messages, and committed RAP business events
+ * to CAP's `req.warn(...)` / `req.info(...)` without rejecting the request.
+ */
+function forwardAbapMessagesToCapReq(req, res) {
+  if (!req || !res) return;
+  const emitWarn = (msg) => {
+    if (msg && typeof req.warn === 'function') {
+      req.warn(msg);
+    }
+  };
+  const emitInfo = (msg) => {
+    if (msg && typeof req.info === 'function') {
+      req.info(msg);
+    }
+  };
+
+  const inspectText = (name, text) => {
+    const cleanText = String(text ?? '').trim();
+    if (!cleanText) return;
+    const normName = String(name || '').trim().toUpperCase();
+    if (normName === 'WARN' || normName === 'WARNING') {
+      emitWarn(cleanText);
+      return;
+    }
+    if (normName === 'INFO' || normName === 'INFORMATION' || normName === 'SUCCESS') {
+      emitInfo(cleanText);
+      return;
+    }
+    const warnMatch =
+      /^(?:WARN|WARNING)\s*:\s*(.+)$/i.exec(cleanText) ||
+      /^\[(?:WARN|WARNING)\]\s*(.+)$/i.exec(cleanText);
+    if (warnMatch) {
+      emitWarn(warnMatch[1].trim());
+      return;
+    }
+    const infoMatch =
+      /^(?:INFO|INFORMATION)\s*:\s*(.+)$/i.exec(cleanText) ||
+      /^\[(?:INFO|INFORMATION)\]\s*(.+)$/i.exec(cleanText);
+    if (infoMatch) {
+      emitInfo(infoMatch[1].trim());
+    }
+  };
+
+  if (Array.isArray(res.console?.entries) && res.console.entries.length > 0) {
+    for (const entry of res.console.entries) {
+      if (entry && entry.kind === 'text') {
+        inspectText(entry.name, entry.text);
+      }
+    }
+  } else if (typeof res.plainConsole === 'string' && res.plainConsole.trim()) {
+    for (const line of res.plainConsole.split(/\r?\n/)) {
+      inspectText('', line);
+    }
+  }
+
+  if (Array.isArray(res.warnings)) {
+    for (const w of res.warnings) {
+      emitWarn(typeof w === 'string' ? w : w?.message || w?.text);
+    }
+  }
+  if (Array.isArray(res.infos)) {
+    for (const info of res.infos) {
+      emitInfo(typeof info === 'string' ? info : info?.message || info?.text);
+    }
+  }
+  if (Array.isArray(res.messages)) {
+    for (const m of res.messages) {
+      if (!m || typeof m !== 'object') continue;
+      const sev = String(m.severity || m.type || '').trim().toLowerCase();
+      const msg = m.message || m.text || '';
+      if (!msg) continue;
+      if (sev === 'w' || sev === 'warn' || sev === 'warning') {
+        emitWarn(msg);
+      } else if (sev === 'i' || sev === 's' || sev === 'info' || sev === 'information' || sev === 'success') {
+        emitInfo(msg);
+      }
+    }
+  }
+  if (Array.isArray(res.rapEvents) && res.rapEvents.length > 0) {
+    for (const ev of res.rapEvents) {
+      if (!ev) continue;
+      const count = Array.isArray(ev.payloads) ? ev.payloads.length : 0;
+      emitInfo(`RAP event ${ev.entity}~${ev.event} committed (${count} payload(s))`);
+    }
+  }
+}
+
+/**
  * Apply ABAP `tableDeltas` back into CAP's active `cds.tx(req)` using `cds.ql` (never raw SQL!).
  */
 async function applyTableDeltasToCapTx(cds, srv, tx, tableDeltas) {
@@ -468,6 +556,8 @@ function createCapHandler(cds, srv, abapModule, target, options = {}) {
       log.info(`[${target}] ${res.plainConsole}`);
     }
 
+    forwardAbapMessagesToCapReq(req, res);
+
     // 4. Persist ABAP SQL / RAP table deltas atomically inside CAP's transaction
     if (persistDeltas && res.tableDeltas && res.tableDeltas.length > 0) {
       await applyTableDeltasToCapTx(cds, srv, tx, res.tableDeltas);
@@ -558,6 +648,7 @@ function wireCapService(cds, srv, options = {}) {
   }
 
   const abapEnv = cds.env?.abap || {};
+  const hasExplicitDir = Boolean(options.dir);
   const abapDir = options.dir || srvDef['@abap.dir'] || abapEnv.dir || 'srv/abap';
   const resolvedDir = path.isAbsolute(abapDir)
     ? abapDir
@@ -566,11 +657,14 @@ function wireCapService(cds, srv, options = {}) {
   const tables = csnEntitiesToAbapTables(srv.entities);
   const enableWatch = Boolean(options.watch ?? srvDef['@abap.watch'] ?? abapEnv.watch);
   const compileOpts = {
-    dir: options.files ? undefined : resolvedDir,
+    dir: options.files && !hasExplicitDir ? undefined : resolvedDir,
     files: options.files,
     tables,
     maxFuel: options.maxFuel ?? abapEnv.maxFuel ?? 250_000,
     seedDmo: options.seedDmo ?? abapEnv.seedDmo ?? false,
+    debounceMs: options.debounceMs,
+    onReload: options.onReload,
+    onError: options.onError,
   };
   const abapModule =
     options.module ||
@@ -619,6 +713,7 @@ module.exports = {
   createCapHandler,
   createCapHttpHandler,
   extractBoundParams,
+  forwardAbapMessagesToCapReq,
   parseTableSpec,
   registerCapPlugin,
   resolveCapEntity,

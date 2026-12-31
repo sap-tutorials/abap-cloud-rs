@@ -32,7 +32,7 @@ assert.deepEqual(runRes.diagnostics, []);
 assert.equal(runRes.execution.runtimeError, undefined);
 assert.equal(runRes.execution.console.entries[0].text, 'ABAP 2611 WASM OK:X');
 
-// Verify v0.2.0 scripting, HTTP, OData V4, and SQL compiler exports
+// Verify v0.2.0+ scripting, HTTP, OData V4, SQL compiler, Quick Fix, and AFF exports
 for (const fn of [
   'compileScriptWorkspaceJson',
   'invokeScriptJson',
@@ -41,6 +41,10 @@ for (const fn of [
   'compileSqlJson',
   'compileDeltaSqlJson',
   'disposeProgramJson',
+  'applyQuickFixesJson',
+  'listObjectTypesJson',
+  'validateObjectCreationJson',
+  'scaffoldObjectJson',
 ]) {
   assert.equal(typeof abapWasm[fn], 'function', `Expected export ${fn}`);
 }

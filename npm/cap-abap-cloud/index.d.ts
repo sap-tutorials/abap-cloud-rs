@@ -23,6 +23,7 @@ export interface ExternalColumnDef {
   length?: number;
   decimals?: number;
   key?: boolean;
+  localized?: boolean;
 }
 
 export interface ExternalTableDef {
@@ -71,12 +72,30 @@ export interface TableDelta {
   deleted: Array<Record<string, unknown>>;
 }
 
+export interface RapRaisedEvent {
+  entity: string;
+  event: string;
+  payloads: Array<Record<string, unknown>>;
+  committed: boolean;
+}
+
 export interface ScriptInvokeResult {
   ok: boolean;
   returning?: unknown;
   exporting?: Record<string, unknown>;
   changing?: Record<string, unknown>;
   tableDeltas?: TableDelta[];
+  rapEvents?: RapRaisedEvent[];
+  console?: {
+    entries: Array<{
+      kind: 'text' | 'struct' | 'table';
+      name?: string;
+      text?: string;
+      fields?: Array<[string, string]>;
+      columns?: string[];
+      rows?: string[][];
+    }>;
+  };
   plainConsole: string;
   fuelUsed: number;
   runtimeError?: {
@@ -104,6 +123,7 @@ export interface HttpInvokeResult {
     body: string;
   };
   tableDeltas?: TableDelta[];
+  rapEvents?: RapRaisedEvent[];
   plainConsole: string;
   fuelUsed: number;
 }
@@ -195,6 +215,7 @@ export class CompiledAbapModule {
   httpHandlers: string[];
   services: ODataServiceInfo[];
   tables: string[];
+  diagnostics: unknown[];
 
   invoke(
     target: string,
@@ -266,20 +287,44 @@ export interface LiveAbapModule extends CompiledAbapModule {
   reload(): CompiledAbapModule;
 }
 
+export interface WireCapServiceOptions extends CompileOptions {
+  module?: CompiledAbapModule;
+  watch?: boolean;
+  debounceMs?: number;
+  onReload?: (mod: CompiledAbapModule) => void;
+  onError?: (err: Error) => void;
+}
+
+export const wasm: Record<string, unknown>;
 export function compileAbapWorkspace(options: CompileOptions): CompiledAbapModule;
 export function watchAbapWorkspace(options: WatchOptions): LiveAbapModule;
+export function parseTarget(
+  classOrTarget: string,
+  maybeMethod?: string,
+): { className: string; methodName: string };
+export function mapAbapExceptionToHttpStatus(exceptionClass?: string): number;
 export function parseTableSpec(entry: string | TableSpec): TableSpec;
 export function loadAbapDirectory(dirPath: string): SourceFileInput[];
 export function toAbapIdentifier(name: string): string;
+export function defaultAbapTableName(entityName: string): string;
 export function csnEntityToAbapTable(
   entityName: string,
   entityDef: any,
-  options?: { abapName?: string },
+  options?: { abapName?: string; definitions?: Record<string, any> },
 ): ExternalTableDef;
 export function csnEntitiesToAbapTables(
   entityMap: Record<string, any>,
   onlyNames?: string[],
 ): ExternalTableDef[];
+export function resolveCapEntity(srv: any, name: string): any | null;
+export function extractBoundParams(req: any): Record<string, unknown>;
+export function forwardAbapMessagesToCapReq(req: any, res: any): void;
+export function applyTableDeltasToCapTx(
+  cds: any,
+  srv: any,
+  tx: any,
+  tableDeltas: TableDelta[],
+): Promise<void>;
 export function createCapHttpHandler(
   cds: any,
   options?: {
@@ -297,6 +342,7 @@ export function createCapHandler(
     tables?: Array<string | TableSpec>;
     phase?: 'on' | 'before' | 'after';
     persistDeltas?: boolean;
+    autoOptimizeReads?: boolean;
     keyMode?: 'camelCase' | 'lower' | 'upper';
     maxFuel?: number;
     allowOutbound?: string[];
@@ -308,6 +354,6 @@ export function createCapHandler(
 export function wireCapService(
   cds: any,
   srv: any,
-  options?: CompileOptions & { module?: CompiledAbapModule },
-): { module: CompiledAbapModule; bindings: any[] } | null;
+  options?: WireCapServiceOptions,
+): { module: CompiledAbapModule | LiveAbapModule; bindings: any[] } | null;
 export function registerCapPlugin(cds: any): any[];

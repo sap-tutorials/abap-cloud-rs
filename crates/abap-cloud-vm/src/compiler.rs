@@ -1438,6 +1438,8 @@ pub fn compile_workspace(ws: &HirWorkspace) -> CompiledProgram {
         ui_metadata: ws.ui_metadata.clone(),
         extra_tables: ws.extra_tables.clone(),
         global_types: ws.global_types.clone(),
+        message_classes: ws.message_classes.clone(),
+        service_bindings: ws.service_bindings.clone(),
         mesh_associations: ws.mesh_associations.clone(),
         struct_groups: ws.struct_groups.clone(),
     }

@@ -46,8 +46,12 @@ pub struct RapBufferEntitySnapshot {
     pub updated_count: usize,
     pub deleted_count: usize,
     pub columns: Vec<String>,
-    /// `(op_badge: "CREATE" | "UPDATE", field_values)`
+    /// `(op_badge: "CREATE" | "UPDATE" | "DRAFT", field_values)`
     pub rows: Vec<(String, Vec<String>)>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub locked_keys: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rap_events: Vec<crate::rap_exec::RapRaisedEvent>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -229,26 +233,60 @@ where
     }
 }
 
-pub(crate) fn snapshot_rap_buffer(buf: &RapTransactionalBuffer) -> Vec<RapBufferEntitySnapshot> {
+pub(crate) fn snapshot_rap_buffer(
+    buf: &RapTransactionalBuffer,
+    all_events: &[crate::rap_exec::RapRaisedEvent],
+) -> Vec<RapBufferEntitySnapshot> {
+    use std::collections::BTreeSet;
+
     let mut out = Vec::new();
-    let mut names: Vec<&String> = buf.entities.keys().collect();
-    names.sort();
+    let mut names: BTreeSet<String> = buf.entities.keys().cloned().collect();
+    for k in buf.locked_keys.keys() {
+        names.insert(k.clone());
+    }
+    for ev in all_events {
+        names.insert(ev.entity.clone());
+    }
 
     for ename in names {
-        let eb = &buf.entities[ename];
-        if eb.created.is_empty()
-            && eb.updated.is_empty()
-            && eb.deleted_keys.is_empty()
-            && eb.drafts.is_empty()
-        {
+        let eb = buf.entities.get(&ename);
+        let locked_keys: Vec<String> = buf
+            .locked_keys
+            .get(&ename)
+            .map(|keys| {
+                keys.iter()
+                    .map(|kp| {
+                        kp.iter()
+                            .map(|(k, v)| format!("{}={}", k, v.to_abap_string().trim()))
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let entity_events: Vec<crate::rap_exec::RapRaisedEvent> = all_events
+            .iter()
+            .filter(|ev| ev.entity.eq_ignore_ascii_case(&ename))
+            .cloned()
+            .collect();
+
+        let has_rows = eb.is_some_and(|e| {
+            !e.created.is_empty()
+                || !e.updated.is_empty()
+                || !e.deleted_keys.is_empty()
+                || !e.drafts.is_empty()
+        });
+        if !has_rows && locked_keys.is_empty() && entity_events.is_empty() {
             continue;
         }
-        let sample_st = eb
-            .created
-            .first()
-            .or_else(|| eb.updated.first())
-            .or_else(|| eb.drafts.first())
-            .map(|b| &b.cds_row.ty);
+
+        let sample_st = eb.and_then(|e| {
+            e.created
+                .first()
+                .or_else(|| e.updated.first())
+                .or_else(|| e.drafts.first())
+                .map(|b| &b.cds_row.ty)
+        });
         let columns: Vec<String> = sample_st
             .map(|st| {
                 st.fields
@@ -259,44 +297,48 @@ pub(crate) fn snapshot_rap_buffer(buf: &RapTransactionalBuffer) -> Vec<RapBuffer
             .unwrap_or_default();
 
         let mut rows = Vec::new();
-        for d in eb.drafts.iter().take(15) {
-            rows.push((
-                "DRAFT".into(),
-                d.cds_row
-                    .fields
-                    .iter()
-                    .map(AbapValue::to_abap_string)
-                    .collect(),
-            ));
-        }
-        for c in eb.created.iter().take(15) {
-            rows.push((
-                "CREATE".into(),
-                c.cds_row
-                    .fields
-                    .iter()
-                    .map(AbapValue::to_abap_string)
-                    .collect(),
-            ));
-        }
-        for u in eb.updated.iter().take(15) {
-            rows.push((
-                "UPDATE".into(),
-                u.cds_row
-                    .fields
-                    .iter()
-                    .map(AbapValue::to_abap_string)
-                    .collect(),
-            ));
+        if let Some(eb) = eb {
+            for d in eb.drafts.iter().take(15) {
+                rows.push((
+                    "DRAFT".into(),
+                    d.cds_row
+                        .fields
+                        .iter()
+                        .map(AbapValue::to_abap_string)
+                        .collect(),
+                ));
+            }
+            for c in eb.created.iter().take(15) {
+                rows.push((
+                    "CREATE".into(),
+                    c.cds_row
+                        .fields
+                        .iter()
+                        .map(AbapValue::to_abap_string)
+                        .collect(),
+                ));
+            }
+            for u in eb.updated.iter().take(15) {
+                rows.push((
+                    "UPDATE".into(),
+                    u.cds_row
+                        .fields
+                        .iter()
+                        .map(AbapValue::to_abap_string)
+                        .collect(),
+                ));
+            }
         }
 
         out.push(RapBufferEntitySnapshot {
-            entity_name: ename.clone(),
-            created_count: eb.created.len(),
-            updated_count: eb.updated.len(),
-            deleted_count: eb.deleted_keys.len(),
+            entity_name: ename,
+            created_count: eb.map_or(0, |e| e.created.len()),
+            updated_count: eb.map_or(0, |e| e.updated.len()),
+            deleted_count: eb.map_or(0, |e| e.deleted_keys.len()),
             columns,
             rows,
+            locked_keys,
+            rap_events: entity_events,
         });
     }
     out

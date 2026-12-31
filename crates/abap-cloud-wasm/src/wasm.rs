@@ -101,3 +101,23 @@ pub fn handle_odata_json_wasm(req_json: &str) -> String {
 pub fn compile_delta_sql_json_wasm(req_json: &str) -> String {
     crate::compile_delta_sql_json(req_json)
 }
+
+#[wasm_bindgen(js_name = applyQuickFixesJson)]
+pub fn apply_quick_fixes_json_wasm(req_json: &str) -> String {
+    crate::apply_quick_fixes_json(req_json)
+}
+
+#[wasm_bindgen(js_name = listObjectTypesJson)]
+pub fn list_object_types_json_wasm() -> String {
+    crate::list_object_types_json()
+}
+
+#[wasm_bindgen(js_name = validateObjectCreationJson)]
+pub fn validate_object_creation_json_wasm(req_json: &str) -> String {
+    crate::validate_object_creation_json(req_json)
+}
+
+#[wasm_bindgen(js_name = scaffoldObjectJson)]
+pub fn scaffold_object_json_wasm(req_json: &str) -> String {
+    crate::scaffold_object_json(req_json)
+}

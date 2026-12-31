@@ -316,5 +316,59 @@ out->write( lt_res ).
   assert.equal(sumVar[1].value, "42");
 }
 
-console.log("ALL 10 END-TO-END WASM INTEGRATION CHECKS PASSED!");
+// 11. Quick Fixes, AFF Object Scaffolding, and RuntimeContext via WASM
+{
+  const qf = JSON.parse(
+    wasm.applyQuickFixesJson(
+      JSON.stringify({
+        files: [{ name: "legacy.abap", content: "WRITE 'fixed'." }],
+      })
+    )
+  );
+  assert.equal(qf.ok, true);
+  assert.equal(qf.appliedCount, 1);
+  assert.equal(qf.patchedFiles[0].content, "out->write( 'fixed' ).");
+
+  const types = JSON.parse(wasm.listObjectTypesJson());
+  assert.equal(types.ok, true);
+  assert.equal(types.objectTypes.length, 13);
+
+  const val = JSON.parse(
+    wasm.validateObjectCreationJson(
+      JSON.stringify({ objectType: "CLAS", objectName: "zcl_demo_wasm" })
+    )
+  );
+  assert.equal(val.ok, true);
+
+  const scaff = JSON.parse(
+    wasm.scaffoldObjectJson(
+      JSON.stringify({
+        objectType: "CLAS",
+        objectName: "zcl_demo_wasm",
+        includeTestClass: true,
+      })
+    )
+  );
+  assert.equal(scaff.ok, true);
+  assert.equal(scaff.files.length, 2);
+
+  const ctxRun = JSON.parse(
+    wasm.runWorkspaceJson(
+      JSON.stringify({
+        files: [
+          {
+            name: "ctx.abap",
+            content:
+              "out->write( |{ cl_abap_context_info=>get_user_technical_name( ) }:{ sy-langu }:{ sy-mandt }| ).",
+          },
+        ],
+        context: { user: "WASM_DEV", locale: "de", tenant: "300" },
+      })
+    )
+  );
+  assert.equal(ctxRun.ok, true);
+  assert.equal(ctxRun.plainConsole, "WASM_DEV:D:300");
+}
+
+console.log("ALL 11 END-TO-END WASM INTEGRATION CHECKS PASSED!");
 

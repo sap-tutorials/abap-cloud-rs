@@ -6,6 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use abap_cloud_hir::{
     CloudDiagnostic, CompletionResponse, DdicTableSchema, DocumentSymbol, HoverInfo, Severity,
+    SignatureHelp,
 };
 use abap_cloud_vm::{DataPreviewResult, UnitMethodResult};
 
@@ -192,6 +193,79 @@ pub fn discovery_xml() -> String {
     <app:collection href="/sap/bc/adt/ddic/tables">
       <atom:title>Database Tables</atom:title>
       <atom:category term="tables" scheme="http://www.sap.com/adt/categories/ddic"/>
+      <app:accept>application/vnd.sap.adt.blues.v1+xml</app:accept>
+      <adtcomp:templateLinks>
+        <adtcomp:templateLink rel="http://www.sap.com/adt/relations/ddic/tables" template="/sap/bc/adt/ddic/tables/{tablename}" type="application/vnd.sap.adt.blues.v1+xml"/>
+        <adtcomp:templateLink rel="http://www.sap.com/adt/relations/sources" template="/sap/bc/adt/ddic/tables/{tablename}/source/main" type="text/plain"/>
+      </adtcomp:templateLinks>
+    </app:collection>
+    <app:collection href="/sap/bc/adt/ddic/tables/validation">
+      <atom:title>Database Table Validation</atom:title>
+      <atom:category term="validation" scheme="http://www.sap.com/adt/categories/ddic/tables"/>
+    </app:collection>
+    <app:collection href="/sap/bc/adt/ddic/structures">
+      <atom:title>Structures</atom:title>
+      <atom:category term="structures" scheme="http://www.sap.com/adt/categories/ddic"/>
+      <app:accept>application/vnd.sap.adt.blues.v1+xml</app:accept>
+      <adtcomp:templateLinks>
+        <adtcomp:templateLink rel="http://www.sap.com/adt/relations/ddic/structures" template="/sap/bc/adt/ddic/structures/{structurename}" type="application/vnd.sap.adt.blues.v1+xml"/>
+        <adtcomp:templateLink rel="http://www.sap.com/adt/relations/sources" template="/sap/bc/adt/ddic/structures/{structurename}/source/main" type="text/plain"/>
+      </adtcomp:templateLinks>
+    </app:collection>
+    <app:collection href="/sap/bc/adt/ddic/structures/validation">
+      <atom:title>Structure Validation</atom:title>
+      <atom:category term="validation" scheme="http://www.sap.com/adt/categories/ddic/structures"/>
+    </app:collection>
+    <app:collection href="/sap/bc/adt/ddic/dataelements">
+      <atom:title>Data Elements</atom:title>
+      <atom:category term="dataelements" scheme="http://www.sap.com/adt/categories/ddic"/>
+      <app:accept>application/vnd.sap.adt.dataelements.v2+xml</app:accept>
+      <app:accept>application/vnd.sap.adt.dataelements.v1+xml</app:accept>
+      <adtcomp:templateLinks>
+        <adtcomp:templateLink rel="http://www.sap.com/adt/relations/ddic/dataelements" template="/sap/bc/adt/ddic/dataelements/{name}" type="application/vnd.sap.adt.dataelements.v2+xml"/>
+      </adtcomp:templateLinks>
+    </app:collection>
+    <app:collection href="/sap/bc/adt/ddic/dataelements/validation">
+      <atom:title>Data Element Validation</atom:title>
+      <atom:category term="validation" scheme="http://www.sap.com/adt/categories/ddic/dataelements"/>
+    </app:collection>
+    <app:collection href="/sap/bc/adt/ddic/domains">
+      <atom:title>Domains</atom:title>
+      <atom:category term="domains" scheme="http://www.sap.com/adt/categories/ddic"/>
+      <app:accept>application/vnd.sap.adt.domains.v2+xml</app:accept>
+      <app:accept>application/vnd.sap.adt.domains.v1+xml</app:accept>
+      <adtcomp:templateLinks>
+        <adtcomp:templateLink rel="http://www.sap.com/adt/relations/ddic/domains" template="/sap/bc/adt/ddic/domains/{name}" type="application/vnd.sap.adt.domains.v2+xml"/>
+      </adtcomp:templateLinks>
+    </app:collection>
+    <app:collection href="/sap/bc/adt/ddic/domains/validation">
+      <atom:title>Domain Validation</atom:title>
+      <atom:category term="validation" scheme="http://www.sap.com/adt/categories/ddic/domains"/>
+    </app:collection>
+    <app:collection href="/sap/bc/adt/messageclass">
+      <atom:title>Message Classes</atom:title>
+      <atom:category term="messageclass" scheme="http://www.sap.com/adt/categories/mc"/>
+      <app:accept>application/vnd.sap.adt.mc.messageclass+xml</app:accept>
+      <adtcomp:templateLinks>
+        <adtcomp:templateLink rel="http://www.sap.com/adt/relations/mc/messageclass" template="/sap/bc/adt/messageclass/{name}" type="application/vnd.sap.adt.mc.messageclass+xml"/>
+      </adtcomp:templateLinks>
+    </app:collection>
+    <app:collection href="/sap/bc/adt/messageclass/validation">
+      <atom:title>Message Class Validation</atom:title>
+      <atom:category term="validation" scheme="http://www.sap.com/adt/categories/mc/messageclass"/>
+    </app:collection>
+    <app:collection href="/sap/bc/adt/businessservices/bindings">
+      <atom:title>Service Bindings</atom:title>
+      <atom:category term="srvbsvb" scheme="http://www.sap.com/wbobj/raps"/>
+      <app:accept>application/vnd.sap.adt.businessservices.servicebinding.v2+xml</app:accept>
+      <app:accept>application/vnd.sap.adt.businessservices.servicebinding.v1+xml</app:accept>
+      <adtcomp:templateLinks>
+        <adtcomp:templateLink rel="http://www.sap.com/adt/relations/businessservices/bindings" template="/sap/bc/adt/businessservices/bindings/{name}" type="application/vnd.sap.adt.businessservices.servicebinding.v2+xml"/>
+      </adtcomp:templateLinks>
+    </app:collection>
+    <app:collection href="/sap/bc/adt/businessservices/bindings/validation">
+      <atom:title>Service Binding Validation</atom:title>
+      <atom:category term="srvbsvb/validation" scheme="http://www.sap.com/wbobj/raps"/>
     </app:collection>
     <app:collection href="/sap/bc/adt/packages">
       <atom:title>Packages</atom:title>
@@ -298,6 +372,21 @@ pub fn discovery_xml() -> String {
       <atom:category term="elementinfo" scheme="http://www.sap.com/adt/categories/abapsource/codecompletion"/>
       <adtcomp:templateLinks>
         <adtcomp:templateLink rel="http://www.sap.com/adt/relations/elementinfo" template="/sap/bc/adt/abapsource/codecompletion/elementinfo{?uri,fullname}" type="application/vnd.sap.adt.elementinfo+xml"/>
+      </adtcomp:templateLinks>
+    </app:collection>
+    <app:collection href="/sap/bc/adt/abapsource/signaturehelp">
+      <atom:title>Signature Help</atom:title>
+      <app:accept>text/plain</app:accept>
+      <atom:category term="signaturehelp" scheme="http://www.sap.com/adt/categories/abapsource"/>
+      <adtcomp:templateLinks>
+        <adtcomp:templateLink rel="http://www.sap.com/adt/relations/signaturehelp" template="/sap/bc/adt/abapsource/signaturehelp{?uri}" type="application/vnd.sap.adt.abapsource.signaturehelp.v1+xml"/>
+      </adtcomp:templateLinks>
+    </app:collection>
+    <app:collection href="/sap/bc/adt/playground/odata">
+      <atom:title>OData V4 Service Preview</atom:title>
+      <atom:category term="odataPreview" scheme="http://www.sap.com/adt/categories/playground"/>
+      <adtcomp:templateLinks>
+        <adtcomp:templateLink rel="http://www.sap.com/adt/relations/playground/odata" template="/sap/bc/adt/playground/odata/{service}/{entity}" type="application/json"/>
       </adtcomp:templateLinks>
     </app:collection>
     <app:collection href="/sap/bc/adt/atc/customizing">
@@ -688,7 +777,40 @@ pub fn package_metadata_xml(name: &str, description: &str) -> String {
     )
 }
 
-/// Object metadata XML (`GET /sap/bc/adt/oo/classes/{name}`, `/oo/interfaces/{name}`, `/ddic/ddl/sources/{name}`, etc.).
+/// Canonical ADT metadata XML MIME content type for each of the 13 ABAP Cloud object types.
+#[must_use]
+pub const fn object_metadata_content_type(obj_type: AdtObjectType) -> &'static str {
+    match obj_type {
+        AdtObjectType::Clas => "application/vnd.sap.adt.oo.classes.v4+xml; charset=utf-8",
+        AdtObjectType::Intf => "application/vnd.sap.adt.oo.interfaces.v5+xml; charset=utf-8",
+        AdtObjectType::Ddls => "application/vnd.sap.adt.ddl.source.v2+xml; charset=utf-8",
+        AdtObjectType::Bdef | AdtObjectType::Tabl | AdtObjectType::Stru => {
+            "application/vnd.sap.adt.blues.v1+xml; charset=utf-8"
+        }
+        AdtObjectType::Srvd => "application/vnd.sap.adt.ddic.srvd.v1+xml; charset=utf-8",
+        AdtObjectType::Ddlx => "application/vnd.sap.adt.ddic.ddlx.v1+xml; charset=utf-8",
+        AdtObjectType::Dcls => "application/vnd.sap.adt.acm.dcl.source.v1+xml; charset=utf-8",
+        AdtObjectType::Dtel => "application/vnd.sap.adt.dataelements.v2+xml; charset=utf-8",
+        AdtObjectType::Doma => "application/vnd.sap.adt.domains.v2+xml; charset=utf-8",
+        AdtObjectType::Msag => "application/vnd.sap.adt.mc.messageclass+xml; charset=utf-8",
+        AdtObjectType::Srvb => {
+            "application/vnd.sap.adt.businessservices.servicebinding.v2+xml; charset=utf-8"
+        }
+    }
+}
+
+/// Canonical ADT `source/main` MIME content type for each ABAP Cloud object type.
+#[must_use]
+pub const fn object_source_content_type(obj_type: AdtObjectType) -> &'static str {
+    match obj_type {
+        AdtObjectType::Dtel | AdtObjectType::Doma | AdtObjectType::Msag | AdtObjectType::Srvb => {
+            "application/json; charset=utf-8"
+        }
+        _ => "text/plain; charset=utf-8",
+    }
+}
+
+/// Object metadata XML (`GET /sap/bc/adt/oo/classes/{name}`, `/ddic/tables/{name}`, etc.).
 #[must_use]
 pub fn object_metadata_xml(obj: &AdtObject) -> (&'static str, String) {
     let name = xml_escape(&obj.name);
@@ -698,6 +820,7 @@ pub fn object_metadata_xml(obj: &AdtObject) -> (&'static str, String) {
     let pkg_low = xml_escape(&obj.package.to_ascii_lowercase());
     let ver = obj.version_str();
     let etag = obj.etag();
+    let ct = object_metadata_content_type(obj.obj_type);
 
     match obj.obj_type {
         AdtObjectType::Clas => {
@@ -729,10 +852,7 @@ pub fn object_metadata_xml(obj: &AdtObject) -> (&'static str, String) {
 {includes}
 </class:abapClass>"#
             );
-            (
-                "application/vnd.sap.adt.oo.classes.v4+xml; charset=utf-8",
-                xml,
-            )
+            (ct, xml)
         }
         AdtObjectType::Intf => {
             let xml = format!(
@@ -743,72 +863,130 @@ pub fn object_metadata_xml(obj: &AdtObject) -> (&'static str, String) {
   <adtcore:packageRef adtcore:uri="/sap/bc/adt/packages/{pkg_low}" adtcore:type="DEVC/K" adtcore:name="{pkg}"/>
 </intf:abapInterface>"#
             );
-            (
-                "application/vnd.sap.adt.oo.interfaces.v5+xml; charset=utf-8",
-                xml,
-            )
+            (ct, xml)
         }
         AdtObjectType::Ddls => {
             let xml = format!(
                 r#"<?xml version="1.0" encoding="utf-8"?>
 <ddl:ddlSource xmlns:ddl="http://www.sap.com/adt/ddic/ddlsources" xmlns:abapsource="http://www.sap.com/adt/abapsource" xmlns:adtcore="http://www.sap.com/adt/core" xmlns:atom="http://www.w3.org/2005/Atom" adtcore:type="DDLS/DF" adtcore:name="{name}" adtcore:description="{desc}" adtcore:language="{DEFAULT_LANGUAGE}" adtcore:masterLanguage="{DEFAULT_LANGUAGE}" adtcore:responsible="{DEFAULT_USER}" adtcore:version="{ver}" adtcore:abapLanguageVersion="cloudDevelopment" abapsource:sourceUri="source/main" ddl:sourceType="W">
   <atom:link href="source/main" rel="http://www.sap.com/adt/relations/source" type="text/plain" title="Source Content" etag={etag}/>
+  <atom:link href="objectstructure" rel="http://www.sap.com/adt/relations/objectstructure" type="application/vnd.sap.adt.objectstructure.v2+xml" title="Object Structure"/>
   <adtcore:packageRef adtcore:uri="/sap/bc/adt/packages/{pkg_low}" adtcore:type="DEVC/K" adtcore:name="{pkg}"/>
 </ddl:ddlSource>"#
             );
-            (
-                "application/vnd.sap.adt.ddl.source.v2+xml; charset=utf-8",
-                xml,
-            )
+            (ct, xml)
         }
         AdtObjectType::Bdef => {
             let xml = format!(
                 r#"<?xml version="1.0" encoding="utf-8"?>
 <blue:blueSource xmlns:blue="http://www.sap.com/wbobj/blue" xmlns:abapsource="http://www.sap.com/adt/abapsource" xmlns:adtcore="http://www.sap.com/adt/core" xmlns:atom="http://www.w3.org/2005/Atom" adtcore:type="BDEF/BDO" adtcore:name="{name}" adtcore:description="{desc}" adtcore:language="{DEFAULT_LANGUAGE}" adtcore:masterLanguage="{DEFAULT_LANGUAGE}" adtcore:responsible="{DEFAULT_USER}" adtcore:version="{ver}" adtcore:abapLanguageVersion="cloudDevelopment" abapsource:sourceUri="source/main">
   <atom:link href="source/main" rel="http://www.sap.com/adt/relations/source" type="text/plain" title="Source Content" etag={etag}/>
+  <atom:link href="objectstructure" rel="http://www.sap.com/adt/relations/objectstructure" type="application/vnd.sap.adt.objectstructure.v2+xml" title="Object Structure"/>
   <adtcore:packageRef adtcore:uri="/sap/bc/adt/packages/{pkg_low}" adtcore:type="DEVC/K" adtcore:name="{pkg}"/>
 </blue:blueSource>"#
             );
-            ("application/vnd.sap.adt.blues.v1+xml; charset=utf-8", xml)
+            (ct, xml)
         }
         AdtObjectType::Srvd => {
             let xml = format!(
                 r#"<?xml version="1.0" encoding="utf-8"?>
 <srvd:srvdSource xmlns:srvd="http://www.sap.com/adt/ddic/srvdsources" xmlns:abapsource="http://www.sap.com/adt/abapsource" xmlns:adtcore="http://www.sap.com/adt/core" xmlns:atom="http://www.w3.org/2005/Atom" adtcore:type="SRVD/SRV" adtcore:name="{name}" adtcore:description="{desc}" adtcore:language="{DEFAULT_LANGUAGE}" adtcore:masterLanguage="{DEFAULT_LANGUAGE}" adtcore:responsible="{DEFAULT_USER}" adtcore:version="{ver}" adtcore:abapLanguageVersion="cloudDevelopment" abapsource:sourceUri="source/main">
   <atom:link href="source/main" rel="http://www.sap.com/adt/relations/source" type="text/plain" title="Source Content" etag={etag}/>
+  <atom:link href="objectstructure" rel="http://www.sap.com/adt/relations/objectstructure" type="application/vnd.sap.adt.objectstructure.v2+xml" title="Object Structure"/>
+  <atom:link href="/sap/bc/adt/playground/odata/{low}/" rel="http://www.sap.com/adt/relations/playground/odata" type="application/json" title="OData V4 Service Preview"/>
   <adtcore:packageRef adtcore:uri="/sap/bc/adt/packages/{pkg_low}" adtcore:type="DEVC/K" adtcore:name="{pkg}"/>
 </srvd:srvdSource>"#
             );
-            (
-                "application/vnd.sap.adt.ddic.srvd.v1+xml; charset=utf-8",
-                xml,
-            )
+            (ct, xml)
         }
         AdtObjectType::Ddlx => {
             let xml = format!(
                 r#"<?xml version="1.0" encoding="utf-8"?>
 <ddlx:ddlxSource xmlns:ddlx="http://www.sap.com/adt/ddic/ddlxsources" xmlns:abapsource="http://www.sap.com/adt/abapsource" xmlns:adtcore="http://www.sap.com/adt/core" xmlns:atom="http://www.w3.org/2005/Atom" adtcore:type="DDLX/EX" adtcore:name="{name}" adtcore:description="{desc}" adtcore:language="{DEFAULT_LANGUAGE}" adtcore:masterLanguage="{DEFAULT_LANGUAGE}" adtcore:responsible="{DEFAULT_USER}" adtcore:version="{ver}" adtcore:abapLanguageVersion="cloudDevelopment" abapsource:sourceUri="source/main">
   <atom:link href="source/main" rel="http://www.sap.com/adt/relations/source" type="text/plain" title="Source Content" etag={etag}/>
+  <atom:link href="objectstructure" rel="http://www.sap.com/adt/relations/objectstructure" type="application/vnd.sap.adt.objectstructure.v2+xml" title="Object Structure"/>
   <adtcore:packageRef adtcore:uri="/sap/bc/adt/packages/{pkg_low}" adtcore:type="DEVC/K" adtcore:name="{pkg}"/>
 </ddlx:ddlxSource>"#
             );
-            (
-                "application/vnd.sap.adt.ddic.ddlx.v1+xml; charset=utf-8",
-                xml,
-            )
+            (ct, xml)
         }
         AdtObjectType::Dcls => {
             let xml = format!(
                 r#"<?xml version="1.0" encoding="utf-8"?>
 <dcl:dclSource xmlns:dcl="http://www.sap.com/adt/acm/dclsources" xmlns:abapsource="http://www.sap.com/adt/abapsource" xmlns:adtcore="http://www.sap.com/adt/core" xmlns:atom="http://www.w3.org/2005/Atom" adtcore:type="DCLS/DL" adtcore:name="{name}" adtcore:description="{desc}" adtcore:language="{DEFAULT_LANGUAGE}" adtcore:masterLanguage="{DEFAULT_LANGUAGE}" adtcore:responsible="{DEFAULT_USER}" adtcore:version="{ver}" adtcore:abapLanguageVersion="cloudDevelopment" abapsource:sourceUri="source/main">
   <atom:link href="source/main" rel="http://www.sap.com/adt/relations/source" type="text/plain" title="Source Content" etag={etag}/>
+  <atom:link href="objectstructure" rel="http://www.sap.com/adt/relations/objectstructure" type="application/vnd.sap.adt.objectstructure.v2+xml" title="Object Structure"/>
   <adtcore:packageRef adtcore:uri="/sap/bc/adt/packages/{pkg_low}" adtcore:type="DEVC/K" adtcore:name="{pkg}"/>
 </dcl:dclSource>"#
             );
-            (
-                "application/vnd.sap.adt.acm.dcl.source.v1+xml; charset=utf-8",
-                xml,
-            )
+            (ct, xml)
+        }
+        AdtObjectType::Tabl => {
+            let xml = format!(
+                r#"<?xml version="1.0" encoding="utf-8"?>
+<blue:blueSource xmlns:blue="http://www.sap.com/wbobj/blue" xmlns:abapsource="http://www.sap.com/adt/abapsource" xmlns:adtcore="http://www.sap.com/adt/core" xmlns:atom="http://www.w3.org/2005/Atom" adtcore:type="TABL/DT" adtcore:name="{name}" adtcore:description="{desc}" adtcore:language="{DEFAULT_LANGUAGE}" adtcore:masterLanguage="{DEFAULT_LANGUAGE}" adtcore:responsible="{DEFAULT_USER}" adtcore:version="{ver}" adtcore:abapLanguageVersion="cloudDevelopment" abapsource:sourceUri="source/main">
+  <atom:link href="source/main" rel="http://www.sap.com/adt/relations/source" type="text/plain" title="Source Content" etag={etag}/>
+  <atom:link href="objectstructure" rel="http://www.sap.com/adt/relations/objectstructure" type="application/vnd.sap.adt.objectstructure.v2+xml" title="Object Structure"/>
+  <adtcore:packageRef adtcore:uri="/sap/bc/adt/packages/{pkg_low}" adtcore:type="DEVC/K" adtcore:name="{pkg}"/>
+</blue:blueSource>"#
+            );
+            (ct, xml)
+        }
+        AdtObjectType::Stru => {
+            let xml = format!(
+                r#"<?xml version="1.0" encoding="utf-8"?>
+<blue:blueSource xmlns:blue="http://www.sap.com/wbobj/blue" xmlns:abapsource="http://www.sap.com/adt/abapsource" xmlns:adtcore="http://www.sap.com/adt/core" xmlns:atom="http://www.w3.org/2005/Atom" adtcore:type="TABL/DS" adtcore:name="{name}" adtcore:description="{desc}" adtcore:language="{DEFAULT_LANGUAGE}" adtcore:masterLanguage="{DEFAULT_LANGUAGE}" adtcore:responsible="{DEFAULT_USER}" adtcore:version="{ver}" adtcore:abapLanguageVersion="cloudDevelopment" abapsource:sourceUri="source/main">
+  <atom:link href="source/main" rel="http://www.sap.com/adt/relations/source" type="text/plain" title="Source Content" etag={etag}/>
+  <atom:link href="objectstructure" rel="http://www.sap.com/adt/relations/objectstructure" type="application/vnd.sap.adt.objectstructure.v2+xml" title="Object Structure"/>
+  <adtcore:packageRef adtcore:uri="/sap/bc/adt/packages/{pkg_low}" adtcore:type="DEVC/K" adtcore:name="{pkg}"/>
+</blue:blueSource>"#
+            );
+            (ct, xml)
+        }
+        AdtObjectType::Dtel => {
+            let xml = format!(
+                r#"<?xml version="1.0" encoding="utf-8"?>
+<dtel:wbobj xmlns:dtel="http://www.sap.com/adt/ddic/dataelements" xmlns:abapsource="http://www.sap.com/adt/abapsource" xmlns:adtcore="http://www.sap.com/adt/core" xmlns:atom="http://www.w3.org/2005/Atom" adtcore:type="DTEL/DE" adtcore:name="{name}" adtcore:description="{desc}" adtcore:language="{DEFAULT_LANGUAGE}" adtcore:masterLanguage="{DEFAULT_LANGUAGE}" adtcore:responsible="{DEFAULT_USER}" adtcore:version="{ver}" adtcore:abapLanguageVersion="cloudDevelopment" abapsource:sourceUri="source/main">
+  <atom:link href="source/main" rel="http://www.sap.com/adt/relations/source" type="application/json" title="Source Content" etag={etag}/>
+  <atom:link href="objectstructure" rel="http://www.sap.com/adt/relations/objectstructure" type="application/vnd.sap.adt.objectstructure.v2+xml" title="Object Structure"/>
+  <adtcore:packageRef adtcore:uri="/sap/bc/adt/packages/{pkg_low}" adtcore:type="DEVC/K" adtcore:name="{pkg}"/>
+</dtel:wbobj>"#
+            );
+            (ct, xml)
+        }
+        AdtObjectType::Doma => {
+            let xml = format!(
+                r#"<?xml version="1.0" encoding="utf-8"?>
+<doma:domain xmlns:doma="http://www.sap.com/adt/ddic/domains" xmlns:abapsource="http://www.sap.com/adt/abapsource" xmlns:adtcore="http://www.sap.com/adt/core" xmlns:atom="http://www.w3.org/2005/Atom" adtcore:type="DOMA/DO" adtcore:name="{name}" adtcore:description="{desc}" adtcore:language="{DEFAULT_LANGUAGE}" adtcore:masterLanguage="{DEFAULT_LANGUAGE}" adtcore:responsible="{DEFAULT_USER}" adtcore:version="{ver}" adtcore:abapLanguageVersion="cloudDevelopment" abapsource:sourceUri="source/main">
+  <atom:link href="source/main" rel="http://www.sap.com/adt/relations/source" type="application/json" title="Source Content" etag={etag}/>
+  <atom:link href="objectstructure" rel="http://www.sap.com/adt/relations/objectstructure" type="application/vnd.sap.adt.objectstructure.v2+xml" title="Object Structure"/>
+  <adtcore:packageRef adtcore:uri="/sap/bc/adt/packages/{pkg_low}" adtcore:type="DEVC/K" adtcore:name="{pkg}"/>
+</doma:domain>"#
+            );
+            (ct, xml)
+        }
+        AdtObjectType::Msag => {
+            let xml = format!(
+                r#"<?xml version="1.0" encoding="utf-8"?>
+<mc:messageClass xmlns:mc="http://www.sap.com/adt/mc/messageclass" xmlns:abapsource="http://www.sap.com/adt/abapsource" xmlns:adtcore="http://www.sap.com/adt/core" xmlns:atom="http://www.w3.org/2005/Atom" adtcore:type="MSAG/N" adtcore:name="{name}" adtcore:description="{desc}" adtcore:language="{DEFAULT_LANGUAGE}" adtcore:masterLanguage="{DEFAULT_LANGUAGE}" adtcore:responsible="{DEFAULT_USER}" adtcore:version="{ver}" adtcore:abapLanguageVersion="cloudDevelopment" abapsource:sourceUri="source/main">
+  <atom:link href="source/main" rel="http://www.sap.com/adt/relations/source" type="application/json" title="Source Content" etag={etag}/>
+  <atom:link href="objectstructure" rel="http://www.sap.com/adt/relations/objectstructure" type="application/vnd.sap.adt.objectstructure.v2+xml" title="Object Structure"/>
+  <adtcore:packageRef adtcore:uri="/sap/bc/adt/packages/{pkg_low}" adtcore:type="DEVC/K" adtcore:name="{pkg}"/>
+</mc:messageClass>"#
+            );
+            (ct, xml)
+        }
+        AdtObjectType::Srvb => {
+            let xml = format!(
+                r#"<?xml version="1.0" encoding="utf-8"?>
+<srvb:serviceBinding xmlns:srvb="http://www.sap.com/adt/ddic/ServiceBindings" xmlns:abapsource="http://www.sap.com/adt/abapsource" xmlns:adtcore="http://www.sap.com/adt/core" xmlns:atom="http://www.w3.org/2005/Atom" adtcore:type="SRVB/SVB" adtcore:name="{name}" adtcore:description="{desc}" adtcore:language="{DEFAULT_LANGUAGE}" adtcore:masterLanguage="{DEFAULT_LANGUAGE}" adtcore:responsible="{DEFAULT_USER}" adtcore:version="{ver}" adtcore:abapLanguageVersion="cloudDevelopment" abapsource:sourceUri="source/main">
+  <atom:link href="source/main" rel="http://www.sap.com/adt/relations/source" type="application/json" title="Source Content" etag={etag}/>
+  <atom:link href="objectstructure" rel="http://www.sap.com/adt/relations/objectstructure" type="application/vnd.sap.adt.objectstructure.v2+xml" title="Object Structure"/>
+  <atom:link href="/sap/bc/adt/playground/odata/{low}/" rel="http://www.sap.com/adt/relations/playground/odata" type="application/json" title="OData V4 Service Preview"/>
+  <adtcore:packageRef adtcore:uri="/sap/bc/adt/packages/{pkg_low}" adtcore:type="DEVC/K" adtcore:name="{pkg}"/>
+</srvb:serviceBinding>"#
+            );
+            (ct, xml)
         }
     }
 }
@@ -910,70 +1088,17 @@ pub fn repository_nodepath_xml(
 /// (`application/vnd.sap.as+xml; charset=utf-8; dataname=com.sap.adt.RepositoryTypeList`).
 ///
 /// Populates `SAPSE.adt-vscode`'s Workbench Type Registry (`WbTypeRegistry`) so
-/// **ABAP: Create New Object** lists all ABAP Cloud object types supported by the playground.
+/// **ABAP: Create New Object** lists all 13 ABAP Cloud AFF object types supported by the playground.
 #[must_use]
 pub fn repository_typestructure_xml() -> String {
-    let entries: &[(&str, &str, &str, &str, &str, &str)] = &[
-        (
-            "CLAS/OC",
-            "Class",
-            "Classes",
-            "source_library",
-            "Source Code Library",
-            "/sap/bc/adt/oo/classes/{name}",
-        ),
-        (
-            "INTF/OI",
-            "Interface",
-            "Interfaces",
-            "source_library",
-            "Source Code Library",
-            "/sap/bc/adt/oo/interfaces/{name}",
-        ),
-        (
-            "DDLS/DF",
-            "Data Definition",
-            "Data Definitions",
-            "core_data_services",
-            "Core Data Services",
-            "/sap/bc/adt/ddic/ddl/sources/{name}",
-        ),
-        (
-            "BDEF/BDO",
-            "Behavior Definition",
-            "Behavior Definitions",
-            "core_data_services",
-            "Core Data Services",
-            "/sap/bc/adt/bo/behaviordefinitions/{name}",
-        ),
-        (
-            "SRVD/SRV",
-            "Service Definition",
-            "Service Definitions",
-            "business_services",
-            "Business Services",
-            "/sap/bc/adt/ddic/srvd/sources/{name}",
-        ),
-        (
-            "DDLX/EX",
-            "Metadata Extension",
-            "Metadata Extensions",
-            "core_data_services",
-            "Core Data Services",
-            "/sap/bc/adt/ddic/ddlx/sources/{name}",
-        ),
-        (
-            "DCLS/DL",
-            "Access Control",
-            "Access Controls",
-            "core_data_services",
-            "Core Data Services",
-            "/sap/bc/adt/acm/dcl/sources/{name}",
-        ),
-    ];
-
     let mut body = String::new();
-    for (wb_type, label, plural, cat, cat_label, uri_tmpl) in entries {
+    for obj_type in AdtObjectType::all() {
+        let wb_type = obj_type.adt_type();
+        let label = obj_type.singular_label();
+        let plural = obj_type.type_label();
+        let cat = obj_type.category_tag();
+        let cat_label = obj_type.category_label();
+        let uri_tmpl = obj_type.uri_template();
         body.push_str(&format!(
             r#"      <SEU_ADT_OBJECT_TYPE_DESCRIPTOR>
         <OBJECT_TYPE>{wb_type}</OBJECT_TYPE>
@@ -1044,9 +1169,7 @@ pub fn validation_ok_xml() -> String {
 
 /// `GET /sap/bc/adt/checkruns/reporters` response XML (`application/vnd.sap.adt.reporters+xml`).
 ///
-/// Advertises all ABAP Cloud object types handled by `POST /sap/bc/adt/checkruns` so
-/// `SAPSE.adt-vscode` uses modern `checkruns` for CDS (`DDLS`, `DDLX`, `DCLS`, `SRVD`),
-/// RAP (`BDEF`), and DDIC (`TABL`) in addition to `CLAS` and `INTF`.
+/// Advertises all 13 ABAP Cloud AFF object types handled by `POST /sap/bc/adt/checkruns`.
 #[must_use]
 pub fn check_reporters_xml() -> String {
     r#"<?xml version="1.0" encoding="utf-8"?>
@@ -1060,6 +1183,11 @@ pub fn check_reporters_xml() -> String {
     <chkrun:supportedType>DDLX*</chkrun:supportedType>
     <chkrun:supportedType>DCLS*</chkrun:supportedType>
     <chkrun:supportedType>TABL*</chkrun:supportedType>
+    <chkrun:supportedType>DTEL*</chkrun:supportedType>
+    <chkrun:supportedType>DOMA*</chkrun:supportedType>
+    <chkrun:supportedType>STRU*</chkrun:supportedType>
+    <chkrun:supportedType>MSAG*</chkrun:supportedType>
+    <chkrun:supportedType>SRVB*</chkrun:supportedType>
     <chkrun:supportedType>PROG*</chkrun:supportedType>
   </chkrun:reporter>
 </chkrun:checkReporters>"#
@@ -1498,11 +1626,15 @@ pub fn objectstructure_xml(obj: &AdtObject, symbols: &[DocumentSymbol]) -> Strin
         }
         let elem_type = match sym.kind.as_str() {
             "method" => "CLAS/OM",
-            "attribute" => "CLAS/OA",
-            "constant" => "CLAS/OA",
+            "attribute" | "constant" | "field" => "CLAS/OA",
             "type" => "CLAS/OT",
             "class" => "CLAS/OC",
             "interface" => "INTF/OI",
+            "cds_view" => "DDLS/DF",
+            "table" => "TABL/DT",
+            "structure" => "TABL/DS",
+            "service" => "SRVD/SRV",
+            "action" | "determination" | "validation" => "BDEF/BDO",
             _ => "CLAS/OA",
         };
         let is_const = if sym.kind == "constant" {
@@ -1821,5 +1953,62 @@ pub fn usage_references_xml(entries: &[UsageReferenceEntry]) -> String {
   <usageReferences:referencedObjects>
 {objects_xml}  </usageReferences:referencedObjects>
 </usageReferences:usageReferenceResult>"#
+    )
+}
+
+/// Canonical SAP ADT `ExceptionResource` XML (`<exc:exception>`) used for lock handle errors
+/// (`403 Forbidden` / `423 Locked`) and read-only `/DMO/*` modification rejections.
+#[must_use]
+pub fn exception_resource_xml(exc_type: &str, message: &str) -> String {
+    let esc_type = xml_escape(exc_type);
+    let esc_msg = xml_escape(message);
+    format!(
+        r#"<?xml version="1.0" encoding="utf-8"?>
+<exc:exception xmlns:exc="http://www.sap.com/abapxml/types/communicationframework">
+  <namespace id="com.sap.adt"/>
+  <type id="{esc_type}"/>
+  <message lang="{DEFAULT_LANGUAGE}">{esc_msg}</message>
+  <localizedMessage lang="{DEFAULT_LANGUAGE}">{esc_msg}</localizedMessage>
+  <properties/>
+</exc:exception>"#
+    )
+}
+
+/// `POST /sap/bc/adt/abapsource/signaturehelp` response XML
+/// (`application/vnd.sap.adt.abapsource.signaturehelp.v1+xml`).
+#[must_use]
+pub fn signature_help_xml(sig: Option<&SignatureHelp>) -> String {
+    let Some(help) = sig else {
+        return r#"<?xml version="1.0" encoding="utf-8"?>
+<abapsource:signatureHelp xmlns:abapsource="http://www.sap.com/adt/abapsource"/>"#
+            .to_owned();
+    };
+    let mut params_xml = String::new();
+    for p in &help.parameters {
+        params_xml.push_str(&format!(
+            r#"    <abapsource:parameter abapsource:name="{}" abapsource:kind="{}" abapsource:type="{}" abapsource:optional="{}"/>
+"#,
+            xml_escape(&p.name),
+            xml_escape(&p.kind),
+            xml_escape(&p.type_name),
+            p.optional,
+        ));
+    }
+    let doc_xml = match help.documentation.as_deref() {
+        Some(doc) if !doc.is_empty() => format!(
+            "  <abapsource:documentation>{}</abapsource:documentation>\n",
+            xml_escape(doc)
+        ),
+        _ => String::new(),
+    };
+    format!(
+        r#"<?xml version="1.0" encoding="utf-8"?>
+<abapsource:signatureHelp xmlns:abapsource="http://www.sap.com/adt/abapsource" abapsource:callableName="{}" abapsource:label="{}" abapsource:activeParameter="{}">
+{doc_xml}  <abapsource:parameters>
+{params_xml}  </abapsource:parameters>
+</abapsource:signatureHelp>"#,
+        xml_escape(&help.callable_name),
+        xml_escape(&help.label),
+        help.active_parameter,
     )
 }

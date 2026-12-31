@@ -506,6 +506,44 @@ WRITE lv_final.
 
 // ─── WASM Worker Bridge ───────────────────────────────────────────────────────
 
+const MAX_WORKSPACE_FILES = 20;
+const MAX_WORKSPACE_BYTES = 256 * 1024; // 256 KiB
+const DEFAULT_WORKER_TIMEOUT_MS = 15_000;
+const utf8Encoder = typeof TextEncoder === "function" ? new TextEncoder() : null;
+
+let workerTimeoutMs = DEFAULT_WORKER_TIMEOUT_MS;
+
+function measureUtf8Bytes(text) {
+  const str = String(text ?? "");
+  return utf8Encoder ? utf8Encoder.encode(str).byteLength : str.length;
+}
+
+function validateWorkspaceCeiling(files) {
+  if (!Array.isArray(files)) return;
+  if (files.length > MAX_WORKSPACE_FILES) {
+    throw new Error(
+      `Workspace exceeds maximum file ceiling (${files.length} files > ${MAX_WORKSPACE_FILES} max).`
+    );
+  }
+  let totalBytes = 0;
+  for (const f of files) {
+    totalBytes += measureUtf8Bytes(f?.name) + measureUtf8Bytes(f?.content);
+    if (totalBytes > MAX_WORKSPACE_BYTES) {
+      throw new Error(
+        `Workspace exceeds maximum size ceiling (${Math.ceil(totalBytes / 1024)} KiB > ${MAX_WORKSPACE_BYTES / 1024} KiB max).`
+      );
+    }
+  }
+}
+
+function setWorkerTimeout(ms) {
+  const parsed = Number(ms);
+  if (!Number.isFinite(parsed) || parsed < 0) {
+    throw new Error(`Invalid worker timeout: ${ms}`);
+  }
+  workerTimeoutMs = parsed;
+}
+
 const worker = new Worker("./worker.js", { type: "module" });
 let nextReqId = 1;
 const pending = new Map();
@@ -514,6 +552,7 @@ worker.onmessage = (ev) => {
   const { id, ok, elapsedMs, data, error } = ev.data;
   const cb = pending.get(id);
   if (!cb) return;
+  if (cb.timer !== null) clearTimeout(cb.timer);
   pending.delete(id);
   if (ok) cb.resolve({ elapsedMs, data });
   else cb.reject(new Error(error));
@@ -523,14 +562,40 @@ worker.onerror = (ev) => {
   const msg =
     ev.message ||
     "Failed to start WebAssembly worker (ensure page is served via http://, not file://)";
+  for (const [id, cb] of pending.entries()) {
+    if (cb.timer !== null) clearTimeout(cb.timer);
+    pending.delete(id);
+    cb.reject(new Error(msg));
+  }
   document.getElementById("output-container").innerHTML =
     `<div class="runtime-err"><b>Worker Error:</b> ${msg}</div>`;
 };
 
-function callWorker(action, payload) {
+function callWorker(action, payload, opts = {}) {
+  try {
+    if (payload && Array.isArray(payload.files)) {
+      validateWorkspaceCeiling(payload.files);
+    }
+  } catch (err) {
+    return Promise.reject(err);
+  }
+
+  const timeoutMs =
+    opts && opts.timeoutMs !== undefined && opts.timeoutMs !== null
+      ? Number(opts.timeoutMs)
+      : workerTimeoutMs;
+
   const id = nextReqId++;
   return new Promise((resolve, reject) => {
-    pending.set(id, { resolve, reject });
+    let timer = null;
+    if (Number.isFinite(timeoutMs) && timeoutMs > 0) {
+      timer = setTimeout(() => {
+        if (!pending.has(id)) return;
+        pending.delete(id);
+        reject(new Error(`WASM worker request '${action}' timed out after ${timeoutMs} ms`));
+      }, timeoutMs);
+    }
+    pending.set(id, { resolve, reject, timer });
     worker.postMessage({ id, action, payload });
   });
 }
@@ -1063,6 +1128,11 @@ editorView = new EditorView({
 });
 
 window.__playground = {
+  MAX_WORKSPACE_FILES,
+  MAX_WORKSPACE_BYTES,
+  callWorker,
+  setWorkerTimeout,
+  validateWorkspaceCeiling,
   getEditorText: () => editorView.state.doc.toString(),
   setWorkspace(files, focusIdx = 0) {
     debugSession = null;
@@ -1547,8 +1617,17 @@ entitySelect.addEventListener("change", () => {
   runDataPreview(entitySelect.value);
 });
 
+function canAddWorkspaceFile() {
+  if (workspaceFiles.length >= MAX_WORKSPACE_FILES) {
+    outputEl.innerHTML = `<div class="runtime-err">Workspace limit reached: maximum ${MAX_WORKSPACE_FILES} files allowed.</div>`;
+    return false;
+  }
+  return true;
+}
+
 document.getElementById("btn-add-cds").onclick = () => {
   syncActiveEditorToWorkspace();
+  if (!canAddWorkspaceFile()) return;
   const n = workspaceFiles.filter((f) => f.name.includes(".ddls")).length + 1;
   const viewName = `ZI_Custom_View_${n}`;
   workspaceFiles.push({
@@ -1560,6 +1639,7 @@ document.getElementById("btn-add-cds").onclick = () => {
 
 document.getElementById("btn-add-bdef").onclick = () => {
   syncActiveEditorToWorkspace();
+  if (!canAddWorkspaceFile()) return;
   workspaceFiles.push({
     name: "zi_custom.bdef.asbdef",
     content: `managed implementation in class zbp_i_custom unique;\nstrict ( 2 );\n\ndefine behavior for ZI_Custom_View_1 alias Custom\npersistent table /dmo/flight\nlock master\n{\n  create;\n  update;\n  delete;\n}\n`,
@@ -1569,6 +1649,7 @@ document.getElementById("btn-add-bdef").onclick = () => {
 
 document.getElementById("btn-add-abap").onclick = () => {
   syncActiveEditorToWorkspace();
+  if (!canAddWorkspaceFile()) return;
   const n = workspaceFiles.filter((f) => f.name.endsWith(".abap")).length + 1;
   workspaceFiles.push({
     name: `zcl_custom_${n}.clas.abap`,

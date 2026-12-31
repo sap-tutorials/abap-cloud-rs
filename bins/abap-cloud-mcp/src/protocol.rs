@@ -10,8 +10,23 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 pub const MCP_PROTOCOL_VERSION: &str = "2025-03-26";
+pub const SUPPORTED_PROTOCOL_VERSIONS: &[&str] = &["2025-03-26", "2024-11-05"];
 pub const SERVER_NAME: &str = "abap-cloud-mcp";
 pub const SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// Negotiate the MCP protocol version requested by a client during `initialize`.
+///
+/// Echoes any supported version (`2025-03-26`, `2024-11-05`); otherwise falls back
+/// to the latest supported version ([`MCP_PROTOCOL_VERSION`]) per the MCP specification.
+#[must_use]
+pub fn negotiate_protocol_version(requested: Option<&str>) -> &'static str {
+    if let Some(req) = requested.map(str::trim).filter(|s| !s.is_empty())
+        && let Some(&matched) = SUPPORTED_PROTOCOL_VERSIONS.iter().find(|&&v| v == req)
+    {
+        return matched;
+    }
+    MCP_PROTOCOL_VERSION
+}
 
 /// Inbound JSON-RPC 2.0 request envelope.
 #[derive(Debug, Clone, Deserialize)]
@@ -78,6 +93,20 @@ pub struct ToolDefinition {
     pub name: &'static str,
     pub description: &'static str,
     pub input_schema: Value,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub output_schema: Option<Value>,
+}
+
+impl ToolDefinition {
+    #[must_use]
+    pub fn new(name: &'static str, description: &'static str, input_schema: Value) -> Self {
+        Self {
+            name,
+            description,
+            input_schema,
+            output_schema: None,
+        }
+    }
 }
 
 /// Wrap a structured JSON tool result into the standard MCP `tools/call` response shape.
@@ -136,8 +165,15 @@ pub fn render_rpc_response(
 /// Standard `initialize` result advertising protocol version, capabilities, and educational sandbox scope.
 #[must_use]
 pub fn initialize_result(mode_label: &str) -> Value {
+    initialize_result_for_version(mode_label, None)
+}
+
+/// Negotiate `protocolVersion` and build the MCP `initialize` result.
+#[must_use]
+pub fn initialize_result_for_version(mode_label: &str, requested_version: Option<&str>) -> Value {
+    let negotiated = negotiate_protocol_version(requested_version);
     json!({
-        "protocolVersion": MCP_PROTOCOL_VERSION,
+        "protocolVersion": negotiated,
         "capabilities": {
             "tools": { "listChanged": false },
             "resources": { "subscribe": false, "listChanged": false }
@@ -149,6 +185,6 @@ pub fn initialize_result(mode_label: &str) -> Value {
             "adtCompatibility": "SAPSE.adt-vscode",
             "license": "SAP Developer License Agreement v3.2 (educational sandbox; non-production; AI model training prohibited)"
         },
-        "instructions": "Educational ABAP Cloud (Language Version 5, 2611/2702) & CDS/RAP sandbox MCP server surface-compatible with SAPSE.adt-vscode. Pre-seeded solely with the public /DMO/* Flight Reference dataset in package $TMP. Use abap_object_check, abap_object_activate, abap_unit_run_tests, abap_object_run_action, or abap_playground_run to validate, test, and execute clean-core ABAP Cloud code."
+        "instructions": "Educational ABAP Cloud (Language Version 5, 2611/2702) & CDS/RAP sandbox MCP server surface-compatible with SAPSE.adt-vscode. Pre-seeded solely with the public /DMO/* Flight Reference dataset in package $TMP. Use abap_object_check, abap_object_activate, abap_unit_run_tests, abap_object_run_action, abap_playground_run, or abap_playground_odata to validate, test, and execute clean-core ABAP Cloud code."
     })
 }

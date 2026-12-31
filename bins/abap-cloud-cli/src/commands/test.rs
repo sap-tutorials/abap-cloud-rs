@@ -3,14 +3,21 @@
 use std::path::PathBuf;
 
 use abap_cloud_hir::lower_workspace;
-use abap_cloud_vm::{HARD_MAX_FUEL, Vm, VmConfig, compile_workspace};
+use abap_cloud_vm::{HARD_MAX_FUEL, VmConfig, compile_workspace};
 use serde_json::json;
 
-use crate::cli::{EXIT_ERR, EXIT_FAIL, EXIT_OK, TestFormat};
+use crate::cli::{EXIT_ERR, EXIT_FAIL, EXIT_OK, RuntimeContextArgs, TestFormat};
 use crate::discovery::{load_inputs, to_source_inputs};
 use crate::output::{junit::render_junit, text::print_diagnostics};
 
-pub fn run(paths: Vec<PathBuf>, max_fuel: u64, format: TestFormat, quiet: bool) -> u8 {
+pub fn run(
+    paths: Vec<PathBuf>,
+    max_fuel: u64,
+    test_method: Option<String>,
+    format: TestFormat,
+    ctx: RuntimeContextArgs,
+    quiet: bool,
+) -> u8 {
     let files = match load_inputs(&paths, true) {
         Ok(f) => f,
         Err(e) => {
@@ -59,7 +66,7 @@ pub fn run(paths: Vec<PathBuf>, max_fuel: u64, format: TestFormat, quiet: bool) 
     }
 
     let prog = compile_workspace(&ws);
-    let mut vm = Vm::new(
+    let mut vm = ctx.build_vm(
         &prog,
         VmConfig {
             max_fuel,
@@ -68,9 +75,23 @@ pub fn run(paths: Vec<PathBuf>, max_fuel: u64, format: TestFormat, quiet: bool) 
         .clamped(),
     );
     let res = vm.execute(true);
+    let method_filter = test_method
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_uppercase);
+    let unit_tests: Vec<_> = res
+        .unit_tests
+        .into_iter()
+        .filter(|u| {
+            method_filter
+                .as_deref()
+                .is_none_or(|f| u.method_name.to_ascii_uppercase().contains(f))
+        })
+        .collect();
 
-    let failed = res.unit_tests.iter().filter(|u| !u.passed).count();
-    let passed = res.unit_tests.len().saturating_sub(failed);
+    let failed = unit_tests.iter().filter(|u| !u.passed).count();
+    let passed = unit_tests.len().saturating_sub(failed);
     let runtime_err_str = res.runtime_error.as_ref().map(|e| {
         format!(
             "{} at {}:{}:{}: {}",
@@ -86,22 +107,19 @@ pub fn run(paths: Vec<PathBuf>, max_fuel: u64, format: TestFormat, quiet: bool) 
                     "ok": failed == 0 && res.runtime_error.is_none(),
                     "passed": passed,
                     "failed": failed,
-                    "total": res.unit_tests.len(),
+                    "total": unit_tests.len(),
                     "fuelUsed": res.fuel_used,
-                    "unitTests": res.unit_tests,
+                    "unitTests": unit_tests,
                     "runtimeError": res.runtime_error,
                 }))
                 .unwrap_or_default()
             );
         }
         TestFormat::Junit => {
-            print!(
-                "{}",
-                render_junit(&res.unit_tests, runtime_err_str.as_deref())
-            );
+            print!("{}", render_junit(&unit_tests, runtime_err_str.as_deref()));
         }
         TestFormat::Text => {
-            for u in &res.unit_tests {
+            for u in &unit_tests {
                 if u.passed {
                     println!("  PASS  {}->{}", u.class_name, u.method_name);
                 } else {

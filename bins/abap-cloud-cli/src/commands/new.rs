@@ -1,4 +1,4 @@
-//! `abap-cloud new` — Scaffold clean ABAP Cloud AFF objects (`CLAS`, `INTF`, `DDLS`, `BDEF`, `DDLX`, `DCLS`, `SRVD`).
+//! `abap-cloud new` — Scaffold clean ABAP Cloud AFF objects (all 13 types: `CLAS`, `INTF`, `DDLS`, `BDEF`, `DDLX`, `DCLS`, `SRVD`, `TABL`, `DTEL`, `DOMA`, `STRU`, `MSAG`, `SRVB`).
 
 use std::fs;
 use std::path::PathBuf;

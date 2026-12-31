@@ -335,6 +335,9 @@ pub struct CdsHierarchySpec {
     pub start_where: Option<SqlCond>,
     pub siblings_order_by: Vec<OrderByItem>,
     pub orphans_as_root: bool,
+    pub multiple_parents: bool,
+    pub spantree: bool,
+    pub cycles_breakup: bool,
 }
 
 #[derive(Debug, Clone)]

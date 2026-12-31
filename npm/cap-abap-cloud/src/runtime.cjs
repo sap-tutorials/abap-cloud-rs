@@ -16,6 +16,7 @@ const wasm = loadWasmBindings();
 
 const ABAP_EXTENSIONS = new Set([
   '.abap',
+  '.acds',
   '.asddls',
   '.ddls',
   '.asbdef',
@@ -23,7 +24,16 @@ const ABAP_EXTENSIONS = new Set([
   '.asddlx',
   '.asdcls',
   '.assrvd',
+  '.srvdsrv',
 ]);
+
+const AFF_JSON_SUFFIXES = ['.dtel.json', '.doma.json', '.msag.json', '.srvb.json'];
+
+function isAbapSourceFileName(fileName) {
+  const low = String(fileName || '').toLowerCase();
+  if (ABAP_EXTENSIONS.has(path.extname(low))) return true;
+  return AFF_JSON_SUFFIXES.some((sfx) => low.endsWith(sfx));
+}
 
 class AbapCompileError extends Error {
   constructor(message, diagnostics = []) {
@@ -111,8 +121,7 @@ function loadAbapDirectory(dirPath) {
       if (ent.isDirectory()) {
         walk(full);
       } else if (ent.isFile()) {
-        const ext = path.extname(ent.name).toLowerCase();
-        if (ABAP_EXTENSIONS.has(ext)) {
+        if (isAbapSourceFileName(ent.name)) {
           out.push({
             name: path.relative(dirPath, full).replace(/\\/g, '/'),
             content: fs.readFileSync(full, 'utf8'),
@@ -218,6 +227,9 @@ class CompiledAbapModule {
     }
 
     const res = raw.result;
+    if (Array.isArray(raw.rapEvents)) {
+      res.rapEvents = raw.rapEvents;
+    }
     if (!res.ok && !res.pendingHttpRequest && opts.throwOnError !== false) {
       throw new AbapRuntimeError(res.runtimeError, {
         fuelUsed: res.fuelUsed,
@@ -391,6 +403,9 @@ class CompiledAbapModule {
     if (!raw.result) {
       throw new Error(raw.error || 'ABAP handleHttpJson failed without result');
     }
+    if (Array.isArray(raw.rapEvents)) {
+      raw.result.rapEvents = raw.rapEvents;
+    }
     return raw.result;
   }
 
@@ -420,6 +435,9 @@ class CompiledAbapModule {
     const raw = JSON.parse(wasm.handleOdataJson(JSON.stringify(req)));
     if (!raw.result) {
       throw new Error(raw.error || 'ABAP handleOdataJson failed without result');
+    }
+    if (Array.isArray(raw.rapEvents)) {
+      raw.result.rapEvents = raw.rapEvents;
     }
     return raw.result;
   }
@@ -614,9 +632,8 @@ function watchAbapWorkspace(options = {}) {
 
   if (options.dir && fs.existsSync(options.dir)) {
     watcher = fs.watch(options.dir, { recursive: true }, (_event, filename) => {
-      if (filename) {
-        const ext = path.extname(String(filename)).toLowerCase();
-        if (!ABAP_EXTENSIONS.has(ext)) return;
+      if (filename && !isAbapSourceFileName(filename)) {
+        return;
       }
       if (timer) clearTimeout(timer);
       timer = setTimeout(() => {
@@ -649,6 +666,9 @@ function watchAbapWorkspace(options = {}) {
     },
     get tables() {
       return current.tables;
+    },
+    get diagnostics() {
+      return current.diagnostics;
     },
     invoke(...args) {
       return current.invoke(...args);
@@ -694,12 +714,23 @@ function watchAbapWorkspace(options = {}) {
 
 /**
  * Compile ABAP Cloud sources + optional external table schemas once into a reusable WASM module.
+ * When both `options.files` and `options.dir` are provided, files are merged by normalized name
+ * so disk edits in `options.dir` override any identically named initial entry without duplicates.
  */
 function compileAbapWorkspace(options = {}) {
-  const files = [...(options.files || [])];
-  if (options.dir) {
-    files.push(...loadAbapDirectory(options.dir));
+  const byName = new Map();
+  for (const f of options.files || []) {
+    if (!f || !f.name) continue;
+    const key = String(f.name).replace(/\\/g, '/').toLowerCase();
+    byName.set(key, { name: String(f.name).replace(/\\/g, '/'), content: String(f.content ?? '') });
   }
+  if (options.dir) {
+    for (const f of loadAbapDirectory(options.dir)) {
+      const key = String(f.name).replace(/\\/g, '/').toLowerCase();
+      byName.set(key, f);
+    }
+  }
+  const files = [...byName.values()];
   if (files.length === 0) {
     throw new AbapCompileError('No ABAP Cloud source files provided.');
   }

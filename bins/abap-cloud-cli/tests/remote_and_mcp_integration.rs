@@ -52,6 +52,7 @@ async fn remote_mcp_client_end_to_end_with_bearer_auth() {
         runtime: Arc::new(ToolRuntime::new(WorkspaceStore::stateless(), false, 4)),
         bearer_token: Some(secret.to_owned()),
         rate_limiter: Arc::new(RateLimiter::new(0)),
+        trust_proxy: false,
     };
     let app = build_router(state);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -453,7 +454,100 @@ async fn remote_mcp_client_end_to_end_with_bearer_auth() {
     assert_eq!(exp.status.code(), Some(0));
     assert!(String::from_utf8_lossy(&exp.stdout).contains("CLASS zcl_remote_exp DEFINITION"));
 
-    // 6. Local-only command rejected cleanly with exit code 2
+    // 6. Remote check --static on a 22-file directory (exceeding MAX_WORKSPACE_FILES=20)
+    let big_dir = dir.join("big-static");
+    fs::create_dir_all(&big_dir).unwrap();
+    for i in 0..22 {
+        fs::write(
+            big_dir.join(format!("zcl_st_{i:02}.clas.abap")),
+            format!(
+                "CLASS zcl_st_{i:02} DEFINITION PUBLIC FINAL CREATE PUBLIC.\nENDCLASS.\nCLASS zcl_st_{i:02} IMPLEMENTATION.\nENDCLASS.\n"
+            ),
+        )
+        .unwrap();
+    }
+    let static_out = tokio::task::spawn_blocking({
+        let url = url.clone();
+        let bd = big_dir.clone();
+        move || {
+            bin()
+                .args([
+                    "--remote",
+                    &url,
+                    "--token",
+                    secret,
+                    "check",
+                    "--static",
+                    bd.to_str().unwrap(),
+                ])
+                .output()
+                .unwrap()
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        static_out.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&static_out.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&static_out.stdout).contains("static per-file mode"),
+        "stdout: {}",
+        String::from_utf8_lossy(&static_out.stdout)
+    );
+
+    // 7. Remote run with RuntimeContext (--user, --date, --timezone via CDS $session)
+    let rem_ctx_dir = dir.join("rem-ctx");
+    fs::create_dir_all(&rem_ctx_dir).unwrap();
+    fs::write(
+        rem_ctx_dir.join("zi_rem_sess.ddls.asddls"),
+        "@AccessControl.authorizationCheck: #NOT_REQUIRED\ndefine view entity ZI_Rem_Sess as select from /dmo/carrier {\n  key carrier_id as CarrierId,\n      $session.user_date as SessDate,\n      $session.user_timezone as SessTz\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        rem_ctx_dir.join("zcl_rem_sess.abap"),
+        "SELECT SINGLE SessDate, SessTz FROM ZI_Rem_Sess INTO @FINAL(ls_s).\nout->write( |{ sy-uname }/{ ls_s-sessdate }/{ ls_s-sesstz }| ).\n",
+    )
+    .unwrap();
+    let ctx_remote = tokio::task::spawn_blocking({
+        let url = url.clone();
+        let rc_dir = rem_ctx_dir.clone();
+        move || {
+            bin()
+                .args([
+                    "--remote",
+                    &url,
+                    "--token",
+                    secret,
+                    "run",
+                    rc_dir.to_str().unwrap(),
+                    "--user",
+                    "REM_USR",
+                    "--date",
+                    "20270910",
+                    "--timezone",
+                    "CET",
+                ])
+                .output()
+                .unwrap()
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        ctx_remote.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&ctx_remote.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&ctx_remote.stdout).trim(),
+        "REM_USR/20270910/CET"
+    );
+
+    // 8. Local-only command rejected cleanly with exit code 2
     let bad_local = tokio::task::spawn_blocking({
         let url = url.clone();
         move || {
