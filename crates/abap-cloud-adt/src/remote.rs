@@ -23,6 +23,12 @@ pub const DEFAULT_MAX_SESSIONS_PER_USER: usize = 2;
 /// Default HTTP timeout for CAP workspace fetch/flush calls.
 const REMOTE_HTTP_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// Maximum number of retries after the initial attempt on transient `5xx` flush errors.
+pub const MAX_FLUSH_5XX_RETRIES: usize = 2;
+
+/// Backoff delays before retry attempt 1 and attempt 2 on transient `5xx` flush errors.
+const FLUSH_RETRY_BACKOFF_MS: [u64; MAX_FLUSH_5XX_RETRIES] = [50, 150];
+
 static RUSTLS_PROVIDER_INIT: Once = Once::new();
 
 fn ensure_rustls_provider() {
@@ -119,6 +125,37 @@ struct RemoteConflictResponse {
     last_client: Option<String>,
 }
 
+/// Typed error returned by [`RemoteCapBackend::fetch_workspace`].
+///
+/// Explicitly separates a genuine empty/missing remote workspace (`HTTP 404`) from
+/// transient upstream outages (`5xx`, network/TLS timeouts) so callers never silently
+/// overwrite an existing remote workspace with revision `0` after a transient failure.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RemoteFetchError {
+    /// Genuine empty / non-existent remote workspace (`HTTP 404`).
+    NotFound,
+    /// Transient upstream outage (`HTTP 5xx`, timeout, or network/transport failure).
+    Transient(String),
+    /// Non-retryable upstream rejection (`4xx` other than `404`) or malformed response payload.
+    Rejected { status: u16, message: String },
+}
+
+impl std::fmt::Display for RemoteFetchError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotFound => write!(f, "remote workspace not found (HTTP 404)"),
+            Self::Transient(msg) => write!(f, "transient remote fetch error: {msg}"),
+            Self::Rejected { status, message } => {
+                if message.is_empty() {
+                    write!(f, "HTTP {status}")
+                } else {
+                    write!(f, "HTTP {status}: {message}")
+                }
+            }
+        }
+    }
+}
+
 /// Typed error returned by [`RemoteCapBackend::put_workspace`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RemoteFlushError {
@@ -192,9 +229,15 @@ impl RemoteCapBackend {
     }
 
     /// Fetch a user's persisted workspace from CAP (`GET /internal/abap-workspace/{user_id}`).
-    pub fn fetch_workspace(&self, user_id: &str) -> Result<RemoteWorkspaceFetchResponse, String> {
+    pub fn fetch_workspace(
+        &self,
+        user_id: &str,
+    ) -> Result<RemoteWorkspaceFetchResponse, RemoteFetchError> {
         if !is_valid_user_id(user_id) {
-            return Err(format!("invalid user_id `{user_id}`"));
+            return Err(RemoteFetchError::Rejected {
+                status: 400,
+                message: format!("invalid user_id `{user_id}`"),
+            });
         }
         let url = format!(
             "{}/internal/abap-workspace/{user_id}",
@@ -211,23 +254,41 @@ impl RemoteCapBackend {
             .header(HEADER_AUTH_TS, &ts.to_string())
             .header(HEADER_AUTH_SIG, &sig)
             .call()
-            .map_err(|e| format!("GET {url} failed: {e}"))?;
+            .map_err(|e| RemoteFetchError::Transient(format!("GET {url} failed: {e}")))?;
 
         let status = response.status().as_u16();
-        let body = response
-            .into_body()
-            .read_to_string()
-            .map_err(|e| format!("failed to read GET {url} body: {e}"))?;
+        let body = response.into_body().read_to_string().map_err(|e| {
+            RemoteFetchError::Transient(format!("failed to read GET {url} body: {e}"))
+        })?;
 
+        if status == 404 {
+            return Err(RemoteFetchError::NotFound);
+        }
+        if (500..=599).contains(&status) {
+            return Err(RemoteFetchError::Transient(format!(
+                "GET {url} returned HTTP {status}: {}",
+                body.trim()
+            )));
+        }
         if !(200..300).contains(&status) {
-            return Err(format!("GET {url} returned HTTP {status}: {}", body.trim()));
+            return Err(RemoteFetchError::Rejected {
+                status,
+                message: body.trim().to_owned(),
+            });
         }
 
-        serde_json::from_str::<RemoteWorkspaceFetchResponse>(&body)
-            .map_err(|e| format!("invalid JSON from GET {url}: {e}"))
+        serde_json::from_str::<RemoteWorkspaceFetchResponse>(&body).map_err(|e| {
+            RemoteFetchError::Rejected {
+                status,
+                message: format!("invalid JSON from GET {url}: {e}"),
+            }
+        })
     }
 
     /// Persist a user's workspace snapshot to CAP (`PUT /internal/abap-workspace/{user_id}`).
+    ///
+    /// Automatically retries transient `5xx` responses up to [`MAX_FLUSH_5XX_RETRIES`] times
+    /// with brief backoff. Never retries `409 Conflict` or `4xx` client rejections.
     pub fn put_workspace(
         &self,
         user_id: &str,
@@ -252,62 +313,85 @@ impl RemoteCapBackend {
         let raw_body = serde_json::to_string(&payload)
             .map_err(|e| RemoteFlushError::Transport(format!("JSON serialize failed: {e}")))?;
 
-        let ts = now_unix_secs();
-        let sig = sign_service_request(
-            &self.config.api_key,
-            "PUT",
-            pathname,
-            ts,
-            raw_body.as_bytes(),
-        );
-
-        let response = self
-            .agent
-            .put(&url)
-            .header("Content-Type", "application/json")
-            .header("Accept", "application/json")
-            .header(HEADER_AUTH_TS, &ts.to_string())
-            .header(HEADER_AUTH_SIG, &sig)
-            .send(raw_body.as_str())
-            .map_err(|e| RemoteFlushError::Transport(format!("PUT {url} failed: {e}")))?;
-
-        let status = response.status().as_u16();
-        let resp_body = response
-            .into_body()
-            .read_to_string()
-            .map_err(|e| RemoteFlushError::Transport(format!("read PUT {url} body failed: {e}")))?;
-
-        if status == 200 {
-            let parsed: RemoteWorkspacePutResponse =
-                serde_json::from_str(&resp_body).map_err(|e| {
-                    RemoteFlushError::Transport(format!("invalid JSON from PUT {url}: {e}"))
-                })?;
-            return Ok(parsed.revision);
-        }
-
-        if status == 409 {
-            let parsed = serde_json::from_str::<RemoteConflictResponse>(&resp_body).ok();
-            let current_rev = parsed
-                .as_ref()
-                .and_then(|c| c.current_revision)
-                .unwrap_or(-1);
-            let last_client = parsed
-                .and_then(|c| c.last_client)
-                .unwrap_or_else(|| "unknown".to_owned());
-            eprintln!(
-                "[abap-cloud-adt] CAP workspace revision conflict for user {user_id}: currentRevision={current_rev}, lastClient={last_client}"
+        let max_attempts = MAX_FLUSH_5XX_RETRIES + 1;
+        for attempt in 0..max_attempts {
+            let ts = now_unix_secs();
+            let sig = sign_service_request(
+                &self.config.api_key,
+                "PUT",
+                pathname,
+                ts,
+                raw_body.as_bytes(),
             );
-            return Err(RemoteFlushError::Conflict(current_rev));
+
+            let response = match self
+                .agent
+                .put(&url)
+                .header("Content-Type", "application/json")
+                .header("Accept", "application/json")
+                .header(HEADER_AUTH_TS, &ts.to_string())
+                .header(HEADER_AUTH_SIG, &sig)
+                .send(raw_body.as_str())
+            {
+                Ok(resp) => resp,
+                Err(e) => {
+                    return Err(RemoteFlushError::Transport(format!(
+                        "PUT {url} failed: {e}"
+                    )));
+                }
+            };
+
+            let status = response.status().as_u16();
+            let resp_body = response.into_body().read_to_string().map_err(|e| {
+                RemoteFlushError::Transport(format!("read PUT {url} body failed: {e}"))
+            })?;
+
+            if status == 200 {
+                let parsed: RemoteWorkspacePutResponse =
+                    serde_json::from_str(&resp_body).map_err(|e| {
+                        RemoteFlushError::Transport(format!("invalid JSON from PUT {url}: {e}"))
+                    })?;
+                return Ok(parsed.revision);
+            }
+
+            if status == 409 {
+                let parsed = serde_json::from_str::<RemoteConflictResponse>(&resp_body).ok();
+                let current_rev = parsed
+                    .as_ref()
+                    .and_then(|c| c.current_revision)
+                    .unwrap_or(-1);
+                let last_client = parsed
+                    .and_then(|c| c.last_client)
+                    .unwrap_or_else(|| "unknown".to_owned());
+                eprintln!(
+                    "[abap-cloud-adt] CAP workspace revision conflict (409) for user {user_id}: expectedRevision={expected_revision:?}, currentRevision={current_rev}, lastClient={last_client}"
+                );
+                return Err(RemoteFlushError::Conflict(current_rev));
+            }
+
+            let trimmed = resp_body.trim().to_owned();
+            if (500..=599).contains(&status)
+                && let Some(&delay_ms) = FLUSH_RETRY_BACKOFF_MS.get(attempt)
+            {
+                eprintln!(
+                    "[abap-cloud-adt] CAP workspace PUT transient HTTP {status} for user {user_id} (attempt {}/{max_attempts}); retrying in {delay_ms}ms: {trimmed}",
+                    attempt + 1
+                );
+                std::thread::sleep(Duration::from_millis(delay_ms));
+                continue;
+            }
+
+            eprintln!(
+                "[abap-cloud-adt] CAP workspace PUT failed for user {user_id} (HTTP {status}, attempt {}/{max_attempts}): {trimmed}",
+                attempt + 1
+            );
+            return Err(RemoteFlushError::Rejected {
+                status,
+                message: trimmed,
+            });
         }
 
-        let trimmed = resp_body.trim().to_owned();
-        eprintln!(
-            "[abap-cloud-adt] CAP workspace PUT failed for user {user_id} (HTTP {status}): {trimmed}"
-        );
-        Err(RemoteFlushError::Rejected {
-            status,
-            message: trimmed,
-        })
+        unreachable!("flush retry loop always returns on final attempt")
     }
 }
 

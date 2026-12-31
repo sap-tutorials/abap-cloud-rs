@@ -39,7 +39,10 @@ struct MockCapData {
     workspaces: HashMap<String, StoredWorkspace>,
     get_count: usize,
     put_count: usize,
+    force_get_status: Option<u16>,
     force_put_status: Option<u16>,
+    /// Number of upcoming PUT calls that will fail with `503` before succeeding.
+    fail_next_puts_503: usize,
     debounce_ms_override: Option<u64>,
 }
 
@@ -72,6 +75,10 @@ async fn mock_cap_get(
     }
     let mut data = st.data.lock().unwrap();
     data.get_count += 1;
+    if let Some(forced) = data.force_get_status {
+        let code = StatusCode::from_u16(forced).unwrap_or(StatusCode::SERVICE_UNAVAILABLE);
+        return (code, Json(json!({ "error": "forced_get_error" }))).into_response();
+    }
     let limits = data
         .debounce_ms_override
         .map(|ms| json!({ "debounceMs": ms }));
@@ -130,6 +137,15 @@ async fn mock_cap_put(
 
     let mut data = st.data.lock().unwrap();
     data.put_count += 1;
+
+    if data.fail_next_puts_503 > 0 {
+        data.fail_next_puts_503 -= 1;
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({ "error": "transient_503" })),
+        )
+            .into_response();
+    }
 
     if let Some(forced) = data.force_put_status {
         let code = StatusCode::from_u16(forced).unwrap_or(StatusCode::SERVICE_UNAVAILABLE);
@@ -879,5 +895,244 @@ async fn debounced_flush_coalesces_edits_and_upstream_errors_fail_open() {
     assert_eq!(
         conflict_err,
         abap_cloud_adt::RemoteFlushError::Conflict(current_rev)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn transient_fetch_5xx_never_overwrites_remote_workspace_while_genuine_404_initializes() {
+    let (base_url, cap_data) = spawn_mock_cap().await;
+    let cfg = RemoteCapConfig {
+        base_url,
+        api_key: TEST_API_KEY.to_owned(),
+        debounce_ms: 40,
+        max_sessions_per_user: 2,
+    };
+    let state = AdtState::new(SessionStore::remote(cfg), 4);
+    let app = build_adt_router(state.clone());
+
+    // --- Part A: Pre-existing user workspace survives a transient GET 503 outage ---
+    let uid_existing = "22222222-3333-4444-5555-666666666666";
+    cap_data.lock().unwrap().workspaces.insert(
+        uid_existing.to_owned(),
+        StoredWorkspace {
+            revision: 7,
+            files: vec![RemoteWorkspaceFile {
+                name: "zcl_precious.clas.abap".to_owned(),
+                content: "CLASS zcl_precious DEFINITION PUBLIC FINAL CREATE PUBLIC.\nENDCLASS.\nCLASS zcl_precious IMPLEMENTATION.\nENDCLASS.\n".to_owned(),
+                active_content: None,
+                inactive: None,
+            }],
+            last_client: "web".to_owned(),
+        },
+    );
+    cap_data.lock().unwrap().force_get_status = Some(503);
+
+    // Logon still succeeds (fail-open with starter workspace)
+    let cookie_degraded = signed_logon(&app, uid_existing).await;
+
+    // Make an edit, activate, wait past debounce, and log off:
+    // MUST NOT send any PUT to CAP (prevents overwriting revision 7 with rev 0 starter files!)
+    let _ = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/sap/bc/adt/oo/classes")
+                .header(header::COOKIE, &cookie_degraded)
+                .body(Body::from(
+                    r#"<class:abapClass adtcore:name="ZCL_DEGRADED_LOCAL" adtcore:description="Local only"/>"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let _ = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/sap/bc/adt/activation")
+                .header(header::COOKIE, &cookie_degraded)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    let _ = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/sap/public/bc/icf/logoff")
+                .header(header::COOKIE, &cookie_degraded)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    {
+        let data = cap_data.lock().unwrap();
+        assert_eq!(
+            data.put_count, 0,
+            "degraded session must never PUT over CAP"
+        );
+        let saved = &data.workspaces[uid_existing];
+        assert_eq!(saved.revision, 7);
+        assert_eq!(saved.files[0].name, "zcl_precious.clas.abap");
+    }
+
+    // --- Part B: Genuine HTTP 404 initializes empty workspace at rev 0 and allows flushing ---
+    let uid_fresh = "77777777-8888-9999-aaaa-bbbbbbbbbbbb";
+    cap_data.lock().unwrap().force_get_status = Some(404);
+    let cookie_404 = signed_logon(&app, uid_fresh).await;
+
+    let c_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/sap/bc/adt/oo/classes")
+                .header(header::COOKIE, &cookie_404)
+                .body(Body::from(
+                    r#"<class:abapClass adtcore:name="ZCL_AFTER_404" adtcore:description="Fresh"/>"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(c_resp.status(), StatusCode::CREATED);
+
+    let act_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/sap/bc/adt/activation")
+                .header(header::COOKIE, &cookie_404)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(act_resp.status(), StatusCode::OK);
+
+    {
+        let data = cap_data.lock().unwrap();
+        assert_eq!(data.put_count, 1);
+        let saved = &data.workspaces[uid_fresh];
+        assert_eq!(saved.revision, 1);
+        assert!(
+            saved
+                .files
+                .iter()
+                .any(|f| f.name == "zcl_after_404.clas.abap")
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn transient_put_5xx_retries_up_to_two_times_and_409_does_not_retry_and_user_flows_to_sy_uname()
+ {
+    let (base_url, cap_data) = spawn_mock_cap().await;
+    let cfg = RemoteCapConfig {
+        base_url,
+        api_key: TEST_API_KEY.to_owned(),
+        debounce_ms: 5_000,
+        max_sessions_per_user: 2,
+    };
+    let state = AdtState::new(SessionStore::remote(cfg), 4);
+    let app = build_adt_router(state.clone());
+    let uid = "dev_hana_user";
+
+    let cookie = signed_logon(&app, uid).await;
+
+    // Create a class printing `sy-uname` and verify authenticated remote `user_id` flows into F9 ClassRun!
+    let c_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/sap/bc/adt/oo/classes")
+                .header(header::COOKIE, &cookie)
+                .body(Body::from(
+                    r#"<class:abapClass adtcore:name="ZCL_WHOAMI" adtcore:description="Whoami"/>"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(c_resp.status(), StatusCode::CREATED);
+
+    let src = "CLASS zcl_whoami DEFINITION PUBLIC FINAL CREATE PUBLIC.\n  PUBLIC SECTION.\n    INTERFACES if_oo_adt_classrun.\nENDCLASS.\nCLASS zcl_whoami IMPLEMENTATION.\n  METHOD if_oo_adt_classrun~main.\n    out->write( |REMOTE_USER={ sy-uname }| ).\n  ENDMETHOD.\nENDCLASS.\n";
+    let put_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PUT)
+                .uri("/sap/bc/adt/oo/classes/zcl_whoami/source/main")
+                .header(header::COOKIE, &cookie)
+                .body(Body::from(src))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(put_resp.status(), StatusCode::OK);
+
+    let run_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/sap/bc/adt/oo/classrun/ZCL_WHOAMI")
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(run_resp.status(), StatusCode::OK);
+    assert!(
+        read_body(run_resp)
+            .await
+            .contains("REMOTE_USER=dev_hana_user")
+    );
+
+    // Fail the first 2 PUT attempts with transient 503 -> 3rd attempt (retry #2) MUST succeed!
+    cap_data.lock().unwrap().fail_next_puts_503 = 2;
+    let act_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/sap/bc/adt/activation")
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(act_resp.status(), StatusCode::OK);
+    {
+        let data = cap_data.lock().unwrap();
+        assert_eq!(
+            data.put_count, 3,
+            "expected 1 initial attempt + 2 retries = 3 PUTs"
+        );
+        assert!(data.workspaces.contains_key(uid));
+        assert_eq!(data.workspaces[uid].revision, 1);
+    }
+
+    // 409 Conflict must NEVER retry (put_count increments by exactly 1) and must not panic
+    let puts_before_409 = cap_data.lock().unwrap().put_count;
+    let backend = state.store.remote_backend().unwrap().clone();
+    let conflict = tokio::task::spawn_blocking(move || backend.put_workspace(uid, &[], Some(99)))
+        .await
+        .unwrap();
+    assert_eq!(conflict, Err(abap_cloud_adt::RemoteFlushError::Conflict(1)));
+    assert_eq!(
+        cap_data.lock().unwrap().put_count,
+        puts_before_409 + 1,
+        "409 Conflict must not be retried"
     );
 }

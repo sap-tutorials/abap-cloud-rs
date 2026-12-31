@@ -12,14 +12,17 @@ pub mod xml;
 
 use axum::Router;
 use axum::extract::DefaultBodyLimit;
-use axum::routing::{delete, get, post};
+use axum::routing::{any, delete, get, post};
 
 pub use handlers::AdtState;
 pub use remote::{
-    DEFAULT_DEBOUNCE_MS, DEFAULT_MAX_SESSIONS_PER_USER, RemoteCapBackend, RemoteCapConfig,
-    RemoteFlushError, RemoteWorkspaceFetchResponse, RemoteWorkspaceFile, RemoteWorkspaceLimits,
+    DEFAULT_DEBOUNCE_MS, DEFAULT_MAX_SESSIONS_PER_USER, MAX_FLUSH_5XX_RETRIES, RemoteCapBackend,
+    RemoteCapConfig, RemoteFetchError, RemoteFlushError, RemoteWorkspaceFetchResponse,
+    RemoteWorkspaceFile, RemoteWorkspaceLimits,
 };
-pub use store::{AdtObject, AdtObjectType, AdtSession, IncludeKind, SessionStore};
+pub use store::{
+    AdtObject, AdtObjectType, AdtSession, IncludeKind, LockCheckError, SessionStore, load_from_dir,
+};
 
 /// Maximum HTTP request body size accepted by ADT endpoints (512 KiB).
 pub const MAX_ADT_BODY_BYTES: usize = 512 * 1024;
@@ -114,6 +117,30 @@ pub fn build_adt_router(state: AdtState) -> Router {
             "/sap/bc/adt/acm/dcl/validation",
             post(handlers::validation_objectname_handler),
         )
+        .route(
+            "/sap/bc/adt/ddic/tables/validation",
+            post(handlers::validation_objectname_handler),
+        )
+        .route(
+            "/sap/bc/adt/ddic/dataelements/validation",
+            post(handlers::validation_objectname_handler),
+        )
+        .route(
+            "/sap/bc/adt/ddic/domains/validation",
+            post(handlers::validation_objectname_handler),
+        )
+        .route(
+            "/sap/bc/adt/ddic/structures/validation",
+            post(handlers::validation_objectname_handler),
+        )
+        .route(
+            "/sap/bc/adt/messageclass/validation",
+            post(handlers::validation_objectname_handler),
+        )
+        .route(
+            "/sap/bc/adt/businessservices/bindings/validation",
+            post(handlers::validation_objectname_handler),
+        )
         // 3. ABAP Classes (CLAS) + includes + F9 ClassRun
         .route("/sap/bc/adt/oo/classes", post(handlers::clas_create))
         .route(
@@ -174,6 +201,10 @@ pub fn build_adt_router(state: AdtState) -> Router {
                 .put(handlers::ddls_put_main)
                 .post(handlers::ddls_post_main),
         )
+        .route(
+            "/sap/bc/adt/ddic/ddl/sources/{name}/objectstructure",
+            get(handlers::ddls_objectstructure_handler),
+        )
         // 6. RAP Behavior Definitions (BDEF)
         .route(
             "/sap/bc/adt/bo/behaviordefinitions",
@@ -191,6 +222,10 @@ pub fn build_adt_router(state: AdtState) -> Router {
                 .put(handlers::bdef_put_main)
                 .post(handlers::bdef_post_main),
         )
+        .route(
+            "/sap/bc/adt/bo/behaviordefinitions/{name}/objectstructure",
+            get(handlers::bdef_objectstructure_handler),
+        )
         // 7. CDS Service Definitions (SRVD)
         .route("/sap/bc/adt/ddic/srvd/sources", post(handlers::srvd_create))
         .route(
@@ -204,6 +239,10 @@ pub fn build_adt_router(state: AdtState) -> Router {
             get(handlers::srvd_get_main)
                 .put(handlers::srvd_put_main)
                 .post(handlers::srvd_post_main),
+        )
+        .route(
+            "/sap/bc/adt/ddic/srvd/sources/{name}/objectstructure",
+            get(handlers::srvd_objectstructure_handler),
         )
         // 8. CDS Metadata Extensions (DDLX)
         .route("/sap/bc/adt/ddic/ddlx/sources", post(handlers::ddlx_create))
@@ -219,6 +258,10 @@ pub fn build_adt_router(state: AdtState) -> Router {
                 .put(handlers::ddlx_put_main)
                 .post(handlers::ddlx_post_main),
         )
+        .route(
+            "/sap/bc/adt/ddic/ddlx/sources/{name}/objectstructure",
+            get(handlers::ddlx_objectstructure_handler),
+        )
         // 9. CDS Access Controls (DCLS)
         .route("/sap/bc/adt/acm/dcl/sources", post(handlers::dcls_create))
         .route(
@@ -233,14 +276,120 @@ pub fn build_adt_router(state: AdtState) -> Router {
                 .put(handlers::dcls_put_main)
                 .post(handlers::dcls_post_main),
         )
-        // 10. Read-only /DMO/* DDIC tables
+        .route(
+            "/sap/bc/adt/acm/dcl/sources/{name}/objectstructure",
+            get(handlers::dcls_objectstructure_handler),
+        )
+        // 10. DDIC Database Tables (TABL — full CRUD for Z*/Y* + read-only /DMO/* fallback)
+        .route("/sap/bc/adt/ddic/tables", post(handlers::tabl_create))
         .route(
             "/sap/bc/adt/ddic/tables/{name}",
-            get(handlers::ddic_table_get),
+            get(handlers::ddic_table_get)
+                .post(handlers::tabl_post)
+                .delete(handlers::tabl_delete),
         )
         .route(
             "/sap/bc/adt/ddic/tables/{name}/source/main",
-            get(handlers::ddic_table_get_main).post(handlers::ddic_table_post_main),
+            get(handlers::ddic_table_get_main)
+                .put(handlers::tabl_put_main)
+                .post(handlers::ddic_table_post_main),
+        )
+        .route(
+            "/sap/bc/adt/ddic/tables/{name}/objectstructure",
+            get(handlers::tabl_objectstructure_handler),
+        )
+        // 10b. DDIC Data Elements (DTEL)
+        .route("/sap/bc/adt/ddic/dataelements", post(handlers::dtel_create))
+        .route(
+            "/sap/bc/adt/ddic/dataelements/{name}",
+            get(handlers::dtel_get)
+                .post(handlers::dtel_post)
+                .delete(handlers::dtel_delete),
+        )
+        .route(
+            "/sap/bc/adt/ddic/dataelements/{name}/source/main",
+            get(handlers::dtel_get_main)
+                .put(handlers::dtel_put_main)
+                .post(handlers::dtel_post_main),
+        )
+        .route(
+            "/sap/bc/adt/ddic/dataelements/{name}/objectstructure",
+            get(handlers::dtel_objectstructure_handler),
+        )
+        // 10c. DDIC Domains (DOMA)
+        .route("/sap/bc/adt/ddic/domains", post(handlers::doma_create))
+        .route(
+            "/sap/bc/adt/ddic/domains/{name}",
+            get(handlers::doma_get)
+                .post(handlers::doma_post)
+                .delete(handlers::doma_delete),
+        )
+        .route(
+            "/sap/bc/adt/ddic/domains/{name}/source/main",
+            get(handlers::doma_get_main)
+                .put(handlers::doma_put_main)
+                .post(handlers::doma_post_main),
+        )
+        .route(
+            "/sap/bc/adt/ddic/domains/{name}/objectstructure",
+            get(handlers::doma_objectstructure_handler),
+        )
+        // 10d. DDIC Structures (STRU)
+        .route("/sap/bc/adt/ddic/structures", post(handlers::stru_create))
+        .route(
+            "/sap/bc/adt/ddic/structures/{name}",
+            get(handlers::stru_get)
+                .post(handlers::stru_post)
+                .delete(handlers::stru_delete),
+        )
+        .route(
+            "/sap/bc/adt/ddic/structures/{name}/source/main",
+            get(handlers::stru_get_main)
+                .put(handlers::stru_put_main)
+                .post(handlers::stru_post_main),
+        )
+        .route(
+            "/sap/bc/adt/ddic/structures/{name}/objectstructure",
+            get(handlers::stru_objectstructure_handler),
+        )
+        // 10e. Message Classes (MSAG)
+        .route("/sap/bc/adt/messageclass", post(handlers::msag_create))
+        .route(
+            "/sap/bc/adt/messageclass/{name}",
+            get(handlers::msag_get)
+                .post(handlers::msag_post)
+                .delete(handlers::msag_delete),
+        )
+        .route(
+            "/sap/bc/adt/messageclass/{name}/source/main",
+            get(handlers::msag_get_main)
+                .put(handlers::msag_put_main)
+                .post(handlers::msag_post_main),
+        )
+        .route(
+            "/sap/bc/adt/messageclass/{name}/objectstructure",
+            get(handlers::msag_objectstructure_handler),
+        )
+        // 10f. RAP Service Bindings (SRVB)
+        .route(
+            "/sap/bc/adt/businessservices/bindings",
+            post(handlers::srvb_create),
+        )
+        .route(
+            "/sap/bc/adt/businessservices/bindings/{name}",
+            get(handlers::srvb_get)
+                .post(handlers::srvb_post)
+                .delete(handlers::srvb_delete),
+        )
+        .route(
+            "/sap/bc/adt/businessservices/bindings/{name}/source/main",
+            get(handlers::srvb_get_main)
+                .put(handlers::srvb_put_main)
+                .post(handlers::srvb_post_main),
+        )
+        .route(
+            "/sap/bc/adt/businessservices/bindings/{name}/objectstructure",
+            get(handlers::srvb_objectstructure_handler),
         )
         // 11. Checkruns, Activation, ABAP Unit, Pretty Printer & Data Preview
         .route("/sap/bc/adt/checkruns", post(handlers::checkruns_handler))
@@ -282,6 +431,14 @@ pub fn build_adt_router(state: AdtState) -> Router {
         .route(
             "/sap/bc/adt/abapsource/codecompletion/elementinfo",
             post(handlers::codecompletion_elementinfo_handler),
+        )
+        .route(
+            "/sap/bc/adt/abapsource/signaturehelp",
+            post(handlers::signature_help_handler),
+        )
+        .route(
+            "/sap/bc/adt/abapsource/codecompletion/signaturehelp",
+            post(handlers::signature_help_handler),
         )
         .route(
             "/sap/bc/adt/navigation/target",
@@ -335,6 +492,15 @@ pub fn build_adt_router(state: AdtState) -> Router {
         .route(
             "/sap/bc/adt/datapreview/ddic",
             get(handlers::datapreview_ddic_handler).post(handlers::datapreview_ddic_handler),
+        )
+        // 12b. Live OData V4 Service Preview backed by Vm::handle_odata_request
+        .route(
+            "/sap/bc/adt/playground/odata",
+            get(handlers::odata_preview_root_handler),
+        )
+        .route(
+            "/sap/bc/adt/playground/odata/{*path}",
+            any(handlers::odata_preview_handler),
         )
         // 13. Internal CAP cache-eviction hook (HMAC-SHA256 authenticated)
         .route(
@@ -1472,5 +1638,1209 @@ mod tests {
             refs_xml.contains("usageInformation=\"definition\""),
             "expected definition marker: {refs_xml}"
         );
+    }
+
+    #[tokio::test]
+    async fn six_new_aff_object_types_full_adt_lifecycle_and_readonly_dmo_tables() {
+        let app = test_app();
+        let cookie = establish_session(&app).await;
+
+        // 1. Discovery, typestructure, and checkruns/reporters advertise all 13 AFF types
+        let disc = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/sap/bc/adt/discovery")
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(disc.status(), StatusCode::OK);
+        let disc_xml = read_body(disc).await;
+        for href in [
+            "/sap/bc/adt/ddic/tables",
+            "/sap/bc/adt/ddic/dataelements",
+            "/sap/bc/adt/ddic/domains",
+            "/sap/bc/adt/ddic/structures",
+            "/sap/bc/adt/messageclass",
+            "/sap/bc/adt/businessservices/bindings",
+            "/sap/bc/adt/abapsource/signaturehelp",
+            "/sap/bc/adt/playground/odata",
+        ] {
+            assert!(
+                disc_xml.contains(href),
+                "missing `{href}` in discovery XML: {disc_xml}"
+            );
+        }
+
+        let ts = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/sap/bc/adt/repository/typestructure")
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ts.status(), StatusCode::OK);
+        let ts_xml = read_body(ts).await;
+        for wb_type in [
+            "CLAS/OC", "INTF/OI", "DDLS/DF", "BDEF/BDO", "SRVD/SRV", "DDLX/EX", "DCLS/DL",
+            "TABL/DT", "DTEL/DE", "DOMA/DO", "TABL/DS", "MSAG/N", "SRVB/SVB",
+        ] {
+            assert!(
+                ts_xml.contains(&format!("<OBJECT_TYPE>{wb_type}</OBJECT_TYPE>")),
+                "missing {wb_type} in typestructure"
+            );
+        }
+
+        let rep = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/sap/bc/adt/checkruns/reporters")
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let rep_xml = read_body(rep).await;
+        for pat in ["TABL*", "DTEL*", "DOMA*", "STRU*", "MSAG*", "SRVB*"] {
+            assert!(
+                rep_xml.contains(&format!(
+                    "<chkrun:supportedType>{pat}</chkrun:supportedType>"
+                )),
+                "missing {pat} in checkruns/reporters"
+            );
+        }
+
+        // 2. Full lifecycle (validate -> create -> read -> tree -> search -> nodepath -> lock -> put -> check -> activate -> unlock -> delete)
+        //    across all 6 new AFF object types!
+        let cases: &[(&str, &str, &str, &str, &str)] = &[
+            (
+                "/sap/bc/adt/ddic/tables",
+                "ZORDERS",
+                "TABL/DT",
+                "define table zorders",
+                "@EndUserText.label : 'Orders Updated'\n@AbapCatalog.tableCategory : #TRANSPARENT\ndefine table zorders {\n  key client : abap.clnt not null;\n  key id     : abap.numc(8) not null;\n  total      : abap.curr(16,2);\n}\n",
+            ),
+            (
+                "/sap/bc/adt/ddic/dataelements",
+                "ZDE_STATUS",
+                "DTEL/DE",
+                "\"predefinedAbapType\"",
+                "{\n  \"formatVersion\": \"1\",\n  \"header\": { \"description\": \"Status Updated\", \"originalLanguage\": \"en\", \"abapLanguageVersion\": \"cloudDevelopment\" },\n  \"dataType\": { \"typeKind\": \"predefinedAbapType\", \"dataType\": \"CHAR\", \"length\": 20 }\n}\n",
+            ),
+            (
+                "/sap/bc/adt/ddic/domains",
+                "ZDO_STATUS",
+                "DOMA/DO",
+                "\"format\"",
+                "{\n  \"formatVersion\": \"1\",\n  \"header\": { \"description\": \"Domain Updated\", \"originalLanguage\": \"en\", \"abapLanguageVersion\": \"cloudDevelopment\" },\n  \"format\": { \"dataType\": \"CHAR\", \"length\": 12 }\n}\n",
+            ),
+            (
+                "/sap/bc/adt/ddic/structures",
+                "ZST_ADDR",
+                "TABL/DS",
+                "define structure zst_addr",
+                "@EndUserText.label : 'Address Updated'\ndefine structure zst_addr {\n  street : abap.char(60);\n  city   : abap.char(40);\n}\n",
+            ),
+            (
+                "/sap/bc/adt/messageclass",
+                "ZCM_TRAVEL",
+                "MSAG/N",
+                "\"messages\"",
+                "{\n  \"formatVersion\": \"1\",\n  \"header\": { \"description\": \"Travel Messages\", \"originalLanguage\": \"en\", \"abapLanguageVersion\": \"cloudDevelopment\" },\n  \"messages\": [ { \"number\": \"001\", \"text\": \"Travel &1 booked\", \"selfexplanatory\": true } ]\n}\n",
+            ),
+            (
+                "/sap/bc/adt/businessservices/bindings",
+                "ZUI_TRAVEL_O4",
+                "SRVB/SVB",
+                "\"odataV4Ui\"",
+                "{\n  \"formatVersion\": \"1\",\n  \"header\": { \"description\": \"Travel O4 Binding\", \"originalLanguage\": \"en\", \"abapLanguageVersion\": \"cloudDevelopment\" },\n  \"bindingType\": \"odataV4Ui\",\n  \"services\": [ { \"serviceDefinition\": \"ZUI_TRAVEL_O4\", \"version\": \"0001\" } ]\n}\n",
+            ),
+        ];
+
+        for &(base, name, wb_type, expected_scaffold, updated_src) in cases {
+            let low = name.to_ascii_lowercase();
+            let obj_uri = format!("{base}/{low}");
+
+            // Validate customer name -> 200 OK
+            let val_ok = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(Method::POST)
+                        .uri(format!(
+                            "{base}/validation?objname={name}&objtype={wb_type}"
+                        ))
+                        .header(header::COOKIE, &cookie)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                val_ok.status(),
+                StatusCode::OK,
+                "validation failed for {name}"
+            );
+
+            // Validate SAP-reserved name -> 400 Bad Request
+            let val_bad = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(Method::POST)
+                        .uri(format!(
+                            "{base}/validation?objname=SFLIGHT&objtype={wb_type}"
+                        ))
+                        .header(header::COOKIE, &cookie)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(val_bad.status(), StatusCode::BAD_REQUEST);
+
+            // Create -> 201 Created
+            let create = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(Method::POST)
+                        .uri(base)
+                        .header(header::COOKIE, &cookie)
+                        .body(Body::from(format!(
+                            r#"<adtcore:object xmlns:adtcore="http://www.sap.com/adt/core" adtcore:name="{name}" adtcore:description="Test {name}"/>"#
+                        )))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                create.status(),
+                StatusCode::CREATED,
+                "create failed for {name}"
+            );
+            assert_eq!(
+                create
+                    .headers()
+                    .get(header::LOCATION)
+                    .unwrap()
+                    .to_str()
+                    .unwrap(),
+                obj_uri
+            );
+            let meta_xml = read_body(create).await;
+            assert!(
+                meta_xml.contains(&format!("adtcore:type=\"{wb_type}\"")),
+                "{meta_xml}"
+            );
+
+            // Read scaffolded source/main
+            let src_resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(format!("{obj_uri}/source/main"))
+                        .header(header::COOKIE, &cookie)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(src_resp.status(), StatusCode::OK);
+            let scaffolded = read_body(src_resp).await;
+            assert!(
+                scaffolded.contains(expected_scaffold),
+                "unexpected scaffold for {name}: {scaffolded}"
+            );
+
+            // Object structure endpoint works
+            let os_resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(format!("{obj_uri}/objectstructure"))
+                        .header(header::COOKIE, &cookie)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                os_resp.status(),
+                StatusCode::OK,
+                "objectstructure failed for {name}"
+            );
+
+            // Visible in nodestructure, quicksearch, and nodepath
+            let tree = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(Method::POST)
+                        .uri("/sap/bc/adt/repository/nodestructure?parent_name=ZPLAYGROUND")
+                        .header(header::COOKIE, &cookie)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert!(read_body(tree).await.contains(name));
+
+            let search = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(format!(
+                            "/sap/bc/adt/repository/informationsystem/search?query={name}"
+                        ))
+                        .header(header::COOKIE, &cookie)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert!(read_body(search).await.contains(name));
+
+            let np = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(Method::POST)
+                        .uri(format!("/sap/bc/adt/repository/nodepath?uri={obj_uri}"))
+                        .header(header::COOKIE, &cookie)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(np.status(), StatusCode::OK);
+            assert!(read_body(np).await.contains(name));
+
+            // LOCK -> PUT -> CHECK (both legacy ?_action=CHECK and /checkruns) -> ACTIVATE -> UNLOCK
+            let lock = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(Method::POST)
+                        .uri(format!("{obj_uri}?_action=LOCK&accessMode=MODIFY"))
+                        .header(header::COOKIE, &cookie)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(lock.status(), StatusCode::OK);
+            let handle = xml::extract_xml_tag_text(&read_body(lock).await, "LOCK_HANDLE").unwrap();
+
+            let put = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(Method::PUT)
+                        .uri(format!("{obj_uri}/source/main?lockHandle={handle}"))
+                        .header(header::COOKIE, &cookie)
+                        .body(Body::from(updated_src))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(put.status(), StatusCode::OK, "PUT failed for {name}");
+
+            let legacy_chk = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(Method::POST)
+                        .uri(format!("{obj_uri}/source/main?_action=CHECK"))
+                        .header(header::COOKIE, &cookie)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(legacy_chk.status(), StatusCode::OK);
+            assert!(
+                read_body(legacy_chk).await.contains("<ERRORS_WITH_URI/>"),
+                "expected clean legacy syntax check for {name}"
+            );
+
+            let chk_req = format!(
+                r#"<chkrun:checkObjectList xmlns:chkrun="http://www.sap.com/adt/checkrun" xmlns:adtcore="http://www.sap.com/adt/core"><chkrun:checkObject adtcore:uri="{obj_uri}" chkrun:version="inactive"/></chkrun:checkObjectList>"#
+            );
+            let chk = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(Method::POST)
+                        .uri("/sap/bc/adt/checkruns")
+                        .header(header::COOKIE, &cookie)
+                        .body(Body::from(chk_req))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(chk.status(), StatusCode::OK);
+            assert!(
+                read_body(chk).await.contains("Object contains no errors"),
+                "expected clean checkrun for {name}"
+            );
+
+            let act_req = format!(
+                r#"<adtcore:objectReferences xmlns:adtcore="http://www.sap.com/adt/core"><adtcore:objectReference adtcore:uri="{obj_uri}"/></adtcore:objectReferences>"#
+            );
+            let act = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(Method::POST)
+                        .uri("/sap/bc/adt/activation")
+                        .header(header::COOKIE, &cookie)
+                        .body(Body::from(act_req))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(act.status(), StatusCode::OK);
+            let act_xml = read_body(act).await;
+            assert!(
+                !act_xml.contains("type=\"E\""),
+                "activation error for {name}: {act_xml}"
+            );
+
+            // Active source now reflects updated content
+            let active_src = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(format!("{obj_uri}/source/main?version=active"))
+                        .header(header::COOKIE, &cookie)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(read_body(active_src).await, updated_src);
+
+            // DELETE with matching lockHandle -> 200 OK, then GET -> 404
+            let del = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(Method::DELETE)
+                        .uri(format!("{obj_uri}?lockHandle={handle}"))
+                        .header(header::COOKIE, &cookie)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(del.status(), StatusCode::OK, "DELETE failed for {name}");
+
+            let gone = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(&obj_uri)
+                        .header(header::COOKIE, &cookie)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(gone.status(), StatusCode::NOT_FOUND);
+        }
+
+        // 3. Built-in /DMO/FLIGHT remains readable & checkable, while mutations are rejected with 403 ExceptionResource XML
+        let dmo_get = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/sap/bc/adt/ddic/tables/%2fdmo%2fflight")
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(dmo_get.status(), StatusCode::OK);
+        assert!(read_body(dmo_get).await.contains("/DMO/FLIGHT"));
+
+        let dmo_src = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/sap/bc/adt/ddic/tables/%2fdmo%2fflight/source/main")
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(dmo_src.status(), StatusCode::OK);
+        assert!(
+            read_body(dmo_src)
+                .await
+                .contains("define table /dmo/flight")
+        );
+
+        let dmo_put = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::PUT)
+                    .uri("/sap/bc/adt/ddic/tables/%2fdmo%2fflight/source/main")
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::from(
+                        "define table /dmo/flight { key x : abap.int4; }",
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(dmo_put.status(), StatusCode::FORBIDDEN);
+        assert!(
+            read_body(dmo_put)
+                .await
+                .contains("ExceptionResourceReadOnly")
+        );
+
+        let dmo_del = app
+            .oneshot(
+                Request::builder()
+                    .method(Method::DELETE)
+                    .uri("/sap/bc/adt/ddic/tables/%2fdmo%2fflight")
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(dmo_del.status(), StatusCode::FORBIDDEN);
+        assert!(read_body(dmo_del).await.contains("exc:exception"));
+    }
+
+    #[tokio::test]
+    async fn adt_lock_handles_are_enforced_on_put_delete_and_unlock() {
+        let app = test_app();
+        let cookie = establish_session(&app).await;
+
+        // Create a class to exercise lock lifecycle
+        let create = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/sap/bc/adt/oo/classes")
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::from(
+                        r#"<class:abapClass adtcore:name="ZCL_LOCK_TEST" adtcore:description="Lock Test"/>"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(create.status(), StatusCode::CREATED);
+
+        // Unlocked PUT succeeds without lockHandle (compatibility with lock-free clients)
+        let src_v1 = "CLASS zcl_lock_test DEFINITION PUBLIC FINAL CREATE PUBLIC.\nENDCLASS.\nCLASS zcl_lock_test IMPLEMENTATION.\nENDCLASS.\n";
+        let unlocked_put = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::PUT)
+                    .uri("/sap/bc/adt/oo/classes/zcl_lock_test/source/main")
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::from(src_v1))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unlocked_put.status(), StatusCode::OK);
+
+        // Acquire LOCK
+        let lock = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/sap/bc/adt/oo/classes/zcl_lock_test?_action=LOCK&accessMode=MODIFY")
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(lock.status(), StatusCode::OK);
+        let handle = xml::extract_xml_tag_text(&read_body(lock).await, "LOCK_HANDLE").unwrap();
+
+        // 1. PUT without lockHandle while locked -> 423 Locked + ExceptionResource XML
+        let missing_put = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::PUT)
+                    .uri("/sap/bc/adt/oo/classes/zcl_lock_test/source/main")
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::from(src_v1))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(missing_put.status(), StatusCode::LOCKED);
+        let missing_xml = read_body(missing_put).await;
+        assert!(missing_xml.contains("<exc:exception"), "{missing_xml}");
+        assert!(
+            missing_xml.contains("ExceptionResourceLockError"),
+            "{missing_xml}"
+        );
+
+        // 2. PUT with wrong lockHandle -> 403 Forbidden + ExceptionResource XML
+        let bad_put = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::PUT)
+                    .uri("/sap/bc/adt/oo/classes/zcl_lock_test/source/main?lockHandle=WRONG_HANDLE")
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::from(src_v1))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_put.status(), StatusCode::FORBIDDEN);
+        let bad_xml = read_body(bad_put).await;
+        assert!(bad_xml.contains("<exc:exception"), "{bad_xml}");
+        assert!(
+            bad_xml.contains("ExceptionResourceInvalidLockHandle"),
+            "{bad_xml}"
+        );
+
+        // 3. Include PUT with wrong lockHandle -> 403 Forbidden
+        let bad_inc = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::PUT)
+                    .uri(
+                        "/sap/bc/adt/oo/classes/zcl_lock_test/includes/testclasses?lockHandle=NOPE",
+                    )
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::from("* test"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_inc.status(), StatusCode::FORBIDDEN);
+
+        // 4. DELETE without lockHandle -> 423 Locked; with wrong lockHandle -> 403 Forbidden
+        let del_missing = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::DELETE)
+                    .uri("/sap/bc/adt/oo/classes/zcl_lock_test")
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(del_missing.status(), StatusCode::LOCKED);
+
+        let del_bad = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::DELETE)
+                    .uri("/sap/bc/adt/oo/classes/zcl_lock_test?lockHandle=OTHER_HANDLE")
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(del_bad.status(), StatusCode::FORBIDDEN);
+
+        // 5. UNLOCK with wrong handle -> 403 Forbidden
+        let unlock_bad = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/sap/bc/adt/oo/classes/zcl_lock_test?_action=UNLOCK&lockHandle=WRONG")
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unlock_bad.status(), StatusCode::FORBIDDEN);
+
+        // 6. PUT with matching handle -> 200 OK
+        let good_put = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::PUT)
+                    .uri(format!(
+                        "/sap/bc/adt/oo/classes/zcl_lock_test/source/main?lockHandle={handle}"
+                    ))
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::from(src_v1))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(good_put.status(), StatusCode::OK);
+
+        // 7. UNLOCK with matching handle -> 200 OK, then DELETE without lockHandle succeeds!
+        let unlock_ok = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(format!(
+                        "/sap/bc/adt/oo/classes/zcl_lock_test?_action=UNLOCK&lockHandle={handle}"
+                    ))
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unlock_ok.status(), StatusCode::OK);
+
+        let del_after_unlock = app
+            .oneshot(
+                Request::builder()
+                    .method(Method::DELETE)
+                    .uri("/sap/bc/adt/oo/classes/zcl_lock_test")
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(del_after_unlock.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn signature_help_odata_preview_and_authenticated_session_user_context_work() {
+        let store = SessionStore::ephemeral();
+        let ticket = store.issue_reentrance_ticket_for_user(Some("ALICE_DEV".to_owned()));
+        let app = build_adt_router(AdtState::new(store, 4));
+
+        // 1. Exchange user-bound ticket -> session cookie carries `ALICE_DEV`
+        let sess_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/sap/bc/adt/core/http/sessions")
+                    .header("mysapsso2", ticket)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(sess_resp.status(), StatusCode::OK);
+        let cookie = sess_resp
+            .headers()
+            .get_all(header::SET_COOKIE)
+            .iter()
+            .find_map(|v| {
+                let s = v.to_str().ok()?;
+                s.starts_with("SAP_SESSIONID")
+                    .then(|| s.split(';').next().unwrap().to_owned())
+            })
+            .unwrap();
+
+        // System information reflects authenticated user
+        let sysinfo = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/sap/bc/adt/core/http/systeminformation")
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(sysinfo.status(), StatusCode::OK);
+        assert!(
+            read_body(sysinfo)
+                .await
+                .contains("\"userName\":\"ALICE_DEV\"")
+        );
+
+        // 2. Signature Help inside `greet( ` (XML and JSON content negotiation)
+        let sig_buf = "CLASS zcl_demo_hello DEFINITION PUBLIC FINAL CREATE PUBLIC.\n  PUBLIC SECTION.\n    INTERFACES if_oo_adt_classrun.\n    CLASS-METHODS greet\n      IMPORTING iv_name TYPE string\n      RETURNING VALUE(rv_result) TYPE string.\nENDCLASS.\nCLASS zcl_demo_hello IMPLEMENTATION.\n  METHOD greet.\n    rv_result = iv_name.\n  ENDMETHOD.\n  METHOD if_oo_adt_classrun~main.\n    out->write( greet( \n  ENDMETHOD.\nENDCLASS.\n";
+        let sig_xml_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/sap/bc/adt/abapsource/signaturehelp?uri=%2Fsap%2Fbc%2Fadt%2Foo%2Fclasses%2Fzcl_demo_hello%2Fsource%2Fmain%23start%3D13%2C23")
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::from(sig_buf))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(sig_xml_resp.status(), StatusCode::OK);
+        assert!(
+            sig_xml_resp
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .contains("application/vnd.sap.adt.abapsource.signaturehelp.v1+xml")
+        );
+        let sig_xml = read_body(sig_xml_resp).await;
+        assert!(
+            sig_xml.contains("abapsource:callableName=\"greet\""),
+            "{sig_xml}"
+        );
+        assert!(sig_xml.contains("abapsource:name=\"iv_name\""), "{sig_xml}");
+        assert!(
+            sig_xml.contains("abapsource:kind=\"IMPORTING\""),
+            "{sig_xml}"
+        );
+
+        let sig_json_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/sap/bc/adt/abapsource/codecompletion/signaturehelp?uri=%2Fsap%2Fbc%2Fadt%2Foo%2Fclasses%2Fzcl_demo_hello%2Fsource%2Fmain%23start%3D13%2C23")
+                    .header(header::COOKIE, &cookie)
+                    .header(header::ACCEPT, "application/json")
+                    .body(Body::from(sig_buf))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(sig_json_resp.status(), StatusCode::OK);
+        let sig_json: serde_json::Value =
+            serde_json::from_str(&read_body(sig_json_resp).await).unwrap();
+        assert_eq!(sig_json["callableName"], "greet");
+        assert_eq!(sig_json["parameters"][0]["name"], "iv_name");
+
+        // 3. OData V4 Preview against SRVD + SRVB in active workspace
+        let create_srvd = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/sap/bc/adt/ddic/srvd/sources")
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::from(
+                        r#"<srvd:srvdSource adtcore:name="ZUI_FLIGHT_O4" adtcore:description="Flight OData V4"/>"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(create_srvd.status(), StatusCode::CREATED);
+
+        let srvd_src = "@EndUserText.label: 'Flight Service'\ndefine service ZUI_FLIGHT_O4 {\n  expose ZI_DEMO_FLIGHT as Flights;\n}\n";
+        let put_srvd = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::PUT)
+                    .uri("/sap/bc/adt/ddic/srvd/sources/zui_flight_o4/source/main")
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::from(srvd_src))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(put_srvd.status(), StatusCode::OK);
+
+        // Also create a SRVB binding ZUI_FLIGHT_B4 -> ZUI_FLIGHT_O4
+        let create_srvb = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/sap/bc/adt/businessservices/bindings")
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::from(
+                        r#"<srvb:serviceBinding adtcore:name="ZUI_FLIGHT_B4" adtcore:description="Flight Binding"/>"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(create_srvb.status(), StatusCode::CREATED);
+        let srvb_src = r#"{ "formatVersion": "1", "bindingType": "odataV4Ui", "services": [ { "serviceDefinition": "ZUI_FLIGHT_O4", "version": "0001" } ] }"#;
+        let put_srvb = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::PUT)
+                    .uri("/sap/bc/adt/businessservices/bindings/zui_flight_b4/source/main")
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::from(srvb_src))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(put_srvb.status(), StatusCode::OK);
+
+        // Root listing
+        let odata_root = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/sap/bc/adt/playground/odata")
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(odata_root.status(), StatusCode::OK);
+        let root_json: serde_json::Value =
+            serde_json::from_str(&read_body(odata_root).await).unwrap();
+        assert_eq!(root_json["services"][0]["name"], "ZUI_FLIGHT_O4");
+
+        // Service document, $metadata, and Flights collection with $top=2
+        let odata_doc = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/sap/bc/adt/playground/odata/ZUI_FLIGHT_O4/")
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(odata_doc.status(), StatusCode::OK);
+        assert!(read_body(odata_doc).await.contains("\"Flights\""));
+
+        let odata_meta = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/sap/bc/adt/playground/odata/ZUI_FLIGHT_O4/$metadata")
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(odata_meta.status(), StatusCode::OK);
+        assert!(
+            read_body(odata_meta)
+                .await
+                .contains("EntitySet Name=\"Flights\"")
+        );
+
+        let odata_rows = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/sap/bc/adt/playground/odata/ZUI_FLIGHT_O4/Flights?%24top=2")
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(odata_rows.status(), StatusCode::OK);
+        let rows_json: serde_json::Value =
+            serde_json::from_str(&read_body(odata_rows).await).unwrap();
+        assert_eq!(rows_json["value"].as_array().unwrap().len(), 2);
+
+        // Resolving via SRVB binding name also works!
+        let odata_via_srvb = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/sap/bc/adt/playground/odata/ZUI_FLIGHT_B4/Flights?%24top=1")
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(odata_via_srvb.status(), StatusCode::OK);
+        let srvb_json: serde_json::Value =
+            serde_json::from_str(&read_body(odata_via_srvb).await).unwrap();
+        assert_eq!(srvb_json["value"].as_array().unwrap().len(), 1);
+
+        // 4. Authenticated session user (`ALICE_DEV`) flows into `sy-uname` for BOTH F9 ClassRun and ABAP Unit!
+        let create_usr = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/sap/bc/adt/oo/classes")
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::from(
+                        r#"<class:abapClass adtcore:name="ZCL_USER_CTX" adtcore:description="User Context"/>"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(create_usr.status(), StatusCode::CREATED);
+
+        let usr_main = "CLASS zcl_user_ctx DEFINITION PUBLIC FINAL CREATE PUBLIC.\n  PUBLIC SECTION.\n    INTERFACES if_oo_adt_classrun.\n    CLASS-METHODS whoami RETURNING VALUE(rv_user) TYPE string.\nENDCLASS.\nCLASS zcl_user_ctx IMPLEMENTATION.\n  METHOD whoami.\n    rv_user = sy-uname.\n  ENDMETHOD.\n  METHOD if_oo_adt_classrun~main.\n    out->write( |SY_UNAME={ sy-uname }| ).\n  ENDMETHOD.\nENDCLASS.\n";
+        let usr_tests = "CLASS ltcl_user_ctx DEFINITION FINAL FOR TESTING DURATION SHORT RISK LEVEL HARMLESS.\n  PRIVATE SECTION.\n    METHODS test_sy_uname FOR TESTING.\nENDCLASS.\nCLASS ltcl_user_ctx IMPLEMENTATION.\n  METHOD test_sy_uname.\n    cl_abap_unit_assert=>assert_equals( act = zcl_user_ctx=>whoami( ) exp = `ALICE_DEV` ).\n  ENDMETHOD.\nENDCLASS.\n";
+
+        let _ = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::PUT)
+                    .uri("/sap/bc/adt/oo/classes/zcl_user_ctx/source/main")
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::from(usr_main))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let _ = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::PUT)
+                    .uri("/sap/bc/adt/oo/classes/zcl_user_ctx/includes/testclasses")
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::from(usr_tests))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        let run_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/sap/bc/adt/oo/classrun/ZCL_USER_CTX")
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(run_resp.status(), StatusCode::OK);
+        assert!(
+            read_body(run_resp).await.contains("SY_UNAME=ALICE_DEV"),
+            "expected authenticated session user in sy-uname"
+        );
+
+        let aunit_req = r#"<aunit:runConfiguration xmlns:aunit="http://www.sap.com/adt/aunit" xmlns:adtcore="http://www.sap.com/adt/core"><adtcore:objectSets><objectSet kind="inclusive"><adtcore:objectReferences><adtcore:objectReference adtcore:uri="/sap/bc/adt/oo/classes/zcl_user_ctx"/></adtcore:objectReferences></objectSet></adtcore:objectSets></aunit:runConfiguration>"#;
+        let aunit_resp = app
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/sap/bc/adt/abapunit/testruns")
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::from(aunit_req))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(aunit_resp.status(), StatusCode::OK);
+        let aunit_xml = read_body(aunit_resp).await;
+        assert!(aunit_xml.contains("TEST_SY_UNAME"), "{aunit_xml}");
+        assert!(
+            !aunit_xml.contains("failedAssertion"),
+            "expected ABAP Unit sy-uname assertion to pass: {aunit_xml}"
+        );
+    }
+
+    #[tokio::test]
+    async fn local_workspace_recursively_loads_src_skips_ignored_dirs_and_cleans_deleted_files() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "abap_cloud_adt_local_ws_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(tmp_dir.join("src/ddic")).unwrap();
+        std::fs::create_dir_all(tmp_dir.join(".git")).unwrap();
+        std::fs::create_dir_all(tmp_dir.join("target")).unwrap();
+        std::fs::create_dir_all(tmp_dir.join("node_modules")).unwrap();
+
+        let nested_cls = "CLASS zcl_nested DEFINITION PUBLIC FINAL CREATE PUBLIC.\n  PUBLIC SECTION.\n    INTERFACES if_oo_adt_classrun.\nENDCLASS.\nCLASS zcl_nested IMPLEMENTATION.\n  METHOD if_oo_adt_classrun~main.\n    out->write( `Nested` ).\n  ENDMETHOD.\nENDCLASS.\n";
+        let nested_tests = "CLASS ltcl_nested DEFINITION FINAL FOR TESTING DURATION SHORT RISK LEVEL HARMLESS.\n  PRIVATE SECTION.\n    METHODS t1 FOR TESTING.\nENDCLASS.\nCLASS ltcl_nested IMPLEMENTATION.\n  METHOD t1.\n    cl_abap_unit_assert=>assert_equals( act = 1 exp = 1 ).\n  ENDMETHOD.\nENDCLASS.\n";
+        let nested_tabl = "@EndUserText.label : 'Orders'\ndefine table zorders {\n  key client : abap.clnt not null;\n  key id     : abap.numc(8) not null;\n}\n";
+
+        std::fs::write(tmp_dir.join("src/zcl_nested.clas.abap"), nested_cls).unwrap();
+        std::fs::write(
+            tmp_dir.join("src/zcl_nested.clas.testclasses.abap"),
+            nested_tests,
+        )
+        .unwrap();
+        std::fs::write(tmp_dir.join("src/ddic/zorders.tabl.abap"), nested_tabl).unwrap();
+        // Files inside ignored dirs must NEVER be loaded
+        std::fs::write(tmp_dir.join(".git/zcl_bad_git.clas.abap"), nested_cls).unwrap();
+        std::fs::write(tmp_dir.join("target/zcl_bad_target.clas.abap"), nested_cls).unwrap();
+        std::fs::write(
+            tmp_dir.join("node_modules/zcl_bad_nm.clas.abap"),
+            nested_cls,
+        )
+        .unwrap();
+        // Non-AFF file must remain untouched across sync/delete
+        std::fs::write(tmp_dir.join("README.md"), "# Keep me\n").unwrap();
+
+        // Direct `load_from_dir` verification
+        let discovered = load_from_dir(&tmp_dir).unwrap();
+        let discovered_names: Vec<&str> = discovered.iter().map(|(_, n, _)| n.as_str()).collect();
+        assert_eq!(
+            discovered_names,
+            vec![
+                "zorders.tabl.abap",
+                "zcl_nested.clas.abap",
+                "zcl_nested.clas.testclasses.abap",
+            ]
+        );
+
+        let store = SessionStore::local(tmp_dir.clone()).unwrap();
+        let state = AdtState::new(store, 4);
+        let app = build_adt_router(state.clone());
+        let cookie = establish_session(&app).await;
+
+        // 1. Both nested objects loaded; ignored objects absent
+        let get_cls = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/sap/bc/adt/oo/classes/zcl_nested/source/main")
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(get_cls.status(), StatusCode::OK);
+        assert!(read_body(get_cls).await.contains("Nested"));
+
+        let get_tests = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/sap/bc/adt/oo/classes/zcl_nested/includes/testclasses")
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(get_tests.status(), StatusCode::OK);
+        assert!(read_body(get_tests).await.contains("ltcl_nested"));
+
+        let get_tbl = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/sap/bc/adt/ddic/tables/zorders/source/main")
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(get_tbl.status(), StatusCode::OK);
+        assert!(read_body(get_tbl).await.contains("define table zorders"));
+
+        let ignored_cls = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/sap/bc/adt/oo/classes/zcl_bad_git")
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ignored_cls.status(), StatusCode::NOT_FOUND);
+
+        // 2. PUT updates `src/zcl_nested.clas.abap` IN PLACE (no duplicate at root!)
+        let edited_cls = nested_cls.replace("Nested", "UpdatedInPlace");
+        let put = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::PUT)
+                    .uri("/sap/bc/adt/oo/classes/zcl_nested/source/main")
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::from(edited_cls.clone()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(put.status(), StatusCode::OK);
+        assert_eq!(
+            std::fs::read_to_string(tmp_dir.join("src/zcl_nested.clas.abap")).unwrap(),
+            edited_cls
+        );
+        assert!(!tmp_dir.join("zcl_nested.clas.abap").exists());
+
+        // 3. DELETE removes BOTH `src/zcl_nested.clas.abap` and `src/zcl_nested.clas.testclasses.abap` from disk,
+        //    leaving `src/ddic/zorders.tabl.abap` and `README.md` untouched!
+        let del = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::DELETE)
+                    .uri("/sap/bc/adt/oo/classes/zcl_nested")
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(del.status(), StatusCode::OK);
+        assert!(!tmp_dir.join("src/zcl_nested.clas.abap").exists());
+        assert!(
+            !tmp_dir
+                .join("src/zcl_nested.clas.testclasses.abap")
+                .exists()
+        );
+        assert!(tmp_dir.join("src/ddic/zorders.tabl.abap").exists());
+        assert!(tmp_dir.join("README.md").exists());
+
+        // 4. `try_sync_local` surfaces I/O errors instead of swallowing them!
+        //    Create a directory at the exact filename where a new class wants to write.
+        std::fs::create_dir_all(tmp_dir.join("zcl_blocked.clas.abap")).unwrap();
+        let create_blocked = app
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/sap/bc/adt/oo/classes")
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::from(
+                        r#"<class:abapClass adtcore:name="ZCL_BLOCKED" adtcore:description="Blocked"/>"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(create_blocked.status(), StatusCode::CREATED);
+        let sid = cookie.split_once('=').unwrap().1;
+        assert!(
+            state.store.try_sync_local(Some(sid)).is_err(),
+            "expected try_sync_local to return Err when target path is a directory"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }
