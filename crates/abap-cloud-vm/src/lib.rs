@@ -16,6 +16,7 @@ pub mod stdlib;
 pub mod stdlib_classes;
 mod stdlib_cloud;
 pub mod vm;
+mod xco;
 
 use abap_cloud_hir::{SourceFileInput, lower_workspace};
 

@@ -130,6 +130,10 @@ impl Vm<'_> {
         let cls = class_name.to_ascii_uppercase();
         let mem = member.to_ascii_uppercase();
 
+        if let Some(v) = self.try_get_xco_static_attr(&cls, &mem) {
+            return Some(v);
+        }
+
         match (cls.as_str(), mem.as_str()) {
             ("/UI2/CL_JSON", "PRETTY_MODE") => {
                 let st = Rc::new(StructType {
@@ -926,12 +930,12 @@ impl Vm<'_> {
         if let Some(res) = self.try_invoke_cloud_stdlib(me_id, dyn_up, m_up, args, loc) {
             return Some(res);
         }
+        if let Some(res) = self.try_invoke_xco(me_id, dyn_up, m_up, args, loc) {
+            return Some(res);
+        }
         match dyn_up {
             "CL_ABAP_CONTEXT_INFO" => Some(self.invoke_context_info(m_up)),
             "/UI2/CL_JSON" => Some(self.invoke_ui2_json(m_up, args, loc)),
-            "XCO_CP_JSON_DATA_FACTORY" | "XCO_CP_JSON_BUILDER" => {
-                Some(self.invoke_xco_json(me_id, dyn_up, m_up, args, loc))
-            }
             "CL_SYSTEM_UUID" => Some(Ok(self.invoke_system_uuid(m_up))),
             "CL_ABAP_TYPEDESCR"
             | "CL_ABAP_DATADESCR"
@@ -973,8 +977,6 @@ impl Vm<'_> {
                 Some(self.invoke_testdouble_mock_call(me_id, dyn_up, m_up, args, loc))
             }
             "CL_NUMBERRANGE_RUNTIME" => Some(self.invoke_number_range_runtime(m_up, args, loc)),
-            "XCO_CP" | "XCO_CP_SY" | "XCO_CP_STRING" | "XCO_CP_DATE" | "XCO_CP_TIME"
-            | "XCO_CP_UUID" => Some(self.invoke_xco_cp(me_id, dyn_up, m_up, args, loc)),
             "CL_ABAP_STRING_UTILITIES" => Some(self.invoke_string_utilities(m_up, args, loc)),
             "IF_RAP_QUERY_REQUEST" => Some(self.invoke_rap_query_request(me_id, m_up)),
             "IF_RAP_QUERY_RESPONSE" => Some(self.invoke_rap_query_response(me_id, m_up, args, loc)),
@@ -1248,113 +1250,6 @@ impl Vm<'_> {
                 format!("Unknown method `{other}` on `/UI2/CL_JSON`"),
                 loc,
             )),
-        }
-    }
-
-    fn invoke_xco_json(
-        &mut self,
-        me_id: Option<HeapId>,
-        dyn_up: &str,
-        m_up: &str,
-        args: &[HirCallArg],
-        loc: &SourceLoc,
-    ) -> Result<AbapValue, VmSignal> {
-        match (dyn_up, m_up) {
-            ("XCO_CP_JSON_DATA_FACTORY", "FROM_ABAP") => {
-                let data = if let Some(first) = args.first() {
-                    self.eval_expr(&first.expr, None, loc)?
-                } else {
-                    AbapValue::Str(Rc::from(""))
-                };
-                let mut attrs = HashMap::new();
-                attrs.insert("__DATA".into(), data);
-                attrs.insert("__MODE".into(), AbapValue::Str(Rc::from("")));
-                let id = self.alloc_stdlib_object("XCO_CP_JSON_BUILDER", attrs);
-                Ok(AbapValue::ObjRef {
-                    class_name: "XCO_CP_JSON_BUILDER".into(),
-                    target: Some(id),
-                })
-            }
-            ("XCO_CP_JSON_DATA_FACTORY", "FROM_STRING") => {
-                let s = if let Some(first) = args.first() {
-                    self.eval_expr(&first.expr, None, loc)?
-                } else {
-                    AbapValue::Str(Rc::from("{}"))
-                };
-                let mut attrs = HashMap::new();
-                attrs.insert("__JSON_STR".into(), s);
-                let id = self.alloc_stdlib_object("XCO_CP_JSON_BUILDER", attrs);
-                Ok(AbapValue::ObjRef {
-                    class_name: "XCO_CP_JSON_BUILDER".into(),
-                    target: Some(id),
-                })
-            }
-            ("XCO_CP_JSON_BUILDER", "APPLY") => {
-                // Fluent transformation e.g. `->apply( VALUE #( ( xco_cp_json=>... ) ) )` -> enable camelCase!
-                if let Some(id) = me_id {
-                    self.set_stdlib_attr(id, "__MODE", AbapValue::Str(Rc::from("X")));
-                }
-                Ok(AbapValue::ObjRef {
-                    class_name: "XCO_CP_JSON_BUILDER".into(),
-                    target: me_id,
-                })
-            }
-            ("XCO_CP_JSON_BUILDER", "TO_STRING") => {
-                let Some(id) = me_id else {
-                    return Ok(AbapValue::Str(Rc::from("null")));
-                };
-                if let Some(raw_s) = self.get_stdlib_attr(id, "__JSON_STR") {
-                    return Ok(raw_s);
-                }
-                let data = self
-                    .get_stdlib_attr(id, "__DATA")
-                    .unwrap_or_else(|| AbapValue::Str(Rc::from("")));
-                let mode = self
-                    .get_stdlib_attr(id, "__MODE")
-                    .map_or_else(String::new, |v| v.to_abap_string());
-                let jv = abap_to_json_value(&data, &mode, false);
-                let out = serde_json::to_string(&jv).unwrap_or_else(|_| "null".into());
-                Ok(AbapValue::Str(Rc::from(out)))
-            }
-            ("XCO_CP_JSON_BUILDER", "WRITE_TO") => {
-                let Some(id) = me_id else {
-                    return Ok(AbapValue::Int4(0));
-                };
-                let json_s = self
-                    .get_stdlib_attr(id, "__JSON_STR")
-                    .map_or_else(String::new, |v| v.to_abap_string());
-                if let Some(first) = args.first() {
-                    let target_var = match &first.expr {
-                        HirExpr::Var(v) => Some(v.clone()),
-                        HirExpr::ConstructorRef { expr: inner, .. }
-                        | HirExpr::ConstructorConv { expr: inner, .. } => match inner.as_ref() {
-                            HirExpr::Var(v) => Some(v.clone()),
-                            _ => None,
-                        },
-                        _ => None,
-                    };
-                    if let Some(vname) = target_var
-                        && let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&json_s)
-                    {
-                        let place = HirPlace::Ident {
-                            name: vname,
-                            inline_decl: false,
-                            is_final: false,
-                        };
-                        let existing = self.read_place(&place, loc)?;
-                        let populated = json_to_abap_value(&parsed, &existing.abap_type());
-                        self.write_place(&place, AssignOp::Assign, populated, loc)?;
-                    }
-                }
-                Ok(AbapValue::ObjRef {
-                    class_name: "XCO_CP_JSON_BUILDER".into(),
-                    target: me_id,
-                })
-            }
-            _ => Ok(AbapValue::ObjRef {
-                class_name: dyn_up.to_string(),
-                target: me_id,
-            }),
         }
     }
 
@@ -1911,252 +1806,7 @@ impl Vm<'_> {
         }
     }
 
-    // ─── 3b. `XCO_CP` (`STRING` & `SY`) and `CL_ABAP_STRING_UTILITIES` ────────
-
-    fn invoke_xco_cp(
-        &mut self,
-        me_id: Option<HeapId>,
-        dyn_up: &str,
-        m_up: &str,
-        args: &[HirCallArg],
-        loc: &SourceLoc,
-    ) -> Result<AbapValue, VmSignal> {
-        let make_xco_str = |vm: &mut Self, s: String| {
-            let mut attrs = HashMap::new();
-            attrs.insert("VALUE".into(), AbapValue::Str(Rc::from(s)));
-            let id = vm.alloc_stdlib_object("XCO_CP_STRING", attrs);
-            AbapValue::ObjRef {
-                class_name: "XCO_CP_STRING".into(),
-                target: Some(id),
-            }
-        };
-        let cur_str = |vm: &Self| -> String {
-            me_id
-                .and_then(|id| vm.get_stdlib_attr(id, "VALUE"))
-                .map_or_else(String::new, |v| v.to_abap_string())
-        };
-
-        match (dyn_up, m_up) {
-            ("XCO_CP", "STRING") => {
-                let s = args
-                    .first()
-                    .map(|a| self.eval_expr(&a.expr, None, loc))
-                    .transpose()?
-                    .map_or_else(String::new, |v| v.to_abap_string());
-                Ok(make_xco_str(self, s))
-            }
-            ("XCO_CP", "UUID") => {
-                let bytes = if let Some(v) = args
-                    .first()
-                    .map(|a| self.eval_expr(&a.expr, None, loc))
-                    .transpose()?
-                {
-                    parse_uuid_bytes_or_default(&v, || self.next_deterministic_uuid_bytes())
-                } else {
-                    self.next_deterministic_uuid_bytes()
-                };
-                let c32 = encode_hex_upper(&bytes);
-                let c36 = format_uuid_c36(&bytes);
-                let mut attrs = HashMap::new();
-                attrs.insert("VALUE".into(), AbapValue::Str(Rc::from(c32.as_str())));
-                attrs.insert("__C32".into(), AbapValue::Str(Rc::from(c32)));
-                attrs.insert("__C36".into(), AbapValue::Str(Rc::from(c36)));
-                attrs.insert("__X16".into(), AbapValue::XString(bytes.to_vec()));
-                let id = self.alloc_stdlib_object("XCO_CP_UUID", attrs);
-                Ok(AbapValue::ObjRef {
-                    class_name: "XCO_CP_UUID".into(),
-                    target: Some(id),
-                })
-            }
-            ("XCO_CP_UUID", "AS") => {
-                let fmt = args
-                    .first()
-                    .map(|a| self.eval_expr(&a.expr, None, loc))
-                    .transpose()?
-                    .map_or_else(
-                        || "C32".to_string(),
-                        |v| v.to_abap_string().trim().to_ascii_uppercase(),
-                    );
-                let formatted_val = match fmt.as_str() {
-                    "C36" => me_id
-                        .and_then(|id| self.get_stdlib_attr(id, "__C36"))
-                        .unwrap_or_else(|| AbapValue::Str(Rc::from(""))),
-                    "X16" => me_id
-                        .and_then(|id| self.get_stdlib_attr(id, "__X16"))
-                        .unwrap_or_else(|| AbapValue::XString(Vec::new())),
-                    "C22" => {
-                        let raw = match me_id.and_then(|id| self.get_stdlib_attr(id, "__X16")) {
-                            Some(AbapValue::XString(b)) => b,
-                            _ => Vec::new(),
-                        };
-                        AbapValue::Str(Rc::from(base64url_encode_nopad(&raw)))
-                    }
-                    _ => me_id
-                        .and_then(|id| self.get_stdlib_attr(id, "__C32"))
-                        .unwrap_or_else(|| AbapValue::Str(Rc::from(""))),
-                };
-                let mut attrs = HashMap::new();
-                attrs.insert("VALUE".into(), formatted_val);
-                let id = self.alloc_stdlib_object("XCO_CP_STRING", attrs);
-                Ok(AbapValue::ObjRef {
-                    class_name: "XCO_CP_STRING".into(),
-                    target: Some(id),
-                })
-            }
-            ("XCO_CP_SY", "DATE") => {
-                let mut attrs = HashMap::new();
-                let d = self.sy.datum.clone();
-                attrs.insert(
-                    "YEAR".into(),
-                    AbapValue::Str(Rc::from(&d[0..4.min(d.len())])),
-                );
-                attrs.insert(
-                    "MONTH".into(),
-                    AbapValue::Str(Rc::from(&d[4.min(d.len())..6.min(d.len())])),
-                );
-                attrs.insert(
-                    "DAY".into(),
-                    AbapValue::Str(Rc::from(&d[6.min(d.len())..8.min(d.len())])),
-                );
-                attrs.insert("VALUE".into(), AbapValue::Str(Rc::from(d)));
-                let id = self.alloc_stdlib_object("XCO_CP_DATE", attrs);
-                Ok(AbapValue::ObjRef {
-                    class_name: "XCO_CP_DATE".into(),
-                    target: Some(id),
-                })
-            }
-            ("XCO_CP_SY", "TIME") => {
-                let mut attrs = HashMap::new();
-                let t = self.sy.uzeit.clone();
-                attrs.insert(
-                    "HOUR".into(),
-                    AbapValue::Str(Rc::from(&t[0..2.min(t.len())])),
-                );
-                attrs.insert(
-                    "MINUTE".into(),
-                    AbapValue::Str(Rc::from(&t[2.min(t.len())..4.min(t.len())])),
-                );
-                attrs.insert(
-                    "SECOND".into(),
-                    AbapValue::Str(Rc::from(&t[4.min(t.len())..6.min(t.len())])),
-                );
-                attrs.insert("VALUE".into(), AbapValue::Str(Rc::from(t)));
-                let id = self.alloc_stdlib_object("XCO_CP_TIME", attrs);
-                Ok(AbapValue::ObjRef {
-                    class_name: "XCO_CP_TIME".into(),
-                    target: Some(id),
-                })
-            }
-            ("XCO_CP_DATE", "AS") => {
-                let fmt = args
-                    .first()
-                    .map(|a| self.eval_expr(&a.expr, None, loc))
-                    .transpose()?
-                    .map_or_else(String::new, |v| {
-                        v.to_abap_string().trim().to_ascii_uppercase()
-                    });
-                let raw = cur_str(self);
-                let out = if fmt == "ISO_8601_BASIC" {
-                    raw
-                } else if raw.len() >= 8 {
-                    format!("{}-{}-{}", &raw[0..4], &raw[4..6], &raw[6..8])
-                } else {
-                    raw
-                };
-                Ok(AbapValue::Str(Rc::from(out)))
-            }
-            ("XCO_CP_TIME", "AS") => {
-                let fmt = args
-                    .first()
-                    .map(|a| self.eval_expr(&a.expr, None, loc))
-                    .transpose()?
-                    .map_or_else(String::new, |v| {
-                        v.to_abap_string().trim().to_ascii_uppercase()
-                    });
-                let raw = cur_str(self);
-                let out = if fmt == "ISO_8601_BASIC" {
-                    raw
-                } else if raw.len() >= 6 {
-                    format!("{}:{}:{}", &raw[0..2], &raw[2..4], &raw[4..6])
-                } else {
-                    raw
-                };
-                Ok(AbapValue::Str(Rc::from(out)))
-            }
-            ("XCO_CP_STRING", "TO_UPPER_CASE") => {
-                let s = cur_str(self).to_uppercase();
-                Ok(make_xco_str(self, s))
-            }
-            ("XCO_CP_STRING", "TO_LOWER_CASE") => {
-                let s = cur_str(self).to_lowercase();
-                Ok(make_xco_str(self, s))
-            }
-            ("XCO_CP_STRING", "REVERSE") => {
-                let s: String = cur_str(self).chars().rev().collect();
-                Ok(make_xco_str(self, s))
-            }
-            ("XCO_CP_STRING", "PREPEND") => {
-                let pref = args
-                    .first()
-                    .map(|a| self.eval_expr(&a.expr, None, loc))
-                    .transpose()?
-                    .map_or_else(String::new, |v| v.to_abap_string());
-                let s = format!("{pref}{}", cur_str(self));
-                Ok(make_xco_str(self, s))
-            }
-            ("XCO_CP_STRING", "APPEND") => {
-                let suf = args
-                    .first()
-                    .map(|a| self.eval_expr(&a.expr, None, loc))
-                    .transpose()?
-                    .map_or_else(String::new, |v| v.to_abap_string());
-                let s = format!("{}{suf}", cur_str(self));
-                Ok(make_xco_str(self, s))
-            }
-            ("XCO_CP_STRING", "FROM") => {
-                let off = args
-                    .first()
-                    .map(|a| self.eval_expr(&a.expr, None, loc))
-                    .transpose()?
-                    .and_then(|v| v.to_i64().ok())
-                    .unwrap_or(1)
-                    .max(1) as usize;
-                let s: String = cur_str(self).chars().skip(off - 1).collect();
-                Ok(make_xco_str(self, s))
-            }
-            ("XCO_CP_STRING", "TO") => {
-                let len = args
-                    .first()
-                    .map(|a| self.eval_expr(&a.expr, None, loc))
-                    .transpose()?
-                    .and_then(|v| v.to_i64().ok())
-                    .unwrap_or(0)
-                    .max(0) as usize;
-                let s: String = cur_str(self).chars().take(len).collect();
-                Ok(make_xco_str(self, s))
-            }
-            ("XCO_CP_STRING", "SPLIT") => {
-                let sep = args
-                    .first()
-                    .map(|a| self.eval_expr(&a.expr, None, loc))
-                    .transpose()?
-                    .map_or_else(String::new, |v| v.to_abap_string());
-                let rows: Vec<AbapValue> = cur_str(self)
-                    .split(&sep)
-                    .map(|p| AbapValue::Str(Rc::from(p)))
-                    .collect();
-                let tt = Rc::new(TableType {
-                    kind: TableKind::Standard,
-                    row_type: AbapType::String,
-                    key_fields: Vec::new(),
-                    unique: false,
-                    secondary_keys: Vec::new(),
-                });
-                Ok(AbapValue::Table(Rc::new(ItabData::from_rows(tt, rows))))
-            }
-            _ => Ok(AbapValue::Str(Rc::from(cur_str(self)))),
-        }
-    }
+    // ─── 3b. `CL_ABAP_STRING_UTILITIES` ───────────────────────────────────────
 
     fn invoke_string_utilities(
         &mut self,
@@ -5956,66 +5606,13 @@ fn value_to_raw_bytes(v: &AbapValue) -> Vec<u8> {
     }
 }
 
-fn encode_hex_upper(bytes: &[u8]) -> String {
+pub(crate) fn encode_hex_upper(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(bytes.len() * 2);
     for &b in bytes {
         use std::fmt::Write as _;
         let _ = write!(&mut out, "{b:02X}");
     }
     out
-}
-
-fn format_uuid_c36(bytes: &[u8; 16]) -> String {
-    format!(
-        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
-        bytes[0],
-        bytes[1],
-        bytes[2],
-        bytes[3],
-        bytes[4],
-        bytes[5],
-        bytes[6],
-        bytes[7],
-        bytes[8],
-        bytes[9],
-        bytes[10],
-        bytes[11],
-        bytes[12],
-        bytes[13],
-        bytes[14],
-        bytes[15]
-    )
-}
-
-fn parse_uuid_bytes_or_default<F: FnOnce() -> [u8; 16]>(v: &AbapValue, fallback: F) -> [u8; 16] {
-    if let AbapValue::XString(b) = v
-        && b.len() == 16
-    {
-        let mut out = [0u8; 16];
-        out.copy_from_slice(b);
-        return out;
-    }
-    let hex_only: String = v
-        .to_abap_string()
-        .chars()
-        .filter(char::is_ascii_hexdigit)
-        .collect();
-    if hex_only.len() == 32 {
-        let mut out = [0u8; 16];
-        let mut ok = true;
-        for i in 0..16 {
-            if let Ok(byte) = u8::from_str_radix(&hex_only[i * 2..i * 2 + 2], 16) {
-                out[i] = byte;
-            } else {
-                ok = false;
-                break;
-            }
-        }
-        if ok {
-            return out;
-        }
-    }
-    fallback()
 }
 
 // ── RFC 4648 Base64 & Base64URL ──────────────────────────────────────────────
@@ -6054,15 +5651,15 @@ fn base64_encode_with(input: &[u8], alphabet: &[u8; 64], pad: bool) -> String {
     out
 }
 
-fn base64_encode(input: &[u8]) -> String {
+pub(crate) fn base64_encode(input: &[u8]) -> String {
     base64_encode_with(input, B64_STD, true)
 }
 
-fn base64url_encode_nopad(input: &[u8]) -> String {
+pub(crate) fn base64url_encode_nopad(input: &[u8]) -> String {
     base64_encode_with(input, B64_URL, false)
 }
 
-fn base64_decode(input: &str) -> Result<Vec<u8>, String> {
+pub(crate) fn base64_decode(input: &str) -> Result<Vec<u8>, String> {
     let mut vals = Vec::with_capacity(input.len());
     for b in input.bytes() {
         if b.is_ascii_whitespace() || b == b'=' {
@@ -6248,7 +5845,7 @@ fn compute_hmac(algorithm: &str, key: &[u8], data: &[u8]) -> Result<Vec<u8>, Str
     Ok(alg.digest(&outer))
 }
 
-fn sha1(data: &[u8]) -> [u8; 20] {
+pub(crate) fn sha1(data: &[u8]) -> [u8; 20] {
     let mut h: [u32; 5] = [
         0x6745_2301,
         0xEFCD_AB89,
@@ -6308,7 +5905,7 @@ fn sha1(data: &[u8]) -> [u8; 20] {
     out
 }
 
-fn sha256(data: &[u8]) -> [u8; 32] {
+pub(crate) fn sha256(data: &[u8]) -> [u8; 32] {
     const K: [u32; 64] = [
         0x428a_2f98,
         0x7137_4491,
@@ -6446,7 +6043,7 @@ fn sha256(data: &[u8]) -> [u8; 32] {
     out
 }
 
-fn sha512(data: &[u8]) -> [u8; 64] {
+pub(crate) fn sha512(data: &[u8]) -> [u8; 64] {
     const K: [u64; 80] = [
         0x428a_2f98_d728_ae22,
         0x7137_4491_23ef_65cd,
