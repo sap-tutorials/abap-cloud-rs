@@ -648,8 +648,8 @@ pub fn lower_workspace_with_tables(
         (ExecutionMode::AdtClass, explicit_runner)
     };
 
-    // Static ABAP OO visibility & semantic enforcement (`PRIVATE`/`PROTECTED`/`READ-ONLY`/`CREATE PRIVATE`/`ABSTRACT`/`FINAL`/mandatory params)
-    crate::visibility::check_oo_visibility(&classes, &interfaces, &mut diagnostics);
+    // Static ABAP OO visibility & semantic enforcement (`PRIVATE`/`PROTECTED`/`READ-ONLY`/`CREATE PRIVATE`/`ABSTRACT`/`FINAL`/mandatory & unknown params/types/fields/CX_STATIC_CHECK)
+    crate::visibility::check_oo_visibility(&classes, &interfaces, &global_types, &mut diagnostics);
 
     let test_classes = classes
         .iter()
@@ -1254,6 +1254,12 @@ fn lower_class_impl_block(
                 } else {
                     existing.sig.params = default_known_interface_sig(&mname).params;
                 }
+            }
+            if existing.sig.is_redefinition
+                && existing.sig.raising.is_empty()
+                && let Some(inh) = inherited_sigs.get(&mname)
+            {
+                existing.sig.raising.clone_from(&inh.raising);
             }
             existing.locals = locals;
             existing.body = stmts;
@@ -3022,6 +3028,7 @@ fn lower_single_stmt(stmt: &Statement, ctx: &mut MethodLowerCtx<'_>) -> Option<H
                 ctx.report_err(loc, "missing assignment operator");
                 return None;
             };
+            let is_cast_assign = op_tok.text() == "?=";
             let op = match op_tok.text() {
                 "=" | "?=" => AssignOp::Assign,
                 "+=" => AssignOp::AddAssign,
@@ -3041,6 +3048,14 @@ fn lower_single_stmt(stmt: &Statement, ctx: &mut MethodLowerCtx<'_>) -> Option<H
                     ctx.report_err(loc, e);
                     return None;
                 }
+            };
+            let value = if is_cast_assign && !matches!(value, HirExpr::Cast { .. }) {
+                HirExpr::Cast {
+                    type_name: "OBJECT".into(),
+                    expr: Box::new(value),
+                }
+            } else {
+                value
             };
             Some(HirStmt {
                 kind: HirStmtKind::Assign { target, op, value },

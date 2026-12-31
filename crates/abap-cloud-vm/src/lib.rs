@@ -6843,4 +6843,540 @@ uuid=32/X time=12:00:00/120000/12:00:00\n\
 behv=Price must be positive|ZMSG 001 LH"
         );
     }
+
+    #[test]
+    fn wt4_unknown_struct_component_read_write_nested_global_and_valid() {
+        let bad_ws = lower_workspace(&[SourceFileInput {
+            name: "zcl_wt4_comp_bad.clas.abap".into(),
+            content: r#"
+CLASS zcl_wt4_comp_bad DEFINITION PUBLIC FINAL CREATE PUBLIC.
+  PUBLIC SECTION.
+    INTERFACES if_oo_adt_classrun.
+    TYPES: BEGIN OF ty_inner,
+             code TYPE i,
+           END OF ty_inner,
+           BEGIN OF ty_outer,
+             name  TYPE string,
+             inner TYPE ty_inner,
+           END OF ty_outer,
+           BEGIN OF ty_node,
+             val  TYPE i,
+             next TYPE REF TO ty_node,
+           END OF ty_node.
+    TYPES ty_outers TYPE STANDARD TABLE OF ty_outer WITH EMPTY KEY.
+ENDCLASS.
+CLASS zcl_wt4_comp_bad IMPLEMENTATION.
+  METHOD if_oo_adt_classrun~main.
+    DATA ls_o TYPE ty_outer.
+    DATA ls_fl TYPE /dmo/flight.
+    DATA lr_n TYPE REF TO ty_node.
+    DATA lt_o TYPE ty_outers.
+
+    " 1. Unknown component read
+    out->write( ls_o-bogus_read ).
+    " 2. Unknown component write
+    ls_o-bogus_write = 1.
+    " 3. Nested unknown component read & write
+    out->write( ls_o-inner-missing_inner ).
+    ls_o-inner-missing_write = 2.
+    " 4. Global DDIC /DMO/FLIGHT unknown column
+    out->write( ls_fl-no_such_col ).
+    " 5. Recursive DataRef(NamedDataType) unknown field
+    out->write( lr_n->bad_node_field ).
+    lr_n->bad_node_write = 3.
+    " 6. Inline VALUE struct & LOOP AT INTO DATA(...)
+    FINAL(ls_inline) = VALUE ty_outer( name = 'ok' ).
+    out->write( ls_inline-inline_bogus ).
+    LOOP AT lt_o INTO DATA(ls_row).
+      out->write( ls_row-row_bogus ).
+    ENDLOOP.
+  ENDMETHOD.
+ENDCLASS.
+"#
+            .into(),
+        }]);
+        let comp_diags: Vec<_> = bad_ws
+            .diagnostics
+            .iter()
+            .filter(|d| d.code == "SEMANTIC_UNKNOWN_COMPONENT")
+            .collect();
+        assert_eq!(
+            comp_diags.len(),
+            9,
+            "expected 9 SEMANTIC_UNKNOWN_COMPONENT diagnostics, got: {:?}",
+            bad_ws.diagnostics
+        );
+
+        // Valid accesses must produce ZERO diagnostics (case-insensitive, sy-subrc, ->*, %* pseudo-fields)
+        let ok_ws = lower_workspace(&[SourceFileInput {
+            name: "zcl_wt4_comp_ok.clas.abap".into(),
+            content: r#"
+CLASS zcl_wt4_comp_ok DEFINITION PUBLIC FINAL CREATE PUBLIC.
+  PUBLIC SECTION.
+    INTERFACES if_oo_adt_classrun.
+    TYPES: BEGIN OF ty_inner,
+             code TYPE i,
+           END OF ty_inner,
+           BEGIN OF ty_outer,
+             name  TYPE string,
+             inner TYPE ty_inner,
+           END OF ty_outer,
+           BEGIN OF ty_node,
+             val  TYPE i,
+             next TYPE REF TO ty_node,
+           END OF ty_node.
+ENDCLASS.
+CLASS zcl_wt4_comp_ok IMPLEMENTATION.
+  METHOD if_oo_adt_classrun~main.
+    DATA ls_o TYPE ty_outer.
+    DATA ls_fl TYPE /dmo/flight.
+    DATA lr_n TYPE REF TO ty_node.
+    ls_o-Name = 'hi'.
+    ls_o-inner-CODE = 42.
+    ls_fl-carrier_id = 'LH'.
+    lr_n = NEW ty_node( val = 7 ).
+    FIELD-SYMBOLS <ls_n> TYPE ty_node.
+    ASSIGN lr_n->* TO <ls_n>.
+    out->write( |{ ls_o-name }:{ ls_o-inner-code }:{ ls_fl-carrier_id }:{ lr_n->val }:{ sy-subrc }| ).
+  ENDMETHOD.
+ENDCLASS.
+"#
+            .into(),
+        }]);
+        assert!(
+            !ok_ws.has_errors(),
+            "unexpected diagnostics on valid struct access: {:?}",
+            ok_ws.diagnostics
+        );
+    }
+
+    #[test]
+    fn wt4_incompatible_assignment_type_mismatch_and_valid_upcasts_casts() {
+        let bad_ws = lower_workspace(&[SourceFileInput {
+            name: "zcl_wt4_types_bad.clas.abap".into(),
+            content: r#"
+INTERFACE zif_alpha.
+  METHODS ping.
+ENDINTERFACE.
+INTERFACE zif_beta.
+  METHODS pong.
+ENDINTERFACE.
+
+CLASS lcl_base DEFINITION CREATE PUBLIC.
+  PUBLIC SECTION.
+    INTERFACES zif_alpha.
+ENDCLASS.
+CLASS lcl_base IMPLEMENTATION.
+  METHOD zif_alpha~ping.
+  ENDMETHOD.
+ENDCLASS.
+
+CLASS lcl_sub DEFINITION INHERITING FROM lcl_base CREATE PUBLIC.
+ENDCLASS.
+CLASS lcl_sub IMPLEMENTATION.
+ENDCLASS.
+
+CLASS lcl_other DEFINITION CREATE PUBLIC.
+ENDCLASS.
+CLASS lcl_other IMPLEMENTATION.
+ENDCLASS.
+
+CLASS zcl_wt4_types_bad DEFINITION PUBLIC FINAL CREATE PUBLIC.
+  PUBLIC SECTION.
+    INTERFACES if_oo_adt_classrun.
+    TYPES: BEGIN OF ty_s,
+             a TYPE i,
+           END OF ty_s.
+    TYPES ty_t TYPE STANDARD TABLE OF ty_s WITH EMPTY KEY.
+ENDCLASS.
+CLASS zcl_wt4_types_bad IMPLEMENTATION.
+  METHOD if_oo_adt_classrun~main.
+    DATA lo_base  TYPE REF TO lcl_base.
+    DATA lo_sub   TYPE REF TO lcl_sub.
+    DATA lo_other TYPE REF TO lcl_other.
+    DATA lo_beta  TYPE REF TO zif_beta.
+    DATA lv_i     TYPE i.
+    DATA lv_s     TYPE string.
+    DATA ls_s     TYPE ty_s.
+    DATA lt_t     TYPE ty_t.
+
+    " 1-2. ObjRef <-> scalar
+    lo_base = 42.
+    lv_i = lo_base.
+    " 3-4. ObjRef <-> Struct
+    lo_base = ls_s.
+    ls_s = lo_base.
+    " 5-6. ObjRef <-> Table
+    lo_base = lt_t.
+    lt_t = lo_base.
+    " 7-8. Table <-> scalar
+    lt_t = lv_s.
+    lv_s = lt_t.
+    " 9-10. Table <-> Struct
+    lt_t = ls_s.
+    ls_s = lt_t.
+    " 11. Unrelated classes
+    lo_base = lo_other.
+    " 12. Unchecked downcast without CAST / ?=
+    lo_sub = lo_base.
+    " 13. Unimplemented interface
+    lo_beta = lo_base.
+  ENDMETHOD.
+ENDCLASS.
+"#
+            .into(),
+        }]);
+        let mismatch_diags: Vec<_> = bad_ws
+            .diagnostics
+            .iter()
+            .filter(|d| d.code == "SEMANTIC_TYPE_MISMATCH")
+            .collect();
+        assert_eq!(
+            mismatch_diags.len(),
+            13,
+            "expected 13 SEMANTIC_TYPE_MISMATCH diagnostics, got: {:?}",
+            bad_ws.diagnostics
+        );
+
+        // Valid assignments: scalar conversions, inline decls, upcasts, interface upcasts, OBJECT, CAST, ?=, NEW #( )
+        let ok_ws = lower_workspace(&[SourceFileInput {
+            name: "zcl_wt4_types_ok.clas.abap".into(),
+            content: r#"
+INTERFACE zif_alpha.
+  METHODS ping.
+ENDINTERFACE.
+
+CLASS lcl_base DEFINITION CREATE PUBLIC.
+  PUBLIC SECTION.
+    INTERFACES zif_alpha.
+ENDCLASS.
+CLASS lcl_base IMPLEMENTATION.
+  METHOD zif_alpha~ping.
+  ENDMETHOD.
+ENDCLASS.
+
+CLASS lcl_sub DEFINITION INHERITING FROM lcl_base CREATE PUBLIC.
+ENDCLASS.
+CLASS lcl_sub IMPLEMENTATION.
+ENDCLASS.
+
+CLASS lcx_my_err DEFINITION INHERITING FROM cx_static_check CREATE PUBLIC.
+ENDCLASS.
+CLASS lcx_my_err IMPLEMENTATION.
+ENDCLASS.
+
+CLASS zcl_wt4_types_ok DEFINITION PUBLIC FINAL CREATE PUBLIC.
+  PUBLIC SECTION.
+    INTERFACES if_oo_adt_classrun.
+    TYPES ty_nums TYPE STANDARD TABLE OF i WITH EMPTY KEY.
+ENDCLASS.
+CLASS zcl_wt4_types_ok IMPLEMENTATION.
+  METHOD if_oo_adt_classrun~main.
+    DATA lo_base  TYPE REF TO lcl_base.
+    DATA lo_sub   TYPE REF TO lcl_sub.
+    DATA lo_alpha TYPE REF TO zif_alpha.
+    DATA lo_obj   TYPE REF TO object.
+    DATA lo_root  TYPE REF TO cx_root.
+    DATA lv_i     TYPE i VALUE 5.
+    DATA lv_s     TYPE string.
+    DATA lt_nums  TYPE ty_nums.
+
+    lo_sub = NEW #( ).
+    lo_base = lo_sub.
+    lo_alpha = lo_sub.
+    lo_obj = lo_sub.
+    lo_sub = CAST lcl_sub( lo_base ).
+    lo_sub ?= lo_base.
+    lo_root = NEW lcx_my_err( ).
+    lv_s = lv_i.
+    lv_i = '42'.
+    lt_nums = VALUE #( ( 1 ) ( 2 ) ).
+    DATA(lo_inline) = lo_sub.
+    FINAL(lv_fin) = lv_s.
+    out->write( |{ lv_i }:{ lv_fin }:{ lines( lt_nums ) }| ).
+  ENDMETHOD.
+ENDCLASS.
+"#
+            .into(),
+        }]);
+        assert!(
+            !ok_ws.has_errors(),
+            "unexpected diagnostics on valid assignments: {:?}",
+            ok_ws.diagnostics
+        );
+    }
+
+    #[test]
+    fn wt4_unknown_named_method_parameter_and_valid_calls() {
+        let bad_ws = lower_workspace(&[SourceFileInput {
+            name: "zcl_wt4_params_bad.clas.abap".into(),
+            content: r#"
+INTERFACE zif_runner.
+  METHODS run IMPORTING iv_cmd TYPE string.
+ENDINTERFACE.
+
+CLASS lcl_calc DEFINITION CREATE PUBLIC.
+  PUBLIC SECTION.
+    INTERFACES zif_runner.
+    METHODS compute
+      IMPORTING iv_a TYPE i
+                iv_b TYPE i OPTIONAL
+      EXPORTING ev_out TYPE i
+      RETURNING VALUE(rv_sum) TYPE i.
+    CLASS-METHODS add
+      IMPORTING iv_x TYPE i
+                iv_y TYPE i
+      RETURNING VALUE(rv_z) TYPE i.
+ENDCLASS.
+CLASS lcl_calc IMPLEMENTATION.
+  METHOD zif_runner~run.
+  ENDMETHOD.
+  METHOD compute.
+    rv_sum = iv_a + iv_b.
+    ev_out = rv_sum.
+  ENDMETHOD.
+  METHOD add.
+    rv_z = iv_x + iv_y.
+  ENDMETHOD.
+ENDCLASS.
+
+CLASS zcl_wt4_params_bad DEFINITION PUBLIC FINAL CREATE PUBLIC.
+  PUBLIC SECTION.
+    INTERFACES if_oo_adt_classrun.
+ENDCLASS.
+CLASS zcl_wt4_params_bad IMPLEMENTATION.
+  METHOD if_oo_adt_classrun~main.
+    FINAL(lo_c) = NEW lcl_calc( ).
+    DATA lo_r TYPE REF TO zif_runner.
+    lo_r = lo_c.
+    DATA lv_out TYPE i.
+    DATA lv_res TYPE i.
+
+    " 1. Unknown named IMPORTING arg
+    lv_res = lo_c->compute( iv_a = 1 bogus_param = 2 ).
+    " 2. Unknown named static method arg
+    lv_res = lcl_calc=>add( iv_x = 1 iv_y = 2 extra = 3 ).
+    " 3. Unknown named interface method arg
+    lo_r->run( iv_cmd = 'go' bad_flag = 1 ).
+    " 4. Unknown named EXPORTING/IMPORTING writeback arg
+    lo_c->compute( EXPORTING iv_a = 1 IMPORTING no_such_out = lv_out ).
+    out->write( lv_res ).
+  ENDMETHOD.
+ENDCLASS.
+"#
+            .into(),
+        }]);
+        let param_diags: Vec<_> = bad_ws
+            .diagnostics
+            .iter()
+            .filter(|d| d.code == "OO_UNKNOWN_PARAM")
+            .collect();
+        assert_eq!(
+            param_diags.len(),
+            4,
+            "expected 4 OO_UNKNOWN_PARAM diagnostics, got: {:?}",
+            bad_ws.diagnostics
+        );
+
+        // Valid calls: named params, optional params, EXPORTING/IMPORTING/RECEIVING, positional shorthand, redefinition
+        let ok_ws = lower_workspace(&[SourceFileInput {
+            name: "zcl_wt4_params_ok.clas.abap".into(),
+            content: r#"
+CLASS lcl_base DEFINITION CREATE PUBLIC.
+  PUBLIC SECTION.
+    METHODS greet IMPORTING iv_who TYPE string RETURNING VALUE(rv_msg) TYPE string.
+    METHODS pair  IMPORTING iv_a TYPE i EXPORTING ev_double TYPE i.
+ENDCLASS.
+CLASS lcl_base IMPLEMENTATION.
+  METHOD greet.
+    rv_msg = |Hi { iv_who }|.
+  ENDMETHOD.
+  METHOD pair.
+    ev_double = iv_a * 2.
+  ENDMETHOD.
+ENDCLASS.
+
+CLASS lcl_child DEFINITION INHERITING FROM lcl_base CREATE PUBLIC.
+  PUBLIC SECTION.
+    METHODS greet REDEFINITION.
+ENDCLASS.
+CLASS lcl_child IMPLEMENTATION.
+  METHOD greet.
+    rv_msg = |Hello { iv_who }|.
+  ENDMETHOD.
+ENDCLASS.
+
+CLASS zcl_wt4_params_ok DEFINITION PUBLIC FINAL CREATE PUBLIC.
+  PUBLIC SECTION.
+    INTERFACES if_oo_adt_classrun.
+ENDCLASS.
+CLASS zcl_wt4_params_ok IMPLEMENTATION.
+  METHOD if_oo_adt_classrun~main.
+    FINAL(lo) = NEW lcl_child( ).
+    DATA lv_m TYPE string.
+    DATA lv_d TYPE i.
+    lv_m = lo->greet( 'Cloud' ).
+    lo->greet( EXPORTING iv_who = 'ABAP' RECEIVING rv_msg = lv_m ).
+    lo->pair( EXPORTING iv_a = 21 IMPORTING ev_double = lv_d ).
+    out->write( |{ lv_m }:{ lv_d }| ).
+  ENDMETHOD.
+ENDCLASS.
+"#
+            .into(),
+        }]);
+        assert!(
+            !ok_ws.has_errors(),
+            "unexpected diagnostics on valid method calls: {:?}",
+            ok_ws.diagnostics
+        );
+    }
+
+    #[test]
+    fn wt4_unhandled_cx_static_check_raise_and_callee_raising() {
+        let bad_ws = lower_workspace(&[SourceFileInput {
+            name: "zcl_wt4_exc_bad.clas.abap".into(),
+            content: r#"
+CLASS lcx_domain DEFINITION INHERITING FROM cx_static_check CREATE PUBLIC.
+ENDCLASS.
+CLASS lcx_domain IMPLEMENTATION.
+ENDCLASS.
+
+CLASS lcx_sub DEFINITION INHERITING FROM lcx_domain CREATE PUBLIC.
+ENDCLASS.
+CLASS lcx_sub IMPLEMENTATION.
+ENDCLASS.
+
+CLASS lcl_worker DEFINITION CREATE PUBLIC.
+  PUBLIC SECTION.
+    METHODS risky RAISING lcx_domain.
+ENDCLASS.
+CLASS lcl_worker IMPLEMENTATION.
+  METHOD risky.
+    RAISE EXCEPTION TYPE lcx_domain.
+  ENDMETHOD.
+ENDCLASS.
+
+CLASS lcl_worker_sub DEFINITION INHERITING FROM lcl_worker CREATE PUBLIC.
+  PUBLIC SECTION.
+    METHODS risky REDEFINITION.
+ENDCLASS.
+CLASS lcl_worker_sub IMPLEMENTATION.
+  METHOD risky.
+    RAISE EXCEPTION NEW lcx_sub( ).
+  ENDMETHOD.
+ENDCLASS.
+
+CLASS zcl_wt4_exc_bad DEFINITION PUBLIC FINAL CREATE PUBLIC.
+  PUBLIC SECTION.
+    INTERFACES if_oo_adt_classrun.
+ENDCLASS.
+CLASS zcl_wt4_exc_bad IMPLEMENTATION.
+  METHOD if_oo_adt_classrun~main.
+    FINAL(lo_w) = NEW lcl_worker( ).
+    FINAL(lo_ws) = NEW lcl_worker_sub( ).
+
+    " 1. Unhandled RAISE EXCEPTION TYPE <custom CX_STATIC_CHECK>
+    RAISE EXCEPTION TYPE lcx_domain.
+    " 2. Unhandled RAISE EXCEPTION NEW <multi-level CX_STATIC_CHECK>
+    RAISE EXCEPTION NEW lcx_sub( ).
+    " 3. Unhandled stdlib CX_WEB_HTTP_CLIENT_ERROR (inherits from CX_STATIC_CHECK)
+    RAISE EXCEPTION TYPE cx_web_http_client_error.
+    " 4. Unhandled call to method with RAISING lcx_domain
+    lo_w->risky( ).
+    " 5. Unhandled call to REDEFINITION method inheriting RAISING lcx_domain
+    lo_ws->risky( ).
+    " 6. Wrong CATCH class does NOT cover CX_STATIC_CHECK
+    TRY.
+        lo_w->risky( ).
+      CATCH cx_sy_zerodivide.
+        " 7. Raising inside CATCH block is NOT covered by the same TRY's CATCH
+        RAISE EXCEPTION TYPE lcx_domain.
+    ENDTRY.
+  ENDMETHOD.
+ENDCLASS.
+"#
+            .into(),
+        }]);
+        let exc_diags: Vec<_> = bad_ws
+            .diagnostics
+            .iter()
+            .filter(|d| d.code == "SEMANTIC_UNHANDLED_STATIC_CHECK")
+            .collect();
+        assert_eq!(
+            exc_diags.len(),
+            7,
+            "expected 7 SEMANTIC_UNHANDLED_STATIC_CHECK diagnostics, got: {:?}",
+            bad_ws.diagnostics
+        );
+
+        // Properly handled CX_STATIC_CHECK (CATCH exact / superclass / CX_ROOT, RAISING propagation, RESUMABLE)
+        // plus CX_DYNAMIC_CHECK / CX_NO_CHECK (do NOT require TRY or RAISING)
+        let ok_ws = lower_workspace(&[SourceFileInput {
+            name: "zcl_wt4_exc_ok.clas.abap".into(),
+            content: r#"
+CLASS lcx_domain DEFINITION INHERITING FROM cx_static_check CREATE PUBLIC.
+ENDCLASS.
+CLASS lcx_domain IMPLEMENTATION.
+ENDCLASS.
+
+CLASS lcx_sub DEFINITION INHERITING FROM lcx_domain CREATE PUBLIC.
+ENDCLASS.
+CLASS lcx_sub IMPLEMENTATION.
+ENDCLASS.
+
+CLASS lcl_worker DEFINITION CREATE PUBLIC.
+  PUBLIC SECTION.
+    METHODS risky RAISING lcx_domain.
+    METHODS propagate_parent RAISING cx_static_check.
+    METHODS propagate_resumable RAISING RESUMABLE(lcx_domain).
+    METHODS dynamic_only.
+ENDCLASS.
+CLASS lcl_worker IMPLEMENTATION.
+  METHOD risky.
+    RAISE EXCEPTION TYPE lcx_sub.
+  ENDMETHOD.
+  METHOD propagate_parent.
+    me->risky( ).
+  ENDMETHOD.
+  METHOD propagate_resumable.
+    RAISE RESUMABLE EXCEPTION TYPE lcx_domain.
+  ENDMETHOD.
+  METHOD dynamic_only.
+    RAISE EXCEPTION TYPE cx_sy_zerodivide.
+  ENDMETHOD.
+ENDCLASS.
+
+CLASS zcl_wt4_exc_ok DEFINITION PUBLIC FINAL CREATE PUBLIC.
+  PUBLIC SECTION.
+    INTERFACES if_oo_adt_classrun.
+ENDCLASS.
+CLASS zcl_wt4_exc_ok IMPLEMENTATION.
+  METHOD if_oo_adt_classrun~main.
+    FINAL(lo_w) = NEW lcl_worker( ).
+    lo_w->dynamic_only( ).
+    TRY.
+        lo_w->risky( ).
+      CATCH lcx_domain.
+    ENDTRY.
+    TRY.
+        lo_w->propagate_parent( ).
+      CATCH cx_static_check.
+    ENDTRY.
+    TRY.
+        lo_w->propagate_resumable( ).
+        RAISE EXCEPTION TYPE cx_http_dest_provider_error.
+      CATCH cx_root.
+    ENDTRY.
+    out->write( 'ok' ).
+  ENDMETHOD.
+ENDCLASS.
+"#
+            .into(),
+        }]);
+        assert!(
+            !ok_ws.has_errors(),
+            "unexpected diagnostics on properly handled CX_STATIC_CHECK: {:?}",
+            ok_ws.diagnostics
+        );
+    }
 }
