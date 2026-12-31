@@ -207,6 +207,10 @@ pub enum RapHandlerKind {
         entity: String,
         action: String,
     },
+    Function {
+        entity: String,
+        function: String,
+    },
     Determination {
         entity: String,
         name: String,
@@ -217,6 +221,9 @@ pub enum RapHandlerKind {
         name: String,
     },
     Numbering {
+        entity: String,
+    },
+    GlobalFeatures {
         entity: String,
     },
     InstanceFeatures {
