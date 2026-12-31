@@ -821,6 +821,8 @@ pub fn parse_type_spec_tokens(
                 explicit_dec = Some(d);
             }
             cur += 2;
+        } else if kw_at(toks, cur, "BOXED") {
+            cur += 1;
         } else {
             break;
         }
@@ -847,6 +849,26 @@ pub fn try_parse_begin_of_struct(
     head_kw: &str,
     scope: &TypeScope<'_>,
 ) -> Option<(String, AbapType, usize)> {
+    let (sname, sty, _groups, next_i) =
+        try_parse_begin_of_struct_with_groups(stmts, start, head_kw, scope)?;
+    Some((sname, sty, next_i))
+}
+
+pub type ParsedStructWithGroups = (
+    String,
+    AbapType,
+    Vec<(String, Vec<crate::model::StructGroup>)>,
+    usize,
+);
+
+/// Consumes a `TYPES BEGIN OF <name> ... TYPES END OF <name>` sequence from `stmts[start..]`,
+/// also returning any named `INCLUDE TYPE ... AS <group>` group descriptors (including nested structs).
+pub fn try_parse_begin_of_struct_with_groups(
+    stmts: &[Statement],
+    start: usize,
+    head_kw: &str,
+    scope: &TypeScope<'_>,
+) -> Option<ParsedStructWithGroups> {
     let stmt = stmts.get(start)?;
     let toks = stmt.tokens();
     if toks.len() < 4
@@ -860,6 +882,8 @@ pub fn try_parse_begin_of_struct(
     }
     let struct_name = toks[3].text().to_ascii_uppercase();
     let mut fields = Vec::new();
+    let mut my_groups: Vec<crate::model::StructGroup> = Vec::new();
+    let mut all_groups: Vec<(String, Vec<crate::model::StructGroup>)> = Vec::new();
     let mut i = start + 1;
 
     while i < stmts.len() {
@@ -874,29 +898,67 @@ pub fn try_parse_begin_of_struct(
             break;
         }
         // Nested `BEGIN OF`
-        if let Some((nested_name, nested_ty, next_i)) =
-            try_parse_begin_of_struct(stmts, i, head_kw, scope)
+        if let Some((nested_name, nested_ty, nested_groups, next_i)) =
+            try_parse_begin_of_struct_with_groups(stmts, i, head_kw, scope)
         {
             fields.push(StructField {
                 name: nested_name,
                 ty: nested_ty,
             });
+            all_groups.extend(nested_groups);
             i = next_i;
             continue;
         }
-        // `INCLUDE TYPE <struct_ty>`
+        // `INCLUDE TYPE <struct_ty> [AS <group>] [RENAMING WITH SUFFIX <suf>]`
         if st.len() >= 3
             && st[0].text().eq_ignore_ascii_case("INCLUDE")
-            && st[1].text().eq_ignore_ascii_case("TYPE")
+            && (st[1].text().eq_ignore_ascii_case("TYPE")
+                || st[1].text().eq_ignore_ascii_case("STRUCTURE"))
         {
-            let (inc_ty, _) = parse_type_spec_tokens(&st, 2, scope);
+            let (inc_ty, mut cur) = parse_type_spec_tokens(&st, 2, scope);
+            let mut group_name: Option<String> = None;
+            let mut suffix: Option<String> = None;
+            while cur < st.len() {
+                if kw_at(&st, cur, "AS") && cur + 1 < st.len() {
+                    group_name = Some(st[cur + 1].text().to_ascii_uppercase());
+                    cur += 2;
+                } else if kw_at(&st, cur, "RENAMING")
+                    && kw_at(&st, cur + 1, "WITH")
+                    && kw_at(&st, cur + 2, "SUFFIX")
+                    && cur + 3 < st.len()
+                {
+                    suffix = Some(st[cur + 3].text().to_ascii_uppercase());
+                    cur += 4;
+                } else {
+                    cur += 1;
+                }
+            }
             if let AbapType::Struct(inc_s) = inc_ty {
-                fields.extend(inc_s.fields.iter().cloned());
+                let start_idx = fields.len();
+                for f in &inc_s.fields {
+                    let fname = if let Some(suf) = &suffix {
+                        format!("{}{}", f.name, suf)
+                    } else {
+                        f.name.clone()
+                    };
+                    fields.push(StructField {
+                        name: fname,
+                        ty: f.ty.clone(),
+                    });
+                }
+                if let Some(gname) = group_name {
+                    my_groups.push(crate::model::StructGroup {
+                        name: gname,
+                        suffix,
+                        ty: Rc::clone(&inc_s),
+                        start_idx,
+                    });
+                }
             }
             i += 1;
             continue;
         }
-        // Normal field `<head_kw> <field_name> TYPE <spec>`
+        // Normal field `<head_kw> <field_name> TYPE <spec> [BOXED]`
         if st.len() >= 2 && st[0].text().eq_ignore_ascii_case(head_kw) {
             let (fname, mut cur) = read_component_ident(&st, 1);
             // Inline `field(len) TYPE c`
@@ -933,11 +995,15 @@ pub fn try_parse_begin_of_struct(
         i += 1;
     }
 
+    if !my_groups.is_empty() {
+        all_groups.push((struct_name.clone(), my_groups));
+    }
+
     let st_ty = AbapType::Struct(Rc::new(StructType {
         name: Some(struct_name.clone()),
         fields,
     }));
-    Some((struct_name, st_ty, i))
+    Some((struct_name, st_ty, all_groups, i))
 }
 
 /// Consumes a `TYPES BEGIN OF MESH <name> ... TYPES END OF MESH <name>` sequence from `stmts[start..]`.
@@ -1224,5 +1290,7 @@ fn is_decl_terminator(toks: &[SyntaxToken], idx: usize) -> bool {
         || kw_at(toks, idx, "EXPORTING")
         || kw_at(toks, idx, "CHANGING")
         || kw_at(toks, idx, "RETURNING")
+        || kw_at(toks, idx, "PREFERRED")
+        || kw_at(toks, idx, "BOXED")
         || kw_at(toks, idx, "ASSOCIATION")
 }

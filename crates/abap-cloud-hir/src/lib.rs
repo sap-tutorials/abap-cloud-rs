@@ -37,8 +37,9 @@ pub use format::format_source;
 pub use gatekeeper::is_allowed_playground_object_name;
 pub use intel::{
     CompletionItem, CompletionResponse, DefinitionLocation, DocumentSymbol, HighlightKind,
-    HighlightSpan, HoverInfo, ReferenceLocation, complete_at, document_symbols, find_definition_at,
-    find_references_at, highlight_source, hover_at,
+    HighlightSpan, HoverInfo, ReferenceLocation, SignatureHelp, SignatureParamInfo, complete_at,
+    document_symbols, find_definition_at, find_references_at, highlight_source, hover_at,
+    signature_help_at,
 };
 pub use lower::{
     MAX_WORKSPACE_FILES, MAX_WORKSPACE_SOURCE_BYTES, SCRATCHPAD_CLASS_NAME, detect_cds_dialect,
@@ -48,7 +49,7 @@ pub use model::*;
 pub use rap_ir::*;
 pub use sql_ir::*;
 pub use srvd_dcl_lower::{
-    DclCompareOp, DclRoleDef, DclRule, DclValue, ServiceDefinition, ServiceExposure,
+    DclAspectDef, DclCompareOp, DclRoleDef, DclRule, DclValue, ServiceDefinition, ServiceExposure,
 };
 
 #[cfg(test)]
@@ -1396,6 +1397,395 @@ ENDCLASS.
         assert!(
             diag.quick_fix.is_none(),
             "IMPORTING parameter write should not get a FINAL->DATA QuickFix"
+        );
+    }
+
+    #[test]
+    fn s3_wt3_signature_help_workspace_class_interface_inherited_and_aliases() {
+        let intf_src = r#"INTERFACE zif_fmt PUBLIC.
+  METHODS format_msg
+    IMPORTING iv_prefix TYPE string
+              iv_body   TYPE string
+              iv_upper  TYPE abap_bool OPTIONAL
+    RETURNING VALUE(rv_out) TYPE string.
+ENDINTERFACE.
+"#;
+        let base_src = r#"CLASS zcl_base DEFINITION PUBLIC CREATE PUBLIC.
+  PUBLIC SECTION.
+    INTERFACES zif_fmt.
+    ALIASES fmt FOR zif_fmt~format_msg.
+    METHODS greet
+      IMPORTING iv_name TYPE string
+      RETURNING VALUE(rv_msg) TYPE string.
+    CLASS-METHODS compute
+      IMPORTING iv_a TYPE i
+                iv_b TYPE i DEFAULT 10
+      RETURNING VALUE(rv_sum) TYPE i.
+ENDCLASS.
+CLASS zcl_base IMPLEMENTATION.
+  METHOD zif_fmt~format_msg.
+    rv_out = |{ iv_prefix }: { iv_body }|.
+  ENDMETHOD.
+  METHOD greet.
+    rv_msg = |Hello { iv_name }|.
+  ENDMETHOD.
+  METHOD compute.
+    rv_sum = iv_a + iv_b.
+  ENDMETHOD.
+ENDCLASS.
+"#;
+        let sub_src = r#"CLASS zcl_sub DEFINITION PUBLIC INHERITING FROM zcl_base FINAL CREATE PUBLIC.
+  PUBLIC SECTION.
+    METHODS greet REDEFINITION.
+    METHODS run.
+ENDCLASS.
+CLASS zcl_sub IMPLEMENTATION.
+  METHOD greet.
+    rv_msg = super->greet( iv_name ).
+  ENDMETHOD.
+  METHOD run.
+    FINAL(lo_sub) = NEW zcl_sub( ).
+    DATA(lv_a) = lo_sub->greet( 'ABAP' ).
+    DATA(lv_b) = lo_sub->fmt( iv_prefix = 'LOG' iv_body = 'ok' ).
+    DATA(lv_c) = zcl_sub=>compute( iv_a = 1 iv_b = 2 ).
+    DATA(lv_d) = greet( 'Self' ).
+  ENDMETHOD.
+ENDCLASS.
+"#;
+        let files = vec![
+            SourceFileInput {
+                name: "zif_fmt.intf.abap".into(),
+                content: intf_src.into(),
+            },
+            SourceFileInput {
+                name: "zcl_base.clas.abap".into(),
+                content: base_src.into(),
+            },
+            SourceFileInput {
+                name: "zcl_sub.clas.abap".into(),
+                content: sub_src.into(),
+            },
+        ];
+
+        // 1. Inherited + redefined method on subclass (`lo_sub->greet( 'ABAP' )`)
+        // Line 12: `    DATA(lv_a) = lo_sub->greet( 'ABAP' ).`
+        let sh_greet = signature_help_at(&files, "zcl_sub.clas.abap", 12, 34)
+            .expect("signature help on lo_sub->greet(");
+        assert_eq!(sh_greet.callable_name, "greet");
+        assert_eq!(
+            sh_greet.label,
+            "greet( IMPORTING iv_name TYPE string ) -> string"
+        );
+        assert_eq!(sh_greet.active_parameter, 0);
+        assert_eq!(sh_greet.parameters.len(), 2);
+        assert_eq!(sh_greet.parameters[0].name, "iv_name");
+        assert_eq!(sh_greet.parameters[0].kind, "IMPORTING");
+        assert_eq!(sh_greet.parameters[1].kind, "RETURNING");
+
+        // 2. Interface ALIAS method (`lo_sub->fmt( iv_prefix = 'LOG' iv_body = 'ok' )`)
+        // Line 13: `    DATA(lv_b) = lo_sub->fmt( iv_prefix = 'LOG' iv_body = 'ok' ).`
+        let sh_fmt = signature_help_at(&files, "zcl_sub.clas.abap", 13, 60)
+            .expect("signature help on aliased interface method");
+        assert_eq!(sh_fmt.callable_name, "fmt");
+        assert_eq!(sh_fmt.active_parameter, 1); // iv_body
+        assert_eq!(sh_fmt.parameters[1].name, "iv_body");
+        assert!(sh_fmt.parameters[2].optional);
+
+        // 3. Inherited static method (`zcl_sub=>compute( iv_a = 1 iv_b = 2 )`)
+        // Line 14: `    DATA(lv_c) = zcl_sub=>compute( iv_a = 1 iv_b = 2 ).`
+        let sh_static = signature_help_at(&files, "zcl_sub.clas.abap", 14, 52)
+            .expect("signature help on inherited static method");
+        assert_eq!(sh_static.callable_name, "compute");
+        assert_eq!(sh_static.active_parameter, 1); // iv_b
+        assert!(sh_static.parameters[1].optional);
+
+        // 4. Bare implicit-me method call (`greet( 'Self' )`)
+        // Line 15: `    DATA(lv_d) = greet( 'Self' ).`
+        let sh_bare = signature_help_at(&files, "zcl_sub.clas.abap", 15, 26)
+            .expect("signature help on bare method call");
+        assert_eq!(sh_bare.callable_name, "greet");
+        assert_eq!(sh_bare.active_parameter, 0);
+    }
+
+    #[test]
+    fn s3_wt3_signature_help_named_vs_positional_active_parameter_and_constructor() {
+        let src = r#"CLASS lcl_point DEFINITION FINAL CREATE PUBLIC.
+  PUBLIC SECTION.
+    METHODS constructor
+      IMPORTING iv_x TYPE i
+                iv_y TYPE i
+                iv_label TYPE string OPTIONAL.
+    METHODS shift
+      IMPORTING iv_dx TYPE i
+                iv_dy TYPE i
+      EXPORTING ev_dist TYPE i.
+ENDCLASS.
+CLASS lcl_point IMPLEMENTATION.
+  METHOD constructor.
+  ENDMETHOD.
+  METHOD shift.
+    ev_dist = iv_dx + iv_dy.
+  ENDMETHOD.
+ENDCLASS.
+CLASS zcl_demo DEFINITION PUBLIC FINAL CREATE PUBLIC.
+  PUBLIC SECTION.
+    METHODS run.
+ENDCLASS.
+CLASS zcl_demo IMPLEMENTATION.
+  METHOD run.
+    DATA(lo_p) = NEW lcl_point( iv_y = 20 iv_x = 10 ).
+    DATA lv_d TYPE i.
+    lo_p->shift( EXPORTING iv_dx = 1 + 2 iv_dy = 3 IMPORTING ev_dist = lv_d ).
+    lo_p->shift( 10 20 ).
+  ENDMETHOD.
+ENDCLASS.
+"#;
+        let files = vec![SourceFileInput {
+            name: "zcl_demo.clas.abap".into(),
+            content: src.into(),
+        }];
+
+        // Out-of-order named params in `NEW lcl_point( iv_y = 20 iv_x = 10 )`
+        // Line 25: `    DATA(lo_p) = NEW lcl_point( iv_y = 20 iv_x = 10 ).`
+        let line25 = src.lines().nth(24).unwrap();
+        let col_ivy = (line25.find("20").unwrap() + 2) as u32;
+        let col_ivx = (line25.find("10").unwrap() + 2) as u32;
+
+        let sh_ctor_y = signature_help_at(&files, "zcl_demo.clas.abap", 25, col_ivy)
+            .expect("constructor signature help on iv_y");
+        assert_eq!(sh_ctor_y.callable_name, "constructor");
+        assert_eq!(sh_ctor_y.active_parameter, 1); // iv_y is param index 1
+        assert!(sh_ctor_y.label.starts_with("NEW lcl_point("));
+
+        let sh_ctor_x = signature_help_at(&files, "zcl_demo.clas.abap", 25, col_ivx)
+            .expect("constructor signature help on iv_x");
+        assert_eq!(sh_ctor_x.active_parameter, 0); // iv_x is param index 0
+
+        // Multi-section call with IMPORTING (call-site) -> EXPORTING (method sig)
+        let line27 = src.lines().nth(26).unwrap();
+        let col_dx_expr = (line27.find("1 + 2").unwrap() + 5) as u32;
+        let col_ev = (line27.find("lv_d").unwrap() + 2) as u32;
+
+        let sh_dx = signature_help_at(&files, "zcl_demo.clas.abap", 27, col_dx_expr)
+            .expect("shift sig help on iv_dx = 1 + 2");
+        assert_eq!(sh_dx.active_parameter, 0);
+
+        let sh_ev = signature_help_at(&files, "zcl_demo.clas.abap", 27, col_ev)
+            .expect("shift sig help on ev_dist");
+        assert_eq!(sh_ev.active_parameter, 2);
+        assert_eq!(sh_ev.parameters[2].kind, "EXPORTING");
+
+        // Positional arguments: `lo_p->shift( 10 20 ).`
+        let line28 = src.lines().nth(27).unwrap();
+        let col_pos1 = (line28.find("10").unwrap() + 2) as u32;
+        let col_pos2 = (line28.find("20").unwrap() + 2) as u32;
+        let sh_p1 = signature_help_at(&files, "zcl_demo.clas.abap", 28, col_pos1)
+            .expect("positional arg 0");
+        assert_eq!(sh_p1.active_parameter, 0);
+        let sh_p2 = signature_help_at(&files, "zcl_demo.clas.abap", 28, col_pos2)
+            .expect("positional arg 1");
+        assert_eq!(sh_p2.active_parameter, 1);
+    }
+
+    #[test]
+    fn s3_wt3_signature_help_builtins_and_stdlib() {
+        let src = r#"FINAL(lv_r) = round( val = '3.1415' dec = 2 ).
+FINAL(lv_s) = substring( val = 'hello' off = 1 len = 3 ).
+FINAL(lv_e) = escape( val = '<a>' format = 1 ).
+FINAL(lv_n) = lines( VALUE string_table( ) ).
+out->write( data = lv_r name = 'Rounded' ).
+cl_abap_unit_assert=>assert_equals( act = lv_n exp = 0 ).
+FINAL(lo_td) = cl_abap_typedescr=>describe_by_data( lv_r ).
+FINAL(lo_rx) = cl_abap_regex=>create_pcre( pattern = '\d+' ignore_case = abap_true ).
+"#;
+        let files = vec![SourceFileInput {
+            name: "scratch.abap".into(),
+            content: src.into(),
+        }];
+
+        // Built-in `round(`, active param `dec` (index 1)
+        let l1 = src.lines().next().unwrap();
+        let sh_round = signature_help_at(
+            &files,
+            "scratch.abap",
+            1,
+            (l1.find("dec = 2").unwrap() + 7) as u32,
+        )
+        .expect("round sig help");
+        assert_eq!(sh_round.callable_name, "round");
+        assert_eq!(sh_round.active_parameter, 1);
+        assert!(sh_round.documentation.is_some());
+
+        // Built-in `substring(`, active param `len` (index 2)
+        let l2 = src.lines().nth(1).unwrap();
+        let sh_sub = signature_help_at(
+            &files,
+            "scratch.abap",
+            2,
+            (l2.find("len = 3").unwrap() + 7) as u32,
+        )
+        .expect("substring sig help");
+        assert_eq!(sh_sub.callable_name, "substring");
+        assert_eq!(sh_sub.active_parameter, 2);
+
+        // Built-in `escape(`, active param `format` (index 1)
+        let l3 = src.lines().nth(2).unwrap();
+        let sh_esc = signature_help_at(
+            &files,
+            "scratch.abap",
+            3,
+            (l3.find("format = 1").unwrap() + 10) as u32,
+        )
+        .expect("escape sig help");
+        assert_eq!(sh_esc.callable_name, "escape");
+        assert_eq!(sh_esc.active_parameter, 1);
+
+        // Built-in `lines(` even with nested non-callable `VALUE string_table( )`
+        let l4 = src.lines().nth(3).unwrap();
+        let sh_lines = signature_help_at(
+            &files,
+            "scratch.abap",
+            4,
+            (l4.find("VALUE").unwrap() + 3) as u32,
+        )
+        .expect("lines sig help");
+        assert_eq!(sh_lines.callable_name, "lines");
+        assert_eq!(sh_lines.active_parameter, 0);
+
+        // Stdlib `out->write( data = lv_r name = 'Rounded' )`
+        let l5 = src.lines().nth(4).unwrap();
+        let sh_out = signature_help_at(
+            &files,
+            "scratch.abap",
+            5,
+            (l5.find("'Rounded'").unwrap() + 4) as u32,
+        )
+        .expect("out->write sig help");
+        assert_eq!(sh_out.callable_name, "write");
+        assert_eq!(sh_out.active_parameter, 1); // `name`
+
+        // Stdlib `cl_abap_unit_assert=>assert_equals( act = lv_n exp = 0 )`
+        let l6 = src.lines().nth(5).unwrap();
+        let sh_assert = signature_help_at(
+            &files,
+            "scratch.abap",
+            6,
+            (l6.find("exp = 0").unwrap() + 7) as u32,
+        )
+        .expect("assert_equals sig help");
+        assert_eq!(sh_assert.callable_name, "assert_equals");
+        assert_eq!(sh_assert.active_parameter, 1); // `exp`
+
+        // Stdlib `cl_abap_typedescr=>describe_by_data(`
+        let l7 = src.lines().nth(6).unwrap();
+        let sh_td = signature_help_at(
+            &files,
+            "scratch.abap",
+            7,
+            (l7.find("lv_r").unwrap() + 2) as u32,
+        )
+        .expect("describe_by_data sig help");
+        assert_eq!(sh_td.callable_name, "describe_by_data");
+        assert_eq!(sh_td.active_parameter, 0);
+
+        // Stdlib `cl_abap_regex=>create_pcre(`
+        let l8 = src.lines().nth(7).unwrap();
+        let sh_rx = signature_help_at(
+            &files,
+            "scratch.abap",
+            8,
+            (l8.find("abap_true").unwrap() + 4) as u32,
+        )
+        .expect("create_pcre sig help");
+        assert_eq!(sh_rx.callable_name, "create_pcre");
+        assert_eq!(sh_rx.active_parameter, 1); // `ignore_case`
+    }
+
+    #[test]
+    fn s3_wt1_format_at_control_level_blocks_and_idempotent() {
+        let raw = concat!(
+            "loop at lt_tab into data(ls).\n",
+            "at first.\n",
+            "lv_hdr = 'H'.\n",
+            "endat.\n",
+            "at new carrid.\n",
+            "lv_cnt = 0.\n",
+            "endat.\n",
+            "lv_cnt += 1.\n",
+            "at end of carrid.\n",
+            "out->write( lv_cnt ).\n",
+            "endat.\n",
+            "at last.\n",
+            "lv_ftr = 'F'.\n",
+            "endat.\n",
+            "endloop.\n",
+        );
+        let formatted = format_source("zcl_at.abap", raw);
+        let expected = concat!(
+            "LOOP AT lt_tab INTO DATA(ls).\n",
+            "  AT FIRST.\n",
+            "    lv_hdr = 'H'.\n",
+            "  ENDAT.\n",
+            "  AT NEW carrid.\n",
+            "    lv_cnt = 0.\n",
+            "  ENDAT.\n",
+            "  lv_cnt += 1.\n",
+            "  AT END OF carrid.\n",
+            "    out->write( lv_cnt ).\n",
+            "  ENDAT.\n",
+            "  AT LAST.\n",
+            "    lv_ftr = 'F'.\n",
+            "  ENDAT.\n",
+            "ENDLOOP.\n",
+        );
+        assert_eq!(formatted, expected);
+        // Verify strict formatter idempotency
+        assert_eq!(format_source("zcl_at.abap", &formatted), formatted);
+    }
+
+    #[test]
+    fn s3_wt1_dcl_define_aspect_parses_and_lowers_cleanly() {
+        let dcl = r#"
+define aspect z_user_agency as select from zuser_agency
+  with user element uname
+{
+  agency_id
+}
+where active = 'X';
+
+@MappingRole: true
+define role zi_asp_travel {
+  grant select on zi_asp_travel
+    where ( AgencyId ) = aspect z_user_agency;
+}
+"#;
+        let ws = lower_workspace(&[SourceFileInput {
+            name: "zi_asp_travel.dcls.asdcls".into(),
+            content: dcl.into(),
+        }]);
+        assert!(
+            !ws.has_errors(),
+            "unexpected diagnostics: {:?}",
+            ws.diagnostics
+        );
+        assert_eq!(ws.dcl_aspects.len(), 1);
+        let asp = &ws.dcl_aspects[0];
+        assert_eq!(asp.name, "Z_USER_AGENCY");
+        assert_eq!(asp.source_entity, "ZUSER_AGENCY");
+        assert_eq!(asp.user_element.as_deref(), Some("UNAME"));
+        assert_eq!(
+            asp.fields,
+            vec![("AGENCY_ID".to_string(), "AGENCY_ID".to_string())]
+        );
+        assert!(asp.where_rule.is_some());
+
+        assert_eq!(ws.dcl_roles.len(), 1);
+        assert_eq!(
+            ws.dcl_roles[0].rule,
+            DclRule::CustomAspect {
+                fields: vec!["AGENCYID".into()],
+                aspect_name: "Z_USER_AGENCY".into(),
+            }
         );
     }
 }

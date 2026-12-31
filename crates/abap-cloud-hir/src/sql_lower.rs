@@ -1291,6 +1291,12 @@ fn parse_into_target(
         cur += 3;
     }
 
+    let mut into_new = false;
+    if kw_at(toks, cur, "NEW") {
+        into_new = true;
+        cur += 1;
+    }
+
     let is_table = if kw_at(toks, cur, "TABLE") {
         cur += 1;
         true
@@ -1298,7 +1304,12 @@ fn parse_into_target(
         appending && !default_work_area
     };
 
-    if !is_table && toks.get(cur).is_some_and(|t| t.kind() == K::LParen) {
+    if kw_at(toks, cur, "NEW") {
+        into_new = true;
+        cur += 1;
+    }
+
+    if !is_table && !into_new && toks.get(cur).is_some_and(|t| t.kind() == K::LParen) {
         cur += 1;
         let mut places = Vec::new();
         while cur < toks.len() && toks[cur].kind() != K::RParen {
@@ -1341,11 +1352,13 @@ fn parse_into_target(
             place,
             corresponding,
             appending,
+            into_new,
         })
     } else {
         Ok(SelectIntoTarget::WorkArea {
             place,
             corresponding,
+            into_new,
         })
     }
 }

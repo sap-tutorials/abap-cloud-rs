@@ -2119,7 +2119,7 @@ impl<'a, 's> ExprParser<'a, 's> {
                 .to_ascii_uppercase()
         };
 
-        // Variant 1: `FOR row IN [GROUP] itab_or_group [INDEX INTO lv_idx] [WHERE ( cond )]`
+        // Variant 1: `FOR row IN [GROUP] itab_or_group [INDEX INTO lv_idx] [FROM i] [TO j] [STEP n] [WHERE ( cond )]`
         if self.eat_kw("IN") {
             let is_in_group = self.eat_kw("GROUP");
             let raw_table_expr = self.parse_expr()?;
@@ -2132,6 +2132,9 @@ impl<'a, 's> ExprParser<'a, 's> {
                 raw_table_expr
             };
             let mut index_into = None;
+            let mut from_idx = None;
+            let mut to_idx = None;
+            let mut step = None;
             let mut where_cond = None;
             loop {
                 if self.eat_kw("INDEX") && self.eat_kw("INTO") {
@@ -2141,6 +2144,12 @@ impl<'a, 's> ExprParser<'a, 's> {
                             .text()
                             .to_ascii_uppercase(),
                     );
+                } else if self.eat_kw("FROM") {
+                    from_idx = Some(Box::new(self.parse_expr()?));
+                } else if self.eat_kw("TO") {
+                    to_idx = Some(Box::new(self.parse_expr()?));
+                } else if self.eat_kw("STEP") {
+                    step = Some(Box::new(self.parse_expr()?));
                 } else if self.eat_kw("WHERE") {
                     let has_paren = self.eat_kind(K::LParen);
                     let c = self.parse_cond()?;
@@ -2156,6 +2165,9 @@ impl<'a, 's> ExprParser<'a, 's> {
                 var_name,
                 index_into,
                 table_expr,
+                from_idx,
+                to_idx,
+                step,
                 where_cond,
             });
         }

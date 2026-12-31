@@ -501,6 +501,8 @@ fn lower_entity_behavior(
     let mut create_precheck = false;
     let mut update_precheck = false;
     let mut delete_precheck = false;
+    let mut create_augment = false;
+    let mut update_augment = false;
     let mut update_instance_features = false;
     let mut delete_instance_features = false;
     let mut draft_edit_instance_features = false;
@@ -522,6 +524,7 @@ fn lower_entity_behavior(
         let toks = stmt_tokens(stmt.syntax());
         let has_inst_feat = stmt_has_instance_features(&toks);
         let has_precheck = stmt_has_precheck(&toks);
+        let has_augment = stmt_has_augment(&toks);
 
         if words == "create"
             || words.starts_with("create ")
@@ -531,6 +534,9 @@ fn lower_entity_behavior(
             has_create = true;
             if has_precheck {
                 create_precheck = true;
+            }
+            if has_augment {
+                create_augment = true;
             }
         } else if words == "update"
             || words.starts_with("update ")
@@ -543,6 +549,9 @@ fn lower_entity_behavior(
             }
             if has_precheck {
                 update_precheck = true;
+            }
+            if has_augment {
+                update_augment = true;
             }
         } else if words == "delete"
             || words.starts_with("delete ")
@@ -665,6 +674,8 @@ fn lower_entity_behavior(
             create_precheck,
             update_precheck,
             delete_precheck,
+            create_augment,
+            update_augment,
             update_instance_features,
             delete_instance_features,
             draft_edit_instance_features,
@@ -1806,6 +1817,10 @@ fn stmt_has_instance_features(toks: &[String]) -> bool {
 
 fn stmt_has_precheck(toks: &[String]) -> bool {
     toks.iter().any(|t| t.eq_ignore_ascii_case("precheck"))
+}
+
+fn stmt_has_augment(toks: &[String]) -> bool {
+    toks.iter().any(|t| t.eq_ignore_ascii_case("augment"))
 }
 
 fn has_kw_pair(toks: &[String], kw1: &str, kw2: &str) -> bool {

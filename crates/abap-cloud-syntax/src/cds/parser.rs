@@ -1632,6 +1632,79 @@ impl<'a> CdsParser<'a> {
                 }
                 let _ = self.eat_punct(";");
                 self.builder.finish_node();
+            } else if self.at_kw("define") && self.at_kw_n(1, "aspect") {
+                self.emit_trivia();
+                self.builder.start_node(SyntaxKind::AspectDef.into());
+                self.eat_kw("define");
+                self.eat_kw("aspect");
+                self.parse_name_node();
+                while !self.is_eof() && !self.at_punct("{") && !self.at_punct(";") {
+                    if self.at_kind(SyntaxKind::Ident)
+                        && let Some(txt) = self.peek_text(0)
+                        && matches!(
+                            txt.to_ascii_lowercase().as_str(),
+                            "as" | "select"
+                                | "from"
+                                | "with"
+                                | "user"
+                                | "element"
+                                | "where"
+                                | "and"
+                                | "or"
+                                | "not"
+                                | "is"
+                                | "null"
+                                | "initial"
+                                | "true"
+                                | "false"
+                                | "filter"
+                                | "by"
+                        )
+                    {
+                        self.bump_as(SyntaxKind::Keyword);
+                    } else {
+                        self.bump();
+                    }
+                }
+                if self.at_punct("{") {
+                    self.parse_brace_block_with_keywords(&[
+                        "as", "where", "and", "or", "not", "is", "null", "initial", "true",
+                        "false", "filter", "by",
+                    ]);
+                }
+                if self.at_kw("where") {
+                    while !self.is_eof()
+                        && !self.at_punct(";")
+                        && !self.at_kw("define")
+                        && !self.at_kind(SyntaxKind::At)
+                        && !self.at_kind(SyntaxKind::AtLt)
+                    {
+                        if self.at_kind(SyntaxKind::Ident)
+                            && let Some(txt) = self.peek_text(0)
+                            && matches!(
+                                txt.to_ascii_lowercase().as_str(),
+                                "where"
+                                    | "and"
+                                    | "or"
+                                    | "not"
+                                    | "is"
+                                    | "null"
+                                    | "initial"
+                                    | "true"
+                                    | "false"
+                                    | "like"
+                                    | "aspect"
+                                    | "user"
+                            )
+                        {
+                            self.bump_as(SyntaxKind::Keyword);
+                        } else {
+                            self.bump();
+                        }
+                    }
+                }
+                let _ = self.eat_punct(";");
+                self.builder.finish_node();
             } else {
                 self.bump();
             }
@@ -1738,6 +1811,7 @@ fn is_bdef_keyword(word: &str) -> bool {
             | "full"
             | "data"
             | "precheck"
+            | "augment"
             | "extend"
             | "extension"
             | "affects"

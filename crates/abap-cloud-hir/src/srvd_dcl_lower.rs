@@ -76,6 +76,11 @@ pub enum DclRule {
         auth_fields: Vec<String>,
         filters: Vec<(String, String)>,
     },
+    /// `( Field1, ... ) = aspect <custom_aspect_name>` (referencing a `DEFINE ASPECT <name>`).
+    CustomAspect {
+        fields: Vec<String>,
+        aspect_name: String,
+    },
     /// `inheriting conditions from entity <target_entity>`
     InheritFromEntity {
         entity_name: String,
@@ -127,6 +132,23 @@ pub struct DclRoleDef {
     pub name: String,
     pub target_entity: String,
     pub rule: DclRule,
+    pub loc: SourceLoc,
+}
+
+/// Lowered CDS DCL User-Defined Aspect (`DEFINE ASPECT <name> AS SELECT FROM <entity> ...`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DclAspectDef {
+    /// Uppercase canonical aspect name (`Z_USER_AGENCY`).
+    pub name: String,
+    /// Uppercase source CDS entity or DDIC table name (`/DMO/AGENCY`, `ZUSER_AGENCY`).
+    pub source_entity: String,
+    /// Optional uppercase user element from `WITH USER ELEMENT <elem>`.
+    pub user_element: Option<String>,
+    /// Selected aspect fields `(source_field, output_alias)`, uppercase.
+    pub fields: Vec<(String, String)>,
+    /// Optional `WHERE <rule>` predicate on the aspect source.
+    pub where_rule: Option<DclRule>,
     pub loc: SourceLoc,
 }
 
@@ -231,7 +253,15 @@ pub fn lower_dcl_files(
     dcl_sources: &[(String, SourceText)],
     diagnostics: &mut Vec<CloudDiagnostic>,
 ) -> Vec<DclRoleDef> {
+    lower_dcl_files_with_aspects(dcl_sources, diagnostics).0
+}
+
+pub fn lower_dcl_files_with_aspects(
+    dcl_sources: &[(String, SourceText)],
+    diagnostics: &mut Vec<CloudDiagnostic>,
+) -> (Vec<DclRoleDef>, Vec<DclAspectDef>) {
     let mut roles = Vec::new();
+    let mut aspects = Vec::new();
 
     for (file_name, src) in dcl_sources {
         let u16_map = Utf16Map::new(src.text());
@@ -242,7 +272,7 @@ pub fn lower_dcl_files(
         };
 
         for def in sf.definitions() {
-            if def.kind() != K::RoleDef {
+            if def.kind() != K::RoleDef && def.kind() != K::AspectDef {
                 continue;
             }
             let r = def.syntax().text_range();
@@ -263,7 +293,7 @@ pub fn lower_dcl_files(
                     code: "CLOUD_SAP_NAMESPACE".into(),
                     severity: Severity::Error,
                     message: format!(
-                        "Declaring CDS access control role `{up_name}` in an SAP-reserved namespace is forbidden. Use a customer (`Z*` / `Y*`) or `/DMO/*` name."
+                        "Declaring CDS access control object `{up_name}` in an SAP-reserved namespace is forbidden. Use a customer (`Z*` / `Y*`) or `/DMO/*` name."
                     ),
                     loc,
                     quick_fix: None,
@@ -271,12 +301,108 @@ pub fn lower_dcl_files(
                 continue;
             }
 
-            let parsed_grants = parse_dcl_role_grants(&up_name, def.syntax(), &loc);
-            roles.extend(parsed_grants);
+            if def.kind() == K::AspectDef {
+                if let Some(aspect) = parse_dcl_aspect_def(&up_name, def.syntax(), &loc) {
+                    aspects.push(aspect);
+                }
+            } else {
+                let parsed_grants = parse_dcl_role_grants(&up_name, def.syntax(), &loc);
+                roles.extend(parsed_grants);
+            }
         }
     }
 
-    roles
+    (roles, aspects)
+}
+
+fn parse_dcl_aspect_def(
+    aspect_name: &str,
+    aspect_node: &SyntaxNode,
+    loc: &SourceLoc,
+) -> Option<DclAspectDef> {
+    let raw_text = strip_cds_comments(&aspect_node.text().to_string());
+    let text = raw_text.trim().trim_end_matches(';').trim();
+    let open = text.find('{')?;
+    let close = text.rfind('}')?;
+    if close <= open {
+        return None;
+    }
+
+    let header_toks = tokenize_dcl(&text[..open]);
+    let from_idx = header_toks
+        .iter()
+        .position(|t| t.eq_ignore_ascii_case("FROM"))?;
+    let source_entity = header_toks.get(from_idx + 1)?.to_ascii_uppercase();
+
+    // Optional `WITH USER ELEMENT <elem>`
+    let mut user_element = None;
+    let mut header_where_start = None;
+    let mut i = from_idx + 2;
+    while i < header_toks.len() {
+        if header_toks[i].eq_ignore_ascii_case("WITH")
+            && header_toks
+                .get(i + 1)
+                .is_some_and(|t| t.eq_ignore_ascii_case("USER"))
+            && header_toks
+                .get(i + 2)
+                .is_some_and(|t| t.eq_ignore_ascii_case("ELEMENT"))
+            && let Some(elem) = header_toks.get(i + 3)
+        {
+            user_element = Some(elem.to_ascii_uppercase());
+            i += 4;
+            continue;
+        }
+        if header_toks[i].eq_ignore_ascii_case("WHERE") {
+            header_where_start = Some(i + 1);
+            break;
+        }
+        i += 1;
+    }
+
+    // Parse `{ field1 [as alias1], field2 [as alias2], ... }` (or semicolon-separated)
+    let body_text = text[open + 1..close].trim();
+    let mut fields = Vec::new();
+    for item in body_text.split([',', ';']) {
+        let item_toks = tokenize_dcl(item.trim());
+        if item_toks.is_empty() {
+            continue;
+        }
+        // Skip optional `filter by ...` clauses if present inside `{}`
+        if item_toks[0].eq_ignore_ascii_case("FILTER") {
+            continue;
+        }
+        let src_field = item_toks[0].to_ascii_uppercase();
+        let alias = if item_toks.len() >= 3 && item_toks[1].eq_ignore_ascii_case("AS") {
+            item_toks[2].to_ascii_uppercase()
+        } else {
+            src_field.clone()
+        };
+        fields.push((src_field, alias));
+    }
+
+    // Optional `WHERE ...` either after `{ ... }` or in the header before `{`
+    let tail_toks = tokenize_dcl(text[close + 1..].trim());
+    let where_rule = if let Some(w_idx) = tail_toks
+        .iter()
+        .position(|t| t.eq_ignore_ascii_case("WHERE"))
+    {
+        let mut parser = DclParser::new(&tail_toks[w_idx + 1..]);
+        parser.parse_or()
+    } else if let Some(hw_start) = header_where_start {
+        let mut parser = DclParser::new(&header_toks[hw_start..]);
+        parser.parse_or()
+    } else {
+        None
+    };
+
+    Some(DclAspectDef {
+        name: aspect_name.to_string(),
+        source_entity,
+        user_element,
+        fields,
+        where_rule,
+        loc: loc.clone(),
+    })
 }
 
 fn parse_dcl_role_grants(
@@ -442,17 +568,25 @@ impl<'a> DclParser<'a> {
             return Some(DclRule::IsNull { field, negated });
         }
 
-        // Single-field `Field = aspect pfcg_auth(...)`
+        // Single-field `Field = aspect pfcg_auth(...)` OR `Field = aspect <custom_aspect>`
         if self.peek() == Some("=")
             && self
                 .peek_at(1)
                 .is_some_and(|t| t.eq_ignore_ascii_case("ASPECT"))
-            && self
-                .peek_at(2)
-                .is_some_and(|t| t.eq_ignore_ascii_case("PFCG_AUTH"))
+            && let Some(asp_tok) = self.peek_at(2)
         {
-            self.pos += 3;
-            return self.parse_pfcg_args(vec![field]);
+            if asp_tok.eq_ignore_ascii_case("PFCG_AUTH") {
+                self.pos += 3;
+                return self.parse_pfcg_args(vec![field]);
+            }
+            if !asp_tok.eq_ignore_ascii_case("USER") {
+                let aspect_name = asp_tok.to_ascii_uppercase();
+                self.pos += 3;
+                return Some(DclRule::CustomAspect {
+                    fields: vec![field],
+                    aspect_name,
+                });
+            }
         }
 
         let op = match self.next()?.to_ascii_uppercase().as_str() {
@@ -529,8 +663,24 @@ impl<'a> DclParser<'a> {
             }
             fields.push(self.next()?.to_ascii_uppercase());
         }
-        if self.eat_kw("=") && self.eat_kw("ASPECT") && self.eat_kw("PFCG_AUTH") {
-            return self.parse_pfcg_args(fields);
+        if self.eat_kw("=") && self.eat_kw("ASPECT") {
+            if self.eat_kw("PFCG_AUTH") {
+                return self.parse_pfcg_args(fields);
+            }
+            if let Some(asp_name) = self.next() {
+                let up = asp_name.to_ascii_uppercase();
+                if up == "USER" && fields.len() == 1 {
+                    return Some(DclRule::Compare {
+                        field: fields.into_iter().next().unwrap(),
+                        op: DclCompareOp::Eq,
+                        value: DclValue::SessionUser,
+                    });
+                }
+                return Some(DclRule::CustomAspect {
+                    fields,
+                    aspect_name: up,
+                });
+            }
         }
         self.pos = saved;
         None

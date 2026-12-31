@@ -394,6 +394,10 @@ impl Vm<'_> {
                 auth_fields,
                 filters,
             } => self.eval_pfcg_auth(row, fields, auth_object, auth_fields, filters),
+            DclRule::CustomAspect {
+                fields,
+                aspect_name,
+            } => self.eval_custom_aspect(row, fields, aspect_name, visited),
             DclRule::InheritFromEntity { entity_name } => {
                 self.eval_dcl_entity(entity_name, row, visited)
             }
@@ -405,6 +409,76 @@ impl Vm<'_> {
             }
             DclRule::Not { inner } => !self.eval_dcl_rule(inner, row, visited),
         }
+    }
+
+    /// Evaluate `( Field1, ... ) = aspect <custom_aspect_name>` against a workspace `DEFINE ASPECT`.
+    fn eval_custom_aspect(
+        &self,
+        row: &StructValue,
+        fields: &[String],
+        aspect_name: &str,
+        visited: &mut HashSet<String>,
+    ) -> bool {
+        let Some(aspect) = self
+            .program
+            .dcl_aspects
+            .iter()
+            .find(|a| a.name.eq_ignore_ascii_case(aspect_name))
+        else {
+            return false;
+        };
+        if fields.is_empty() || aspect.fields.is_empty() {
+            return false;
+        }
+
+        // Resolve aspect source rows from DB table (or underlying table of a CDS view)
+        let source_rows: Vec<StructValue> =
+            if let Some(store) = self.db.get_table(&aspect.source_entity) {
+                store.rows.clone()
+            } else if let Some(cv) = self.program.cds_views.get(&aspect.source_entity)
+                && let abap_cloud_hir::SqlSourceKind::NamedEntity { name, .. } = &cv.query.from.kind
+                && let Some(store) = self.db.get_table(name)
+            {
+                store.rows.clone()
+            } else {
+                return false;
+            };
+
+        let cur_user = AbapValue::Str(Rc::from(self.sy.uname.as_str()));
+        for arow in &source_rows {
+            if let Some(ue) = &aspect.user_element {
+                let Some(uval) = lookup_row_field_fuzzy(arow, ue) else {
+                    continue;
+                };
+                if !compare_dcl_values(uval, DclCompareOp::Eq, &cur_user) {
+                    continue;
+                }
+            }
+            if let Some(wr) = &aspect.where_rule
+                && !self.eval_dcl_rule(wr, arow, visited)
+            {
+                continue;
+            }
+            let all_match =
+                fields
+                    .iter()
+                    .zip(aspect.fields.iter())
+                    .all(|(role_f, (src_f, alias_f))| {
+                        let Some(rv) = lookup_row_field_fuzzy(row, role_f) else {
+                            return false;
+                        };
+                        let Some(av) = lookup_row_field_fuzzy(arow, alias_f)
+                            .or_else(|| lookup_row_field_fuzzy(arow, src_f))
+                        else {
+                            return false;
+                        };
+                        compare_dcl_values(rv, DclCompareOp::Eq, av)
+                    });
+            if all_match {
+                return true;
+            }
+        }
+        false
     }
 
     /// Evaluate `( Field1, ... ) = aspect pfcg_auth( OBJECT, AUTH_FIELD, ACTVT = '03' )`
@@ -1460,6 +1534,7 @@ impl Vm<'_> {
             let eml = HirEmlModify {
                 root_bdef: Some(root.clone()),
                 in_local_mode: false,
+                is_augmenting: false,
                 operations: vec![EmlModifyOp::Create {
                     entity: bdef_alias.clone(),
                     auto_fill_cid: true,
@@ -1621,6 +1696,7 @@ impl Vm<'_> {
             let eml = HirEmlModify {
                 root_bdef: Some(root.clone()),
                 in_local_mode: false,
+                is_augmenting: false,
                 operations: vec![EmlModifyOp::Update {
                     entity: bdef_alias.clone(),
                     fields: if abap_fields.is_empty() {
@@ -1743,6 +1819,7 @@ impl Vm<'_> {
             let eml = HirEmlModify {
                 root_bdef: Some(root.clone()),
                 in_local_mode: false,
+                is_augmenting: false,
                 operations: vec![EmlModifyOp::Delete {
                     entity: bdef_alias.clone(),
                     keys: HirExpr::Literal(AbapValue::Table(Rc::new(itab))),
@@ -1936,6 +2013,7 @@ impl Vm<'_> {
         let eml = HirEmlModify {
             root_bdef: Some(root.clone()),
             in_local_mode: false,
+            is_augmenting: false,
             operations: vec![EmlModifyOp::ExecuteAction {
                 entity: bdef_alias.clone(),
                 action: act_name,

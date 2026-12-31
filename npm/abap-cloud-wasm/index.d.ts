@@ -17,5 +17,6 @@ export function hoverAtJson(req_json: string): string;
 export function invokeScriptJson(req_json: string): string;
 export function previewEntityJson(req_json: string): string;
 export function runWorkspaceJson(req_json: string): string;
+export function signatureHelpAtJson(req_json: string): string;
 export const wasmBinaryPath: string;
 export const webWasmBinaryPath: string;

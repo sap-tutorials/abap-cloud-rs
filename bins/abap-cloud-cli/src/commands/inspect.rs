@@ -1,18 +1,19 @@
-//! Introspection and utility subcommands: `symbols`, `search`, `schemas`, `expand`, `disasm`.
+//! Introspection and utility subcommands: `symbols`, `def`, `refs`, `search`, `schemas`, `expand`, `disasm`.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use abap_cloud_aff::{
     builtin_stdlib_catalog, format_builtin_dmo_ddl, parse_aff_file_name, wildcard_match,
 };
 use abap_cloud_hir::{
-    builtin_dmo_schemas, document_symbols, expand_scratchpad_to_adt_class, lower_workspace,
+    DefinitionLocation, ReferenceLocation, builtin_dmo_schemas, document_symbols,
+    expand_scratchpad_to_adt_class, find_definition_at, find_references_at, lower_workspace,
 };
 use abap_cloud_vm::{compile_workspace, disassemble_program};
 use serde_json::{Value, json};
 
 use crate::cli::{EXIT_ERR, EXIT_FAIL, EXIT_OK};
-use crate::discovery::{load_inputs, read_single_file, to_source_inputs};
+use crate::discovery::{DiscoveredFile, load_inputs, read_single_file, to_source_inputs};
 use crate::output::text::print_diagnostics;
 
 pub fn run_symbols(paths: Vec<PathBuf>, json_out: bool) -> u8 {
@@ -296,4 +297,252 @@ pub fn run_disasm(paths: Vec<PathBuf>) -> u8 {
     let prog = compile_workspace(&ws);
     print!("{}", disassemble_program(&prog));
     EXIT_OK
+}
+
+pub(crate) struct ResolvedNavRequest {
+    pub files: Vec<DiscoveredFile>,
+    pub target_file: String,
+    pub line: u32,
+    pub column: u32,
+}
+
+fn parse_file_line_col_shorthand(arg: &str) -> Option<(String, u32, u32)> {
+    let (rest, col_s) = arg.rsplit_once(':')?;
+    let col: u32 = col_s.parse().ok()?;
+    let (file_part, line_s) = rest.rsplit_once(':')?;
+    let line: u32 = line_s.parse().ok()?;
+    if file_part.is_empty() || line == 0 || col == 0 {
+        return None;
+    }
+    Some((file_part.to_owned(), line, col))
+}
+
+fn match_target_file(files: &[DiscoveredFile], raw_target: &str) -> Option<String> {
+    let norm = raw_target
+        .trim()
+        .replace('\\', "/")
+        .trim_start_matches("./")
+        .to_owned();
+
+    // 1. Exact display_name match (case-insensitive)
+    if let Some(f) = files
+        .iter()
+        .find(|f| f.display_name.eq_ignore_ascii_case(&norm))
+    {
+        return Some(f.display_name.clone());
+    }
+
+    // 2. Match against backing Path (normalized)
+    if let Some(f) = files.iter().find(|f| {
+        f.path.as_ref().is_some_and(|p| {
+            let ps = p
+                .to_string_lossy()
+                .replace('\\', "/")
+                .trim_start_matches("./")
+                .to_owned();
+            ps.eq_ignore_ascii_case(&norm)
+        })
+    }) {
+        return Some(f.display_name.clone());
+    }
+
+    // 3. Suffix match (`src/zcl_demo.clas.abap` matches `zcl_demo.clas.abap`)
+    let norm_low = norm.to_ascii_lowercase();
+    let suffix_matches: Vec<&DiscoveredFile> = files
+        .iter()
+        .filter(|f| {
+            let d = f.display_name.to_ascii_lowercase();
+            d.ends_with(&format!("/{norm_low}")) || norm_low.ends_with(&format!("/{d}"))
+        })
+        .collect();
+    if suffix_matches.len() == 1 {
+        return Some(suffix_matches[0].display_name.clone());
+    }
+
+    // 4. Basename match
+    let base_low = Path::new(&norm)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .map(str::to_ascii_lowercase);
+    if let Some(bl) = base_low {
+        let base_matches: Vec<&DiscoveredFile> = files
+            .iter()
+            .filter(|f| {
+                Path::new(&f.display_name)
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|n| n.eq_ignore_ascii_case(&bl))
+            })
+            .collect();
+        if base_matches.len() == 1 {
+            return Some(base_matches[0].display_name.clone());
+        }
+    }
+
+    None
+}
+
+pub(crate) fn resolve_nav_request(
+    raw_paths: Vec<String>,
+    mut file: Option<String>,
+    mut line: Option<u32>,
+    mut column: Option<u32>,
+) -> Result<ResolvedNavRequest, String> {
+    let mut workspace_paths: Vec<PathBuf> = Vec::new();
+    let mut shorthand_file: Option<String> = None;
+
+    for raw in raw_paths {
+        if line.is_none()
+            && column.is_none()
+            && let Some((fpart, ln, col)) = parse_file_line_col_shorthand(&raw)
+        {
+            shorthand_file = Some(fpart.clone());
+            if file.is_none() {
+                file = Some(fpart);
+            }
+            line = Some(ln);
+            column = Some(col);
+            continue;
+        }
+        workspace_paths.push(PathBuf::from(raw));
+    }
+
+    // If only `<FILE>:<LINE>:<COL>` was passed with no separate workspace dir,
+    // load that file (or its parent directory if needed? Loading the file itself keeps single-file fast;
+    // passing `<DIR> <FILE>:<LINE>:<COL>` loads the whole directory!).
+    if workspace_paths.is_empty()
+        && let Some(ref sf) = shorthand_file
+        && Path::new(sf).exists()
+    {
+        workspace_paths.push(PathBuf::from(sf));
+    }
+
+    let line_num = line.filter(|&n| n >= 1).ok_or_else(|| {
+        "missing 1-based `--line <LINE>` (or `<FILE>:<LINE>:<COL>` shorthand)".to_owned()
+    })?;
+    let col_num = column.filter(|&n| n >= 1).ok_or_else(|| {
+        "missing 1-based `--column <COL>` (or `<FILE>:<LINE>:<COL>` shorthand)".to_owned()
+    })?;
+
+    let files = load_inputs(&workspace_paths, true)?;
+    if files.is_empty() {
+        return Err("no ABAP/CDS files found in workspace".to_owned());
+    }
+
+    let target_file = if let Some(ref raw_target) = file {
+        match_target_file(&files, raw_target).ok_or_else(|| {
+            format!("target file `{raw_target}` was not found among loaded workspace files")
+        })?
+    } else if files.len() == 1 {
+        files[0].display_name.clone()
+    } else {
+        return Err(
+            "multiple files loaded; specify `--file <FILE>` (or `<FILE>:<LINE>:<COL>` shorthand)"
+                .to_owned(),
+        );
+    };
+
+    Ok(ResolvedNavRequest {
+        files,
+        target_file,
+        line: line_num,
+        column: col_num,
+    })
+}
+
+pub(crate) fn print_definition_result(
+    def: Option<&DefinitionLocation>,
+    target_file: &str,
+    line: u32,
+    column: u32,
+    json_out: bool,
+) -> u8 {
+    if json_out {
+        let payload = json!({
+            "found": def.is_some(),
+            "definition": def
+        });
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&payload).unwrap_or_default()
+        );
+    } else if let Some(d) = def {
+        println!(
+            "{}:{}:{} ({} {})",
+            d.file, d.line, d.column, d.kind, d.symbol
+        );
+    } else {
+        eprintln!("No definition found at {target_file}:{line}:{column}.");
+    }
+    if def.is_some() { EXIT_OK } else { EXIT_FAIL }
+}
+
+pub(crate) fn print_references_result(
+    refs: &[ReferenceLocation],
+    target_file: &str,
+    line: u32,
+    column: u32,
+    json_out: bool,
+) -> u8 {
+    if json_out {
+        let payload = json!({
+            "count": refs.len(),
+            "references": refs
+        });
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&payload).unwrap_or_default()
+        );
+    } else if refs.is_empty() {
+        println!("No references found at {target_file}:{line}:{column}.");
+    } else {
+        for r in refs {
+            println!("{}:{}:{}  {}", r.file, r.line, r.column, r.line_preview);
+        }
+    }
+    EXIT_OK
+}
+
+pub fn run_def(
+    paths: Vec<String>,
+    file: Option<String>,
+    line: Option<u32>,
+    column: Option<u32>,
+    json_out: bool,
+) -> u8 {
+    let req = match resolve_nav_request(paths, file, line, column) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return EXIT_ERR;
+        }
+    };
+    let inputs = to_source_inputs(&req.files);
+    let def = find_definition_at(&inputs, &req.target_file, req.line, req.column);
+    print_definition_result(
+        def.as_ref(),
+        &req.target_file,
+        req.line,
+        req.column,
+        json_out,
+    )
+}
+
+pub fn run_refs(
+    paths: Vec<String>,
+    file: Option<String>,
+    line: Option<u32>,
+    column: Option<u32>,
+    json_out: bool,
+) -> u8 {
+    let req = match resolve_nav_request(paths, file, line, column) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return EXIT_ERR;
+        }
+    };
+    let inputs = to_source_inputs(&req.files);
+    let refs = find_references_at(&inputs, &req.target_file, req.line, req.column);
+    print_references_result(&refs, &req.target_file, req.line, req.column, json_out)
 }

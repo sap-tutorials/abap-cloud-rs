@@ -119,6 +119,20 @@ fn main() -> ExitCode {
             force,
         } => commands::new::run(object_type, name, dir, acds, with_tests, description, force),
         Command::Symbols { paths, json } => commands::inspect::run_symbols(paths, json),
+        Command::Def {
+            paths,
+            file,
+            line,
+            column,
+            json,
+        } => commands::inspect::run_def(paths, file, line, column, json),
+        Command::Refs {
+            paths,
+            file,
+            line,
+            column,
+            json,
+        } => commands::inspect::run_refs(paths, file, line, column, json),
         Command::Search {
             query,
             paths,

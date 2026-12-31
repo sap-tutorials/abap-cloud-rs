@@ -753,7 +753,7 @@ fn classify_modify(src: &str, sig: &[RawToken]) -> SyntaxKind {
         sig.get(1)
             .map(|t| t.text(src).to_ascii_uppercase())
             .as_deref(),
-        Some("ENTITIES" | "ENTITY")
+        Some("ENTITIES" | "ENTITY" | "AUGMENTING")
     ) {
         return SyntaxKind::ModifyEntitiesStmt;
     }
@@ -790,10 +790,22 @@ fn classify_delete(src: &str, sig: &[RawToken]) -> SyntaxKind {
     {
         return SyntaxKind::DeleteInternalStmt;
     }
-    // `DELETE <itab> INDEX ...` or `DELETE <itab> WHERE ...` or `DELETE <itab> FROM <n> TO <m>` -> internal table
+    // `DELETE <itab> INDEX ...` or `DELETE <itab> WHERE ...` or `DELETE <itab> FROM <n> [TO <m>]` -> internal table
     if contains_word(src, sig, "INDEX")
         || contains_word(src, sig, "WHERE")
         || contains_word(src, sig, "TO")
+    {
+        return SyntaxKind::DeleteInternalStmt;
+    }
+    // `DELETE <itab> FROM <numeric_literal_or_paren>` -> internal table range delete
+    if let Some(from_idx) = sig
+        .iter()
+        .position(|t| t.text(src).eq_ignore_ascii_case("FROM"))
+        && let Some(next_tok) = sig.get(from_idx + 1)
+        && matches!(
+            next_tok.kind,
+            SyntaxKind::Number | SyntaxKind::LParen | SyntaxKind::Dash
+        )
     {
         return SyntaxKind::DeleteInternalStmt;
     }
@@ -1845,6 +1857,15 @@ fn is_contextual_keyword(
     }
 
     // Core ABAP Cloud keywords
+    if up == "NEW"
+        && prev_text.is_some_and(|p| {
+            p.eq_ignore_ascii_case("AT")
+                || p.eq_ignore_ascii_case("INTO")
+                || p.eq_ignore_ascii_case("TABLE")
+        })
+    {
+        return true;
+    }
     matches!(
         up,
         // Declarations & OO
@@ -1862,7 +1883,7 @@ fn is_contextual_keyword(
             | "HASHED" | "ANY" | "INDEX" | "TABLE" | "WITH" | "WITHOUT" | "UNIQUE"
             | "NON-UNIQUE" | "KEY" | "EMPTY" | "COMPONENTS" | "SECONDARY" | "FURTHER"
             | "RANGE" | "LINE" | "STRUCTURE" | "CONTAINING" | "LENGTH" | "DECIMALS"
-            | "READ-ONLY" | "BEGIN" | "END" | "INCLUDE" | "ENUM" | "BASE" | "BOXED"
+            | "READ-ONLY" | "BEGIN" | "END" | "INCLUDE" | "RENAMING" | "SUFFIX" | "ENUM" | "BASE" | "BOXED"
             | "INITIAL" | "IS" | "NOT" | "COMPATIBLE" | "BOUND" | "ASSIGNED" | "SUPPLIED"
             | "INSTANCE" | "REQUESTED"
         // Control flow & boolean ops
@@ -1883,7 +1904,7 @@ fn is_contextual_keyword(
             | "APPEND" | "INSERT" | "MODIFY" | "DELETE" | "READ" | "SORT" | "COLLECT" | "CLEAR" | "FREE"
             | "REFRESH" | "ASSIGN" | "UNASSIGN" | "ASSIGNING" | "INTO" | "TRANSPORTING"
             | "NO" | "FIELDS" | "COMPARING" | "ALL" | "ADJACENT" | "BINARY" | "SEARCH"
-            | "AS" | "TEXT" | "STABLE" | "FIND" | "FIRST" | "OCCURRENCE" | "OCCURRENCES"
+            | "AS" | "TEXT" | "STABLE" | "FIND" | "FIRST" | "LAST" | "OCCURRENCE" | "OCCURRENCES"
             | "REPLACE" | "REGEX" | "PCRE" | "SPLIT" | "CONCATENATE" | "SEPARATED"
             | "RESPECTING" | "BLANKS" | "CONDENSE" | "NO-GAPS" | "SHIFT" | "LEFT" | "RIGHT"
             | "CIRCULAR" | "DELETING" | "LEADING" | "TRAILING" | "PLACES" | "TRANSLATE"
@@ -1903,7 +1924,7 @@ fn is_contextual_keyword(
             | "REPORTED" | "LINK" | "FULL" | "REQUEST" | "RESPONSE" | "LOCK"
             | "AUTHORIZATION" | "FEATURES" | "NUMBERING" | "DETERMINE" | "VALIDATE"
             | "PRECHECK" | "SAVE" | "EARLY" | "LATE" | "DRAFT" | "ACTION" | "FUNCTION"
-            | "CHANGES" | "CHANGE" | "PERMISSIONS" | "AUGMENT" | "OPERATIONS" | "AUTO"
+            | "CHANGES" | "CHANGE" | "PERMISSIONS" | "AUGMENT" | "AUGMENTING" | "RELATING" | "OPERATIONS" | "AUTO"
             | "FILL" | "CID" | "ONLY"
         // Classic R/3 keywords (for clean Gatekeeper Quick Fixes on MOVE/ADD/SUBTRACT/etc.)
             | "MOVE" | "MOVE-CORRESPONDING" | "COMPUTE" | "ADD" | "SUBTRACT" | "MULTIPLY"

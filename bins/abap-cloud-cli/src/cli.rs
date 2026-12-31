@@ -242,6 +242,38 @@ pub enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Resolve Go-to-Definition (`F12` / `F3`) for an ABAP Cloud or CDS symbol at a 1-based position.
+    Def {
+        /// Workspace files/directories (or `<FILE>:<LINE>:<COL>` shorthand; defaults to `.`).
+        paths: Vec<String>,
+        /// Target file within the workspace (defaults to the single input file when omitted).
+        #[arg(long)]
+        file: Option<String>,
+        /// 1-based line number.
+        #[arg(long)]
+        line: Option<u32>,
+        /// 1-based UTF-16 column number.
+        #[arg(long)]
+        column: Option<u32>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Find all Where-Used references (`Shift+F12` / `Ctrl+Shift+G`) for a symbol across the workspace.
+    Refs {
+        /// Workspace files/directories (or `<FILE>:<LINE>:<COL>` shorthand; defaults to `.`).
+        paths: Vec<String>,
+        /// Target file within the workspace (defaults to the single input file when omitted).
+        #[arg(long)]
+        file: Option<String>,
+        /// 1-based line number.
+        #[arg(long)]
+        line: Option<u32>,
+        /// 1-based UTF-16 column number.
+        #[arg(long)]
+        column: Option<u32>,
+        #[arg(long)]
+        json: bool,
+    },
     /// Search workspace AFF objects, built-in `/DMO/*` schemas, and released stdlib classes.
     Search {
         /// Name or wildcard pattern (`*` and `?` supported; plain text does substring match).

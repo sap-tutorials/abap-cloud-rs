@@ -16,9 +16,9 @@ use abap_cloud_value::AbapType;
 
 use crate::diagnostics::{CloudDiagnostic, QuickFix, Severity, SourceLoc, Utf16Map};
 use crate::model::{
-    AssignCast, AssignOp, BinOp, CallReceiver, CorrespondingMapping, HirAttrDecl, HirCallArg,
-    HirClass, HirExpr, HirInterface, HirMethod, HirMethodSig, HirPlace, HirStmt, HirStmtKind,
-    MeshAssociation, MethodDefault, ParamKind, UnaryOp, Visibility,
+    AssignCast, AssignOp, BinOp, CallReceiver, CorrespondingMapping, DeleteSelector, HirAttrDecl,
+    HirCallArg, HirClass, HirExpr, HirInterface, HirMethod, HirMethodSig, HirPlace, HirStmt,
+    HirStmtKind, MeshAssociation, MethodDefault, ParamKind, StructGroup, UnaryOp, Visibility,
 };
 
 struct CheckerCtx<'a> {
@@ -27,6 +27,7 @@ struct CheckerCtx<'a> {
     global_types: &'a HashMap<String, AbapType>,
     sources: &'a HashMap<&'a str, &'a SourceText>,
     mesh_associations: &'a HashMap<String, Vec<MeshAssociation>>,
+    struct_groups: &'a HashMap<String, Vec<StructGroup>>,
 }
 
 struct MethodCheckEnv {
@@ -50,6 +51,7 @@ pub fn check_oo_visibility(
     global_types: &HashMap<String, AbapType>,
     sources: &HashMap<&str, &SourceText>,
     mesh_associations: &HashMap<String, Vec<MeshAssociation>>,
+    struct_groups: &HashMap<String, Vec<StructGroup>>,
     diagnostics: &mut Vec<CloudDiagnostic>,
 ) {
     let class_map: HashMap<&str, &HirClass> =
@@ -62,6 +64,7 @@ pub fn check_oo_visibility(
         global_types,
         sources,
         mesh_associations,
+        struct_groups,
     };
 
     // 1. Class inheritance / FINAL / REDEFINITION / ABSTRACT / INTERFACE completeness checks
@@ -335,6 +338,10 @@ fn std_class_implements(cls_upper: &str, intf_upper: &str) -> bool {
             | ("/DMO/CM_FLIGHT_MESSAGES", "IF_ABAP_BEHV_MESSAGE")
             | ("CL_CDS_TEST_ENVIRONMENT", "IF_CDS_TEST_ENVIRONMENT")
             | ("CL_OSQL_TEST_ENVIRONMENT", "IF_OSQL_TEST_ENVIRONMENT")
+            | ("CL_SXML_STRING_WRITER", "IF_SXML_WRITER" | "IF_SXML")
+            | ("CL_SXML_STRING_READER", "IF_SXML_READER" | "IF_SXML")
+            | ("IF_SXML_WRITER" | "IF_SXML_READER", "IF_SXML")
+            | ("CL_ABAP_RUNTIME", "IF_ABAP_RUNTIME")
     )
 }
 
@@ -376,15 +383,20 @@ fn is_known_stdlib_nominal(name_upper: &str) -> bool {
             | "CL_ABAP_CONTEXT_INFO"
             | "CL_ABAP_TYPEDESCR"
             | "CL_ABAP_DATADESCR"
+            | "CL_ABAP_COMPLEXDESCR"
             | "CL_ABAP_OBJECTDESCR"
             | "CL_ABAP_ELEMDESCR"
             | "CL_ABAP_STRUCTDESCR"
             | "CL_ABAP_TABLEDESCR"
+            | "CL_ABAP_REFDESCR"
             | "CL_ABAP_CLASSDESCR"
             | "CL_ABAP_INTFDESCR"
             | "CL_ABAP_REGEX"
             | "CL_ABAP_MATCHER"
             | "CL_ABAP_RANDOM_INT"
+            | "CL_ABAP_RANDOM_FLOAT"
+            | "CL_ABAP_RANDOM_PACKED"
+            | "CL_ABAP_RANDOM_DECFLOAT34"
             | "CL_ABAP_CONV_CODEPAGE"
             | "CL_ABAP_CHAR_UTILITIES"
             | "CL_ABAP_TSTMP"
@@ -399,6 +411,19 @@ fn is_known_stdlib_nominal(name_upper: &str) -> bool {
             | "CL_ABAP_FORMAT"
             | "XCO_CP"
             | "CL_ABAP_STRING_UTILITIES"
+            | "CL_SXML_STRING_WRITER"
+            | "CL_SXML_STRING_READER"
+            | "IF_SXML"
+            | "IF_SXML_NODE"
+            | "IF_SXML_WRITER"
+            | "IF_SXML_READER"
+            | "CL_ABAP_GZIP"
+            | "CL_ABAP_RUNTIME"
+            | "IF_ABAP_RUNTIME"
+            | "CL_ABAP_EXCEPTIONAL_VALUES"
+            | "CL_ABAP_DATFM"
+            | "CL_ABAP_TIMEFM"
+            | "CL_ABAP_BEHV_AUX"
     ) || name_upper.starts_with("CX_SY_")
 }
 
@@ -826,11 +851,19 @@ fn infer_expr_type(
                 AbapType::Struct(st) | AbapType::PolymorphicStruct(st) => st
                     .field_type(field)
                     .map(|t| resolve_type(t, caller_cls, ctx))
+                    .or_else(|| {
+                        find_struct_group(&st, field, caller_cls, ctx)
+                            .map(|g| AbapType::Struct(std::rc::Rc::clone(&g.ty)))
+                    })
                     .unwrap_or(AbapType::Any),
                 AbapType::DataRef(inner) => match resolve_type(&inner, caller_cls, ctx) {
                     AbapType::Struct(st) | AbapType::PolymorphicStruct(st) => st
                         .field_type(field)
                         .map(|t| resolve_type(t, caller_cls, ctx))
+                        .or_else(|| {
+                            find_struct_group(&st, field, caller_cls, ctx)
+                                .map(|g| AbapType::Struct(std::rc::Rc::clone(&g.ty)))
+                        })
                         .unwrap_or(AbapType::Any),
                     _ => AbapType::Any,
                 },
@@ -1112,11 +1145,19 @@ fn infer_place_type(
                 AbapType::Struct(st) | AbapType::PolymorphicStruct(st) => st
                     .field_type(field)
                     .map(|t| resolve_type(t, caller_cls, ctx))
+                    .or_else(|| {
+                        find_struct_group(&st, field, caller_cls, ctx)
+                            .map(|g| AbapType::Struct(std::rc::Rc::clone(&g.ty)))
+                    })
                     .unwrap_or(AbapType::Any),
                 AbapType::DataRef(inner) => match resolve_type(&inner, caller_cls, ctx) {
                     AbapType::Struct(st) | AbapType::PolymorphicStruct(st) => st
                         .field_type(field)
                         .map(|t| resolve_type(t, caller_cls, ctx))
+                        .or_else(|| {
+                            find_struct_group(&st, field, caller_cls, ctx)
+                                .map(|g| AbapType::Struct(std::rc::Rc::clone(&g.ty)))
+                        })
                         .unwrap_or(AbapType::Any),
                     _ => AbapType::Any,
                 },
@@ -1250,6 +1291,21 @@ fn check_assign_type_compat(
     }
 }
 
+fn find_struct_group<'a>(
+    st: &abap_cloud_value::StructType,
+    field: &str,
+    caller_cls: &str,
+    ctx: &'a CheckerCtx<'a>,
+) -> Option<&'a StructGroup> {
+    let sname = st.name.as_deref()?;
+    let qual = format!("{caller_cls}=>{sname}");
+    let groups = ctx
+        .struct_groups
+        .get(&qual)
+        .or_else(|| ctx.struct_groups.get(sname))?;
+    groups.iter().find(|g| g.name.eq_ignore_ascii_case(field))
+}
+
 fn check_struct_component(
     caller_cls: &str,
     base_ty: &AbapType,
@@ -1273,6 +1329,7 @@ fn check_struct_component(
     if let Some(st) = maybe_struct
         && !st.fields.is_empty()
         && st.field_index(field).is_none()
+        && find_struct_group(&st, field, caller_cls, ctx).is_none()
     {
         let sname = st.name.as_deref().unwrap_or("structure");
         report_diag(
@@ -1971,6 +2028,15 @@ fn check_stmts(
                     }
                     crate::model::LoopTarget::TransportingNoFields => {}
                 }
+                if let Some(fe) = &lp.from_idx {
+                    check_expr(caller_cls, fe, None, loc, env, ctx, diagnostics);
+                }
+                if let Some(te) = &lp.to_idx {
+                    check_expr(caller_cls, te, None, loc, env, ctx, diagnostics);
+                }
+                if let Some(se) = &lp.step {
+                    check_expr(caller_cls, se, None, loc, env, ctx, diagnostics);
+                }
                 if let Some(gb) = &lp.group_by {
                     if let Some(p) = &gb.into_group {
                         record_place_decls(p, loc, env);
@@ -2187,6 +2253,23 @@ fn check_stmts(
                     record_place_decls(p, loc, env);
                 }
                 check_place(caller_cls, table, true, loc, env, ctx, diagnostics);
+            }
+            HirStmtKind::DeleteTable { table, selector } => {
+                check_place(caller_cls, table, true, loc, env, ctx, diagnostics);
+                match selector {
+                    DeleteSelector::Index(e) => {
+                        check_expr(caller_cls, e, None, loc, env, ctx, diagnostics);
+                    }
+                    DeleteSelector::Range { from, to } => {
+                        if let Some(fe) = from {
+                            check_expr(caller_cls, fe, None, loc, env, ctx, diagnostics);
+                        }
+                        if let Some(te) = to {
+                            check_expr(caller_cls, te, None, loc, env, ctx, diagnostics);
+                        }
+                    }
+                    _ => {}
+                }
             }
             HirStmtKind::Select(sel) => {
                 match &sel.target {
@@ -2469,13 +2552,21 @@ fn check_method_call(
                     .map(|p| p.name.as_str())
                     .collect();
                 let has_positional = args.iter().any(|a| a.name.is_none());
+                let pref_satisfied = |req: &str| {
+                    has_positional
+                        && sig
+                            .preferred_param
+                            .as_deref()
+                            .is_some_and(|p| p.eq_ignore_ascii_case(req))
+                };
                 if !(mandatory_imp.len() == 1 && has_positional) {
                     for req in mandatory_imp {
-                        let supplied = args.iter().any(|a| {
-                            a.name
-                                .as_deref()
-                                .is_some_and(|n| n.eq_ignore_ascii_case(req))
-                        });
+                        let supplied = pref_satisfied(req)
+                            || args.iter().any(|a| {
+                                a.name
+                                    .as_deref()
+                                    .is_some_and(|n| n.eq_ignore_ascii_case(req))
+                            });
                         if !supplied {
                             report_diag(
                                 diagnostics,

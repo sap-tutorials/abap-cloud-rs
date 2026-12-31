@@ -12,7 +12,7 @@ use crate::rap_ir::{
     HirEmlCommit, HirEmlGetPermissions, HirEmlModify, HirEmlRead, HirEmlSetLocks, RapBdef,
 };
 use crate::sql_ir::{CdsViewDef, DbDmlKind, HirSelect, SelectIntoTarget, SqlExpr};
-use crate::srvd_dcl_lower::{DclRoleDef, ServiceDefinition};
+use crate::srvd_dcl_lower::{DclAspectDef, DclRoleDef, ServiceDefinition};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -39,11 +39,26 @@ pub struct HirWorkspace {
     pub bdefs: Vec<RapBdef>,
     pub services: Vec<ServiceDefinition>,
     pub dcl_roles: Vec<DclRoleDef>,
+    pub dcl_aspects: Vec<DclAspectDef>,
     pub ui_metadata: HashMap<String, EntityUiMetadata>,
     pub extra_tables: Vec<DdicTableSchema>,
     pub global_types: HashMap<String, AbapType>,
     pub mesh_associations: HashMap<String, Vec<MeshAssociation>>,
+    pub struct_groups: HashMap<String, Vec<StructGroup>>,
     pub diagnostics: Vec<CloudDiagnostic>,
+}
+
+/// Named group alias declared via `INCLUDE TYPE <struct> AS <group> [RENAMING WITH SUFFIX <suf>]`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StructGroup {
+    /// Uppercase group alias name (e.g. `HOME`).
+    pub name: String,
+    /// Optional uppercase suffix applied to flat fields (e.g. `_HOME`).
+    pub suffix: Option<String>,
+    /// Included structure type definition.
+    pub ty: std::rc::Rc<abap_cloud_value::StructType>,
+    /// 0-based start index of the included fields inside the enclosing `StructType::fields`.
+    pub start_idx: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -158,6 +173,12 @@ pub enum RapPrecheckOp {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RapAugmentOp {
+    Create,
+    Update,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RapHandlerKind {
     Create {
         entity: String,
@@ -211,6 +232,10 @@ pub enum RapHandlerKind {
         entity: String,
         op: RapPrecheckOp,
     },
+    Augment {
+        entity: String,
+        op: RapAugmentOp,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -224,6 +249,8 @@ pub struct HirMethodSig {
     pub is_for_testing: bool,
     pub visibility: Visibility,
     pub params: Vec<HirParam>,
+    /// Optional uppercase parameter name from `PREFERRED PARAMETER <p>`.
+    pub preferred_param: Option<String>,
     pub raising: Vec<String>,
     pub rap_handler: Option<RapHandlerKind>,
     /// `(event_name, source_class_or_interface)` for `METHODS m FOR EVENT <evt> OF <cls>`.
@@ -607,6 +634,7 @@ pub struct HirLoopAt {
     pub where_cond: Option<HirExpr>,
     pub from_idx: Option<HirExpr>,
     pub to_idx: Option<HirExpr>,
+    pub step: Option<HirExpr>,
     pub group_by: Option<LoopGroupBySpec>,
     pub body: Vec<HirStmt>,
 }
@@ -705,6 +733,10 @@ pub enum CompatibleTarget {
 #[derive(Debug, Clone)]
 pub enum DeleteSelector {
     Index(HirExpr),
+    Range {
+        from: Option<HirExpr>,
+        to: Option<HirExpr>,
+    },
     Where(HirExpr),
     AdjacentDuplicates(Vec<String>),
     Duplicates {
@@ -883,6 +915,9 @@ pub enum HirForClause {
         var_name: String,
         index_into: Option<String>,
         table_expr: HirExpr,
+        from_idx: Option<Box<HirExpr>>,
+        to_idx: Option<Box<HirExpr>>,
+        step: Option<Box<HirExpr>>,
         where_cond: Option<HirExpr>,
     },
     IterCond {
