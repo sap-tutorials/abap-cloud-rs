@@ -211,6 +211,8 @@ pub struct HirMethod {
     pub locals: Vec<HirLocalDecl>,
     pub body: Vec<HirStmt>,
     pub loc: SourceLoc,
+    /// Location of the `METHODS <name>` / `CLASS-METHODS <name>` declaration in `CLASS ... DEFINITION`.
+    pub decl_loc: Option<SourceLoc>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -487,6 +489,8 @@ pub enum HirStmtKind {
         event: String,
         from_expr: HirExpr,
     },
+    CommitWork,
+    RollbackWork,
     BreakPoint,
 }
 

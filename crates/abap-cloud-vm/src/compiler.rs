@@ -832,6 +832,8 @@ impl<'a> MethodSlotTable<'a> {
             | HirStmtKind::Return(None)
             | HirStmtKind::DbDml(_)
             | HirStmtKind::EmlRollback
+            | HirStmtKind::CommitWork
+            | HirStmtKind::RollbackWork
             | HirStmtKind::BreakPoint => {}
         }
     }

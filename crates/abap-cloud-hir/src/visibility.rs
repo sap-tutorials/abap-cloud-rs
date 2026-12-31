@@ -11,9 +11,10 @@
 
 use std::collections::{HashMap, HashSet};
 
+use abap_cloud_syntax::SourceText;
 use abap_cloud_value::AbapType;
 
-use crate::diagnostics::{CloudDiagnostic, Severity, SourceLoc};
+use crate::diagnostics::{CloudDiagnostic, QuickFix, Severity, SourceLoc, Utf16Map};
 use crate::model::{
     AssignOp, BinOp, CallReceiver, HirAttrDecl, HirCallArg, HirClass, HirExpr, HirInterface,
     HirMethod, HirMethodSig, HirPlace, HirStmt, HirStmtKind, ParamKind, UnaryOp, Visibility,
@@ -23,6 +24,7 @@ struct CheckerCtx<'a> {
     classes: &'a HashMap<&'a str, &'a HirClass>,
     interfaces: &'a HashMap<&'a str, &'a HirInterface>,
     global_types: &'a HashMap<String, AbapType>,
+    sources: &'a HashMap<&'a str, &'a SourceText>,
 }
 
 struct MethodCheckEnv {
@@ -31,6 +33,8 @@ struct MethodCheckEnv {
     declared: HashSet<String>,
     /// Uppercase variable names that cannot be reassigned (`FINAL(...)`, `CONSTANTS`, `IMPORTING` params).
     readonly_vars: HashSet<String>,
+    /// Source locations of inline `FINAL(var)` declarations for deterministic `FINAL(` -> `DATA(` Quick Fixes.
+    final_decl_locs: HashMap<String, SourceLoc>,
     /// Exception classes declared in the current method's `RAISING` clause.
     method_raising: Vec<String>,
     /// Exception classes actively caught by enclosing `TRY ... CATCH` blocks.
@@ -42,6 +46,7 @@ pub fn check_oo_visibility(
     classes: &[HirClass],
     interfaces: &[HirInterface],
     global_types: &HashMap<String, AbapType>,
+    sources: &HashMap<&str, &SourceText>,
     diagnostics: &mut Vec<CloudDiagnostic>,
 ) {
     let class_map: HashMap<&str, &HirClass> =
@@ -52,6 +57,7 @@ pub fn check_oo_visibility(
         classes: &class_map,
         interfaces: &intf_map,
         global_types,
+        sources,
     };
 
     // 1. Class inheritance / FINAL / REDEFINITION / ABSTRACT / INTERFACE completeness checks
@@ -59,7 +65,7 @@ pub fn check_oo_visibility(
         if cls.name == crate::lower::SCRATCHPAD_CLASS_NAME {
             continue;
         }
-        check_class_inheritance_rules(cls, &class_map, diagnostics);
+        check_class_inheritance_rules(cls, &class_map, sources, diagnostics);
         if !cls.is_abstract {
             check_concrete_class_completeness(cls, &class_map, &intf_map, diagnostics);
         }
@@ -78,6 +84,7 @@ pub fn check_oo_visibility(
 fn check_class_inheritance_rules(
     cls: &HirClass,
     classes: &HashMap<&str, &HirClass>,
+    sources: &HashMap<&str, &SourceText>,
     diagnostics: &mut Vec<CloudDiagnostic>,
 ) {
     let Some(sup_name) = &cls.superclass else {
@@ -114,25 +121,32 @@ fn check_class_inheritance_rules(
         }
         if let Some((sup_decl, sup_sig)) = resolve_method_sig(sup_name, mname, classes) {
             if sup_sig.is_final {
+                let diag_loc = m.decl_loc.as_ref().unwrap_or(&m.loc);
                 report_diag(
                     diagnostics,
                     "OO_FINAL_METHOD",
-                    &m.loc,
+                    diag_loc,
                     format!(
                         "Class `{}` cannot redefine FINAL method `{mname}` of `{sup_decl}`.",
                         cls.name
                     ),
                 );
             } else if !m.sig.is_redefinition && !sup_sig.is_abstract {
-                report_diag(
-                    diagnostics,
-                    "OO_MISSING_REDEFINITION",
-                    &m.loc,
-                    format!(
+                let diag_loc = m.decl_loc.as_ref().unwrap_or(&m.loc);
+                let quick_fix = m
+                    .decl_loc
+                    .as_ref()
+                    .and_then(|dloc| build_redefinition_quick_fix(dloc, mname, sources));
+                diagnostics.push(CloudDiagnostic {
+                    code: "OO_MISSING_REDEFINITION".into(),
+                    severity: Severity::Error,
+                    message: format!(
                         "Method `{mname}` in `{}` overrides `{sup_decl}=>{mname}` without `REDEFINITION`.",
                         cls.name
                     ),
-                );
+                    loc: diag_loc.clone(),
+                    quick_fix,
+                });
             }
         }
     }
@@ -577,6 +591,7 @@ fn build_method_check_env(
         types,
         declared,
         readonly_vars,
+        final_decl_locs: HashMap::new(),
         method_raising: method.sig.raising.clone(),
         active_catches: Vec::new(),
     }
@@ -1225,7 +1240,7 @@ fn report_diag(
     });
 }
 
-fn record_place_decls(place: &HirPlace, env: &mut MethodCheckEnv) {
+fn record_place_decls(place: &HirPlace, loc: &SourceLoc, env: &mut MethodCheckEnv) {
     if let HirPlace::Ident {
         name,
         inline_decl: true,
@@ -1235,8 +1250,134 @@ fn record_place_decls(place: &HirPlace, env: &mut MethodCheckEnv) {
         env.declared.insert(name.clone());
         if *is_final {
             env.readonly_vars.insert(name.clone());
+            env.final_decl_locs.insert(name.clone(), loc.clone());
         }
     }
+}
+
+fn is_rap_behavior_class(cls_name: &str, classes: &HashMap<&str, &HirClass>) -> bool {
+    if is_subclass_of_with_stdlib(cls_name, "CL_ABAP_BEHAVIOR_HANDLER", classes)
+        || is_subclass_of_with_stdlib(cls_name, "CL_ABAP_BEHAVIOR_SAVER", classes)
+        || is_subclass_of_with_stdlib(cls_name, "CL_ABAP_BEHAVIOR_SAVER_FAILED", classes)
+    {
+        return true;
+    }
+    classes
+        .get(cls_name)
+        .is_some_and(|c| c.methods.iter().any(|m| m.sig.rap_handler.is_some()))
+}
+
+fn build_redefinition_quick_fix(
+    decl_loc: &SourceLoc,
+    method_name: &str,
+    sources: &HashMap<&str, &SourceText>,
+) -> Option<QuickFix> {
+    let src = sources.get(decl_loc.file.as_str())?;
+    let text = src.text();
+    let start_s = decl_loc.start_byte as usize;
+    let end_s = decl_loc.end_byte as usize;
+    let slice = text.get(start_s..end_s)?;
+    if slice.is_empty() {
+        return None;
+    }
+    let (insert_byte, end_byte) = if let Some(before_dot) = slice.strip_suffix('.') {
+        let trimmed = before_dot.trim_end_matches([' ', '\t']);
+        let ins = decl_loc.start_byte + trimmed.len() as u32;
+        let dot_pos = decl_loc.end_byte - 1;
+        (ins, dot_pos)
+    } else {
+        let trimmed = slice.trim_end_matches([' ', '\t']);
+        let ins = decl_loc.start_byte + trimmed.len() as u32;
+        (ins, ins)
+    };
+    let u16_map = Utf16Map::new(text);
+    Some(QuickFix {
+        title: format!("Add `REDEFINITION` to method `{method_name}`"),
+        start_byte: insert_byte,
+        end_byte,
+        start_utf16: u16_map.byte_to_utf16(insert_byte),
+        end_utf16: u16_map.byte_to_utf16(end_byte),
+        replacement: " REDEFINITION".into(),
+    })
+}
+
+fn build_final_to_data_quick_fix(
+    var_name: &str,
+    decl_loc: &SourceLoc,
+    sources: &HashMap<&str, &SourceText>,
+) -> Option<QuickFix> {
+    let src = sources.get(decl_loc.file.as_str())?;
+    let text = src.text();
+    let start_s = decl_loc.start_byte as usize;
+    let end_s = decl_loc.end_byte as usize;
+    let slice = text.get(start_s..end_s)?;
+    let bytes = slice.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\'' | b'`' => {
+                let quote = bytes[i];
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == quote {
+                        if i + 1 < bytes.len() && bytes[i + 1] == quote {
+                            i += 2;
+                            continue;
+                        }
+                        i += 1;
+                        break;
+                    }
+                    i += 1;
+                }
+                continue;
+            }
+            _ => {}
+        }
+        let prev_is_ident = i > 0 && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+        if !prev_is_ident
+            && i + 6 <= bytes.len()
+            && slice.is_char_boundary(i)
+            && slice.is_char_boundary(i + 6)
+            && slice[i..i + 6].eq_ignore_ascii_case("FINAL(")
+        {
+            let mut j = i + 6;
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            let id_start = j;
+            while j < bytes.len()
+                && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_' || bytes[j] == b'/')
+            {
+                j += 1;
+            }
+            let id_end = j;
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if id_end > id_start
+                && j < bytes.len()
+                && bytes[j] == b')'
+                && slice[id_start..id_end].eq_ignore_ascii_case(var_name)
+            {
+                let u16_map = Utf16Map::new(text);
+                let start_byte = decl_loc.start_byte + i as u32;
+                let end_byte = start_byte + 6;
+                let start_utf16 = u16_map.byte_to_utf16(start_byte);
+                let end_utf16 = u16_map.byte_to_utf16(end_byte);
+                let raw_var = &slice[id_start..id_end];
+                return Some(QuickFix {
+                    title: format!("Change `FINAL({raw_var})` to `DATA({raw_var})`"),
+                    start_byte,
+                    end_byte,
+                    start_utf16,
+                    end_utf16,
+                    replacement: "DATA(".into(),
+                });
+            }
+        }
+        i += 1;
+    }
+    None
 }
 
 fn check_stmts(
@@ -1287,6 +1428,7 @@ fn check_stmts(
                     }
                     if *is_final {
                         env.readonly_vars.insert(name.clone());
+                        env.final_decl_locs.insert(name.clone(), loc.clone());
                     }
                     check_expr(caller_cls, value, None, loc, env, ctx, diagnostics);
                 } else {
@@ -1361,7 +1503,7 @@ fn check_stmts(
                 }
                 for a in args {
                     if let Some(tp) = &a.target_place {
-                        record_place_decls(tp, env);
+                        record_place_decls(tp, loc, env);
                         check_place(caller_cls, tp, true, loc, env, ctx, diagnostics);
                     } else {
                         check_expr(caller_cls, &a.expr, None, loc, env, ctx, diagnostics);
@@ -1381,14 +1523,14 @@ fn check_stmts(
                 param_table,
                 exception_table,
             } => {
-                record_place_decls(target, env);
+                record_place_decls(target, loc, env);
                 check_place(caller_cls, target, true, loc, env, ctx, diagnostics);
                 if let crate::model::DynamicName::Dynamic(ce) = class_name {
                     check_expr(caller_cls, ce, None, loc, env, ctx, diagnostics);
                 }
                 for a in args {
                     if let Some(tp) = &a.target_place {
-                        record_place_decls(tp, env);
+                        record_place_decls(tp, loc, env);
                         check_place(caller_cls, tp, true, loc, env, ctx, diagnostics);
                     } else {
                         check_expr(caller_cls, &a.expr, None, loc, env, ctx, diagnostics);
@@ -1490,7 +1632,7 @@ fn check_stmts(
                 match &lp.target {
                     crate::model::LoopTarget::Into { place, .. }
                     | crate::model::LoopTarget::ReferenceInto { place, .. } => {
-                        record_place_decls(place, env);
+                        record_place_decls(place, loc, env);
                         if let Some(rt) = &row_ty
                             && let HirPlace::Ident {
                                 name,
@@ -1513,7 +1655,7 @@ fn check_stmts(
                 }
                 if let Some(gb) = &lp.group_by {
                     if let Some(p) = &gb.into_group {
-                        record_place_decls(p, env);
+                        record_place_decls(p, loc, env);
                     }
                     if let Some(fs) = &gb.assigning_group_fs {
                         env.declared.insert(fs.clone());
@@ -1536,7 +1678,7 @@ fn check_stmts(
                 };
                 match target {
                     crate::model::ReadTarget::Into { place, .. } => {
-                        record_place_decls(place, env);
+                        record_place_decls(place, loc, env);
                         if let Some(rt) = &row_ty
                             && let HirPlace::Ident {
                                 name,
@@ -1548,7 +1690,7 @@ fn check_stmts(
                         }
                     }
                     crate::model::ReadTarget::ReferenceInto { place, .. } => {
-                        record_place_decls(place, env);
+                        record_place_decls(place, loc, env);
                         if let Some(rt) = &row_ty
                             && let HirPlace::Ident {
                                 name,
@@ -1653,7 +1795,7 @@ fn check_stmts(
                     env.declared.insert(fs.clone());
                 }
                 if let Some(p) = reference_into {
-                    record_place_decls(p, env);
+                    record_place_decls(p, loc, env);
                 }
                 check_place(caller_cls, table, true, loc, env, ctx, diagnostics);
             }
@@ -1690,7 +1832,7 @@ fn check_stmts(
                     env.declared.insert(fs.clone());
                 }
                 if let Some(p) = reference_into {
-                    record_place_decls(p, env);
+                    record_place_decls(p, loc, env);
                 }
                 check_place(caller_cls, table, true, loc, env, ctx, diagnostics);
             }
@@ -1717,7 +1859,7 @@ fn check_stmts(
                     env.declared.insert(fs.clone());
                 }
                 if let Some(p) = reference_into {
-                    record_place_decls(p, env);
+                    record_place_decls(p, loc, env);
                 }
                 check_place(caller_cls, table, true, loc, env, ctx, diagnostics);
             }
@@ -1725,11 +1867,11 @@ fn check_stmts(
                 match &sel.target {
                     crate::sql_ir::SelectIntoTarget::Table { place, .. }
                     | crate::sql_ir::SelectIntoTarget::WorkArea { place, .. } => {
-                        record_place_decls(place, env);
+                        record_place_decls(place, loc, env);
                     }
                     crate::sql_ir::SelectIntoTarget::ScalarList(list) => {
                         for p in list {
-                            record_place_decls(p, env);
+                            record_place_decls(p, loc, env);
                         }
                     }
                 }
@@ -1740,7 +1882,7 @@ fn check_stmts(
                     .into_iter()
                     .flatten()
                 {
-                    record_place_decls(p, env);
+                    record_place_decls(p, loc, env);
                 }
                 for op in &m.operations {
                     if let crate::rap_ir::EmlModifyOp::ExecuteAction {
@@ -1748,26 +1890,26 @@ fn check_stmts(
                         ..
                     } = op
                     {
-                        record_place_decls(r, env);
+                        record_place_decls(r, loc, env);
                     }
                 }
             }
             HirStmtKind::EmlRead(r) => {
                 for p in [&r.failed_target, &r.reported_target].into_iter().flatten() {
-                    record_place_decls(p, env);
+                    record_place_decls(p, loc, env);
                 }
                 for op in &r.reads {
                     if let Some(rt) = &op.result_target {
-                        record_place_decls(rt, env);
+                        record_place_decls(rt, loc, env);
                     }
                     if let Some(lt) = &op.link_target {
-                        record_place_decls(lt, env);
+                        record_place_decls(lt, loc, env);
                     }
                 }
             }
             HirStmtKind::EmlCommit(c) => {
                 for p in [&c.failed_target, &c.reported_target].into_iter().flatten() {
-                    record_place_decls(p, env);
+                    record_place_decls(p, loc, env);
                 }
             }
             HirStmtKind::EmlSetLocks(sl) => {
@@ -1778,7 +1920,7 @@ fn check_stmts(
                     .into_iter()
                     .flatten()
                 {
-                    record_place_decls(p, env);
+                    record_place_decls(p, loc, env);
                 }
             }
             HirStmtKind::EmlGetPermissions(gp) => {
@@ -1788,14 +1930,14 @@ fn check_stmts(
                     }
                     check_expr(caller_cls, &op.request, None, loc, env, ctx, diagnostics);
                     if let Some(rt) = &op.result_target {
-                        record_place_decls(rt, env);
+                        record_place_decls(rt, loc, env);
                     }
                 }
                 for p in [&gp.failed_target, &gp.reported_target]
                     .into_iter()
                     .flatten()
                 {
-                    record_place_decls(p, env);
+                    record_place_decls(p, loc, env);
                 }
             }
             HirStmtKind::RaiseEntityEvent { from_expr, .. } => {
@@ -1807,10 +1949,10 @@ fn check_stmts(
                 ..
             } => {
                 if let Some(p) = into_table {
-                    record_place_decls(p, env);
+                    record_place_decls(p, loc, env);
                 }
                 for p in into_vars {
-                    record_place_decls(p, env);
+                    record_place_decls(p, loc, env);
                 }
             }
             HirStmtKind::Find {
@@ -1826,10 +1968,10 @@ fn check_stmts(
                     .into_iter()
                     .flatten()
                 {
-                    record_place_decls(p, env);
+                    record_place_decls(p, loc, env);
                 }
                 for p in submatches {
-                    record_place_decls(p, env);
+                    record_place_decls(p, loc, env);
                 }
             }
             HirStmtKind::ReplaceIn {
@@ -1854,7 +1996,7 @@ fn check_stmts(
                 .into_iter()
                 .flatten()
                 {
-                    record_place_decls(p, env);
+                    record_place_decls(p, loc, env);
                 }
             }
             HirStmtKind::ConvertTimeStamp {
@@ -1863,16 +2005,16 @@ fn check_stmts(
                 ..
             } => {
                 for p in [into_date, into_time].into_iter().flatten() {
-                    record_place_decls(p, env);
+                    record_place_decls(p, loc, env);
                 }
             }
             HirStmtKind::ConvertDateToTimeStamp { into_timestamp, .. } => {
-                record_place_decls(into_timestamp, env);
+                record_place_decls(into_timestamp, loc, env);
             }
             HirStmtKind::GetTimeStamp { target }
             | HirStmtKind::Concatenate { target, .. }
             | HirStmtKind::CreateData { target, .. } => {
-                record_place_decls(target, env);
+                record_place_decls(target, loc, env);
             }
             HirStmtKind::CallTransformation {
                 result_raw,
@@ -1880,10 +2022,34 @@ fn check_stmts(
                 ..
             } => {
                 if let Some(p) = result_raw {
-                    record_place_decls(p, env);
+                    record_place_decls(p, loc, env);
                 }
                 for (_, p) in results {
-                    record_place_decls(p, env);
+                    record_place_decls(p, loc, env);
+                }
+            }
+            HirStmtKind::CommitWork | HirStmtKind::RollbackWork
+                if is_rap_behavior_class(caller_cls, ctx.classes) =>
+            {
+                let already_reported = diagnostics.iter().any(|d| {
+                    d.code == "CLOUD_RAP_NO_COMMIT_WORK"
+                        && d.loc.file == loc.file
+                        && d.loc.start_byte == loc.start_byte
+                });
+                if !already_reported {
+                    let kw = if matches!(stmt.kind, HirStmtKind::RollbackWork) {
+                        "ROLLBACK WORK"
+                    } else {
+                        "COMMIT WORK"
+                    };
+                    report_diag(
+                        diagnostics,
+                        "CLOUD_RAP_NO_COMMIT_WORK",
+                        loc,
+                        format!(
+                            "Explicit `{kw}` inside RAP behavior handler/saver class `{caller_cls}` violates the RAP transactional LUW. Let the RAP framework manage commits and rollbacks via the save sequence."
+                        ),
+                    );
                 }
             }
             _ => {}
@@ -2092,14 +2258,19 @@ fn check_place(
                     format!("Undeclared variable `{name}` in `{caller_cls}`."),
                 );
             } else if env.readonly_vars.contains(name) {
-                report_diag(
-                    diagnostics,
-                    "SEMANTIC_FINAL_WRITE",
-                    loc,
-                    format!(
+                let quick_fix = env
+                    .final_decl_locs
+                    .get(name)
+                    .and_then(|dloc| build_final_to_data_quick_fix(name, dloc, ctx.sources));
+                diagnostics.push(CloudDiagnostic {
+                    code: "SEMANTIC_FINAL_WRITE".into(),
+                    severity: Severity::Error,
+                    message: format!(
                         "Cannot modify read-only/FINAL/IMPORTING variable `{name}` in `{caller_cls}`."
                     ),
-                );
+                    loc: loc.clone(),
+                    quick_fix,
+                });
             }
         }
         HirPlace::Attr { receiver, attr } => {
@@ -2227,7 +2398,7 @@ fn check_expr(
             );
             for a in args {
                 if let Some(tp) = &a.target_place {
-                    record_place_decls(tp, env);
+                    record_place_decls(tp, loc, env);
                     check_place(caller_cls, tp, true, loc, env, ctx, diagnostics);
                 } else {
                     check_expr(caller_cls, &a.expr, None, loc, env, ctx, diagnostics);

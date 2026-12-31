@@ -944,4 +944,458 @@ define abstract entity ZCustom_Param {
             "comments/strings must be excluded: {base_refs:?}"
         );
     }
+
+    #[test]
+    fn s2_wt2_gatekeeper_detects_all_classic_r3_statements_without_lowering_duplicates() {
+        let src = concat!(
+            "CALL FUNCTION 'BAPI_USER_GET_DETAIL'.\n",
+            "SUBMIT zclassic_prog WITH p_x = 1 AND RETURN.\n",
+            "LEAVE TO TRANSACTION 'SE38'.\n",
+            "LEAVE PROGRAM.\n",
+            "LEAVE LIST-PROCESSING.\n",
+            "OPEN DATASET lv_file FOR OUTPUT.\n",
+            "READ DATASET lv_file INTO lv_line.\n",
+            "TRANSFER lv_line TO lv_file.\n",
+            "CLOSE DATASET lv_file.\n",
+            "DELETE DATASET lv_file.\n",
+            "EXPORT lv_a = lv_a TO MEMORY ID 'ZID'.\n",
+            "EXPORT lv_a TO DATABASE indx(za) ID 'ZID'.\n",
+            "EXPORT lv_a TO SHARED BUFFER indx(za) ID 'ZID'.\n",
+            "IMPORT lv_a = lv_a FROM MEMORY ID 'ZID'.\n",
+            "IMPORT lv_a FROM DATABASE indx(za) ID 'ZID'.\n",
+            "IMPORT lv_a FROM SHARED BUFFER indx(za) ID 'ZID'.\n",
+            "FIELD-GROUPS header.\n",
+            "EXTRACT header.\n",
+            "ON CHANGE OF lv_a.\n",
+            "ENDON.\n",
+            "RANGES lr_id FOR lv_id.\n",
+            "SEARCH lv_str FOR 'abc'.\n",
+            "OVERLAY lv_dst WITH lv_src.\n",
+            "GENERATE SUBROUTINE POOL lt_src NAME lv_prog.\n",
+            "INSERT REPORT lv_prog FROM lt_src.\n",
+            "READ REPORT lv_prog INTO lt_src.\n",
+            "SYSTEM-CALL OBJMGR CLONE lv_a TO lv_b.\n",
+        );
+
+        let ws = lower_workspace(&[SourceFileInput {
+            name: "zclassic.abap".into(),
+            content: src.into(),
+        }]);
+        let codes: Vec<&str> = ws.diagnostics.iter().map(|d| d.code.as_str()).collect();
+        assert!(
+            !codes.contains(&"HIR_LOWER_ERROR") && !codes.contains(&"SYNTAX_ERROR"),
+            "Gatekeeper-flagged statements must skip silently in lower.rs: {codes:?}"
+        );
+        assert_eq!(
+            codes
+                .iter()
+                .filter(|&&c| c == "CLOUD_NO_CALL_FUNCTION")
+                .count(),
+            1
+        );
+        assert_eq!(
+            codes
+                .iter()
+                .filter(|&&c| c == "CLOUD_NO_CLASSIC_CONTROL")
+                .count(),
+            4
+        );
+        assert_eq!(
+            codes
+                .iter()
+                .filter(|&&c| c == "CLOUD_NO_DATASET_IO")
+                .count(),
+            5
+        );
+        assert_eq!(
+            codes
+                .iter()
+                .filter(|&&c| c == "CLOUD_NO_ABAP_MEMORY")
+                .count(),
+            6
+        );
+        assert_eq!(
+            codes
+                .iter()
+                .filter(|&&c| c == "CLOUD_NO_FIELD_GROUPS")
+                .count(),
+            2
+        );
+        assert_eq!(
+            codes
+                .iter()
+                .filter(|&&c| c == "CLOUD_OBSOLETE_ON_CHANGE")
+                .count(),
+            1
+        );
+        assert_eq!(
+            codes
+                .iter()
+                .filter(|&&c| c == "CLOUD_OBSOLETE_RANGES")
+                .count(),
+            1
+        );
+        assert_eq!(
+            codes
+                .iter()
+                .filter(|&&c| c == "CLOUD_OBSOLETE_SEARCH")
+                .count(),
+            1
+        );
+        assert_eq!(
+            codes
+                .iter()
+                .filter(|&&c| c == "CLOUD_OBSOLETE_OVERLAY")
+                .count(),
+            1
+        );
+        assert_eq!(
+            codes
+                .iter()
+                .filter(|&&c| c == "CLOUD_NO_DYNAMIC_GEN")
+                .count(),
+            4
+        );
+    }
+
+    #[test]
+    fn s2_wt2_gatekeeper_allows_call_method_call_transformation_and_keyword_named_variables() {
+        let src = r#"
+CLASS zcl_safe DEFINITION PUBLIC FINAL CREATE PUBLIC.
+  PUBLIC SECTION.
+    METHODS helper.
+    METHODS run.
+ENDCLASS.
+CLASS zcl_safe IMPLEMENTATION.
+  METHOD helper.
+  ENDMETHOD.
+  METHOD run.
+    DATA leave TYPE string.
+    DATA submit TYPE i.
+    DATA transfer TYPE i.
+    DATA export TYPE i.
+    DATA import TYPE i.
+    DATA extract TYPE i.
+    DATA ranges TYPE i.
+    DATA search TYPE string.
+    DATA overlay TYPE string.
+    leave = 'stay'.
+    submit = 10.
+    submit += 5.
+    transfer = 1.
+    export = 2.
+    import = 3.
+    extract = 4.
+    ranges = 5.
+    search = 'ok'.
+    overlay = 'ok'.
+    CALL METHOD me->helper.
+    DATA lv_xml TYPE string.
+    CALL TRANSFORMATION id SOURCE val = leave RESULT XML lv_xml.
+  ENDMETHOD.
+ENDCLASS.
+"#;
+        let ws = lower_workspace(&[SourceFileInput {
+            name: "zcl_safe.clas.abap".into(),
+            content: src.into(),
+        }]);
+        assert!(
+            !ws.has_errors(),
+            "Valid ABAP Cloud code should not be flagged by Gatekeeper: {:?}",
+            ws.diagnostics
+        );
+    }
+
+    #[test]
+    fn s2_wt2_ranges_and_search_quick_fixes_roundtrip_with_crlf_and_unicode() {
+        let src = concat!(
+            "\" Grüß Gott 🚀\r\n",
+            "DATA lv_str TYPE string VALUE 'hello abc world'.\r\n",
+            "RANGES lr_id FOR i.\r\n",
+            "SEARCH lv_str FOR 'abc'.\r\n",
+        );
+        let diags = lint_file("zfix_rs.abap", src);
+        let ranges_d = diags
+            .iter()
+            .find(|d| d.code == "CLOUD_OBSOLETE_RANGES")
+            .expect("CLOUD_OBSOLETE_RANGES");
+        assert_eq!(
+            ranges_d.quick_fix.as_ref().unwrap().replacement,
+            "DATA lr_id TYPE RANGE OF i."
+        );
+        let search_d = diags
+            .iter()
+            .find(|d| d.code == "CLOUD_OBSOLETE_SEARCH")
+            .expect("CLOUD_OBSOLETE_SEARCH");
+        assert_eq!(
+            search_d.quick_fix.as_ref().unwrap().replacement,
+            "FIND 'abc' IN lv_str."
+        );
+
+        let (fixed, applied) = apply_quick_fixes(src, &diags, &[]);
+        assert_eq!(applied.len(), 2);
+        assert_eq!(
+            fixed,
+            concat!(
+                "\" Grüß Gott 🚀\r\n",
+                "DATA lv_str TYPE string VALUE 'hello abc world'.\r\n",
+                "DATA lr_id TYPE RANGE OF i.\r\n",
+                "FIND 'abc' IN lv_str.\r\n",
+            )
+        );
+        let recheck = lower_workspace(&[SourceFileInput {
+            name: "zfix_rs.abap".into(),
+            content: fixed,
+        }]);
+        assert!(
+            !recheck.has_errors(),
+            "Fixed RANGES/SEARCH code should lower cleanly: {:?}",
+            recheck.diagnostics
+        );
+    }
+
+    #[test]
+    fn s2_wt2_rap_handler_and_saver_reject_commit_and_rollback_work() {
+        // 1. Single-file handler + saver + non-RAP class
+        let single = r#"
+CLASS lhc_travel DEFINITION INHERITING FROM cl_abap_behavior_handler.
+  PRIVATE SECTION.
+    METHODS validate_price FOR VALIDATE ON SAVE
+      IMPORTING keys FOR travel~validate_price.
+ENDCLASS.
+CLASS lhc_travel IMPLEMENTATION.
+  METHOD validate_price.
+    COMMIT WORK.
+  ENDMETHOD.
+ENDCLASS.
+
+CLASS lsc_travel DEFINITION INHERITING FROM cl_abap_behavior_saver.
+  PROTECTED SECTION.
+    METHODS save_modified REDEFINITION.
+ENDCLASS.
+CLASS lsc_travel IMPLEMENTATION.
+  METHOD save_modified.
+    ROLLBACK WORK.
+  ENDMETHOD.
+ENDCLASS.
+
+CLASS lcl_handler_by_method DEFINITION.
+  PRIVATE SECTION.
+    METHODS det_status FOR DETERMINE ON MODIFY
+      IMPORTING keys FOR travel~det_status.
+ENDCLASS.
+CLASS lcl_handler_by_method IMPLEMENTATION.
+  METHOD det_status.
+    COMMIT WORK.
+  ENDMETHOD.
+ENDCLASS.
+
+CLASS zcl_normal DEFINITION PUBLIC FINAL CREATE PUBLIC.
+  PUBLIC SECTION.
+    METHODS run.
+ENDCLASS.
+CLASS zcl_normal IMPLEMENTATION.
+  METHOD run.
+    COMMIT WORK.
+    ROLLBACK WORK.
+  ENDMETHOD.
+ENDCLASS.
+"#;
+        let ws = lower_workspace(&[SourceFileInput {
+            name: "zbp_travel.clas.locals_imp.abap".into(),
+            content: single.into(),
+        }]);
+        let rap_diags: Vec<&CloudDiagnostic> = ws
+            .diagnostics
+            .iter()
+            .filter(|d| d.code == "CLOUD_RAP_NO_COMMIT_WORK")
+            .collect();
+        assert_eq!(
+            rap_diags.len(),
+            3,
+            "expected exactly 3 CLOUD_RAP_NO_COMMIT_WORK diagnostics (no duplicates, normal class allowed): {rap_diags:?}"
+        );
+        assert!(rap_diags.iter().all(|d| d.severity == Severity::Error));
+
+        // 2. Multi-file split (DEFINITION in locals_def, IMPLEMENTATION in locals_imp)
+        let def_file = r#"
+CLASS lhc_booking DEFINITION INHERITING FROM cl_abap_behavior_handler.
+  PRIVATE SECTION.
+    METHODS check_dates FOR VALIDATE ON SAVE
+      IMPORTING keys FOR booking~check_dates.
+ENDCLASS.
+"#;
+        let imp_file = r#"
+CLASS lhc_booking IMPLEMENTATION.
+  METHOD check_dates.
+    IF 1 = 1.
+      COMMIT WORK.
+    ENDIF.
+  ENDMETHOD.
+ENDCLASS.
+"#;
+        let multi_ws = lower_workspace(&[
+            SourceFileInput {
+                name: "zbp_booking.clas.locals_def.abap".into(),
+                content: def_file.into(),
+            },
+            SourceFileInput {
+                name: "zbp_booking.clas.locals_imp.abap".into(),
+                content: imp_file.into(),
+            },
+        ]);
+        let multi_rap: Vec<&CloudDiagnostic> = multi_ws
+            .diagnostics
+            .iter()
+            .filter(|d| d.code == "CLOUD_RAP_NO_COMMIT_WORK")
+            .collect();
+        assert_eq!(
+            multi_rap.len(),
+            1,
+            "expected cross-file CLOUD_RAP_NO_COMMIT_WORK: {multi_rap:?}"
+        );
+        assert_eq!(multi_rap[0].loc.file, "zbp_booking.clas.locals_imp.abap");
+    }
+
+    #[test]
+    fn s2_wt2_oo_missing_redefinition_quick_fix_standalone_and_chained_crlf() {
+        let src = concat!(
+            "\" ÄÖÜ — café 🚀\r\n",
+            "CLASS lcl_base DEFINITION.\r\n",
+            "  PUBLIC SECTION.\r\n",
+            "    METHODS alpha.\r\n",
+            "    METHODS beta.\r\n",
+            "    METHODS gamma.\r\n",
+            "ENDCLASS.\r\n",
+            "CLASS lcl_base IMPLEMENTATION.\r\n",
+            "  METHOD alpha.\r\n",
+            "  ENDMETHOD.\r\n",
+            "  METHOD beta.\r\n",
+            "  ENDMETHOD.\r\n",
+            "  METHOD gamma.\r\n",
+            "  ENDMETHOD.\r\n",
+            "ENDCLASS.\r\n",
+            "CLASS lcl_sub DEFINITION INHERITING FROM lcl_base.\r\n",
+            "  PUBLIC SECTION.\r\n",
+            "    METHODS alpha.\r\n",
+            "    METHODS:\r\n",
+            "      beta,\r\n",
+            "      gamma.\r\n",
+            "ENDCLASS.\r\n",
+            "CLASS lcl_sub IMPLEMENTATION.\r\n",
+            "  METHOD alpha.\r\n",
+            "  ENDMETHOD.\r\n",
+            "  METHOD beta.\r\n",
+            "  ENDMETHOD.\r\n",
+            "  METHOD gamma.\r\n",
+            "  ENDMETHOD.\r\n",
+            "ENDCLASS.\r\n",
+        );
+        let ws = lower_workspace(&[SourceFileInput {
+            name: "zcl_redef.clas.abap".into(),
+            content: src.into(),
+        }]);
+        let redef_diags: Vec<&CloudDiagnostic> = ws
+            .diagnostics
+            .iter()
+            .filter(|d| d.code == "OO_MISSING_REDEFINITION")
+            .collect();
+        assert_eq!(redef_diags.len(), 3, "diags: {:?}", ws.diagnostics);
+        assert!(
+            redef_diags.iter().all(|d| d.quick_fix.is_some()),
+            "every OO_MISSING_REDEFINITION should have a QuickFix: {redef_diags:?}"
+        );
+
+        let (fixed, applied) = apply_quick_fixes(src, &ws.diagnostics, &[]);
+        assert_eq!(applied.len(), 3);
+        assert!(fixed.contains("METHODS alpha REDEFINITION.\r\n"));
+        assert!(fixed.contains("beta REDEFINITION,\r\n"));
+        assert!(fixed.contains("gamma REDEFINITION.\r\n"));
+
+        let recheck = lower_workspace(&[SourceFileInput {
+            name: "zcl_redef.clas.abap".into(),
+            content: fixed,
+        }]);
+        assert!(
+            !recheck.has_errors(),
+            "Fixed REDEFINITION class should lower cleanly: {:?}",
+            recheck.diagnostics
+        );
+    }
+
+    #[test]
+    fn s2_wt2_semantic_final_write_quick_fix_crlf_unicode_and_multi_write() {
+        let src = concat!(
+            "\" Grüß Gott 🚀\r\n",
+            "FINAL(lv_x) = 10.\r\n",
+            "SPLIT 'a,b' AT ',' INTO FINAL(lv_a) FINAL(lv_b).\r\n",
+            "lv_x = 20.\r\n",
+            "lv_x = 30.\r\n",
+            "lv_b = 'z'.\r\n",
+        );
+        let ws = lower_workspace(&[SourceFileInput {
+            name: "zfinal.abap".into(),
+            content: src.into(),
+        }]);
+        let final_diags: Vec<&CloudDiagnostic> = ws
+            .diagnostics
+            .iter()
+            .filter(|d| d.code == "SEMANTIC_FINAL_WRITE")
+            .collect();
+        assert_eq!(final_diags.len(), 3, "diags: {:?}", ws.diagnostics);
+        assert!(final_diags.iter().all(|d| d.quick_fix.is_some()));
+
+        let (fixed, applied) = apply_quick_fixes(src, &ws.diagnostics, &[]);
+        // Two writes to lv_x share one declaration edit; lv_b gets its own edit -> 2 applied edits
+        assert_eq!(applied.len(), 2, "applied: {applied:?}");
+        assert_eq!(
+            fixed,
+            concat!(
+                "\" Grüß Gott 🚀\r\n",
+                "DATA(lv_x) = 10.\r\n",
+                "SPLIT 'a,b' AT ',' INTO FINAL(lv_a) DATA(lv_b).\r\n",
+                "lv_x = 20.\r\n",
+                "lv_x = 30.\r\n",
+                "lv_b = 'z'.\r\n",
+            )
+        );
+
+        let recheck = lower_workspace(&[SourceFileInput {
+            name: "zfinal.abap".into(),
+            content: fixed,
+        }]);
+        assert!(
+            !recheck.has_errors(),
+            "Fixed FINAL->DATA code should lower cleanly: {:?}",
+            recheck.diagnostics
+        );
+    }
+
+    #[test]
+    fn s2_wt2_semantic_final_write_on_importing_param_has_no_quick_fix() {
+        let src = r#"
+CLASS zcl_imp DEFINITION PUBLIC FINAL CREATE PUBLIC.
+  PUBLIC SECTION.
+    METHODS bump IMPORTING iv_n TYPE i.
+ENDCLASS.
+CLASS zcl_imp IMPLEMENTATION.
+  METHOD bump.
+    iv_n = 99.
+  ENDMETHOD.
+ENDCLASS.
+"#;
+        let ws = lower_workspace(&[SourceFileInput {
+            name: "zcl_imp.clas.abap".into(),
+            content: src.into(),
+        }]);
+        let diag = ws
+            .diagnostics
+            .iter()
+            .find(|d| d.code == "SEMANTIC_FINAL_WRITE")
+            .expect("SEMANTIC_FINAL_WRITE on IMPORTING param");
+        assert!(
+            diag.quick_fix.is_none(),
+            "IMPORTING parameter write should not get a FINAL->DATA QuickFix"
+        );
+    }
 }

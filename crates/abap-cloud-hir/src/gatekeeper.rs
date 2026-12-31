@@ -3,8 +3,10 @@
 //! Inspects the lossless `abap-cloud-syntax` CST and rejects classic R/3 statements
 //! with educational Cloud-migration explanations and 1-click Quick Fixes.
 
+use std::collections::HashSet;
+
 use abap_cloud_syntax::abap::SyntaxKind as K;
-use abap_cloud_syntax::abap::ast::{AstNode, SourceFile, Statement};
+use abap_cloud_syntax::abap::ast::{AstNode, Block, SourceFile, Statement};
 use abap_cloud_syntax::{LineIndex, Span};
 
 use crate::diagnostics::{CloudDiagnostic, QuickFix, Severity, SourceLoc, Utf16Map};
@@ -42,37 +44,89 @@ pub fn check_abap_cloud_rules(
 ) -> Vec<CloudDiagnostic> {
     let mut out = Vec::new();
 
+    let mut rap_behavior_classes: HashSet<String> = HashSet::new();
+
     for blk in sf.blocks() {
         if matches!(blk.kind(), K::ClassDefinitionBlock | K::InterfaceBlock)
             && let Some(name) = blk.name()
-            && !is_allowed_playground_object_name(&name)
         {
-            let range = blk.syntax().text_range();
-            let span = Span::new(range.start().into(), range.end().into());
-            let loc = SourceLoc::from_span_utf16(file_name, line_index, u16_map, span);
-            let kind_label = if blk.kind() == K::InterfaceBlock {
-                "interface"
-            } else {
-                "class"
-            };
-            out.push(CloudDiagnostic {
-                code: "CLOUD_SAP_NAMESPACE".into(),
-                severity: Severity::Error,
-                message: format!(
-                    "Declaring {kind_label} `{name}` in an SAP-reserved namespace is forbidden in the ABAP Cloud Playground. Use a customer (`Z*` / `Y*`), local (`LCL_*` / `LIF_*` / `LTCL_*` / `LHC_*` / `LCX_*`), or `/DMO/*` name."
-                ),
-                loc,
-                quick_fix: None,
-            });
+            if !is_allowed_playground_object_name(&name) {
+                let range = blk.syntax().text_range();
+                let span = Span::new(range.start().into(), range.end().into());
+                let loc = SourceLoc::from_span_utf16(file_name, line_index, u16_map, span);
+                let kind_label = if blk.kind() == K::InterfaceBlock {
+                    "interface"
+                } else {
+                    "class"
+                };
+                out.push(CloudDiagnostic {
+                    code: "CLOUD_SAP_NAMESPACE".into(),
+                    severity: Severity::Error,
+                    message: format!(
+                        "Declaring {kind_label} `{name}` in an SAP-reserved namespace is forbidden in the ABAP Cloud Playground. Use a customer (`Z*` / `Y*`), local (`LCL_*` / `LIF_*` / `LTCL_*` / `LHC_*` / `LCX_*`), or `/DMO/*` name."
+                    ),
+                    loc,
+                    quick_fix: None,
+                });
+            }
+            if blk.kind() == K::ClassDefinitionBlock && is_rap_behavior_class_def(&blk) {
+                rap_behavior_classes.insert(name.to_ascii_uppercase());
+            }
+        }
+    }
+
+    if !rap_behavior_classes.is_empty() {
+        for blk in sf.blocks() {
+            if blk.kind() == K::ClassImplementationBlock
+                && let Some(name) = blk.name()
+                && rap_behavior_classes.contains(&name.to_ascii_uppercase())
+            {
+                for stmt in blk.syntax().descendants().filter_map(Statement::cast) {
+                    if matches!(stmt.kind(), K::CommitWorkStmt | K::RollbackWorkStmt) {
+                        let range = stmt.trimmed_range();
+                        let start_b: u32 = range.start().into();
+                        let end_b: u32 = if stmt.chain().is_some() {
+                            range.end().into()
+                        } else {
+                            stmt.period()
+                                .map_or_else(|| range.end().into(), |p| p.text_range().end().into())
+                        };
+                        let loc = SourceLoc::from_span_utf16(
+                            file_name,
+                            line_index,
+                            u16_map,
+                            Span::new(start_b, end_b),
+                        );
+                        let kw = if stmt.kind() == K::RollbackWorkStmt {
+                            "ROLLBACK WORK"
+                        } else {
+                            "COMMIT WORK"
+                        };
+                        out.push(CloudDiagnostic {
+                            code: "CLOUD_RAP_NO_COMMIT_WORK".into(),
+                            severity: Severity::Error,
+                            message: format!(
+                                "Explicit `{kw}` inside RAP behavior handler/saver class `{}` violates the RAP transactional LUW. Let the RAP framework manage commits and rollbacks via the save sequence.",
+                                name.to_ascii_uppercase()
+                            ),
+                            loc,
+                            quick_fix: None,
+                        });
+                    }
+                }
+            }
         }
     }
 
     for stmt in sf.statements() {
         let range = stmt.trimmed_range();
         let start_b: u32 = range.start().into();
-        let end_b: u32 = stmt
-            .period()
-            .map_or_else(|| range.end().into(), |p| p.text_range().end().into());
+        let end_b: u32 = if stmt.chain().is_some() {
+            range.end().into()
+        } else {
+            stmt.period()
+                .map_or_else(|| range.end().into(), |p| p.text_range().end().into())
+        };
         let span = Span::new(start_b, end_b);
         let loc = SourceLoc::from_span_utf16(file_name, line_index, u16_map, span);
         let start_u16 = loc.start_utf16;
@@ -220,6 +274,122 @@ pub fn check_abap_cloud_rules(
                     code: "CLOUD_NO_EXEC_SQL".into(),
                     severity: Severity::Error,
                     message: "Native `EXEC SQL` is forbidden in ABAP Cloud. Use ABAP SQL (`SELECT`) over CDS View Entities.".into(),
+                    loc,
+                    quick_fix: None,
+                });
+            }
+            K::CallFunctionStmt => {
+                out.push(CloudDiagnostic {
+                    code: "CLOUD_NO_CALL_FUNCTION".into(),
+                    severity: Severity::Error,
+                    message: "Classic function module calls (`CALL FUNCTION`) are forbidden in ABAP Cloud (`abap_for_cloud_development`). Use released ABAP Cloud APIs/classes or RAP Business Objects.".into(),
+                    loc,
+                    quick_fix: None,
+                });
+            }
+            K::SubmitStmt | K::LeaveStmt => {
+                out.push(CloudDiagnostic {
+                    code: "CLOUD_NO_CLASSIC_CONTROL".into(),
+                    severity: Severity::Error,
+                    message: format!(
+                        "Classic program control statement `{}` is forbidden in ABAP Cloud. Structure application flow with ABAP OO classes, RAP actions, or Application Jobs.",
+                        stmt.keywords()
+                    ),
+                    loc,
+                    quick_fix: None,
+                });
+            }
+            K::OpenDatasetStmt
+            | K::ReadDatasetStmt
+            | K::TransferStmt
+            | K::CloseDatasetStmt
+            | K::DeleteDatasetStmt => {
+                out.push(CloudDiagnostic {
+                    code: "CLOUD_NO_DATASET_IO".into(),
+                    severity: Severity::Error,
+                    message: format!(
+                        "Direct application-server file I/O (`{}`) is forbidden in ABAP Cloud. Use HTTP/OData APIs, cloud object storage, or RAP Large Objects.",
+                        stmt.keywords()
+                    ),
+                    loc,
+                    quick_fix: None,
+                });
+            }
+            K::ExportStmt | K::ImportStmt => {
+                out.push(CloudDiagnostic {
+                    code: "CLOUD_NO_ABAP_MEMORY".into(),
+                    severity: Severity::Error,
+                    message: format!(
+                        "Classic ABAP Memory / Shared Buffer / INDX cluster statement `{}` is forbidden in ABAP Cloud. Pass data explicitly via typed parameters, class state, or persistent database tables.",
+                        stmt.keywords()
+                    ),
+                    loc,
+                    quick_fix: None,
+                });
+            }
+            K::FieldGroupsStmt | K::ExtractStmt => {
+                out.push(CloudDiagnostic {
+                    code: "CLOUD_NO_FIELD_GROUPS".into(),
+                    severity: Severity::Error,
+                    message: format!(
+                        "Obsolete extract dataset statement `{}` is forbidden in ABAP Cloud. Use typed internal tables with `SORT` and `LOOP AT ... GROUP BY`.",
+                        stmt.keywords()
+                    ),
+                    loc,
+                    quick_fix: None,
+                });
+            }
+            K::OnChangeOfStmt => {
+                out.push(CloudDiagnostic {
+                    code: "CLOUD_OBSOLETE_ON_CHANGE".into(),
+                    severity: Severity::Error,
+                    message: "Obsolete `ON CHANGE OF` control-break statement is forbidden in ABAP Cloud. Use `LOOP AT ... GROUP BY` or explicit comparison variables.".into(),
+                    loc,
+                    quick_fix: None,
+                });
+            }
+            K::RangesStmt => {
+                let quick_fix =
+                    build_ranges_quick_fix(text, &stmt, start_b, end_b, start_u16, end_u16);
+                out.push(CloudDiagnostic {
+                    code: "CLOUD_OBSOLETE_RANGES".into(),
+                    severity: Severity::Error,
+                    message: "Obsolete `RANGES <name> FOR <type>.` statement (creates a header-line table) is forbidden in ABAP Cloud. Use `DATA <name> TYPE RANGE OF <type>.`.".into(),
+                    loc,
+                    quick_fix,
+                });
+            }
+            K::SearchStmt => {
+                let quick_fix =
+                    build_search_quick_fix(text, &stmt, start_b, end_b, start_u16, end_u16);
+                out.push(CloudDiagnostic {
+                    code: "CLOUD_OBSOLETE_SEARCH".into(),
+                    severity: Severity::Error,
+                    message: "Obsolete `SEARCH <src> FOR <pat>.` statement is forbidden in ABAP Cloud. Use `FIND <pat> IN <src>.` or the `find( ... )` built-in function.".into(),
+                    loc,
+                    quick_fix,
+                });
+            }
+            K::OverlayStmt => {
+                out.push(CloudDiagnostic {
+                    code: "CLOUD_OBSOLETE_OVERLAY".into(),
+                    severity: Severity::Error,
+                    message: "Obsolete `OVERLAY` statement is forbidden in ABAP Cloud. Use string expressions, `REPLACE`, or character-processing functions.".into(),
+                    loc,
+                    quick_fix: None,
+                });
+            }
+            K::GenerateSubroutinePoolStmt
+            | K::InsertReportStmt
+            | K::ReadReportStmt
+            | K::SystemCallStmt => {
+                out.push(CloudDiagnostic {
+                    code: "CLOUD_NO_DYNAMIC_GEN".into(),
+                    severity: Severity::Error,
+                    message: format!(
+                        "Dynamic program generation / kernel statement `{}` is forbidden in ABAP Cloud (`abap_for_cloud_development`).",
+                        stmt.keywords()
+                    ),
                     loc,
                     quick_fix: None,
                 });
@@ -385,4 +555,135 @@ fn build_arith_quick_fix(
         end_utf16,
         replacement: format!("{target} {op} {rhs}."),
     })
+}
+
+fn build_ranges_quick_fix(
+    text: &str,
+    stmt: &Statement,
+    start_b: u32,
+    end_b: u32,
+    start_utf16: u32,
+    end_utf16: u32,
+) -> Option<QuickFix> {
+    if stmt.chain().is_some() {
+        return None;
+    }
+    let toks = stmt.tokens();
+    let for_pos = toks
+        .iter()
+        .position(|t| t.kind() == K::Keyword && t.text().eq_ignore_ascii_case("FOR"))?;
+    if for_pos < 2 || for_pos + 1 >= toks.len() {
+        return None;
+    }
+    let end_idx = toks[for_pos + 1..]
+        .iter()
+        .position(|t| t.text().eq_ignore_ascii_case("OCCURS"))
+        .map_or(toks.len(), |p| for_pos + 1 + p);
+    if end_idx <= for_pos + 1 {
+        return None;
+    }
+    let name_s: usize = toks[1].text_range().start().into();
+    let name_e: usize = toks[for_pos - 1].text_range().end().into();
+    let ty_s: usize = toks[for_pos + 1].text_range().start().into();
+    let ty_e: usize = toks[end_idx - 1].text_range().end().into();
+    let name = text.get(name_s..name_e)?.trim();
+    let ty = text.get(ty_s..ty_e)?.trim();
+    let replacement = format!("DATA {name} TYPE RANGE OF {ty}.");
+    Some(QuickFix {
+        title: format!("Replace with `{replacement}`"),
+        start_byte: start_b,
+        end_byte: end_b,
+        start_utf16,
+        end_utf16,
+        replacement,
+    })
+}
+
+fn build_search_quick_fix(
+    text: &str,
+    stmt: &Statement,
+    start_b: u32,
+    end_b: u32,
+    start_utf16: u32,
+    end_utf16: u32,
+) -> Option<QuickFix> {
+    if stmt.chain().is_some() {
+        return None;
+    }
+    let toks = stmt.tokens();
+    let for_pos = toks
+        .iter()
+        .position(|t| t.kind() == K::Keyword && t.text().eq_ignore_ascii_case("FOR"))?;
+    if for_pos < 2 || for_pos + 1 >= toks.len() {
+        return None;
+    }
+    let pat_end_idx = toks[for_pos + 2..]
+        .iter()
+        .position(|t| {
+            let up = t.text().to_ascii_uppercase();
+            matches!(
+                up.as_str(),
+                "IN" | "STARTING" | "ENDING" | "ABBREVIATED" | "AND"
+            )
+        })
+        .map_or(toks.len(), |p| for_pos + 2 + p);
+    let src_s: usize = toks[1].text_range().start().into();
+    let src_e: usize = toks[for_pos - 1].text_range().end().into();
+    let pat_s: usize = toks[for_pos + 1].text_range().start().into();
+    let pat_e: usize = toks[pat_end_idx - 1].text_range().end().into();
+    let src = text.get(src_s..src_e)?.trim();
+    let pat = text.get(pat_s..pat_e)?.trim();
+    let replacement = format!("FIND {pat} IN {src}.");
+    Some(QuickFix {
+        title: format!("Replace with `{replacement}`"),
+        start_byte: start_b,
+        end_byte: end_b,
+        start_utf16,
+        end_utf16,
+        replacement,
+    })
+}
+
+fn is_rap_behavior_class_def(blk: &Block) -> bool {
+    if let Some(opener) = blk.opener() {
+        let toks = opener.tokens();
+        for w in toks.windows(3) {
+            if w[0].text().eq_ignore_ascii_case("INHERITING")
+                && w[1].text().eq_ignore_ascii_case("FROM")
+            {
+                let sup = w[2].text().to_ascii_uppercase();
+                if matches!(
+                    sup.as_str(),
+                    "CL_ABAP_BEHAVIOR_HANDLER"
+                        | "CL_ABAP_BEHAVIOR_SAVER"
+                        | "CL_ABAP_BEHAVIOR_SAVER_FAILED"
+                ) {
+                    return true;
+                }
+            }
+        }
+    }
+    for stmt in blk.body_statements() {
+        if matches!(stmt.kind(), K::MethodsStmt | K::ClassMethodsStmt) {
+            let toks = stmt.tokens();
+            if toks.windows(2).any(|w| {
+                w[0].text().eq_ignore_ascii_case("FOR")
+                    && matches!(
+                        w[1].text().to_ascii_uppercase().as_str(),
+                        "MODIFY"
+                            | "VALIDATE"
+                            | "DETERMINE"
+                            | "INSTANCE"
+                            | "GLOBAL"
+                            | "READ"
+                            | "LOCK"
+                            | "PRECHECK"
+                            | "NUMBERING"
+                    )
+            }) {
+                return true;
+            }
+        }
+    }
+    false
 }

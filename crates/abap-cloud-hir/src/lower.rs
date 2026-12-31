@@ -51,6 +51,7 @@ enum BodyItem {
 struct ParsedUnit {
     name: String,
     source: SourceText,
+    u16_map: Utf16Map,
     parse: abap_cloud_syntax::abap::Parse,
 }
 
@@ -283,6 +284,7 @@ pub fn lower_workspace_with_tables(
         units.push(ParsedUnit {
             name: f.name.clone(),
             source: src,
+            u16_map,
             parse,
         });
     }
@@ -469,6 +471,7 @@ pub fn lower_workspace_with_tables(
                 low.starts_with("zbp_") || low.starts_with("ybp_")
             })
             .map(str::to_ascii_uppercase);
+        let li = LineIndex::new(u.source.text());
         let items = collect_body_items(u.parse.source_file().syntax());
         let mut unit_classes: Vec<String> = Vec::new();
         let mut unit_behavior_root: Option<String> = None;
@@ -480,7 +483,14 @@ pub fn lower_workspace_with_tables(
                         interfaces.push(intf);
                     }
                     K::ClassDefinitionBlock => {
-                        let cls = lower_class_def_block(blk, &mut global_types, &known_nominals);
+                        let cls = lower_class_def_block(
+                            &u.name,
+                            &li,
+                            &u.u16_map,
+                            blk,
+                            &mut global_types,
+                            &known_nominals,
+                        );
                         if unit_behavior_root.is_none() && cls.behavior_pool_for.is_some() {
                             unit_behavior_root = cls.behavior_pool_for.clone();
                         }
@@ -549,6 +559,7 @@ pub fn lower_workspace_with_tables(
                         lower_class_impl_block(
                             &u.name,
                             &li,
+                            &u.u16_map,
                             blk,
                             &mut class_defs,
                             &interfaces,
@@ -619,6 +630,7 @@ pub fn lower_workspace_with_tables(
             let mut ctx = MethodLowerCtx {
                 file_name: &u.name,
                 line_index: &li,
+                u16_map: &u.u16_map,
                 local_types: &mut local_types,
                 class_types: &HashMap::new(),
                 global_types: &global_types,
@@ -656,6 +668,7 @@ pub fn lower_workspace_with_tables(
             locals,
             body,
             loc: SourceLoc::synthetic(&first_file),
+            decl_loc: None,
         };
 
         classes.push(HirClass {
@@ -683,7 +696,15 @@ pub fn lower_workspace_with_tables(
     };
 
     // Static ABAP OO visibility & semantic enforcement (`PRIVATE`/`PROTECTED`/`READ-ONLY`/`CREATE PRIVATE`/`ABSTRACT`/`FINAL`/mandatory & unknown params/types/fields/CX_STATIC_CHECK)
-    crate::visibility::check_oo_visibility(&classes, &interfaces, &global_types, &mut diagnostics);
+    let sources: HashMap<&str, &SourceText> =
+        units.iter().map(|u| (u.name.as_str(), &u.source)).collect();
+    crate::visibility::check_oo_visibility(
+        &classes,
+        &interfaces,
+        &global_types,
+        &sources,
+        &mut diagnostics,
+    );
 
     let test_classes = classes
         .iter()
@@ -905,6 +926,9 @@ fn lower_interface_block(
 }
 
 fn lower_class_def_block(
+    file_name: &str,
+    line_index: &LineIndex<'_>,
+    u16_map: &Utf16Map,
     blk: &Block,
     global_types: &mut HashMap<String, AbapType>,
     known_nominals: &HashSet<String>,
@@ -998,7 +1022,7 @@ fn lower_class_def_block(
     let mut interfaces = Vec::new();
     let mut aliases: HashMap<String, String> = HashMap::new();
     let mut attributes = Vec::new();
-    let mut method_sigs: Vec<HirMethodSig> = Vec::new();
+    let mut method_sigs: Vec<(HirMethodSig, SourceLoc)> = Vec::new();
     let mut types: HashMap<String, AbapType> = HashMap::new();
 
     // Collect statements from optional body AND any clauses
@@ -1162,11 +1186,24 @@ fn lower_class_def_block(
             }
             K::MethodsStmt | K::ClassMethodsStmt => {
                 let is_static = s.kind() == K::ClassMethodsStmt;
+                let r = s.trimmed_range();
+                let end_b: u32 = if s.chain().is_some() {
+                    r.end().into()
+                } else {
+                    s.period()
+                        .map_or_else(|| r.end().into(), |p| p.text_range().end().into())
+                };
+                let decl_loc = SourceLoc::from_span_utf16(
+                    file_name,
+                    line_index,
+                    u16_map,
+                    Span::new(r.start().into(), end_b),
+                );
                 for mut sig in parse_method_sig_stmt(s, is_static, &scope) {
                     if !sig.name.contains('~') {
                         sig.visibility = current_vis;
                     }
-                    method_sigs.push(sig);
+                    method_sigs.push((sig, decl_loc.clone()));
                 }
             }
             _ => {}
@@ -1176,11 +1213,12 @@ fn lower_class_def_block(
 
     let methods = method_sigs
         .into_iter()
-        .map(|sig| HirMethod {
+        .map(|(sig, decl_loc)| HirMethod {
             sig,
             locals: Vec::new(),
             body: Vec::new(),
-            loc: SourceLoc::synthetic("class_def"),
+            loc: decl_loc.clone(),
+            decl_loc: Some(decl_loc),
         })
         .collect();
 
@@ -1205,6 +1243,7 @@ fn lower_class_def_block(
 fn lower_class_impl_block(
     file_name: &str,
     line_index: &LineIndex<'_>,
+    u16_map: &Utf16Map,
     blk: &Block,
     class_defs: &mut HashMap<String, HirClass>,
     interfaces: &[HirInterface],
@@ -1265,9 +1304,10 @@ fn lower_class_impl_block(
         let mname = raw_mname.to_ascii_uppercase();
 
         let range = opener.trimmed_range();
-        let loc = SourceLoc::from_span(
+        let loc = SourceLoc::from_span_utf16(
             file_name,
             line_index,
+            u16_map,
             Span::new(range.start().into(), range.end().into()),
         );
 
@@ -1282,6 +1322,7 @@ fn lower_class_impl_block(
         let mut ctx = MethodLowerCtx {
             file_name,
             line_index,
+            u16_map,
             local_types: &mut local_types,
             class_types: &class_types,
             global_types,
@@ -1335,6 +1376,7 @@ fn lower_class_impl_block(
                 locals,
                 body: stmts,
                 loc,
+                decl_loc: None,
             });
         }
     }
@@ -2403,6 +2445,7 @@ fn parse_rap_handler_method_sig(
 struct MethodLowerCtx<'a> {
     file_name: &'a str,
     line_index: &'a LineIndex<'a>,
+    u16_map: &'a Utf16Map,
     local_types: &'a mut HashMap<String, AbapType>,
     class_types: &'a HashMap<String, AbapType>,
     global_types: &'a HashMap<String, AbapType>,
@@ -2414,12 +2457,16 @@ struct MethodLowerCtx<'a> {
 impl MethodLowerCtx<'_> {
     fn loc_of(&self, stmt: &Statement) -> SourceLoc {
         let r = stmt.trimmed_range();
-        let end_b = stmt
-            .period()
-            .map_or_else(|| r.end().into(), |p| p.text_range().end().into());
-        SourceLoc::from_span(
+        let end_b: u32 = if stmt.chain().is_some() {
+            r.end().into()
+        } else {
+            stmt.period()
+                .map_or_else(|| r.end().into(), |p| p.text_range().end().into())
+        };
+        SourceLoc::from_span_utf16(
             self.file_name,
             self.line_index,
+            self.u16_map,
             Span::new(r.start().into(), end_b),
         )
     }
@@ -3637,6 +3684,14 @@ fn lower_single_stmt(stmt: &Statement, ctx: &mut MethodLowerCtx<'_>) -> Option<H
         K::CreateDataStmt => lower_create_data_stmt(&toks, loc, &scope),
         K::GetReferenceStmt => lower_get_reference_stmt(&toks, loc, &scope),
         K::CallTransformationStmt => lower_call_transformation_stmt(&toks, loc, &scope),
+        K::CommitWorkStmt => Some(HirStmt {
+            kind: HirStmtKind::CommitWork,
+            loc,
+        }),
+        K::RollbackWorkStmt => Some(HirStmt {
+            kind: HirStmtKind::RollbackWork,
+            loc,
+        }),
         K::BreakPointStmt | K::BreakStmt => Some(HirStmt {
             kind: HirStmtKind::BreakPoint,
             loc,
@@ -3651,8 +3706,20 @@ fn lower_single_stmt(stmt: &Statement, ctx: &mut MethodLowerCtx<'_>) -> Option<H
         | K::ReportStmt
         | K::ProgramStmt
         | K::FormStmt
+        | K::FormDefinitionStmt
+        | K::EndFormStmt
         | K::PerformStmt
         | K::TablesStmt
+        | K::NodesStmt
+        | K::ParametersStmt
+        | K::SelectOptionsStmt
+        | K::SelectionScreenStmt
+        | K::CallScreenStmt
+        | K::CallSelectionScreenStmt
+        | K::CallTransactionStmt
+        | K::SetScreenStmt
+        | K::SetPfStatusStmt
+        | K::SetTitlebarStmt
         | K::MoveStmt
         | K::MoveCorrespondingStmt
         | K::ComputeStmt
@@ -3661,8 +3728,31 @@ fn lower_single_stmt(stmt: &Statement, ctx: &mut MethodLowerCtx<'_>) -> Option<H
         | K::MultiplyStmt
         | K::DivideStmt
         | K::ExecSqlStmt
+        | K::EndExecStmt
         | K::DefineStmt
-        | K::MacroCallStmt => None,
+        | K::EndOfDefinitionStmt
+        | K::MacroCallStmt
+        | K::CallFunctionStmt
+        | K::SubmitStmt
+        | K::LeaveStmt
+        | K::OpenDatasetStmt
+        | K::ReadDatasetStmt
+        | K::TransferStmt
+        | K::CloseDatasetStmt
+        | K::DeleteDatasetStmt
+        | K::ExportStmt
+        | K::ImportStmt
+        | K::FieldGroupsStmt
+        | K::ExtractStmt
+        | K::OnChangeOfStmt
+        | K::EndOnStmt
+        | K::RangesStmt
+        | K::SearchStmt
+        | K::OverlayStmt
+        | K::GenerateSubroutinePoolStmt
+        | K::InsertReportStmt
+        | K::ReadReportStmt
+        | K::SystemCallStmt => None,
         other => {
             // Check if statement is an unknown standalone call/assignment or unsupported statement
             if stmt.has_error() {

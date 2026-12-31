@@ -217,15 +217,18 @@ pub fn apply_quick_fixes(
 
     let mut u16_buf: Vec<u16> = content.encode_utf16().collect();
     let mut last_start = u16_buf.len() + 1;
+    let mut last_was_insert = false;
     let mut applied = Vec::new();
 
     for (start_u16, end_u16, replacement, code, title, line) in edits {
         let su = start_u16 as usize;
         let eu = end_u16 as usize;
-        if su <= eu && eu <= u16_buf.len() && eu <= last_start {
+        let dup_zero_insert = su == eu && last_was_insert && su == last_start;
+        if !dup_zero_insert && su <= eu && eu <= u16_buf.len() && eu <= last_start {
             let repl_u16: Vec<u16> = replacement.encode_utf16().collect();
             u16_buf.splice(su..eu, repl_u16);
             last_start = su;
+            last_was_insert = su == eu;
             applied.push(AppliedQuickFix {
                 code: code.to_owned(),
                 title: title.to_owned(),

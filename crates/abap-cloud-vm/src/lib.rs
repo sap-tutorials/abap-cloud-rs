@@ -9438,4 +9438,71 @@ ENDCLASS.
         assert_eq!(err.exception_class, "ZCX_WT1_FATAL");
         assert_eq!(err.message, "unrecoverable_dump");
     }
+
+    #[test]
+    fn s2_wt2_quick_fixes_compile_and_execute_end_to_end_in_vm() {
+        let broken = concat!(
+            "\" Grüß Gott 🚀\r\n",
+            "CLASS lcl_base DEFINITION CREATE PUBLIC.\r\n",
+            "  PUBLIC SECTION.\r\n",
+            "    METHODS label RETURNING VALUE(rv_txt) TYPE string.\r\n",
+            "ENDCLASS.\r\n",
+            "CLASS lcl_base IMPLEMENTATION.\r\n",
+            "  METHOD label.\r\n",
+            "    rv_txt = 'base'.\r\n",
+            "  ENDMETHOD.\r\n",
+            "ENDCLASS.\r\n",
+            "CLASS lcl_sub DEFINITION INHERITING FROM lcl_base CREATE PUBLIC.\r\n",
+            "  PUBLIC SECTION.\r\n",
+            "    METHODS label.\r\n",
+            "ENDCLASS.\r\n",
+            "CLASS lcl_sub IMPLEMENTATION.\r\n",
+            "  METHOD label.\r\n",
+            "    rv_txt = 'sub'.\r\n",
+            "  ENDMETHOD.\r\n",
+            "ENDCLASS.\r\n",
+            "CLASS zcl_s2_wt2 DEFINITION PUBLIC FINAL CREATE PUBLIC.\r\n",
+            "  PUBLIC SECTION.\r\n",
+            "    INTERFACES if_oo_adt_classrun.\r\n",
+            "ENDCLASS.\r\n",
+            "CLASS zcl_s2_wt2 IMPLEMENTATION.\r\n",
+            "  METHOD if_oo_adt_classrun~main.\r\n",
+            "    RANGES lr_num FOR i.\r\n",
+            "    lr_num = VALUE #( ( sign = 'I' option = 'EQ' low = 42 ) ).\r\n",
+            "    FINAL(lv_val) = 10.\r\n",
+            "    lv_val = 42.\r\n",
+            "    DATA(lv_text) = |hello cloud world|.\r\n",
+            "    SEARCH lv_text FOR 'cloud'.\r\n",
+            "    DATA(lv_found) = sy-subrc.\r\n",
+            "    DATA(lo_sub) = NEW lcl_sub( ).\r\n",
+            "    DATA(lv_in) = COND string( WHEN lv_val IN lr_num THEN 'Y' ELSE 'N' ).\r\n",
+            "    out->write( |{ lo_sub->label( ) }:{ lv_in }:{ lv_found }:{ lv_val }| ).\r\n",
+            "  ENDMETHOD.\r\n",
+            "ENDCLASS.\r\n",
+        );
+
+        let ws = abap_cloud_hir::lower_workspace(&[SourceFileInput {
+            name: "zcl_s2_wt2.clas.abap".into(),
+            content: broken.into(),
+        }]);
+        let codes: Vec<&str> = ws.diagnostics.iter().map(|d| d.code.as_str()).collect();
+        assert!(codes.contains(&"CLOUD_OBSOLETE_RANGES"), "codes: {codes:?}");
+        assert!(codes.contains(&"CLOUD_OBSOLETE_SEARCH"), "codes: {codes:?}");
+        assert!(
+            codes.contains(&"OO_MISSING_REDEFINITION"),
+            "codes: {codes:?}"
+        );
+        assert!(codes.contains(&"SEMANTIC_FINAL_WRITE"), "codes: {codes:?}");
+
+        let (fixed, applied) = abap_cloud_hir::apply_quick_fixes(broken, &ws.diagnostics, &[]);
+        assert_eq!(applied.len(), 4, "applied: {applied:?}");
+
+        let (_, res) = run_wt1_adt("zcl_s2_wt2.clas.abap", &fixed);
+        assert!(
+            res.runtime_error.is_none(),
+            "fixed code hit runtime error: {:?}",
+            res.runtime_error
+        );
+        assert_eq!(res.console.plain_text(), "sub:Y:0:42");
+    }
 }
