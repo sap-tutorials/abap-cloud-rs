@@ -114,6 +114,159 @@ pub fn builtin_type_by_name(up: &str) -> Option<AbapType> {
             unique: false,
             secondary_keys: Vec::new(),
         }))),
+        "ABAP_COMPONENTDESCR" => Some(AbapType::Struct(Rc::new(StructType {
+            name: Some("ABAP_COMPONENTDESCR".into()),
+            fields: vec![
+                StructField {
+                    name: "NAME".into(),
+                    ty: AbapType::String,
+                },
+                StructField {
+                    name: "TYPE".into(),
+                    ty: AbapType::ObjRef("CL_ABAP_DATADESCR".into()),
+                },
+                StructField {
+                    name: "AS_INCLUDE".into(),
+                    ty: AbapType::Bool,
+                },
+                StructField {
+                    name: "SUFFIX".into(),
+                    ty: AbapType::String,
+                },
+            ],
+        }))),
+        "ABAP_COMPONENT_TAB" | "CL_ABAP_STRUCTDESCR=>COMPONENT_TABLE" => {
+            let row_st = Rc::new(StructType {
+                name: Some("ABAP_COMPONENTDESCR".into()),
+                fields: vec![
+                    StructField {
+                        name: "NAME".into(),
+                        ty: AbapType::String,
+                    },
+                    StructField {
+                        name: "TYPE".into(),
+                        ty: AbapType::ObjRef("CL_ABAP_DATADESCR".into()),
+                    },
+                    StructField {
+                        name: "AS_INCLUDE".into(),
+                        ty: AbapType::Bool,
+                    },
+                    StructField {
+                        name: "SUFFIX".into(),
+                        ty: AbapType::String,
+                    },
+                ],
+            });
+            Some(AbapType::Table(Rc::new(TableType {
+                kind: TableKind::Standard,
+                row_type: AbapType::Struct(row_st),
+                key_fields: Vec::new(),
+                unique: false,
+                secondary_keys: Vec::new(),
+            })))
+        }
+        "CL_ABAP_CORRESPONDING=>MAPPING_LINE" => Some(AbapType::Struct(Rc::new(StructType {
+            name: Some("MAPPING_LINE".into()),
+            fields: vec![
+                StructField {
+                    name: "LEVEL".into(),
+                    ty: AbapType::Int4,
+                },
+                StructField {
+                    name: "KIND".into(),
+                    ty: AbapType::Int4,
+                },
+                StructField {
+                    name: "SRCNAME".into(),
+                    ty: AbapType::String,
+                },
+                StructField {
+                    name: "DSTNAME".into(),
+                    ty: AbapType::String,
+                },
+            ],
+        }))),
+        "CL_ABAP_CORRESPONDING=>MAPPING_TABLE" => {
+            let row_st = Rc::new(StructType {
+                name: Some("MAPPING_LINE".into()),
+                fields: vec![
+                    StructField {
+                        name: "LEVEL".into(),
+                        ty: AbapType::Int4,
+                    },
+                    StructField {
+                        name: "KIND".into(),
+                        ty: AbapType::Int4,
+                    },
+                    StructField {
+                        name: "SRCNAME".into(),
+                        ty: AbapType::String,
+                    },
+                    StructField {
+                        name: "DSTNAME".into(),
+                        ty: AbapType::String,
+                    },
+                ],
+            });
+            Some(AbapType::Table(Rc::new(TableType {
+                kind: TableKind::Standard,
+                row_type: AbapType::Struct(row_st),
+                key_fields: Vec::new(),
+                unique: false,
+                secondary_keys: Vec::new(),
+            })))
+        }
+        "CL_ABAP_ZIP=>T_FILE" => Some(AbapType::Struct(Rc::new(StructType {
+            name: Some("T_FILE".into()),
+            fields: vec![
+                StructField {
+                    name: "NAME".into(),
+                    ty: AbapType::String,
+                },
+                StructField {
+                    name: "DATE".into(),
+                    ty: AbapType::Date,
+                },
+                StructField {
+                    name: "TIME".into(),
+                    ty: AbapType::Time,
+                },
+                StructField {
+                    name: "SIZE".into(),
+                    ty: AbapType::Int4,
+                },
+            ],
+        }))),
+        "CL_ABAP_ZIP=>T_FILES" => {
+            let row_st = Rc::new(StructType {
+                name: Some("T_FILE".into()),
+                fields: vec![
+                    StructField {
+                        name: "NAME".into(),
+                        ty: AbapType::String,
+                    },
+                    StructField {
+                        name: "DATE".into(),
+                        ty: AbapType::Date,
+                    },
+                    StructField {
+                        name: "TIME".into(),
+                        ty: AbapType::Time,
+                    },
+                    StructField {
+                        name: "SIZE".into(),
+                        ty: AbapType::Int4,
+                    },
+                ],
+            });
+            Some(AbapType::Table(Rc::new(TableType {
+                kind: TableKind::Standard,
+                row_type: AbapType::Struct(row_st),
+                key_fields: Vec::new(),
+                unique: false,
+                secondary_keys: Vec::new(),
+            })))
+        }
         "ANY" | "DATA" | "NUMERIC" | "SIMPLE" | "INDEX TABLE" | "ANY TABLE" | "STANDARD TABLE" => {
             Some(AbapType::Any)
         }

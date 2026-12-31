@@ -4,7 +4,8 @@
 use std::rc::Rc;
 
 use abap_cloud_value::{
-    AbapType, AbapValue, ItabData, PackedDecimal, StructField, StructType, StructValue,
+    AbapType, AbapValue, DecFloat, DecFloatKind, ItabData, PackedDecimal, StructField, StructType,
+    StructValue,
     datetime::{abap_int_to_dats, dats_to_abap_int},
     decimal::{div_round_half_away, pow10},
 };
@@ -135,6 +136,33 @@ impl SyState {
         self.get_known_field(SyField::from_name(field))
     }
 
+    /// Format current `sy-datum` + `sy-uzeit` as an ABAP `utclong` ISO-8601 timestamp
+    /// (`YYYY-MM-DDTHH:MM:SS.0000000`).
+    #[must_use]
+    pub fn format_utclong(&self) -> String {
+        let d =
+            if self.datum.len() >= 8 && self.datum.as_bytes()[..8].iter().all(u8::is_ascii_digit) {
+                &self.datum[..8]
+            } else {
+                "20261227"
+            };
+        let t =
+            if self.uzeit.len() >= 6 && self.uzeit.as_bytes()[..6].iter().all(u8::is_ascii_digit) {
+                &self.uzeit[..6]
+            } else {
+                "120000"
+            };
+        format!(
+            "{}-{}-{}T{}:{}:{}.0000000",
+            &d[0..4],
+            &d[4..6],
+            &d[6..8],
+            &t[0..2],
+            &t[2..4],
+            &t[4..6]
+        )
+    }
+
     #[must_use]
     pub fn to_struct_value(&self) -> AbapValue {
         let st = Rc::new(StructType {
@@ -247,10 +275,11 @@ pub fn eval_in_range_table(val: &AbapValue, range_tab: &ItabData) -> bool {
 pub fn eval_pure_builtin(
     name: &str,
     named_args: &[(Option<String>, AbapValue)],
+    sy: &SyState,
 ) -> Result<AbapValue, String> {
     let arg_names: Vec<Option<String>> = named_args.iter().map(|(k, _)| k.clone()).collect();
     let arg_vals: Vec<AbapValue> = named_args.iter().map(|(_, v)| v.clone()).collect();
-    eval_pure_builtin_parts(name, &arg_names, &arg_vals)
+    eval_pure_builtin_parts(name, &arg_names, &arg_vals, sy)
 }
 
 /// Zero-allocation slice-based entry point for VM stack bytecode `Op::CallBuiltin`.
@@ -258,6 +287,7 @@ pub fn eval_pure_builtin_parts(
     name: &str,
     arg_names: &[Option<String>],
     arg_vals: &[AbapValue],
+    sy: &SyState,
 ) -> Result<AbapValue, String> {
     debug_assert_eq!(arg_names.len(), arg_vals.len());
 
@@ -326,6 +356,36 @@ pub fn eval_pure_builtin_parts(
             let v = get_arg("VAL").cloned().unwrap_or_else(first);
             let len = v.to_abap_string().trim_end_matches(' ').chars().count();
             Ok(AbapValue::Int4(len as i32))
+        }
+        "CHARLEN" => {
+            let len = match get_arg("VAL").or_else(first_ref) {
+                Some(AbapValue::Str(s)) => s.chars().next().map_or(0, |c| c.len_utf16() as i32),
+                Some(AbapValue::Char { value, len }) => {
+                    if *len == 0 {
+                        0
+                    } else {
+                        value.chars().next().map_or(1, |c| c.len_utf16() as i32)
+                    }
+                }
+                Some(other) => other
+                    .to_abap_string()
+                    .chars()
+                    .next()
+                    .map_or(0, |c| c.len_utf16() as i32),
+                None => 0,
+            };
+            Ok(AbapValue::Int4(len))
+        }
+        "DBMAXLEN" => {
+            let max_len = match get_arg("VAL").or_else(first_ref) {
+                Some(AbapValue::Char { len, .. } | AbapValue::Numc { len, .. }) => *len as i32,
+                Some(AbapValue::Date(_)) => 8,
+                Some(AbapValue::Time(_)) => 6,
+                Some(AbapValue::Bool(_)) => 1,
+                Some(AbapValue::Str(_)) | None => 0,
+                Some(_) => 0,
+            };
+            Ok(AbapValue::Int4(max_len))
         }
         "TO_UPPER" => {
             let s = match get_arg("VAL").or_else(first_ref) {
@@ -566,6 +626,85 @@ pub fn eval_pure_builtin_parts(
             let res = s.split_once(&sub).map_or("", |(_, after)| after);
             Ok(AbapValue::Str(Rc::from(res)))
         }
+        "SUBSTRING_FROM" => {
+            let s = get_arg("VAL")
+                .cloned()
+                .unwrap_or_else(first)
+                .to_abap_string();
+            let occ = get_arg("OCC").and_then(|v| v.to_i64().ok()).unwrap_or(1);
+            let res_len = get_arg("LEN").and_then(|v| v.to_i64().ok());
+            let chars: Vec<char> = s.chars().collect();
+            let matches = find_all_sub_or_regex(
+                &s,
+                &chars,
+                get_arg("PCRE").or_else(|| get_arg("REGEX")),
+                get_arg("SUB"),
+                None,
+                None,
+                is_case_insensitive(),
+            )?;
+            let Some(idx) = select_occ_index(matches.len(), occ)? else {
+                return Ok(AbapValue::Str(Rc::from("")));
+            };
+            let (start_c, _) = matches[idx];
+            let end_c = res_len.map_or(chars.len(), |l| {
+                (start_c + l.max(0) as usize).min(chars.len())
+            });
+            let res: String = chars[start_c..end_c].iter().collect();
+            Ok(AbapValue::Str(Rc::from(res)))
+        }
+        "SUBSTRING_TO" => {
+            let s = get_arg("VAL")
+                .cloned()
+                .unwrap_or_else(first)
+                .to_abap_string();
+            let occ = get_arg("OCC").and_then(|v| v.to_i64().ok()).unwrap_or(1);
+            let res_len = get_arg("LEN").and_then(|v| v.to_i64().ok());
+            let chars: Vec<char> = s.chars().collect();
+            let matches = find_all_sub_or_regex(
+                &s,
+                &chars,
+                get_arg("PCRE").or_else(|| get_arg("REGEX")),
+                get_arg("SUB"),
+                None,
+                None,
+                is_case_insensitive(),
+            )?;
+            let Some(idx) = select_occ_index(matches.len(), occ)? else {
+                return Ok(AbapValue::Str(Rc::from("")));
+            };
+            let (_, end_c) = matches[idx];
+            let start_c = res_len.map_or(0, |l| end_c.saturating_sub(l.max(0) as usize));
+            let res: String = chars[start_c..end_c].iter().collect();
+            Ok(AbapValue::Str(Rc::from(res)))
+        }
+        "CHAR_OFF" => {
+            let s = get_arg("VAL")
+                .cloned()
+                .unwrap_or_else(first)
+                .to_abap_string();
+            let add = get_arg("ADD").and_then(|v| v.to_i64().ok()).unwrap_or(0);
+            let off = get_arg("OFF").and_then(|v| v.to_i64().ok()).unwrap_or(0);
+            if off < 0 {
+                return Ok(AbapValue::Int4(-1));
+            }
+            let mut u16_offsets = Vec::new();
+            let mut cur_u16 = 0usize;
+            for ch in s.chars() {
+                u16_offsets.push(cur_u16);
+                cur_u16 += ch.len_utf16();
+            }
+            let off_u = off as usize;
+            let Some(char_idx) = u16_offsets.iter().position(|&o| o == off_u) else {
+                return Ok(AbapValue::Int4(-1));
+            };
+            let target_idx = char_idx as i64 + add;
+            if target_idx < 0 || target_idx >= u16_offsets.len() as i64 {
+                Ok(AbapValue::Int4(-1))
+            } else {
+                Ok(AbapValue::Int4(u16_offsets[target_idx as usize] as i32))
+            }
+        }
         "REPLACE" => {
             let s = get_arg("VAL")
                 .cloned()
@@ -694,6 +833,61 @@ pub fn eval_pure_builtin_parts(
                 .map_or(-1, |byte_idx| s[..byte_idx].chars().count() as i32);
             Ok(AbapValue::Int4(pos))
         }
+        "FIND_ANY_OF" => {
+            let s = get_arg("VAL")
+                .cloned()
+                .unwrap_or_else(first)
+                .to_abap_string();
+            let sub = get_arg("SUB").map_or_else(String::new, AbapValue::to_abap_string);
+            let off = get_arg("OFF").and_then(|v| v.to_i64().ok());
+            let len = get_arg("LEN").and_then(|v| v.to_i64().ok());
+            let occ = get_arg("OCC").and_then(|v| v.to_i64().ok()).unwrap_or(1);
+            let chars: Vec<char> = s.chars().collect();
+            let (start_off, end_off) = subarea_bounds(chars.len(), off, len);
+            let hits: Vec<usize> = (start_off..end_off)
+                .filter(|&i| sub.contains(chars[i]))
+                .collect();
+            let pos = select_occ_index(hits.len(), occ)?.map_or(-1, |idx| hits[idx] as i32);
+            Ok(AbapValue::Int4(pos))
+        }
+        "FIND_ANY_NOT_OF" => {
+            let s = get_arg("VAL")
+                .cloned()
+                .unwrap_or_else(first)
+                .to_abap_string();
+            let sub = get_arg("SUB").map_or_else(String::new, AbapValue::to_abap_string);
+            let off = get_arg("OFF").and_then(|v| v.to_i64().ok());
+            let len = get_arg("LEN").and_then(|v| v.to_i64().ok());
+            let occ = get_arg("OCC").and_then(|v| v.to_i64().ok()).unwrap_or(1);
+            let chars: Vec<char> = s.chars().collect();
+            let (start_off, end_off) = subarea_bounds(chars.len(), off, len);
+            let hits: Vec<usize> = (start_off..end_off)
+                .filter(|&i| !sub.contains(chars[i]))
+                .collect();
+            let pos = select_occ_index(hits.len(), occ)?.map_or(-1, |idx| hits[idx] as i32);
+            Ok(AbapValue::Int4(pos))
+        }
+        "FIND_END" => {
+            let s = get_arg("VAL")
+                .cloned()
+                .unwrap_or_else(first)
+                .to_abap_string();
+            let off = get_arg("OFF").and_then(|v| v.to_i64().ok());
+            let len = get_arg("LEN").and_then(|v| v.to_i64().ok());
+            let occ = get_arg("OCC").and_then(|v| v.to_i64().ok()).unwrap_or(1);
+            let chars: Vec<char> = s.chars().collect();
+            let matches = find_all_sub_or_regex(
+                &s,
+                &chars,
+                get_arg("PCRE").or_else(|| get_arg("REGEX")),
+                get_arg("SUB"),
+                off,
+                len,
+                is_case_insensitive(),
+            )?;
+            let pos = select_occ_index(matches.len(), occ)?.map_or(-1, |idx| matches[idx].1 as i32);
+            Ok(AbapValue::Int4(pos))
+        }
         "COUNT" => {
             let s = get_arg("VAL")
                 .cloned()
@@ -709,6 +903,36 @@ pub fn eval_pure_builtin_parts(
             } else {
                 s.matches(&sub).count() as i32
             };
+            Ok(AbapValue::Int4(c))
+        }
+        "COUNT_ANY_OF" => {
+            let s = get_arg("VAL")
+                .cloned()
+                .unwrap_or_else(first)
+                .to_abap_string();
+            let sub = get_arg("SUB").map_or_else(String::new, AbapValue::to_abap_string);
+            let off = get_arg("OFF").and_then(|v| v.to_i64().ok());
+            let len = get_arg("LEN").and_then(|v| v.to_i64().ok());
+            let chars: Vec<char> = s.chars().collect();
+            let (start_off, end_off) = subarea_bounds(chars.len(), off, len);
+            let c = (start_off..end_off)
+                .filter(|&i| sub.contains(chars[i]))
+                .count() as i32;
+            Ok(AbapValue::Int4(c))
+        }
+        "COUNT_ANY_NOT_OF" => {
+            let s = get_arg("VAL")
+                .cloned()
+                .unwrap_or_else(first)
+                .to_abap_string();
+            let sub = get_arg("SUB").map_or_else(String::new, AbapValue::to_abap_string);
+            let off = get_arg("OFF").and_then(|v| v.to_i64().ok());
+            let len = get_arg("LEN").and_then(|v| v.to_i64().ok());
+            let chars: Vec<char> = s.chars().collect();
+            let (start_off, end_off) = subarea_bounds(chars.len(), off, len);
+            let c = (start_off..end_off)
+                .filter(|&i| !sub.contains(chars[i]))
+                .count() as i32;
             Ok(AbapValue::Int4(c))
         }
         "DISTANCE" => {
@@ -870,7 +1094,118 @@ pub fn eval_pure_builtin_parts(
                 .unwrap_or_else(first)
                 .to_f64()
                 .unwrap_or(0.0);
+            if f < 0.0 {
+                return Err("CX_SY_ARG_OUT_OF_DOMAIN: SQRT argument must be >= 0".into());
+            }
             Ok(AbapValue::Float(f.sqrt()))
+        }
+        "SIN" => {
+            let f = get_arg("VAL")
+                .cloned()
+                .unwrap_or_else(first)
+                .to_f64()
+                .unwrap_or(0.0);
+            Ok(AbapValue::Float(f.sin()))
+        }
+        "COS" => {
+            let f = get_arg("VAL")
+                .cloned()
+                .unwrap_or_else(first)
+                .to_f64()
+                .unwrap_or(0.0);
+            Ok(AbapValue::Float(f.cos()))
+        }
+        "TAN" => {
+            let f = get_arg("VAL")
+                .cloned()
+                .unwrap_or_else(first)
+                .to_f64()
+                .unwrap_or(0.0);
+            Ok(AbapValue::Float(f.tan()))
+        }
+        "ASIN" => {
+            let f = get_arg("VAL")
+                .cloned()
+                .unwrap_or_else(first)
+                .to_f64()
+                .unwrap_or(0.0);
+            if !(-1.0..=1.0).contains(&f) {
+                return Err("CX_SY_ARG_OUT_OF_DOMAIN: ASIN argument out of range [-1, 1]".into());
+            }
+            Ok(AbapValue::Float(f.asin()))
+        }
+        "ACOS" => {
+            let f = get_arg("VAL")
+                .cloned()
+                .unwrap_or_else(first)
+                .to_f64()
+                .unwrap_or(0.0);
+            if !(-1.0..=1.0).contains(&f) {
+                return Err("CX_SY_ARG_OUT_OF_DOMAIN: ACOS argument out of range [-1, 1]".into());
+            }
+            Ok(AbapValue::Float(f.acos()))
+        }
+        "ATAN" => {
+            let f = get_arg("VAL")
+                .cloned()
+                .unwrap_or_else(first)
+                .to_f64()
+                .unwrap_or(0.0);
+            Ok(AbapValue::Float(f.atan()))
+        }
+        "EXP" => {
+            let f = get_arg("VAL")
+                .cloned()
+                .unwrap_or_else(first)
+                .to_f64()
+                .unwrap_or(0.0);
+            Ok(AbapValue::Float(f.exp()))
+        }
+        "LOG" => {
+            let f = get_arg("VAL")
+                .cloned()
+                .unwrap_or_else(first)
+                .to_f64()
+                .unwrap_or(0.0);
+            if f <= 0.0 {
+                return Err("CX_SY_ARG_OUT_OF_DOMAIN: LOG argument must be > 0".into());
+            }
+            Ok(AbapValue::Float(f.ln()))
+        }
+        "LOG10" => {
+            let f = get_arg("VAL")
+                .cloned()
+                .unwrap_or_else(first)
+                .to_f64()
+                .unwrap_or(0.0);
+            if f <= 0.0 {
+                return Err("CX_SY_ARG_OUT_OF_DOMAIN: LOG10 argument must be > 0".into());
+            }
+            Ok(AbapValue::Float(f.log10()))
+        }
+        "COSH" => {
+            let f = get_arg("VAL")
+                .cloned()
+                .unwrap_or_else(first)
+                .to_f64()
+                .unwrap_or(0.0);
+            Ok(AbapValue::Float(f.cosh()))
+        }
+        "SINH" => {
+            let f = get_arg("VAL")
+                .cloned()
+                .unwrap_or_else(first)
+                .to_f64()
+                .unwrap_or(0.0);
+            Ok(AbapValue::Float(f.sinh()))
+        }
+        "TANH" => {
+            let f = get_arg("VAL")
+                .cloned()
+                .unwrap_or_else(first)
+                .to_f64()
+                .unwrap_or(0.0);
+            Ok(AbapValue::Float(f.tanh()))
         }
         "IPOW" => {
             let base = get_arg("BASE").and_then(|v| v.to_i64().ok()).unwrap_or(0);
@@ -889,10 +1224,7 @@ pub fn eval_pure_builtin_parts(
             // ROUND_HALF_DOWN = 3, ROUND_DOWN = 4, ROUND_CEILING = 5, ROUND_FLOOR = 6
             let mode = get_arg("MODE").and_then(|v| v.to_i64().ok()).unwrap_or(1);
             if let AbapValue::DecFloat(d) = val {
-                let half_even = mode == 2; // `CL_ABAP_MATH=>ROUND_HALF_EVEN`
-                let r = d
-                    .round_dec(dec_raw as i32, half_even)
-                    .map_err(|e| e.to_string())?;
+                let r = rescale_decfloat(d, Some(dec_raw as i32), None, mode)?;
                 return Ok(AbapValue::DecFloat(r));
             }
             let dec = dec_raw.clamp(0, 14) as u8;
@@ -900,6 +1232,52 @@ pub fn eval_pure_builtin_parts(
             let rounded = pd.rescale(16, dec).map_err(|e| e.to_string())?;
             let _ = (div_round_half_away, pow10, PackedDecimal::zero);
             Ok(AbapValue::Packed(rounded))
+        }
+        "RESCALE" => {
+            let val = get_arg("VAL").cloned().unwrap_or_else(first);
+            let dec = get_arg("DEC")
+                .and_then(|v| v.to_i64().ok())
+                .map(|n| n as i32);
+            let prec = get_arg("PREC")
+                .and_then(|v| v.to_i64().ok())
+                .map(|n| n.max(0) as u32);
+            // Official ABAP `rescale` default rounding mode is `ROUND_HALF_EVEN` (2).
+            let mode = get_arg("MODE").and_then(|v| v.to_i64().ok()).unwrap_or(2);
+            let df = match val {
+                AbapValue::DecFloat(d) => d,
+                AbapValue::Packed(p) => {
+                    DecFloat::from_packed(p, DecFloatKind::DecFloat34).map_err(|e| e.to_string())?
+                }
+                AbapValue::Int4(n) => DecFloat::from_i64(i64::from(n), DecFloatKind::DecFloat34)
+                    .map_err(|e| e.to_string())?,
+                AbapValue::Int8(n) => {
+                    DecFloat::from_i64(n, DecFloatKind::DecFloat34).map_err(|e| e.to_string())?
+                }
+                AbapValue::Float(f) => {
+                    DecFloat::from_f64(f, DecFloatKind::DecFloat34).map_err(|e| e.to_string())?
+                }
+                other => DecFloat::parse_str(&other.to_abap_string(), DecFloatKind::DecFloat34)
+                    .map_err(|e| e.to_string())?,
+            };
+            let res = rescale_decfloat(df, dec, prec, mode)?;
+            Ok(AbapValue::DecFloat(res))
+        }
+        "BIT-SET" | "BIT_SET" => {
+            let n = get_arg("VAL")
+                .or_else(first_ref)
+                .and_then(|v| v.to_i64().ok())
+                .unwrap_or(0);
+            if n <= 0 {
+                return Ok(AbapValue::XString(Vec::new()));
+            }
+            if n > 1_048_576 {
+                return Err("CX_SY_RANGE_OUT_OF_BOUNDS: BIT-SET bit index exceeds limit".into());
+            }
+            let byte_idx = ((n - 1) / 8) as usize;
+            let bit_in_byte = ((n - 1) % 8) as u32;
+            let mut bytes = vec![0u8; byte_idx + 1];
+            bytes[byte_idx] = 0x80u8 >> bit_in_byte;
+            Ok(AbapValue::XString(bytes))
         }
         "NMAX" | "CMAX" => {
             let mut best: Option<&AbapValue> = None;
@@ -931,7 +1309,7 @@ pub fn eval_pure_builtin_parts(
             let b = matches!(first(), AbapValue::Bool(true));
             Ok(AbapValue::Str(Rc::from(if b { "X" } else { " " })))
         }
-        "UTCLONG_CURRENT" => Ok(AbapValue::Str(Rc::from("2026-12-27T12:00:00.0000000"))),
+        "UTCLONG_CURRENT" => Ok(AbapValue::Str(Rc::from(sy.format_utclong()))),
         "UTCLONG_ADD" => {
             let raw = get_arg("VAL")
                 .cloned()
@@ -964,6 +1342,149 @@ pub fn eval_pure_builtin_parts(
         }
         _ => Err(format!("unknown built-in function `{name}`")),
     }
+}
+
+fn subarea_bounds(total_chars: usize, off: Option<i64>, len: Option<i64>) -> (usize, usize) {
+    let start = off.unwrap_or(0).clamp(0, total_chars as i64) as usize;
+    let end = len.map_or(total_chars, |l| {
+        (start + l.max(0) as usize).min(total_chars)
+    });
+    (start, end)
+}
+
+fn select_occ_index(total: usize, occ: i64) -> Result<Option<usize>, String> {
+    if occ == 0 {
+        return Err("CX_SY_STRG_PAR_VAL: OCC cannot be 0".into());
+    }
+    if occ > 0 {
+        let idx = (occ - 1) as usize;
+        Ok((idx < total).then_some(idx))
+    } else {
+        let rev = occ.unsigned_abs() as usize;
+        Ok((rev <= total).then(|| total - rev))
+    }
+}
+
+fn find_all_sub_or_regex(
+    _s: &str,
+    chars: &[char],
+    regex_arg: Option<&AbapValue>,
+    sub_arg: Option<&AbapValue>,
+    off: Option<i64>,
+    len: Option<i64>,
+    ignore_case: bool,
+) -> Result<Vec<(usize, usize)>, String> {
+    let (start_off, end_off) = subarea_bounds(chars.len(), off, len);
+    if let Some(pat) = regex_arg {
+        let sub_str: String = chars[start_off..end_off].iter().collect();
+        let re = MiniRegex::compile(&pat.to_abap_string(), ignore_case)?;
+        return Ok(re
+            .find_all(&sub_str)
+            .into_iter()
+            .map(|m| (m.start_char + start_off, m.end_char + start_off))
+            .collect());
+    }
+    let sub_str = sub_arg.map_or_else(String::new, AbapValue::to_abap_string);
+    if sub_str.is_empty() {
+        return Ok(Vec::new());
+    }
+    let needle: Vec<char> = if ignore_case {
+        sub_str.to_lowercase().chars().collect()
+    } else {
+        sub_str.chars().collect()
+    };
+    let hay: Vec<char> = if ignore_case {
+        chars[start_off..end_off]
+            .iter()
+            .flat_map(|c| c.to_lowercase())
+            .collect()
+    } else {
+        chars[start_off..end_off].to_vec()
+    };
+    let nlen = needle.len();
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i + nlen <= hay.len() {
+        if hay[i..i + nlen] == needle[..] {
+            out.push((start_off + i, start_off + i + nlen));
+            i += nlen;
+        } else {
+            i += 1;
+        }
+    }
+    Ok(out)
+}
+
+fn decimal_digits_u128_local(mut v: u128) -> u32 {
+    if v == 0 {
+        return 1;
+    }
+    let mut d = 0u32;
+    while v > 0 {
+        v /= 10;
+        d += 1;
+    }
+    d
+}
+
+fn round_u128_div_pow10_mode(mag: u128, neg: bool, drop: u32, mode: i64) -> u128 {
+    if drop == 0 {
+        return mag;
+    }
+    let (q, rem_nonzero, cmp_half) = if drop > 38 {
+        (0u128, mag != 0, std::cmp::Ordering::Less)
+    } else {
+        let d = 10u128.pow(drop);
+        let half = d / 2;
+        let q = mag / d;
+        let rem = mag % d;
+        (q, rem != 0, rem.cmp(&half))
+    };
+    let round_up = match mode {
+        0 => rem_nonzero,      // ROUND_UP (away from zero)
+        1 => cmp_half.is_ge(), // ROUND_HALF_UP
+        2 => cmp_half.is_gt() || (cmp_half.is_eq() && q % 2 == 1), // ROUND_HALF_EVEN
+        3 => cmp_half.is_gt(), // ROUND_HALF_DOWN
+        4 => false,            // ROUND_DOWN (toward zero)
+        5 => !neg && rem_nonzero, // ROUND_CEILING (+inf)
+        6 => neg && rem_nonzero, // ROUND_FLOOR (-inf)
+        _ => cmp_half.is_ge(),
+    };
+    if round_up { q + 1 } else { q }
+}
+
+fn rescale_decfloat(
+    d: DecFloat,
+    dec: Option<i32>,
+    prec: Option<u32>,
+    mode: i64,
+) -> Result<DecFloat, String> {
+    if d.coeff == 0 {
+        return Ok(d);
+    }
+    let neg = d.coeff < 0;
+    let mut mag = d.coeff.unsigned_abs();
+    let mut exp = d.exp;
+    if let Some(target_dec) = dec {
+        let target_exp = -target_dec;
+        if exp < target_exp {
+            let drop = (target_exp - exp) as u32;
+            mag = round_u128_div_pow10_mode(mag, neg, drop, mode);
+            exp = target_exp;
+        }
+    }
+    if let Some(target_prec) = prec {
+        if target_prec == 0 {
+            return Err("CX_SY_ARITHMETIC_ERROR: RESCALE prec must be >= 1".into());
+        }
+        let digits = decimal_digits_u128_local(mag);
+        if digits > target_prec {
+            let drop = digits - target_prec;
+            mag = round_u128_div_pow10_mode(mag, neg, drop, mode);
+            exp += drop as i32;
+        }
+    }
+    DecFloat::from_parts(neg, mag, exp, d.kind).map_err(|e| e.to_string())
 }
 
 fn levenshtein(a: &[char], b: &[char]) -> usize {

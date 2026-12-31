@@ -1155,15 +1155,19 @@ fn infer_expr_type(expr: &HirExpr, ws: &HirWorkspace, env: &MethodEnv) -> AbapTy
                 .unwrap_or(AbapType::Any)
         }
         HirExpr::BuiltinCall { name, .. } => match name.as_str() {
-            "LINES" | "STRLEN" | "NUMOFCHAR" | "FIND" | "COUNT" | "LINE_INDEX" | "SIGN"
-            | "DISTANCE" | "XSTRLEN" => AbapType::Int4,
+            "LINES" | "STRLEN" | "NUMOFCHAR" | "CHARLEN" | "DBMAXLEN" | "FIND" | "FIND_ANY_OF"
+            | "FIND_ANY_NOT_OF" | "FIND_END" | "COUNT" | "COUNT_ANY_OF" | "COUNT_ANY_NOT_OF"
+            | "CHAR_OFF" | "LINE_INDEX" | "SIGN" | "DISTANCE" | "XSTRLEN" => AbapType::Int4,
             "XSDBOOL"
             | "CONTAINS"
             | "LINE_EXISTS"
             | "MATCHES"
             | "CONTAINS_ANY_OF"
             | "CONTAINS_ANY_NOT_OF" => AbapType::Bool,
-            "UTCLONG_DIFF" => AbapType::Float,
+            "SIN" | "COS" | "TAN" | "ASIN" | "ACOS" | "ATAN" | "EXP" | "LOG" | "LOG10" | "COSH"
+            | "SINH" | "TANH" | "SQRT" | "UTCLONG_DIFF" => AbapType::Float,
+            "RESCALE" => AbapType::DecFloat34,
+            "BIT-SET" | "BIT_SET" => AbapType::XString,
             _ => AbapType::String,
         },
         HirExpr::Binary { op, lhs, .. } => match op {

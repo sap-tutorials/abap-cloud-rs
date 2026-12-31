@@ -20,19 +20,29 @@ const BUILTIN_FUNCTIONS: &[&str] = &[
     "LINES",
     "STRLEN",
     "NUMOFCHAR",
+    "CHARLEN",
+    "DBMAXLEN",
     "TO_UPPER",
     "TO_LOWER",
     "CONDENSE",
     "SUBSTRING",
     "SUBSTRING_AFTER",
     "SUBSTRING_BEFORE",
+    "SUBSTRING_FROM",
+    "SUBSTRING_TO",
+    "CHAR_OFF",
     "REPLACE",
     "REVERSE",
     "REPEAT",
     "CONCAT_LINES_OF",
     "CONTAINS",
     "FIND",
+    "FIND_ANY_OF",
+    "FIND_ANY_NOT_OF",
+    "FIND_END",
     "COUNT",
+    "COUNT_ANY_OF",
+    "COUNT_ANY_NOT_OF",
     "ABS",
     "SIGN",
     "CEIL",
@@ -40,8 +50,21 @@ const BUILTIN_FUNCTIONS: &[&str] = &[
     "TRUNC",
     "FRAC",
     "ROUND",
+    "RESCALE",
     "IPOW",
     "SQRT",
+    "SIN",
+    "COS",
+    "TAN",
+    "ASIN",
+    "ACOS",
+    "ATAN",
+    "EXP",
+    "LOG",
+    "LOG10",
+    "COSH",
+    "SINH",
+    "TANH",
     "NMAX",
     "NMIN",
     "XSDBOOL",
@@ -61,6 +84,8 @@ const BUILTIN_FUNCTIONS: &[&str] = &[
     "CMAX",
     "CMIN",
     "XSTRLEN",
+    "BIT-SET",
+    "BIT_SET",
     "ESCAPE",
     "UTCLONG_CURRENT",
     "UTCLONG_ADD",
@@ -935,6 +960,26 @@ impl<'a, 's> ExprParser<'a, 's> {
                 return Ok(HirExpr::StaticMember {
                     class_name: ident,
                     member,
+                });
+            }
+
+            // Hyphenated built-in function `bit-set( n )` (lexed as `bit`, `-`, `set`, `(`)
+            if ident == "BIT"
+                && let Some(dash) = self.peek()
+                && dash.kind() == K::Dash
+                && dash.text_range().start() == self.toks[self.pos - 1].text_range().end()
+                && let Some(rhs) = self.peek_n(1)
+                && rhs.text_range().start() == dash.text_range().end()
+                && rhs.text().eq_ignore_ascii_case("SET")
+                && let Some(lp) = self.peek_n(2)
+                && lp.kind() == K::LParen
+                && lp.text_range().start() == rhs.text_range().end()
+            {
+                self.pos += 2; // consume `-` and `SET`
+                let args = self.parse_call_parens()?;
+                return Ok(HirExpr::BuiltinCall {
+                    name: "BIT-SET".into(),
+                    args,
                 });
             }
 

@@ -472,6 +472,16 @@ impl<'p> Vm<'p> {
         }
     }
 
+    pub(crate) fn retain_stdlib_attrs<F: FnMut(&String, &mut AbapValue) -> bool>(
+        &mut self,
+        obj_id: HeapId,
+        f: F,
+    ) {
+        if let Some(obj) = self.heap.get_mut(obj_id) {
+            obj.attrs.retain(f);
+        }
+    }
+
     pub(crate) fn next_deterministic_uuid_bytes(&mut self) -> [u8; 16] {
         let splitmix = |x: &mut u64| -> u64 {
             *x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
@@ -1004,6 +1014,14 @@ impl<'p> Vm<'p> {
             }
         }
 
+        // Standard `CL_ABAP_ZIP` initial `FILES` attribute table
+        if up == "CL_ABAP_ZIP" {
+            attrs.insert(
+                "FILES".into(),
+                crate::stdlib_classes::empty_zip_files_table(),
+            );
+        }
+
         let obj_id = self.heap.len();
         self.heap.push(HeapObject {
             class_name: up.clone(),
@@ -1264,16 +1282,47 @@ impl<'p> Vm<'p> {
         let dyn_up = dynamic_cls.to_ascii_uppercase();
         let m_up = method_name.to_ascii_uppercase();
 
-        // Built-in `CL_ABAP_BEHAVIOR_HANDLER->NEW_MESSAGE_WITH_TEXT` / `NEW_MESSAGE`
+        // Built-in `CL_ABAP_BEHAVIOR_HANDLER` / `CL_ABAP_BEHAVIOR_SAVER` / `CL_ABAP_BEHV` / `IF_ABAP_BEHV_MESSAGE`
+        // `NEW_MESSAGE_WITH_TEXT` & `NEW_MESSAGE`
         if (m_up == "NEW_MESSAGE_WITH_TEXT" || m_up == "NEW_MESSAGE")
-            && self.is_subtype_of(&dyn_up, "CL_ABAP_BEHAVIOR_HANDLER")
+            && (dyn_up == "CL_ABAP_BEHV"
+                || dyn_up == "IF_ABAP_BEHV_MESSAGE"
+                || self.is_subtype_of(&dyn_up, "CL_ABAP_BEHAVIOR_HANDLER")
+                || self.is_subtype_of(&dyn_up, "CL_ABAP_BEHAVIOR_SAVER"))
         {
-            let mut msg_txt = String::from("Validation message");
+            let mut text_val: Option<String> = None;
+            let mut id_val: Option<String> = None;
+            let mut num_val: Option<String> = None;
+            let mut vars: [Option<String>; 4] = [None, None, None, None];
             for a in args {
-                if a.name.as_deref().is_none_or(|n| n == "TEXT" || n == "ID") {
-                    msg_txt = self.eval_expr(&a.expr, None, call_loc)?.to_abap_string();
+                let v = self.eval_expr(&a.expr, None, call_loc)?.to_abap_string();
+                match a.name.as_deref() {
+                    Some("TEXT") | None => text_val = Some(v),
+                    Some("ID") => id_val = Some(v),
+                    Some("NUMBER") => num_val = Some(v),
+                    Some("V1") => vars[0] = Some(v),
+                    Some("V2") => vars[1] = Some(v),
+                    Some("V3") => vars[2] = Some(v),
+                    Some("V4") => vars[3] = Some(v),
+                    _ => {}
                 }
             }
+            let msg_txt = if let Some(t) = text_val {
+                t
+            } else if let Some(id) = id_val {
+                let mut parts = vec![id];
+                if let Some(n) = num_val {
+                    parts.push(n);
+                }
+                for v in vars.into_iter().flatten() {
+                    if !v.is_empty() {
+                        parts.push(v);
+                    }
+                }
+                parts.join(" ")
+            } else {
+                String::from("Validation message")
+            };
             return Ok(AbapValue::Str(Rc::from(msg_txt)));
         }
 
@@ -2084,10 +2133,13 @@ impl<'p> Vm<'p> {
                     let desc = &chunk.builtins[*bidx as usize];
                     let argc = desc.arg_names.len();
                     let base = stack.len().saturating_sub(argc);
-                    let res = eval_pure_builtin_parts(&desc.name, &desc.arg_names, &stack[base..])
-                        .map_err(|msg| {
-                            self.raise_system_exception("CX_SY_DYN_CALL_ERROR", msg, loc)
-                        })?;
+                    let res = eval_pure_builtin_parts(
+                        &desc.name,
+                        &desc.arg_names,
+                        &stack[base..],
+                        &self.sy,
+                    )
+                    .map_err(|msg| self.raise_system_exception("CX_SY_DYN_CALL_ERROR", msg, loc))?;
                     stack.truncate(base);
                     stack.push(res);
                     ip += 1;
@@ -6179,7 +6231,7 @@ impl<'p> Vm<'p> {
             let v = self.eval_expr(&a.expr, None, loc)?;
             evaled.push((a.name.clone(), v));
         }
-        eval_pure_builtin(name, &evaled)
+        eval_pure_builtin(name, &evaled, &self.sy)
             .map_err(|msg| self.raise_system_exception("CX_SY_DYN_CALL_ERROR", msg, loc))
     }
 

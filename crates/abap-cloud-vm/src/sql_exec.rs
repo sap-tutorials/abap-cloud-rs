@@ -3087,8 +3087,10 @@ impl Vm<'_> {
                 let months = evaled.get(1).and_then(|v| v.to_i64().ok()).unwrap_or(0);
                 AbapValue::Date(dats_add_months_bytes(&raw, months))
             }
-            "TSTMP_CURRENT_UTCTIMESTAMP" => AbapValue::Str(Rc::from("20261227120000")),
-            "UTCLONG_CURRENT" => AbapValue::Str(Rc::from("2026-12-27T12:00:00.0000000")),
+            "TSTMP_CURRENT_UTCTIMESTAMP" => {
+                AbapValue::Str(Rc::from(format!("{}{}", self.sy.datum, self.sy.uzeit)))
+            }
+            "UTCLONG_CURRENT" => AbapValue::Str(Rc::from(self.sy.format_utclong())),
             _ => AbapValue::Str(Rc::from(s0())),
         };
         Ok((val, false))

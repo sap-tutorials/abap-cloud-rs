@@ -6428,4 +6428,419 @@ ENDCLASS.
                 .any(|r| r[tier_col] == "STD" || r[tier_col] == "VIP")
         );
     }
+
+    #[test]
+    fn wt5_real_clock_utclong_current() {
+        let code = r#"
+FINAL(lv_ts) = utclong_current( ).
+SELECT SINGLE utclong_current( ) AS sql_ts
+  FROM /dmo/carrier
+  INTO @FINAL(lv_sql_ts).
+out->write( |abap={ lv_ts } sql={ lv_sql_ts }| ).
+"#;
+        // 1. Default deterministic SyState (unit tests stay deterministic)
+        let res_default = eval_ok(code);
+        assert_eq!(
+            res_default.console.plain_text(),
+            "abap=2026-12-27T12:00:00.0000000 sql=2026-12-27T12:00:00.0000000"
+        );
+
+        // 2. Real/custom UTC clock passed via RuntimeContext (datum + uzeit)
+        let ws = lower_workspace(&[SourceFileInput {
+            name: "wt5_clock.abap".into(),
+            content: code.into(),
+        }]);
+        assert!(!ws.has_errors(), "diagnostics: {:?}", ws.diagnostics);
+        let prog = compile_workspace(&ws);
+        let ctx = RuntimeContext {
+            datum: Some("20270315".into()),
+            uzeit: Some("094530".into()),
+            ..RuntimeContext::default()
+        };
+        let mut vm = Vm::with_context(&prog, VmConfig::default(), &ctx);
+        let res_live = vm.execute(false);
+        assert!(
+            res_live.runtime_error.is_none(),
+            "error: {:?}",
+            res_live.runtime_error
+        );
+        assert_eq!(
+            res_live.console.plain_text(),
+            "abap=2027-03-15T09:45:30.0000000 sql=2027-03-15T09:45:30.0000000"
+        );
+    }
+
+    #[test]
+    fn wt5_math_and_rescale_builtins() {
+        let res = eval_ok(
+            r#"
+FINAL(lv_sin0)  = round( val = sin( 0 ) dec = 4 ).
+FINAL(lv_cos0)  = round( val = cos( 0 ) dec = 4 ).
+FINAL(lv_tan0)  = round( val = tan( 0 ) dec = 4 ).
+FINAL(lv_asin)  = round( val = asin( 0 ) dec = 4 ).
+FINAL(lv_acos)  = round( val = acos( 1 ) dec = 4 ).
+FINAL(lv_atan)  = round( val = atan( 1 ) dec = 4 ).
+FINAL(lv_exp0)  = round( val = exp( 0 ) dec = 4 ).
+FINAL(lv_exp1)  = round( val = exp( 1 ) dec = 4 ).
+FINAL(lv_log1)  = round( val = log( 1 ) dec = 4 ).
+FINAL(lv_log10) = round( val = log10( 1000 ) dec = 4 ).
+FINAL(lv_cosh0) = round( val = cosh( 0 ) dec = 4 ).
+FINAL(lv_sinh0) = round( val = sinh( 0 ) dec = 4 ).
+FINAL(lv_tanh0) = round( val = tanh( 0 ) dec = 4 ).
+
+" RESCALE on decfloat34, decfloat16, and packed values with DEC, PREC, and MODE
+FINAL(lv_rs_dec)   = rescale( val = decfloat34`12.3456` dec = 2 ).
+FINAL(lv_rs_even)  = rescale( val = decfloat34`1.225` dec = 2 mode = cl_abap_math=>round_half_even ).
+FINAL(lv_rs_up)    = rescale( val = decfloat34`1.225` dec = 2 mode = cl_abap_math=>round_half_up ).
+FINAL(lv_rs_down)  = rescale( val = decfloat34`1.299` dec = 1 mode = cl_abap_math=>round_down ).
+FINAL(lv_rs_prec)  = rescale( val = decfloat16`12345.678` prec = 4 ).
+FINAL(lv_rs_pack)  = rescale( val = P`9.876` dec = 2 ).
+
+out->write( |trig={ lv_sin0 }/{ lv_cos0 }/{ lv_tan0 }/{ lv_asin }/{ lv_acos }/{ lv_atan }| ).
+out->write( |explog={ lv_exp0 }/{ lv_exp1 }/{ lv_log1 }/{ lv_log10 }/{ lv_cosh0 }/{ lv_sinh0 }/{ lv_tanh0 }| ).
+out->write( |rs={ lv_rs_dec }/{ lv_rs_even }/{ lv_rs_up }/{ lv_rs_down }/{ lv_rs_prec }/{ lv_rs_pack }| ).
+"#,
+        );
+        assert_eq!(
+            res.console.plain_text(),
+            "trig=0.0000/1.0000/0.0000/0.0000/0.0000/0.7854\n\
+explog=1.0000/2.7183/0.0000/3.0000/1.0000/0.0000/0.0000\n\
+rs=12.35/1.22/1.23/1.2/12350/9.88"
+        );
+    }
+
+    #[test]
+    fn wt5_string_and_bit_builtins() {
+        let res = eval_ok(
+            r#"
+DATA lv_c10 TYPE c LENGTH 10 VALUE 'hi'.
+DATA lv_n4  TYPE n LENGTH 4  VALUE '42'.
+DATA lv_d   TYPE d VALUE '20261227'.
+DATA lv_t   TYPE t VALUE '120000'.
+DATA lv_str TYPE string VALUE 'abap'.
+
+FINAL(lv_cl_a)  = charlen( `hello` ).
+FINAL(lv_cl_e)  = charlen( `` ).
+FINAL(lv_cl_u)  = charlen( `😀ok` ).
+FINAL(lv_dbm)   = |{ dbmaxlen( lv_c10 ) }/{ dbmaxlen( lv_n4 ) }/{ dbmaxlen( lv_d ) }/{ dbmaxlen( lv_t ) }/{ dbmaxlen( lv_str ) }|.
+
+FINAL(lv_fao1)  = find_any_of( val = `abc-123_xyz` sub = `-_` ).
+FINAL(lv_fao2)  = find_any_of( val = `abc-123_xyz` sub = `-_` occ = -1 ).
+FINAL(lv_fano)  = find_any_not_of( val = `0000420` sub = `0` ).
+FINAL(lv_fend1) = find_end( val = `one-two-three` sub = `two` ).
+FINAL(lv_fend2) = find_end( val = `LH-0400 / SQ-0026` pcre = '\d{4}' occ = 2 ).
+FINAL(lv_cao)   = count_any_of( val = `abap cloud 2026` sub = `aeiou` ).
+FINAL(lv_cano)  = count_any_not_of( val = `001200` sub = `0` ).
+
+FINAL(lv_sfrom1) = substring_from( val = `one-two-three` sub = `-` ).
+FINAL(lv_sfrom2) = substring_from( val = `one-two-three` sub = `-` occ = 2 len = 4 ).
+FINAL(lv_sto1)   = substring_to( val = `one-two-three` sub = `-` ).
+FINAL(lv_sto2)   = substring_to( val = `one-two-three` sub = `-` occ = 2 ).
+FINAL(lv_coff1)  = char_off( val = `abcdef` add = 3 ).
+FINAL(lv_coff2)  = char_off( val = `abcdef` off = 4 add = -2 ).
+FINAL(lv_coff3)  = char_off( val = `abcdef` off = 4 add = 5 ).
+
+" Both hyphenated `bit-set(...)` and underscored `bit_set(...)`
+FINAL(lv_b1)  = bit-set( 1 ).
+FINAL(lv_b8)  = bit-set( 8 ).
+FINAL(lv_b9)  = bit-set( 9 ).
+FINAL(lv_b2)  = bit_set( 2 ).
+FINAL(lv_b0)  = bit-set( 0 ).
+FINAL(lv_bor) = lv_b1 BIT-OR lv_b8.
+
+out->write( |cl={ lv_cl_a }/{ lv_cl_e }/{ lv_cl_u } dbm={ lv_dbm }| ).
+out->write( |find={ lv_fao1 }/{ lv_fao2 }/{ lv_fano }/{ lv_fend1 }/{ lv_fend2 } cnt={ lv_cao }/{ lv_cano }| ).
+out->write( |sub={ lv_sfrom1 }\|{ lv_sfrom2 }\|{ lv_sto1 }\|{ lv_sto2 } coff={ lv_coff1 }/{ lv_coff2 }/{ lv_coff3 }| ).
+out->write( |bit={ lv_b1 }/{ lv_b2 }/{ lv_b8 }/{ lv_b9 }/{ lv_bor }/z={ xstrlen( lv_b0 ) }| ).
+"#,
+        );
+        assert_eq!(
+            res.console.plain_text(),
+            "cl=1/0/2 dbm=10/4/8/6/0\n\
+find=3/7/4/7/17 cnt=4/2\n\
+sub=-two-three|-thr|one-|one-two- coff=3/2/-1\n\
+bit=80/40/01/0080/81/z=0"
+        );
+    }
+
+    #[test]
+    fn wt5_rtti_elemdescr_structdescr_and_create_data_handle() {
+        let res = eval_ok(
+            r#"
+" Exercise all 15 CL_ABAP_ELEMDESCR=>GET_* factories
+FINAL(lo_c)   = cl_abap_elemdescr=>get_c( p_length = 12 ).
+FINAL(lo_n)   = cl_abap_elemdescr=>get_n( p_length = 4 ).
+FINAL(lo_x)   = cl_abap_elemdescr=>get_x( p_length = 2 ).
+FINAL(lo_p)   = cl_abap_elemdescr=>get_p( p_length = 8 p_decimals = 2 ).
+FINAL(lo_i)   = cl_abap_elemdescr=>get_i( ).
+FINAL(lo_i8)  = cl_abap_elemdescr=>get_int8( ).
+FINAL(lo_i1)  = cl_abap_elemdescr=>get_int1( ).
+FINAL(lo_i2)  = cl_abap_elemdescr=>get_int2( ).
+FINAL(lo_f)   = cl_abap_elemdescr=>get_f( ).
+FINAL(lo_d)   = cl_abap_elemdescr=>get_d( ).
+FINAL(lo_t)   = cl_abap_elemdescr=>get_t( ).
+FINAL(lo_str) = cl_abap_elemdescr=>get_string( ).
+FINAL(lo_xs)  = cl_abap_elemdescr=>get_xstring( ).
+FINAL(lo_d16) = cl_abap_elemdescr=>get_decfloat16( ).
+FINAL(lo_d34) = cl_abap_elemdescr=>get_decfloat34( ).
+
+" Build dynamic structure via CL_ABAP_STRUCTDESCR=>CREATE + CREATE DATA TYPE HANDLE
+DATA lt_comp TYPE cl_abap_structdescr=>component_table.
+lt_comp = VALUE #(
+  ( name = 'ID'     type = lo_n )
+  ( name = 'TITLE'  type = lo_c )
+  ( name = 'AMOUNT' type = lo_p )
+  ( name = 'COUNT'  type = lo_i )
+  ( name = 'EXACT'  type = lo_d34 )
+).
+FINAL(lo_struct) = cl_abap_structdescr=>create( p_components = lt_comp ).
+DATA lr_row TYPE REF TO data.
+CREATE DATA lr_row TYPE HANDLE lo_struct.
+FIELD-SYMBOLS <ls_row> TYPE any.
+ASSIGN lr_row->* TO <ls_row>.
+
+FIELD-SYMBOLS: <lv_id> TYPE any, <lv_title> TYPE any, <lv_amt> TYPE any, <lv_cnt> TYPE any.
+ASSIGN COMPONENT 'ID'     OF STRUCTURE <ls_row> TO <lv_id>.
+ASSIGN COMPONENT 'TITLE'  OF STRUCTURE <ls_row> TO <lv_title>.
+ASSIGN COMPONENT 'AMOUNT' OF STRUCTURE <ls_row> TO <lv_amt>.
+ASSIGN COMPONENT 'COUNT'  OF STRUCTURE <ls_row> TO <lv_cnt>.
+<lv_id>    = 7.
+<lv_title> = 'Cloud'.
+<lv_amt>   = '123.45'.
+<lv_cnt>   = 42.
+
+" Dynamic table of the dynamic structure!
+FINAL(lo_tabd) = cl_abap_tabledescr=>create( p_line_type = lo_struct ).
+DATA lr_tab TYPE REF TO data.
+CREATE DATA lr_tab TYPE HANDLE lo_tabd.
+FIELD-SYMBOLS <lt_dyn> TYPE STANDARD TABLE.
+ASSIGN lr_tab->* TO <lt_dyn>.
+APPEND <ls_row> TO <lt_dyn>.
+
+out->write( |kinds={ lo_c->type_kind }{ lo_n->type_kind }{ lo_x->type_kind }{ lo_p->type_kind }{ lo_i->type_kind }{ lo_i8->type_kind }{ lo_i1->type_kind }{ lo_i2->type_kind }{ lo_f->type_kind }{ lo_d->type_kind }{ lo_t->type_kind }{ lo_str->type_kind }{ lo_xs->type_kind }{ lo_d16->type_kind }{ lo_d34->type_kind }| ).
+out->write( |lens={ lo_c->length }/{ lo_p->length }.{ lo_p->decimals } comps={ lines( lo_struct->get_components( ) ) }| ).
+out->write( |row={ <lv_id> }/{ <lv_title> }/{ <lv_amt> }/{ <lv_cnt> } tab={ lines( <lt_dyn> ) }| ).
+"#,
+        );
+        assert_eq!(
+            res.console.plain_text(),
+            "kinds=CNXPI8bsFDTgyae\n\
+lens=12/8.2 comps=5\n\
+row=0007/Cloud/123.45/42 tab=1"
+        );
+    }
+
+    #[test]
+    fn wt5_web_http_utility_encoding_and_escaping() {
+        let res = eval_ok(
+            r#"
+FINAL(lv_b64_1) = cl_web_http_utility=>encode_base64( unencoded = `Man` ).
+FINAL(lv_b64_2) = cl_web_http_utility=>encode_base64( unencoded = `Ma` ).
+FINAL(lv_b64_3) = cl_web_http_utility=>encode_base64( unencoded = `M` ).
+FINAL(lv_b64_rt) = cl_web_http_utility=>decode_base64(
+  encoded = cl_web_http_utility=>encode_base64( unencoded = `Hello ABAP Cloud!` ) ).
+
+FINAL(lv_raw) = cl_abap_conv_codepage=>create_out( )->convert( `RawBytes!42` ).
+FINAL(lv_xb64) = cl_web_http_utility=>encode_x_base64( unencoded = lv_raw ).
+FINAL(lv_xdec) = cl_web_http_utility=>decode_x_base64( encoded = lv_xb64 ).
+FINAL(lv_xstr) = cl_abap_conv_codepage=>create_in( )->convert( lv_xdec ).
+
+FINAL(lv_url_e) = cl_web_http_utility=>escape_url( unescaped = `a b&c=1+2 Zürich` ).
+FINAL(lv_url_u) = cl_web_http_utility=>unescape_url( escaped = lv_url_e ).
+FINAL(lv_html)  = cl_web_http_utility=>escape_html( input = `<a href="x" title='y'>&</a>` ).
+FINAL(lv_js)    = cl_web_http_utility=>escape_javascript( input = `a"b'c\d` ).
+
+out->write( |b64={ lv_b64_1 }/{ lv_b64_2 }/{ lv_b64_3 }/{ lv_b64_rt }| ).
+out->write( |xb64={ lv_xb64 }/{ lv_xstr }| ).
+out->write( |url={ lv_url_e }=>{ lv_url_u }| ).
+out->write( |html={ lv_html }| ).
+out->write( |js={ lv_js }| ).
+"#,
+        );
+        assert_eq!(
+            res.console.plain_text(),
+            "b64=TWFu/TWE=/TQ==/Hello ABAP Cloud!\n\
+xb64=UmF3Qnl0ZXMhNDI=/RawBytes!42\n\
+url=a%20b%26c%3D1%2B2%20Z%C3%BCrich=>a b&c=1+2 Zürich\n\
+html=&lt;a href=&quot;x&quot; title=&#39;y&#39;&gt;&amp;&lt;/a&gt;\n\
+js=a\\\"b\\'c\\\\d"
+        );
+    }
+
+    #[test]
+    fn wt5_message_digest_and_hmac_rfc_vectors() {
+        let res = eval_ok(
+            r#"
+" Official NIST FIPS 180-4 vectors for "abc"
+cl_abap_message_digest=>calculate_hash_for_char(
+  EXPORTING if_algorithm = 'SHA256' if_data = `abc`
+  IMPORTING ef_hashstring = DATA(lv_sha256)
+            ef_hashxstring = DATA(lv_sha256_x)
+            ef_hashb64string = DATA(lv_sha256_b64) ).
+
+cl_abap_message_digest=>calculate_hash_for_char(
+  EXPORTING if_algorithm = 'SHA1' if_data = `abc`
+  IMPORTING ef_hashstring = DATA(lv_sha1) ).
+
+cl_abap_message_digest=>calculate_hash_for_char(
+  EXPORTING if_algorithm = 'SHA512' if_data = `abc`
+  IMPORTING ef_hashstring = DATA(lv_sha512) ).
+
+FINAL(lv_raw_abc) = cl_abap_conv_codepage=>create_out( )->convert( `abc` ).
+cl_abap_message_digest=>calculate_hash_for_raw(
+  EXPORTING if_algorithm = 'SHA256' if_data = lv_raw_abc
+  IMPORTING ef_hashstring = DATA(lv_sha256_raw) ).
+
+" Official RFC 4231 Test Case 2 (key = "Jefe", data = "what do ya want for nothing?")
+FINAL(lv_key) = cl_abap_conv_codepage=>create_out( )->convert( `Jefe` ).
+cl_abap_hmac=>calculate_hmac_for_char(
+  EXPORTING if_algorithm = 'SHA256' if_key = lv_key if_data = `what do ya want for nothing?`
+  IMPORTING ef_hmacstring = DATA(lv_hmac256)
+            ef_hmacxstring = DATA(lv_hmac256_x)
+            ef_hmacb64string = DATA(lv_hmac256_b64) ).
+
+cl_abap_hmac=>calculate_hmac_for_char(
+  EXPORTING if_algorithm = 'SHA1' if_key = lv_key if_data = `what do ya want for nothing?`
+  IMPORTING ef_hmacstring = DATA(lv_hmac1) ).
+
+cl_abap_hmac=>calculate_hmac_for_char(
+  EXPORTING if_algorithm = 'SHA512' if_key = lv_key if_data = `what do ya want for nothing?`
+  IMPORTING ef_hmacstring = DATA(lv_hmac512) ).
+
+FINAL(lv_raw_msg) = cl_abap_conv_codepage=>create_out( )->convert( `what do ya want for nothing?` ).
+cl_abap_hmac=>calculate_hmac_for_raw(
+  EXPORTING if_algorithm = 'SHA256' if_key = lv_key if_data = lv_raw_msg
+  IMPORTING ef_hmacstring = DATA(lv_hmac256_raw) ).
+
+out->write( |sha256={ lv_sha256 }| ).
+out->write( |sha256_eq={ xsdbool( lv_sha256 = lv_sha256_raw ) } xlen={ xstrlen( lv_sha256_x ) } b64={ lv_sha256_b64 }| ).
+out->write( |sha1={ lv_sha1 }| ).
+out->write( |sha512={ lv_sha512 }| ).
+out->write( |hmac256={ lv_hmac256 }| ).
+out->write( |hmac256_eq={ xsdbool( lv_hmac256 = lv_hmac256_raw ) } xlen={ xstrlen( lv_hmac256_x ) } b64={ lv_hmac256_b64 }| ).
+out->write( |hmac1={ lv_hmac1 }| ).
+out->write( |hmac512={ lv_hmac512 }| ).
+"#,
+        );
+        assert_eq!(
+            res.console.plain_text(),
+            "sha256=BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD\n\
+sha256_eq=X xlen=32 b64=ungWv48Bz+pBQUDeXa4iI7ADYaOWF3qctBD/YfIAFa0=\n\
+sha1=A9993E364706816ABA3E25717850C26C9CD0D89D\n\
+sha512=DDAF35A193617ABACC417349AE20413112E6FA4E89A97EA20A9EEEE64B55D39A2192992A274FC1A836BA3C23A3FEEBBD454D4423643CE80E2A9AC94FA54CA49F\n\
+hmac256=5BDCC146BF60754E6A042426089575C75A003F089D2739839DEC58B964EC3843\n\
+hmac256_eq=X xlen=32 b64=W9zBRr9gdU5qBCQmCJV1x1oAPwidJzmDnexYuWTsOEM=\n\
+hmac1=EFFCDF6AE5EB2FA2D27416D5F184DF9C259A7C79\n\
+hmac512=164B7A7BFCF819E2E395FBE73B56E0A387BD64222E831FD610270CD7EA2505549758BF75C05A994A6D034F65F8F0E6FDCAEAB1A34D4A6B4B636E070A38BCE737"
+        );
+    }
+
+    #[test]
+    fn wt5_cl_abap_zip_roundtrip() {
+        let res = eval_ok(
+            r#"
+FINAL(lo_zip) = NEW cl_abap_zip( ).
+FINAL(lv_f1)  = cl_abap_conv_codepage=>create_out( )->convert( `Hello from ABAP ZIP!` ).
+FINAL(lv_f2)  = cl_abap_conv_codepage=>create_out( )->convert( `temporary` ).
+FINAL(lv_f3)  = cl_abap_conv_codepage=>create_out( )->convert( `{"ok":true}` ).
+
+lo_zip->add( name = `hello.txt` content = lv_f1 ).
+lo_zip->add( name = `temp.txt` content = lv_f2 ).
+lo_zip->add( name = `dir/data.json` content = lv_f3 ).
+FINAL(lv_cnt_before) = lines( lo_zip->files ).
+
+lo_zip->delete( name = `temp.txt` ).
+FINAL(lv_cnt_after) = lines( lo_zip->files ).
+
+FINAL(lv_archive) = lo_zip->save( ).
+
+" Reload into a fresh CL_ABAP_ZIP instance and verify PKZIP magic + entries + payload!
+FINAL(lo_reader) = NEW cl_abap_zip( ).
+lo_reader->load( zip = lv_archive ).
+
+DATA lv_out1 TYPE xstring.
+DATA lv_out3 TYPE xstring.
+lo_reader->get( EXPORTING name = `hello.txt` IMPORTING content = lv_out1 ).
+lo_reader->get( EXPORTING name = `dir/data.json` IMPORTING content = lv_out3 ).
+
+FINAL(lv_txt1) = cl_abap_conv_codepage=>create_in( )->convert( lv_out1 ).
+FINAL(lv_txt3) = cl_abap_conv_codepage=>create_in( )->convert( lv_out3 ).
+FINAL(lv_magic) = substring( val = |{ lv_archive }| off = 0 len = 8 ).
+
+out->write( |cnt={ lv_cnt_before }->{ lv_cnt_after }/{ lines( lo_reader->files ) } magic={ lv_magic }| ).
+out->write( |f1={ lo_reader->files[ 1 ]-name }({ lo_reader->files[ 1 ]-size })={ lv_txt1 }| ).
+out->write( |f2={ lo_reader->files[ 2 ]-name }({ lo_reader->files[ 2 ]-size })={ lv_txt3 }| ).
+"#,
+        );
+        assert_eq!(
+            res.console.plain_text(),
+            "cnt=3->2/2 magic=504B0304\n\
+f1=hello.txt(20)=Hello from ABAP ZIP!\n\
+f2=dir/data.json(11)={\"ok\":true}"
+        );
+    }
+
+    #[test]
+    fn wt5_cl_abap_corresponding_xco_uuid_time_and_cl_abap_behv() {
+        let res = eval_ok(
+            r#"
+TYPES: BEGIN OF ty_src,
+         first_name TYPE string,
+         age        TYPE i,
+         secret     TYPE string,
+       END OF ty_src,
+       BEGIN OF ty_dst,
+         given_name TYPE string,
+         age        TYPE i,
+         secret     TYPE string,
+         preserved  TYPE string,
+       END OF ty_dst.
+
+FINAL(ls_src) = VALUE ty_src( first_name = `Ada` age = 36 secret = `hidden` ).
+DATA(ls_dst)  = VALUE ty_dst( secret = `keep_secret` preserved = `stay` ).
+
+DATA lt_map TYPE cl_abap_corresponding=>mapping_table.
+lt_map = VALUE #(
+  ( level = 0 kind = cl_abap_corresponding=>mapping_component srcname = 'FIRST_NAME' dstname = 'GIVEN_NAME' )
+  ( level = 0 kind = cl_abap_corresponding=>mapping_except_component srcname = 'SECRET' )
+).
+FINAL(lo_mapper) = cl_abap_corresponding=>create(
+  source      = ls_src
+  destination = ls_dst
+  mapping     = lt_map ).
+lo_mapper->execute( EXPORTING source = ls_src CHANGING destination = ls_dst ).
+
+" XCO_CP=>UUID & XCO_CP=>SY->TIME
+FINAL(lv_u32) = xco_cp=>uuid( )->value.
+FINAL(lv_u36) = xco_cp=>uuid( )->as( xco_cp_uuid=>format->c36 )->value.
+FINAL(lv_u36_ok) = matches(
+  val  = lv_u36
+  pcre = '^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$' ).
+
+FINAL(lo_time) = xco_cp=>sy->time( ).
+FINAL(lv_t_hms) = |{ lo_time->hour }:{ lo_time->minute }:{ lo_time->second }|.
+FINAL(lv_t_iso) = lo_time->as( xco_cp_time=>format->iso_8601_extended ).
+
+" CL_ABAP_BEHV=>NEW_MESSAGE_WITH_TEXT & NEW_MESSAGE
+FINAL(lv_m1) = cl_abap_behv=>new_message_with_text(
+  severity = if_abap_behv_message=>severity-error
+  text     = `Price must be positive` ).
+FINAL(lv_m2) = cl_abap_behv=>new_message(
+  id       = 'ZMSG'
+  number   = '001'
+  severity = if_abap_behv_message=>severity-warning
+  v1       = 'LH' ).
+
+out->write( |corr={ ls_dst-given_name }/{ ls_dst-age }/{ ls_dst-secret }/{ ls_dst-preserved }| ).
+out->write( |uuid={ strlen( lv_u32 ) }/{ lv_u36_ok } time={ lv_t_hms }/{ lo_time->value }/{ lv_t_iso }| ).
+out->write( |behv={ lv_m1 }\|{ lv_m2 }| ).
+"#,
+        );
+        assert_eq!(
+            res.console.plain_text(),
+            "corr=Ada/36/keep_secret/stay\n\
+uuid=32/X time=12:00:00/120000/12:00:00\n\
+behv=Price must be positive|ZMSG 001 LH"
+        );
+    }
 }
