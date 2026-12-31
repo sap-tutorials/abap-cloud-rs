@@ -4,6 +4,36 @@ All notable changes to `abap-cloud-rs`, `@sap-tutorials/abap-cloud-wasm`, `@sap-
 
 ## `[Unreleased]` — 2026-12-31
 
+### Added — Full-Stack Parity (`XCO_*` Suite, Web IDE, WASM, CAP, MCP, CLI & ADT)
+- **Complete `XCO_*` ABAP Cloud Standard Library Suite (`crates/abap-cloud-vm/src/xco.rs`):**
+  - `XCO_CP` (`sy->date/time/moment/unix_timestamp/user/language/tenant`, `current->tenant`, `string`, `strings`, `xstring`, `uuid` C32/C36/C36_LOWER/C22/X16, `message` with T100 resolution).
+  - `XCO_CP_STRING` (`decomposition`/`composition` for `pascal_case`, `camel_case`, `underscore`, `grep`, `matches`, `as_xstring`) & `XCO_CP_STRINGS` (`join`, `reverse`, `grep`, `compose`).
+  - `XCO_CP_TIME` & `XCO_CP_DATE` (`date`, `time`, `moment`, `unix_timestamp`, `interval->contains`, `add`/`subtract`/`overwrite`, `time_zone->utc/user`, ISO-8601/ABAP formats).
+  - `XCO_CP_JSON` (`data->builder` fluent JSON document builder, `get`/`get_member`/`get_members`, `transformation->underscore_to_camel_case/camel_case_to_underscore/pascal_case_to_underscore/underscore_to_pascal_case/boolean_to_abap_bool/abap_bool_to_boolean`).
+  - `XCO_CP_REGULAR_EXPRESSION` (`engine->pcre/posix`), `XCO_CP_CHARACTER` (`utf_8`/`utf_16le`/`utf_16be`), `XCO_CP_BINARY` (`base64`/`hex`), `XCO_CP_HASH` (`sha256`/`sha1`/`sha512`/`md5`), and `XCO_CP_LANGUAGE` (`iso_639`).
+  - Live workspace repository introspection: `XCO_CP_ABAP` (`class`, `interface`, sections/methods), `XCO_CP_ABAP_DICTIONARY` (`database_table`, `field`, `structure`, `data_element`, `domain`), `XCO_CP_CDS` (`view_entity`, `behavior_definition`, `service_definition`), and `XCO_CP_ABAP_REPOSITORY`.
+  - `XCO_CP_BAL` (in-memory Application Log), `XCO_CP_XLSX` (in-memory spreadsheet writer/reader round-trip), and `XCO_CP_CALL_STACK`.
+- **Additional Tier-1 Cloud Stdlib & AFF Catalog Sync (`stdlib_cloud.rs`, `abap-cloud-aff`):**
+  - Implemented `CL_ABAP_TX`, `CL_ABAP_PARALLEL`, `CL_BCS_MAIL_MESSAGE` (+ `TEXTPART`/`BINARYPART`/`ADDRESS_RECEIVER`), `CL_OSQL_TEST_ENVIRONMENT`, and `CL_CDS_TEST_ENVIRONMENT` (with full DB snapshot isolation & restore).
+  - Synchronized `abap_cloud_aff::builtin_stdlib_catalog()` with every implemented stdlib class, interface, and `XCO_*` module.
+- **Core HIR, SQL, RAP & OData V4 P2 Parity:**
+  - Added `RuntimeContext.timezone`, filtered ABAP Unit execution (`Vm::execute_filtered`), `rap_events` on `ScriptInvokeResult`/`HttpInvokeResult`, and `locked_keys` + `rap_events` in debugger `RapBufferEntitySnapshot`.
+  - Lowered `.doma.json`, `.dtel.json`, `.msag.json` (with T100 `&1`–`&4` message resolution), `.srvb.json`, and `.stru.abap`/`.stru.acds` in HIR.
+  - Added rich CDS `hover_at` (`DDLS`, `BDEF`, `DDLX`, `DCLS`, `SRVD`), Gatekeeper Quick Fixes for `MOVE-CORRESPONDING`/`COMPUTE`/`OVERLAY`, `IF_RAP_QUERY_PROVIDER` filter/sort/paging/search pushdown, stacked CDS view CTE expansion in `sql_compiler.rs`, and `MULTIPLE PARENTS`/`SPANTREE`/`CYCLES BREAKUP` hierarchy policies.
+  - Enforced RAP `is_interface`, `etag_dependent_by`, `auth_dependent_by`, `default_function`, and `CL_ABAP_BEHV_EVENT_HANDLER` (`FOR ENTITY EVENT`) dispatch; added OData V4 `$batch` Content-ID (`$1`) references, `$apply` (`groupby`/`aggregate`/`filter`), `$compute`, `Prefer: return=minimal` / `odata.continue-on-error`, and `DraftAdministrativeData`.
+- **WASM Facade, CAP Plugin & Playground POC:**
+  - Added `WasmRuntimeContext` (`user`/`roles`/`date`/`timezone`/`locale`/`tenant`) and `privilegedAccess` on run/debug/preview, `testClass`/`testMethod` filtering, `applyQuickFixesJson` & AFF object-type/validate/scaffold exports, LRU-bounded `ProgramCache` (cap 64), `rapEvents` on OData/script responses, and rebuilt all `.wasm` bundles.
+  - Fixed `csn-bridge.cjs` `scale: 0`, string lengths, `localized`, structured elements, and association FKs; mapped ABAP warnings/info/RAP events to CAP `req.warn`/`req.info`; fixed mixed `dir`+`files` watching; completed `npm/cap-abap-cloud/index.d.ts`; brought `playground-poc` worker/timeouts/preflight limits to parity.
+- **SAP Fiori Horizon Web IDE (`web-ide/`):**
+  - Added all 13 AFF/CDS object types (`table_entity`, `cds_type`, `dtel`, `doma`, `stru`, `msag`, `srvb`) + pure-JS abapGit `.zip` import & export.
+  - Added CodeMirror code folding, Document Symbols Outline & Breadcrumbs, Workspace Find & Replace (`Ctrl/Cmd+Shift+F`), multi-cursor (`Ctrl/Cmd+D`), and inline Quick Fix lightbulb (`Ctrl/Cmd+.`).
+  - Upgraded Fiori Preview (real OData `$search`, `sap-messages` banner/popover, ETag/`If-Match` + 412 reload, `draftResume`, deep insert child rows, quantity units, RAP functions & static actions) and Services Panel (`sy-uname`, custom headers, `$batch`, `$metadata` explorer, RAP events, full history replay).
+  - Upgraded Debugger (conditional breakpoints, watch expressions, 8-field `sy` strip, RAP locks/events), ABAP Unit (Expected vs Actual diffs, Run Class / Run Method), added XCO & CDS Table Entity/RAP starters, share-URL length guard, responsive/keyboard a11y, and expanded Vitest coverage.
+- **MCP Server, CLI & ADT Server:**
+  - MCP: Added `abap_playground_odata`, `abap_object_hover`, `abap_object_complete`, `RuntimeContext`/`privilegedAccess`/`testMethod`/`rapEvents`, 13-AFF-type schemas & dynamic `abap://` resources, `protocolVersion` negotiation, real `ConnectInfo` peer-IP rate limiting covering ADT routes.
+  - CLI: Added `odata`, `hover`, `sig`, `completions`, `--user`/`--roles`/`--date`/`--timezone`/`--privileged`/`--method` flags, and `--remote check --static` passthrough.
+  - ADT: Added full ADT lifecycle for all 13 AFF types, lock-handle enforcement (`423`/`403` `ExceptionResource` XML), Signature Help & OData V4 preview routes, session `sy-uname` propagation, recursive local `src/` loading + deleted-file cleanup, and resilient CAP remote persistence (transient 5xx protection & bounded retry).
+
 ### Added — Comprehensive ABAP Cloud, SQL, CDS, RAP, DCL & OData V4 Gap Closure (PR `#48`)
 - **ABAP Cloud Language, Value System, Internal Tables & VM (`abap-cloud-value`, `abap-cloud-hir`, `abap-cloud-vm`):**
   - Wired `CORRESPONDING DEEP` (`is_deep`) for recursive nested structure and internal table mapping (`BASE`, `MAPPING`, `FROM ... USING`).
