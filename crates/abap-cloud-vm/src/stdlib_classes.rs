@@ -923,6 +923,9 @@ impl Vm<'_> {
         args: &[HirCallArg],
         loc: &SourceLoc,
     ) -> Option<Result<AbapValue, VmSignal>> {
+        if let Some(res) = self.try_invoke_cloud_stdlib(me_id, dyn_up, m_up, args, loc) {
+            return Some(res);
+        }
         match dyn_up {
             "CL_ABAP_CONTEXT_INFO" => Some(self.invoke_context_info(m_up)),
             "/UI2/CL_JSON" => Some(self.invoke_ui2_json(m_up, args, loc)),

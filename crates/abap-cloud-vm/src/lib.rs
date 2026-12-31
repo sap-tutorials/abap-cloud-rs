@@ -14,6 +14,7 @@ pub mod sql_compiler;
 pub mod sql_exec;
 pub mod stdlib;
 pub mod stdlib_classes;
+mod stdlib_cloud;
 pub mod vm;
 
 use abap_cloud_hir::{SourceFileInput, lower_workspace};

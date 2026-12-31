@@ -497,16 +497,52 @@ pub fn scaffold_object(
     }
 }
 
-/// Released standard library classes available inside the ABAP Cloud Playground.
+/// Released standard library classes & interfaces available inside the ABAP Cloud Playground.
 #[must_use]
 pub fn builtin_stdlib_catalog() -> Vec<(&'static str, &'static str, &'static str)> {
     vec![
+        // JSON, XML, CSV, ZIP & compression
         (
             "/UI2/CL_JSON",
             "CLAS",
             "JSON serializer & deserializer (pretty_mode-camel_case, compress)",
         ),
-        ("XCO_CP_JSON", "CLAS", "XCO fluent JSON builder & parser"),
+        ("CL_CSV_WRITER", "CLAS", "ABAP 2611 CSV writer utility"),
+        ("CL_CSV_FACTORY", "CLAS", "ABAP 2611 CSV writer factory"),
+        ("IF_CSV_WRITER", "INTF", "CSV writer interface"),
+        (
+            "CL_SXML_STRING_WRITER",
+            "CLAS",
+            "sXML streaming XML/JSON string writer",
+        ),
+        (
+            "CL_SXML_STRING_READER",
+            "CLAS",
+            "sXML streaming XML/JSON string reader",
+        ),
+        (
+            "IF_SXML",
+            "INTF",
+            "sXML format constants (co_xt_xml10, co_xt_json)",
+        ),
+        (
+            "IF_SXML_NODE",
+            "INTF",
+            "sXML token node type constants (co_nt_*)",
+        ),
+        ("IF_SXML_WRITER", "INTF", "sXML writer interface"),
+        ("IF_SXML_READER", "INTF", "sXML reader interface"),
+        (
+            "CL_ABAP_ZIP",
+            "CLAS",
+            "ZIP archive reader & writer (load, add, get, save)",
+        ),
+        (
+            "CL_ABAP_GZIP",
+            "CLAS",
+            "GZIP/DEFLATE binary & text compression helper",
+        ),
+        // UUID, RTTI, Regex, Random, Codepage, Formatting, Crypto & Utilities
         (
             "CL_SYSTEM_UUID",
             "CLAS",
@@ -518,15 +554,42 @@ pub fn builtin_stdlib_catalog() -> Vec<(&'static str, &'static str, &'static str
             "RTTI type descriptor (describe_by_data, describe_by_name)",
         ),
         (
+            "CL_ABAP_DATADESCR",
+            "CLAS",
+            "RTTI data type descriptor base class",
+        ),
+        (
+            "CL_ABAP_COMPLEXDESCR",
+            "CLAS",
+            "RTTI complex type descriptor base class",
+        ),
+        (
+            "CL_ABAP_ELEMDESCR",
+            "CLAS",
+            "RTTI elementary type descriptor (get_c, get_i, get_string, get_p)",
+        ),
+        (
             "CL_ABAP_STRUCTDESCR",
             "CLAS",
-            "RTTI structure descriptor (get_components, components)",
+            "RTTI structure descriptor (get_components, create)",
         ),
         (
             "CL_ABAP_TABLEDESCR",
             "CLAS",
-            "RTTI internal table descriptor",
+            "RTTI internal table descriptor (create, tablekind_*)",
         ),
+        ("CL_ABAP_REFDESCR", "CLAS", "RTTI reference type descriptor"),
+        (
+            "CL_ABAP_OBJECTDESCR",
+            "CLAS",
+            "RTTI object descriptor base class (parameter binding kinds)",
+        ),
+        (
+            "CL_ABAP_CLASSDESCR",
+            "CLAS",
+            "RTTI class descriptor (methods, attributes, interfaces)",
+        ),
+        ("CL_ABAP_INTFDESCR", "CLAS", "RTTI interface descriptor"),
         (
             "CL_ABAP_REGEX",
             "CLAS",
@@ -540,7 +603,22 @@ pub fn builtin_stdlib_catalog() -> Vec<(&'static str, &'static str, &'static str
         (
             "CL_ABAP_RANDOM_INT",
             "CLAS",
-            "Deterministic PRNG integer generator",
+            "Deterministic PRNG bounded integer generator",
+        ),
+        (
+            "CL_ABAP_RANDOM_FLOAT",
+            "CLAS",
+            "Deterministic PRNG floating-point generator",
+        ),
+        (
+            "CL_ABAP_RANDOM_PACKED",
+            "CLAS",
+            "Deterministic PRNG packed decimal generator",
+        ),
+        (
+            "CL_ABAP_RANDOM_DECFLOAT34",
+            "CLAS",
+            "Deterministic PRNG decfloat34 generator",
         ),
         (
             "CL_ABAP_CONV_CODEPAGE",
@@ -553,16 +631,204 @@ pub fn builtin_stdlib_catalog() -> Vec<(&'static str, &'static str, &'static str
             "Character constants (newline, cr_lf, horizontal_tab)",
         ),
         (
+            "CL_ABAP_STRING_UTILITIES",
+            "CLAS",
+            "String manipulation utilities (del_trailing_blanks, c2str_preserving_blanks)",
+        ),
+        (
+            "CL_ABAP_MATH",
+            "CLAS",
+            "Rounding modes (round_half_up, ...) and numeric min/max constants",
+        ),
+        (
+            "CL_ABAP_FORMAT",
+            "CLAS",
+            "String escaping format constants (e_xml_text, e_url, e_json_string)",
+        ),
+        (
+            "CL_ABAP_EXCEPTIONAL_VALUES",
+            "CLAS",
+            "Numeric type min/max extreme value helper",
+        ),
+        (
+            "CL_ABAP_CORRESPONDING",
+            "CLAS",
+            "Dynamic structure/table field mapping helper (create, execute)",
+        ),
+        (
             "CL_ABAP_CONTEXT_INFO",
             "CLAS",
             "System context info (get_system_date, get_system_time, get_user_alias)",
         ),
         ("CL_ABAP_TSTMP", "CLAS", "Timestamp arithmetic helper"),
-        ("CL_CSV_WRITER", "CLAS", "ABAP 2611 CSV writer utility"),
+        (
+            "CL_ABAP_DATFM",
+            "CLAS",
+            "Locale date formatting & parsing helper",
+        ),
+        (
+            "CL_ABAP_TIMEFM",
+            "CLAS",
+            "Locale time formatting & parsing helper",
+        ),
+        (
+            "CL_ABAP_RUNTIME",
+            "CLAS",
+            "High-resolution runtime timer factory (create_hr_timer)",
+        ),
+        (
+            "IF_ABAP_RUNTIME",
+            "INTF",
+            "Runtime timer interface (get_runtime)",
+        ),
+        (
+            "CL_ABAP_MESSAGE_DIGEST",
+            "CLAS",
+            "Cryptographic hash digest (SHA-256, SHA-512, SHA-1, MD5)",
+        ),
+        (
+            "CL_ABAP_HMAC",
+            "CLAS",
+            "Keyed-hash message authentication code (HMAC-SHA256/512)",
+        ),
+        (
+            "CL_NUMBERRANGE_RUNTIME",
+            "CLAS",
+            "Number range interval generator (number_get)",
+        ),
+        // Transactional, Parallel Processing & Mail (BCS)
+        (
+            "CL_ABAP_TX",
+            "CLAS",
+            "RAP controlled-LUW transactional phase markers (save, modify)",
+        ),
+        (
+            "CL_ABAP_PARALLEL",
+            "CLAS",
+            "Deterministic parallel task runner (run, run_inst)",
+        ),
+        (
+            "IF_ABAP_PARALLEL",
+            "INTF",
+            "Parallel task instance interface (do)",
+        ),
+        (
+            "CL_BCS_MAIL_MESSAGE",
+            "CLAS",
+            "ABAP Cloud outbound email builder & sender (create_instance, send)",
+        ),
+        (
+            "CL_BCS_MAIL_TEXTPART",
+            "CLAS",
+            "Plain/HTML email text body part (create_instance)",
+        ),
+        (
+            "CL_BCS_MAIL_BINARYPART",
+            "CLAS",
+            "Binary email attachment part (create_instance)",
+        ),
+        (
+            "CL_BCS_MAIL_ADDRESS_RECEIVER",
+            "CLAS",
+            "Email address recipient wrapper (create_instance)",
+        ),
+        // HTTP Client / Inbound Services
+        (
+            "CL_HTTP_DESTINATION_PROVIDER",
+            "CLAS",
+            "HTTP destination factory (create_by_url, create_by_cloud_destination)",
+        ),
+        (
+            "IF_HTTP_DESTINATION",
+            "INTF",
+            "HTTP destination handle interface",
+        ),
+        (
+            "CL_WEB_HTTP_CLIENT_MANAGER",
+            "CLAS",
+            "Outbound HTTP client factory (create_by_http_destination)",
+        ),
+        (
+            "IF_WEB_HTTP_CLIENT",
+            "INTF",
+            "Outbound HTTP client interface (get_http_request, execute)",
+        ),
+        (
+            "IF_WEB_HTTP_REQUEST",
+            "INTF",
+            "HTTP request interface (get/set header, query param, text, binary)",
+        ),
+        (
+            "IF_WEB_HTTP_RESPONSE",
+            "INTF",
+            "HTTP response interface (get/set status, header, text, binary)",
+        ),
+        (
+            "IF_HTTP_SERVICE_EXTENSION",
+            "INTF",
+            "Inbound HTTP service handler interface (handle_request)",
+        ),
+        (
+            "CL_WEB_HTTP_UTILITY",
+            "CLAS",
+            "HTTP URL/HTML/Base64 encode & decode utilities",
+        ),
+        // ABAP Unit & Test Doubles
         (
             "CL_ABAP_UNIT_ASSERT",
             "CLAS",
             "ABAP Unit assertions (assert_equals, assert_true, assert_initial, fail)",
+        ),
+        (
+            "IF_AUNIT_CONSTANTS",
+            "INTF",
+            "ABAP Unit quit & severity constants",
+        ),
+        (
+            "CL_ABAP_TESTDOUBLE",
+            "CLAS",
+            "OO interface test double framework (create, configure_call, verify_expectations)",
+        ),
+        (
+            "IF_ABAP_TESTDOUBLE_CONFIG",
+            "INTF",
+            "Test double call configuration fluent interface",
+        ),
+        (
+            "IF_ABAP_TESTDOUBLE_MATCHER",
+            "INTF",
+            "Test double argument matcher interface",
+        ),
+        (
+            "CL_OSQL_TEST_ENVIRONMENT",
+            "CLAS",
+            "ABAP SQL database test double environment (create, insert_test_data, destroy)",
+        ),
+        (
+            "IF_OSQL_TEST_ENVIRONMENT",
+            "INTF",
+            "ABAP SQL test double environment interface",
+        ),
+        (
+            "CL_CDS_TEST_ENVIRONMENT",
+            "CLAS",
+            "ABAP CDS test double environment (create, insert_test_data, destroy)",
+        ),
+        (
+            "IF_CDS_TEST_ENVIRONMENT",
+            "INTF",
+            "ABAP CDS test double environment interface",
+        ),
+        // ADT Console, RAP Behavior & Custom Entity Query Interfaces
+        (
+            "IF_OO_ADT_CLASSRUN",
+            "INTF",
+            "ADT console application entrypoint interface (main)",
+        ),
+        (
+            "IF_OO_ADT_CLASSRUN_OUT",
+            "INTF",
+            "ADT console output writer interface (write, get)",
         ),
         (
             "CL_ABAP_BEHAVIOR_HANDLER",
@@ -570,14 +836,171 @@ pub fn builtin_stdlib_catalog() -> Vec<(&'static str, &'static str, &'static str
             "RAP local behavior handler base class",
         ),
         (
-            "IF_OO_ADT_CLASSRUN",
-            "INTF",
-            "ADT console application entrypoint interface (main)",
+            "CL_ABAP_BEHAVIOR_SAVER",
+            "CLAS",
+            "RAP local behavior saver base class",
+        ),
+        (
+            "CL_ABAP_BEHV",
+            "CLAS",
+            "RAP behavior helper base class (new_message, new_message_with_text)",
+        ),
+        (
+            "CL_ABAP_BEHV_AUX",
+            "CLAS",
+            "RAP transactional phase helper (get_current_handler_info, phase)",
+        ),
+        (
+            "CL_ABAP_BEHV_EVENT_HANDLER",
+            "CLAS",
+            "RAP local business event handler base class",
         ),
         (
             "IF_ABAP_BEHV",
             "INTF",
-            "RAP behavior constants (cop-create/update/delete, mk-on/off)",
+            "RAP behavior constants (cop, mk, fc, auth, op, cause, perm)",
+        ),
+        (
+            "IF_ABAP_BEHV_MESSAGE",
+            "INTF",
+            "RAP message interface and severity constants",
+        ),
+        (
+            "/DMO/CM_FLIGHT_MESSAGES",
+            "CLAS",
+            "/DMO/ Flight Reference RAP message exception class",
+        ),
+        (
+            "IF_RAP_QUERY_PROVIDER",
+            "INTF",
+            "RAP unmanaged custom entity query provider interface (select)",
+        ),
+        (
+            "IF_RAP_QUERY_REQUEST",
+            "INTF",
+            "RAP query request interface (get_paging, get_filter, get_parameters)",
+        ),
+        (
+            "IF_RAP_QUERY_RESPONSE",
+            "INTF",
+            "RAP query response interface (set_data, set_total_number_of_records)",
+        ),
+        (
+            "IF_RAP_QUERY_PAGING",
+            "INTF",
+            "RAP query paging interface (get_page_size, get_offset)",
+        ),
+        (
+            "IF_RAP_QUERY_FILTER",
+            "INTF",
+            "RAP query filter interface (get_as_ranges, get_as_sql_string)",
+        ),
+        (
+            "IF_SADL_EXIT_CALC_ELEMENT_READ",
+            "INTF",
+            "CDS virtual element calculation exit interface",
+        ),
+        // XCO Cloud Platform Library (XCO_CP*)
+        (
+            "XCO_CP",
+            "CLAS",
+            "XCO Cloud Platform root entrypoint (sy, string, uuid, xstring, message)",
+        ),
+        (
+            "XCO_CP_STRING",
+            "CLAS",
+            "XCO fluent single-string transformation & decomposition API",
+        ),
+        (
+            "XCO_CP_STRINGS",
+            "CLAS",
+            "XCO fluent string-table transformation & joining API",
+        ),
+        (
+            "XCO_CP_XSTRING",
+            "CLAS",
+            "XCO fluent binary xstring encoding & conversion API",
+        ),
+        (
+            "XCO_CP_UUID",
+            "CLAS",
+            "XCO UUID factory & format converter (c32, c36, c22, x16)",
+        ),
+        (
+            "XCO_CP_MESSAGE",
+            "CLAS",
+            "XCO T100 message builder & formatting API",
+        ),
+        (
+            "XCO_CP_DATE",
+            "CLAS",
+            "XCO date representation & ISO-8601 formatter",
+        ),
+        (
+            "XCO_CP_TIME",
+            "CLAS",
+            "XCO time, timestamp & Unix epoch API",
+        ),
+        ("XCO_CP_JSON", "CLAS", "XCO fluent JSON builder & parser"),
+        (
+            "XCO_CP_REGULAR_EXPRESSION",
+            "CLAS",
+            "XCO PCRE regular expression builder & matcher",
+        ),
+        (
+            "XCO_CP_CHARACTER",
+            "CLAS",
+            "XCO character codepage & encoding constants (code_page->utf_8)",
+        ),
+        (
+            "XCO_CP_BINARY",
+            "CLAS",
+            "XCO binary encoding helpers (text_encoding->base64)",
+        ),
+        (
+            "XCO_CP_HASH",
+            "CLAS",
+            "XCO cryptographic hash algorithms (sha256, sha512, md5)",
+        ),
+        (
+            "XCO_CP_LANGUAGE",
+            "CLAS",
+            "XCO SAP/ISO language representation & conversion API",
+        ),
+        (
+            "XCO_CP_ABAP",
+            "CLAS",
+            "XCO ABAP object metadata & introspection API (class, interface)",
+        ),
+        (
+            "XCO_CP_ABAP_DICTIONARY",
+            "CLAS",
+            "XCO ABAP Dictionary introspection API (database_table, structure, data_element)",
+        ),
+        (
+            "XCO_CP_CDS",
+            "CLAS",
+            "XCO CDS View Entity & Behavior Definition introspection API",
+        ),
+        (
+            "XCO_CP_ABAP_REPOSITORY",
+            "CLAS",
+            "XCO ABAP repository object & package query API",
+        ),
+        (
+            "XCO_CP_BAL",
+            "CLAS",
+            "XCO Business Application Log (BAL) API",
+        ),
+        (
+            "XCO_CP_XLSX",
+            "CLAS",
+            "XCO Excel (XLSX) workbook read & write API",
+        ),
+        (
+            "XCO_CP_CALL_STACK",
+            "CLAS",
+            "XCO runtime ABAP call stack inspection API",
         ),
     ]
 }
@@ -730,6 +1153,93 @@ mod tests {
                 !ws.has_errors(),
                 "scaffolded {code} had errors: {:?}",
                 ws.diagnostics
+            );
+        }
+    }
+
+    #[test]
+    fn builtin_stdlib_catalog_is_complete_unique_and_well_typed() {
+        let catalog = builtin_stdlib_catalog();
+        let mut seen = std::collections::HashSet::new();
+        for (name, obj_type, desc) in &catalog {
+            assert!(
+                seen.insert(*name),
+                "duplicate entry `{name}` in builtin_stdlib_catalog()"
+            );
+            assert!(
+                matches!(*obj_type, "CLAS" | "INTF"),
+                "unexpected object type `{obj_type}` for `{name}`"
+            );
+            assert!(!desc.trim().is_empty(), "empty description for `{name}`");
+        }
+
+        let required = [
+            // Newly added cloud stdlib classes
+            ("CL_ABAP_TX", "CLAS"),
+            ("CL_ABAP_PARALLEL", "CLAS"),
+            ("IF_ABAP_PARALLEL", "INTF"),
+            ("CL_BCS_MAIL_MESSAGE", "CLAS"),
+            ("CL_BCS_MAIL_TEXTPART", "CLAS"),
+            ("CL_BCS_MAIL_BINARYPART", "CLAS"),
+            ("CL_BCS_MAIL_ADDRESS_RECEIVER", "CLAS"),
+            ("CL_OSQL_TEST_ENVIRONMENT", "CLAS"),
+            ("IF_OSQL_TEST_ENVIRONMENT", "INTF"),
+            ("CL_CDS_TEST_ENVIRONMENT", "CLAS"),
+            ("IF_CDS_TEST_ENVIRONMENT", "INTF"),
+            // Core stdlib classes & interfaces from stdlib_classes.rs
+            ("/UI2/CL_JSON", "CLAS"),
+            ("CL_SYSTEM_UUID", "CLAS"),
+            ("CL_ABAP_ZIP", "CLAS"),
+            ("CL_ABAP_GZIP", "CLAS"),
+            ("CL_ABAP_CORRESPONDING", "CLAS"),
+            ("CL_ABAP_MESSAGE_DIGEST", "CLAS"),
+            ("CL_ABAP_HMAC", "CLAS"),
+            ("CL_ABAP_TESTDOUBLE", "CLAS"),
+            ("CL_SXML_STRING_WRITER", "CLAS"),
+            ("CL_SXML_STRING_READER", "CLAS"),
+            ("IF_SXML", "INTF"),
+            ("IF_SXML_NODE", "INTF"),
+            ("CL_WEB_HTTP_CLIENT_MANAGER", "CLAS"),
+            ("CL_HTTP_DESTINATION_PROVIDER", "CLAS"),
+            ("CL_WEB_HTTP_UTILITY", "CLAS"),
+            ("CL_NUMBERRANGE_RUNTIME", "CLAS"),
+            ("CL_ABAP_RUNTIME", "CLAS"),
+            ("CL_ABAP_BEHV_AUX", "CLAS"),
+            ("IF_OO_ADT_CLASSRUN", "INTF"),
+            ("IF_ABAP_BEHV", "INTF"),
+            // Full XCO_* suite
+            ("XCO_CP", "CLAS"),
+            ("XCO_CP_STRING", "CLAS"),
+            ("XCO_CP_STRINGS", "CLAS"),
+            ("XCO_CP_XSTRING", "CLAS"),
+            ("XCO_CP_UUID", "CLAS"),
+            ("XCO_CP_MESSAGE", "CLAS"),
+            ("XCO_CP_TIME", "CLAS"),
+            ("XCO_CP_JSON", "CLAS"),
+            ("XCO_CP_REGULAR_EXPRESSION", "CLAS"),
+            ("XCO_CP_CHARACTER", "CLAS"),
+            ("XCO_CP_BINARY", "CLAS"),
+            ("XCO_CP_HASH", "CLAS"),
+            ("XCO_CP_LANGUAGE", "CLAS"),
+            ("XCO_CP_ABAP", "CLAS"),
+            ("XCO_CP_ABAP_DICTIONARY", "CLAS"),
+            ("XCO_CP_CDS", "CLAS"),
+            ("XCO_CP_ABAP_REPOSITORY", "CLAS"),
+            ("XCO_CP_BAL", "CLAS"),
+            ("XCO_CP_XLSX", "CLAS"),
+            ("XCO_CP_CALL_STACK", "CLAS"),
+        ];
+
+        for (req_name, req_type) in required {
+            let found = catalog.iter().find(|(n, _, _)| *n == req_name);
+            assert!(
+                found.is_some(),
+                "missing `{req_name}` in builtin_stdlib_catalog()"
+            );
+            assert_eq!(
+                found.unwrap().1,
+                req_type,
+                "wrong object type for `{req_name}`"
             );
         }
     }
