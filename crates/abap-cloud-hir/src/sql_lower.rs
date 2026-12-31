@@ -5,9 +5,9 @@ use std::rc::Rc;
 
 use abap_cloud_syntax::abap::SyntaxKind as K;
 use abap_cloud_syntax::abap::SyntaxToken;
-use abap_cloud_value::{AbapValue, PackedDecimal};
+use abap_cloud_value::{AbapType, AbapValue, PackedDecimal};
 
-use crate::cds_lower::{default_entity_alias, parse_cds_type_ref};
+use crate::cds_lower::default_entity_alias;
 use crate::expr_lower::ExprParser;
 use crate::model::{BinOp, HirExpr, HirPlace, HirStmt};
 use crate::sql_ir::{
@@ -993,23 +993,40 @@ fn parse_from_and_joins(
 
     while !p.is_eof() {
         let jkind = if p.eat_kw("INNER") {
-            let _ = p.eat_kw("JOIN");
+            if !p.eat_kw("JOIN") {
+                return Err("expected `JOIN` after `INNER` in FROM clause".into());
+            }
             JoinKind::Inner
         } else if p.eat_kw("LEFT") {
             let _ = p.eat_kw("OUTER");
-            let _ = p.eat_kw("JOIN");
+            if !p.eat_kw("JOIN") {
+                return Err("expected `JOIN` after `LEFT [OUTER]` in FROM clause".into());
+            }
             JoinKind::LeftOuter
         } else if p.eat_kw("RIGHT") {
             let _ = p.eat_kw("OUTER");
-            let _ = p.eat_kw("JOIN");
+            if !p.eat_kw("JOIN") {
+                return Err("expected `JOIN` after `RIGHT [OUTER]` in FROM clause".into());
+            }
             JoinKind::RightOuter
+        } else if p.eat_kw("FULL") {
+            let _ = p.eat_kw("OUTER");
+            if !p.eat_kw("JOIN") {
+                return Err("expected `JOIN` after `FULL [OUTER]` in FROM clause".into());
+            }
+            JoinKind::FullOuter
         } else if p.eat_kw("CROSS") {
-            let _ = p.eat_kw("JOIN");
+            if !p.eat_kw("JOIN") {
+                return Err("expected `JOIN` after `CROSS` in FROM clause".into());
+            }
             JoinKind::Cross
         } else if p.eat_kw("JOIN") {
             JoinKind::Inner
         } else {
-            break;
+            let unexpected = p.peek().map_or("<eof>", |t| t.text());
+            return Err(format!(
+                "unexpected token `{unexpected}` in FROM clause (expected JOIN keyword)"
+            ));
         };
 
         let jsrc = p.parse_data_source()?;
@@ -1202,11 +1219,18 @@ fn parse_grouping_item(p: &mut SqlParser<'_, '_>) -> Result<(Vec<Vec<SqlExpr>>, 
             elems.push(p.parse_expr()?);
         }
         let _ = p.eat_kind(K::RParen);
-        let k = elems.len().min(8);
+        const MAX_CUBE_COLUMNS: usize = 8;
+        if elems.len() > MAX_CUBE_COLUMNS {
+            return Err(format!(
+                "GROUP BY CUBE supports at most {MAX_CUBE_COLUMNS} grouping columns (got {})",
+                elems.len()
+            ));
+        }
+        let k = elems.len();
         let mut sets = Vec::with_capacity(1usize << k);
         for mask in (0..(1usize << k)).rev() {
             let mut s = Vec::new();
-            for (bit, e) in elems[..k].iter().enumerate() {
+            for (bit, e) in elems.iter().enumerate() {
                 if (mask & (1 << (k - 1 - bit))) != 0 {
                     s.push(e.clone());
                 }
@@ -1448,6 +1472,7 @@ impl<'a, 's> SqlParser<'a, 's> {
         self.at_kw("INNER")
             || self.at_kw("LEFT")
             || self.at_kw("RIGHT")
+            || self.at_kw("FULL")
             || self.at_kw("CROSS")
             || self.at_kw("JOIN")
     }
@@ -1684,7 +1709,12 @@ impl<'a, 's> SqlParser<'a, 's> {
         }
         let sub = &self.toks[start..self.pos];
         let mut sub_p = SqlParser::new(sub, self.scope);
-        sub_p.parse_cond()
+        let cond = sub_p.parse_cond()?;
+        if !sub_p.is_eof() {
+            let unexpected = sub_p.peek().map_or("<eof>", |t| t.text());
+            return Err(format!("unexpected token `{unexpected}` in JOIN ON clause"));
+        }
+        Ok(cond)
     }
 
     fn parse_cond(&mut self) -> Result<SqlCond, String> {
@@ -2063,6 +2093,15 @@ impl<'a, 's> SqlParser<'a, 's> {
             return Ok(SqlExpr::Literal(val));
         }
 
+        if self.at_kw("NULL")
+            && !self
+                .peek_n(1)
+                .is_some_and(|t| matches!(t.text(), "~" | "-" | "("))
+        {
+            self.pos += 1;
+            return Ok(SqlExpr::Null);
+        }
+
         if self.eat_kw("CASE") {
             return self.parse_sql_case();
         }
@@ -2070,25 +2109,38 @@ impl<'a, 's> SqlParser<'a, 's> {
         if self.at_kw("CAST") && self.peek_n(1).is_some_and(|t| t.kind() == K::LParen) {
             self.pos += 2;
             let inner = self.parse_expr()?;
-            let _ = self.eat_kw("AS");
-            let mut ty_raw = String::new();
-            let mut pdepth = 0i32;
-            while !self.is_eof() {
-                if self.at_kind(K::RParen) && pdepth == 0 {
-                    break;
-                }
-                if self.at_kind(K::LParen) {
-                    pdepth += 1;
-                } else if self.at_kind(K::RParen) {
-                    pdepth -= 1;
-                }
-                ty_raw.push_str(self.bump().unwrap().text());
+            if !self.eat_kw("AS") {
+                return Err("expected `AS <type>` in SQL `CAST( ... )`".into());
             }
-            let _ = self.eat_kind(K::RParen);
-            let target_type = parse_cds_type_ref(&ty_raw);
+            let target_type = self.parse_cast_target_type()?;
             return Ok(SqlExpr::Cast {
                 expr: Box::new(inner),
                 target_type,
+            });
+        }
+
+        if self.at_kw("FLTP_TO_DEC") && self.peek_n(1).is_some_and(|t| t.kind() == K::LParen) {
+            self.pos += 2;
+            let inner = self.parse_expr()?;
+            if self.eat_kw("AS") {
+                let target_type = self.parse_cast_target_type()?;
+                return Ok(SqlExpr::Cast {
+                    expr: Box::new(inner),
+                    target_type,
+                });
+            }
+            let mut args = vec![inner];
+            while !self.is_eof() && !self.at_kind(K::RParen) {
+                let _ = self.eat_kind(K::Comma);
+                if self.at_kind(K::RParen) {
+                    break;
+                }
+                args.push(self.parse_expr()?);
+            }
+            let _ = self.eat_kind(K::RParen);
+            return Ok(SqlExpr::FuncCall {
+                name: "FLTP_TO_DEC".into(),
+                args,
             });
         }
 
@@ -2396,6 +2448,33 @@ impl<'a, 's> SqlParser<'a, 's> {
         }
     }
 
+    fn parse_cast_target_type(&mut self) -> Result<AbapType, String> {
+        let mut ty_raw = String::new();
+        let mut pdepth = 0i32;
+        while !self.is_eof() {
+            if self.at_kind(K::RParen) && pdepth == 0 {
+                break;
+            }
+            if pdepth == 0
+                && self.at_kw("PRESERVING")
+                && self
+                    .peek_n(1)
+                    .is_some_and(|t| t.text().eq_ignore_ascii_case("TYPE"))
+            {
+                self.pos += 2;
+                break;
+            }
+            if self.at_kind(K::LParen) {
+                pdepth += 1;
+            } else if self.at_kind(K::RParen) {
+                pdepth -= 1;
+            }
+            ty_raw.push_str(self.bump().unwrap().text());
+        }
+        let _ = self.eat_kind(K::RParen);
+        parse_sql_cast_type(&ty_raw, self.scope)
+    }
+
     fn parse_column_or_assoc_path(&mut self) -> Result<SqlExpr, String> {
         let mut segments = Vec::new();
 
@@ -2425,10 +2504,9 @@ impl<'a, 's> SqlParser<'a, 's> {
                 if let Some(last) = segments.last_mut()
                     && !sub.is_empty()
                 {
-                    let mut fp = SqlParser::new(sub, self.scope);
-                    if let Ok(fc) = fp.parse_cond() {
-                        last.filter = Some(Box::new(fc));
-                    }
+                    let (join_kind, filter_cond) = parse_path_filter_tokens(sub, self.scope);
+                    *last =
+                        PathSegment::with_join_filter(last.name.clone(), join_kind, filter_cond);
                 }
             }
 
@@ -2439,6 +2517,18 @@ impl<'a, 's> SqlParser<'a, 's> {
             if self.peek().is_some_and(|nxt| nxt.kind() == K::Dash) {
                 // Support both `\_Carrier-name` AND `@lt_fae-travel_id` inside `FOR ALL ENTRIES`!
                 self.pos += 1;
+                continue;
+            }
+            if self.peek().is_some_and(|nxt| nxt.text() == "\\") {
+                // Multi-hop association path `\_Booking\_Flight\_Carrier-name`
+                self.pos += 1;
+                continue;
+            }
+            if self
+                .peek()
+                .is_some_and(|nxt| nxt.text().starts_with('\\') && nxt.text().len() > 1)
+            {
+                // Multi-hop association path after `[ ... ]`: `\_Booking[ ... ]\_Flight-name`
                 continue;
             }
             break;
@@ -2528,5 +2618,427 @@ impl<'a, 's> SqlParser<'a, 's> {
         }
         let mut ep = ExprParser::new(&self.toks[start..self.pos], self.scope);
         ep.parse_expr()
+    }
+}
+
+fn parse_sql_cast_type(raw: &str, scope: &TypeScope<'_>) -> Result<AbapType, String> {
+    let clean = raw
+        .trim()
+        .trim_start_matches(':')
+        .trim()
+        .to_ascii_uppercase();
+    if clean.is_empty() {
+        return Err("missing target type in SQL `CAST( ... AS <type> )`".into());
+    }
+    let base = clean.strip_prefix("ABAP.").unwrap_or(&clean);
+
+    let (head, nums) = match base.split_once('(') {
+        Some((h, rest)) => {
+            let Some(inner) = rest.strip_suffix(')') else {
+                return Err(format!(
+                    "malformed parameterized target type `{}` in SQL `CAST`",
+                    raw.trim()
+                ));
+            };
+            let mut parsed = Vec::new();
+            for part in inner.split(',') {
+                let pt = part.trim();
+                if pt.is_empty() {
+                    return Err(format!(
+                        "empty length/scale argument in SQL `CAST` target type `{}`",
+                        raw.trim()
+                    ));
+                }
+                let n = pt.parse::<usize>().map_err(|_| {
+                    format!(
+                        "invalid numeric length/scale `{pt}` in SQL `CAST` target type `{}`",
+                        raw.trim()
+                    )
+                })?;
+                parsed.push(n);
+            }
+            (h.trim(), Some(parsed))
+        }
+        None => (base, None),
+    };
+
+    let nums_slice = nums.as_deref().unwrap_or(&[]);
+    match head {
+        "INT1" | "INT2" | "INT4" | "I" => Ok(AbapType::Int4),
+        "INT8" => Ok(AbapType::Int8),
+        "FLTP" | "F" => Ok(AbapType::Float),
+        "DECFLOAT16" | "D16N" | "DF16_DEC" | "DF16_RAW" => Ok(AbapType::DecFloat16),
+        "DECFLOAT34" | "D34N" | "DF34_DEC" | "DF34_RAW" => Ok(AbapType::DecFloat34),
+        "DEC" | "CURR" | "QUAN" | "P" => {
+            let digits = nums_slice.first().copied().unwrap_or(15);
+            let dec = nums_slice.get(1).copied().unwrap_or(2) as u8;
+            let byte_len = digits.div_ceil(2).clamp(1, 16) as u8;
+            Ok(AbapType::Packed {
+                len: byte_len,
+                decimals: dec.min(14),
+            })
+        }
+        "CHAR" | "CUKY" | "UNIT" | "CLNT" | "LANG" | "C" | "ACCP" => {
+            Ok(AbapType::Char(nums_slice.first().copied().unwrap_or(1)))
+        }
+        "NUMC" | "N" => Ok(AbapType::Numc(nums_slice.first().copied().unwrap_or(1))),
+        "DATS" | "DATN" | "D" => Ok(AbapType::Date),
+        "TIMS" | "TIMN" | "T" => Ok(AbapType::Time),
+        "STRING" | "SSTRING" | "STRG" | "UTCLONG" | "UTCL" => Ok(AbapType::String),
+        "RAW" | "RAWSTRING" | "XSTRING" | "LRAW" | "X" => Ok(AbapType::XString),
+        "BOOL" | "BOOLEAN" | "ABAP_BOOL" | "ABAP_BOOLEAN" => Ok(AbapType::Bool),
+        _ => {
+            if nums.is_none()
+                && let Some(resolved) = scope.resolve_named(&clean)
+                && !matches!(
+                    resolved,
+                    AbapType::ObjRef(_) | AbapType::Table(_) | AbapType::Struct(_)
+                )
+            {
+                return Ok(resolved);
+            }
+            Err(format!(
+                "unrecognized or unsupported target type `{}` in SQL `CAST`",
+                raw.trim()
+            ))
+        }
+    }
+}
+
+fn parse_path_join_attr(toks: &[SyntaxToken]) -> Option<JoinKind> {
+    let mut i = 0;
+    while i < toks.len() {
+        let up = toks[i].text().to_ascii_uppercase();
+        match up.as_str() {
+            "INNER" => return Some(JoinKind::Inner),
+            "LEFT" => return Some(JoinKind::LeftOuter),
+            "RIGHT" => return Some(JoinKind::RightOuter),
+            "FULL" => return Some(JoinKind::FullOuter),
+            _ => i += 1,
+        }
+    }
+    None
+}
+
+fn parse_path_filter_tokens(
+    sub: &[SyntaxToken],
+    scope: &TypeScope<'_>,
+) -> (Option<JoinKind>, Option<SqlCond>) {
+    // Look for top-level `:` separating path attributes (`1`, `INNER`, `LEFT OUTER`, `RIGHT OUTER`) from condition.
+    let mut depth = 0i32;
+    let mut colon_idx = None;
+    for (idx, tok) in sub.iter().enumerate() {
+        match tok.kind() {
+            K::LParen | K::LBracket => depth += 1,
+            K::RParen | K::RBracket => depth = (depth - 1).max(0),
+            _ if depth == 0 && tok.text() == ":" => {
+                colon_idx = Some(idx);
+                break;
+            }
+            _ => {}
+        }
+    }
+
+    if let Some(cidx) = colon_idx {
+        let attr_toks = &sub[..cidx];
+        let cond_toks = &sub[cidx + 1..];
+        let join_kind = parse_path_join_attr(attr_toks);
+        let cond = if cond_toks.is_empty() {
+            None
+        } else {
+            let mut fp = SqlParser::new(cond_toks, scope);
+            fp.parse_cond().ok()
+        };
+        return (join_kind, cond);
+    }
+
+    // Standalone join/cardinality attribute with no condition, e.g. `[ inner ]` or `[ right outer ]`
+    let all_attrs = sub.iter().all(|t| {
+        matches!(
+            t.text().to_ascii_uppercase().as_str(),
+            "INNER" | "LEFT" | "RIGHT" | "FULL" | "OUTER" | "1" | "MANY" | "*" | ","
+        )
+    });
+    if all_attrs {
+        return (parse_path_join_attr(sub), None);
+    }
+
+    let mut fp = SqlParser::new(sub, scope);
+    (None, fp.parse_cond().ok())
+}
+
+#[cfg(test)]
+mod gap_sql_lower_tests {
+    use crate::{JoinKind, SourceFileInput, SqlExpr, lower_workspace};
+
+    fn lower_single(code: &str) -> crate::HirWorkspace {
+        lower_workspace(&[SourceFileInput {
+            name: "zcl_sql_test.clas.abap".into(),
+            content: code.into(),
+        }])
+    }
+
+    #[test]
+    fn lowers_full_outer_join_and_rejects_unrecognized_from_tokens() {
+        let ok_ws = lower_single(
+            r#"
+CLASS zcl_sql_test DEFINITION PUBLIC FINAL CREATE PUBLIC.
+  PUBLIC SECTION.
+    INTERFACES if_oo_adt_classrun.
+ENDCLASS.
+CLASS zcl_sql_test IMPLEMENTATION.
+  METHOD if_oo_adt_classrun~main.
+    SELECT FROM /dmo/flight AS f
+      FULL OUTER JOIN /dmo/carrier AS c ON f~carrier_id = c~carrier_id
+      FIELDS f~carrier_id, c~name
+      INTO TABLE @DATA(lt_res).
+    SELECT FROM /dmo/flight AS f
+      FULL JOIN /dmo/carrier AS c ON f~carrier_id = c~carrier_id
+      FIELDS f~carrier_id, c~name
+      INTO TABLE @DATA(lt_res2).
+  ENDMETHOD.
+ENDCLASS.
+"#,
+        );
+        assert!(
+            !ok_ws.has_errors(),
+            "unexpected lowering errors: {:?}",
+            ok_ws.diagnostics
+        );
+        let cls = ok_ws
+            .classes
+            .iter()
+            .find(|c| c.name == "ZCL_SQL_TEST")
+            .expect("class");
+        let main = cls
+            .methods
+            .iter()
+            .find(|m| m.sig.name == "IF_OO_ADT_CLASSRUN~MAIN")
+            .expect("main");
+        let mut full_joins = 0usize;
+        for stmt in &main.body {
+            if let crate::HirStmtKind::Select(sel) = &stmt.kind {
+                for j in &sel.query.joins {
+                    if j.kind == JoinKind::FullOuter {
+                        full_joins += 1;
+                    }
+                }
+            }
+        }
+        assert_eq!(full_joins, 2);
+
+        // Unrecognized join keyword in FROM must emit a lowering diagnostic (not silently drop table!)
+        let bad_ws = lower_single(
+            r#"
+CLASS zcl_sql_test DEFINITION PUBLIC FINAL CREATE PUBLIC.
+  PUBLIC SECTION.
+    INTERFACES if_oo_adt_classrun.
+ENDCLASS.
+CLASS zcl_sql_test IMPLEMENTATION.
+  METHOD if_oo_adt_classrun~main.
+    SELECT FROM /dmo/flight AS f
+      NATURAL JOIN /dmo/carrier AS c ON f~carrier_id = c~carrier_id
+      FIELDS f~carrier_id
+      INTO TABLE @DATA(lt_res).
+  ENDMETHOD.
+ENDCLASS.
+"#,
+        );
+        assert!(
+            bad_ws.has_errors(),
+            "expected lowering error for unrecognized FROM token `NATURAL`"
+        );
+        assert!(
+            bad_ws
+                .diagnostics
+                .iter()
+                .any(|d| d.message.contains("FROM") || d.message.contains("NATURAL")),
+            "unexpected diagnostics: {:?}",
+            bad_ws.diagnostics
+        );
+
+        // Missing JOIN after FULL
+        let bad_full = lower_single(
+            r#"
+CLASS zcl_sql_test DEFINITION PUBLIC FINAL CREATE PUBLIC.
+  PUBLIC SECTION.
+    INTERFACES if_oo_adt_classrun.
+ENDCLASS.
+CLASS zcl_sql_test IMPLEMENTATION.
+  METHOD if_oo_adt_classrun~main.
+    SELECT FROM /dmo/flight AS f
+      FULL /dmo/carrier AS c ON f~carrier_id = c~carrier_id
+      FIELDS f~carrier_id
+      INTO TABLE @DATA(lt_res).
+  ENDMETHOD.
+ENDCLASS.
+"#,
+        );
+        assert!(
+            bad_full.has_errors(),
+            "expected lowering error when JOIN is missing after FULL"
+        );
+    }
+
+    #[test]
+    fn cast_validates_target_type_and_cube_rejects_over_8_columns() {
+        // Valid built-in, CDS, and DDIC CAST types succeed
+        let ok_cast = lower_single(
+            r#"
+CLASS zcl_sql_test DEFINITION PUBLIC FINAL CREATE PUBLIC.
+  PUBLIC SECTION.
+    INTERFACES if_oo_adt_classrun.
+ENDCLASS.
+CLASS zcl_sql_test IMPLEMENTATION.
+  METHOD if_oo_adt_classrun~main.
+    SELECT FROM /dmo/flight
+      FIELDS
+        CAST( price AS DEC( 12, 2 ) ) AS p1,
+        CAST( price AS /dmo/flight_price ) AS p2,
+        CAST( seats_max AS INT8 ) AS s8,
+        CAST( carrier_id AS CHAR( 5 ) ) AS c5,
+        CAST( flight_date AS DATS ) AS fd
+      INTO TABLE @DATA(lt_ok).
+  ENDMETHOD.
+ENDCLASS.
+"#,
+        );
+        assert!(
+            !ok_cast.has_errors(),
+            "valid CAST types failed: {:?}",
+            ok_cast.diagnostics
+        );
+
+        // Unrecognized CAST target type fails with an explicit lowering error
+        let bad_cast = lower_single(
+            r#"
+CLASS zcl_sql_test DEFINITION PUBLIC FINAL CREATE PUBLIC.
+  PUBLIC SECTION.
+    INTERFACES if_oo_adt_classrun.
+ENDCLASS.
+CLASS zcl_sql_test IMPLEMENTATION.
+  METHOD if_oo_adt_classrun~main.
+    SELECT FROM /dmo/flight
+      FIELDS CAST( price AS z_totally_bogus_type ) AS p1
+      INTO TABLE @DATA(lt_bad).
+  ENDMETHOD.
+ENDCLASS.
+"#,
+        );
+        assert!(
+            bad_cast.has_errors(),
+            "expected lowering error for unrecognized CAST target type"
+        );
+        assert!(
+            bad_cast
+                .diagnostics
+                .iter()
+                .any(|d| d.message.contains("CAST") && d.message.contains("z_totally_bogus_type")),
+            "unexpected diagnostics: {:?}",
+            bad_cast.diagnostics
+        );
+
+        // CUBE with > 8 columns fails with explicit diagnostic instead of silently truncating
+        let bad_cube = lower_single(
+            r#"
+CLASS zcl_sql_test DEFINITION PUBLIC FINAL CREATE PUBLIC.
+  PUBLIC SECTION.
+    INTERFACES if_oo_adt_classrun.
+ENDCLASS.
+CLASS zcl_sql_test IMPLEMENTATION.
+  METHOD if_oo_adt_classrun~main.
+    SELECT FROM /dmo/flight
+      FIELDS carrier_id, COUNT( * ) AS cnt
+      GROUP BY CUBE( c1, c2, c3, c4, c5, c6, c7, c8, c9 )
+      INTO TABLE @DATA(lt_cube).
+  ENDMETHOD.
+ENDCLASS.
+"#,
+        );
+        assert!(
+            bad_cube.has_errors(),
+            "expected lowering error for CUBE with > 8 columns"
+        );
+        assert!(
+            bad_cube
+                .diagnostics
+                .iter()
+                .any(|d| d.message.contains("CUBE") && d.message.contains('8')),
+            "unexpected diagnostics: {:?}",
+            bad_cube.diagnostics
+        );
+    }
+
+    #[test]
+    fn lowers_assoc_path_join_attributes_and_multihop_paths() {
+        let ws = lower_single(
+            r#"
+CLASS zcl_sql_test DEFINITION PUBLIC FINAL CREATE PUBLIC.
+  PUBLIC SECTION.
+    INTERFACES if_oo_adt_classrun.
+ENDCLASS.
+CLASS zcl_sql_test IMPLEMENTATION.
+  METHOD if_oo_adt_classrun~main.
+    SELECT FROM zi_travel
+      FIELDS
+        \_Booking[ inner: carrier_id = 'LH' ]-flight_price AS p_in,
+        \_Booking[ right outer: carrier_id = 'AA' ]-flight_price AS p_ro,
+        \_Booking\_Flight\_Carrier-name AS cname
+      INTO TABLE @DATA(lt_res).
+  ENDMETHOD.
+ENDCLASS.
+"#,
+        );
+        assert!(!ws.has_errors(), "unexpected errors: {:?}", ws.diagnostics);
+        let cls = ws
+            .classes
+            .iter()
+            .find(|c| c.name == "ZCL_SQL_TEST")
+            .expect("class");
+        let main = cls
+            .methods
+            .iter()
+            .find(|m| m.sig.name == "IF_OO_ADT_CLASSRUN~MAIN")
+            .expect("main");
+        let crate::HirStmtKind::Select(sel) = &main.body[0].kind else {
+            panic!("expected SELECT");
+        };
+        assert_eq!(sel.query.projections.len(), 3);
+
+        if let crate::SelectItem::Expr {
+            expr: SqlExpr::ColumnPath { segments },
+            ..
+        } = &sel.query.projections[0]
+        {
+            assert_eq!(segments.len(), 2);
+            assert_eq!(segments[0].name, "_BOOKING");
+            assert_eq!(segments[0].join_kind(), Some(JoinKind::Inner));
+            assert!(segments[0].filter_cond().is_some());
+        } else {
+            panic!("expected ColumnPath for p_in");
+        }
+
+        if let crate::SelectItem::Expr {
+            expr: SqlExpr::ColumnPath { segments },
+            ..
+        } = &sel.query.projections[1]
+        {
+            assert_eq!(segments.len(), 2);
+            assert_eq!(segments[0].join_kind(), Some(JoinKind::RightOuter));
+            assert!(segments[0].filter_cond().is_some());
+        } else {
+            panic!("expected ColumnPath for p_ro");
+        }
+
+        if let crate::SelectItem::Expr {
+            expr: SqlExpr::ColumnPath { segments },
+            ..
+        } = &sel.query.projections[2]
+        {
+            let names: Vec<&str> = segments.iter().map(|s| s.name.as_str()).collect();
+            assert_eq!(names, vec!["_BOOKING", "_FLIGHT", "_CARRIER", "NAME"]);
+        } else {
+            panic!("expected ColumnPath for cname");
+        }
     }
 }

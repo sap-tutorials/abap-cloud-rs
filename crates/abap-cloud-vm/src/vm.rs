@@ -419,6 +419,8 @@ pub struct Vm<'p> {
     pub(crate) fuel_left: u64,
     pub(crate) console: MemoryConsole,
     pub(crate) sy: SyState,
+    pub(crate) user_date: Option<String>,
+    pub(crate) user_timezone: String,
     pub(crate) system_url: String,
     pub(crate) caller_roles: Vec<String>,
     pub(crate) destinations: HashMap<String, String>,
@@ -513,6 +515,8 @@ impl<'p> Vm<'p> {
             config,
             console: MemoryConsole::new(),
             sy,
+            user_date: ctx.datum.clone(),
+            user_timezone: "UTC".into(),
             system_url,
             caller_roles: ctx.roles.clone(),
             destinations: ctx.destinations.clone(),
@@ -549,6 +553,14 @@ impl<'p> Vm<'p> {
             uuid_counter: ctx.uuid_seed.unwrap_or(1),
             debug_recorder: None,
         }
+    }
+
+    pub fn set_user_date(&mut self, date: impl Into<String>) {
+        self.user_date = Some(date.into());
+    }
+
+    pub fn set_user_timezone(&mut self, timezone: impl Into<String>) {
+        self.user_timezone = timezone.into();
     }
 
     pub fn set_outbound_transport(

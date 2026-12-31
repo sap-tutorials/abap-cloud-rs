@@ -12,6 +12,7 @@ pub enum JoinKind {
     Inner,
     LeftOuter,
     RightOuter,
+    FullOuter,
     Cross,
 }
 
@@ -104,6 +105,8 @@ pub enum SetOpKind {
 #[derive(Debug, Clone)]
 pub enum SqlExpr {
     Literal(AbapValue),
+    /// Explicit SQL `NULL` literal.
+    Null,
     /// Column or path reference:
     /// - `["TRAVEL_ID"]` -> unqualified column `travel_id`
     /// - `["TRAVEL", "TRAVEL_ID"]` -> alias-qualified `Travel.travel_id` / `travel~travel_id`
@@ -115,7 +118,7 @@ pub enum SqlExpr {
     ProjectionRef(String),
     /// `$parameters.<PARAM>` or `:param` inside parameterized CDS views.
     ParameterRef(String),
-    /// `$session.system_date | user | client | system_language`.
+    /// `$session.system_date | user_date | user_timezone | user | client | system_language`.
     SessionVar(String),
     /// `@<abap_expr>` host expression inside ABAP SQL!
     HostExpr(Box<HirExpr>),
@@ -165,13 +168,59 @@ pub enum SqlExpr {
 #[derive(Debug, Clone)]
 pub struct PathSegment {
     pub name: String,
-    /// Optional inline association filter `_Booking[ booking_status = 'B' ]`.
+    /// Optional inline association filter `_Booking[ booking_status = 'B' ]`
+    /// or join-attributed filter `SqlCond::PathFilter { join_kind, cond }`.
     pub filter: Option<Box<SqlCond>>,
+}
+
+impl PathSegment {
+    /// Extract an explicit join kind override (`inner:` / `left outer:` / `right outer:` / `full outer:`)
+    /// from this path segment's filter, if present. Defaults to `None` (-> `JoinKind::LeftOuter`).
+    #[must_use]
+    pub fn join_kind(&self) -> Option<JoinKind> {
+        match self.filter.as_deref() {
+            Some(SqlCond::PathFilter { join_kind, .. }) => *join_kind,
+            _ => None,
+        }
+    }
+
+    /// Extract the underlying filter condition, unwrapping `SqlCond::PathFilter` when present.
+    #[must_use]
+    pub fn filter_cond(&self) -> Option<&SqlCond> {
+        match self.filter.as_deref() {
+            Some(SqlCond::PathFilter { cond, .. }) => cond.as_deref(),
+            other => other,
+        }
+    }
+
+    /// Construct a `PathSegment` with an optional join kind override and optional filter condition.
+    #[must_use]
+    pub fn with_join_filter(
+        name: String,
+        join_kind: Option<JoinKind>,
+        cond: Option<SqlCond>,
+    ) -> Self {
+        let filter = match (join_kind, cond) {
+            (None, None) => None,
+            (None, Some(c)) => Some(Box::new(c)),
+            (Some(jk), c) => Some(Box::new(SqlCond::PathFilter {
+                join_kind: Some(jk),
+                cond: c.map(Box::new),
+            })),
+        };
+        Self { name, filter }
+    }
 }
 
 #[derive(Debug, Clone)]
 pub enum SqlCond {
     True,
+    /// Association path join attribute & optional filter (`_Assoc[INNER: col = 'X']`,
+    /// `_Assoc[RIGHT OUTER: col = 'X']`, `_Assoc[INNER]`).
+    PathFilter {
+        join_kind: Option<JoinKind>,
+        cond: Option<Box<SqlCond>>,
+    },
     Compare {
         op: BinOp,
         lhs: SqlExpr,
