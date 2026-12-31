@@ -131,6 +131,31 @@ impl Vm<'_> {
             ("CL_ABAP_FORMAT", "E_URL") => Some(AbapValue::Int4(12)),
             ("CL_ABAP_FORMAT", "E_JSON_STRING") => Some(AbapValue::Int4(24)),
             ("CL_ABAP_FORMAT", "E_REGEX_EQ") => Some(AbapValue::Int4(32)),
+            // `CL_ABAP_OBJECTDESCR` dynamic PARAMETER-TABLE binding kinds
+            ("CL_ABAP_OBJECTDESCR" | "CL_ABAP_CLASSDESCR" | "CL_ABAP_INTFDESCR", "EXPORTING") => {
+                Some(AbapValue::Char {
+                    value: "E".into(),
+                    len: 1,
+                })
+            }
+            ("CL_ABAP_OBJECTDESCR" | "CL_ABAP_CLASSDESCR" | "CL_ABAP_INTFDESCR", "IMPORTING") => {
+                Some(AbapValue::Char {
+                    value: "I".into(),
+                    len: 1,
+                })
+            }
+            ("CL_ABAP_OBJECTDESCR" | "CL_ABAP_CLASSDESCR" | "CL_ABAP_INTFDESCR", "CHANGING") => {
+                Some(AbapValue::Char {
+                    value: "C".into(),
+                    len: 1,
+                })
+            }
+            ("CL_ABAP_OBJECTDESCR" | "CL_ABAP_CLASSDESCR" | "CL_ABAP_INTFDESCR", "RECEIVING") => {
+                Some(AbapValue::Char {
+                    value: "R".into(),
+                    len: 1,
+                })
+            }
             // `XCO_CP=>SY` fluent system helper
             ("XCO_CP", "SY") => {
                 let id = self.alloc_stdlib_object("XCO_CP_SY", HashMap::new());

@@ -10,9 +10,9 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use abap_cloud_hir::{
-    AssignOp, BinOp, HirExpr, HirForClause, HirMethodSig, HirPlace, HirStmt, HirStmtKind,
-    HirTemplatePart, HirValueRow, HirWorkspace, LoopTarget, ReadTarget, SelectIntoTarget,
-    SourceLoc, TableLookup,
+    AssignOp, BinOp, DynamicCallTarget, DynamicName, HirExpr, HirForClause, HirMethodSig, HirPlace,
+    HirStmt, HirStmtKind, HirTemplatePart, HirValueRow, HirWorkspace, InsertSource, LoopTarget,
+    RaiseMessageSpec, ReadTarget, SelectIntoTarget, SourceLoc, TableLookup,
 };
 use abap_cloud_value::{AbapType, AbapValue, StructType};
 
@@ -221,6 +221,80 @@ impl<'a> MethodSlotTable<'a> {
                 self.collect_expr(component);
                 self.collect_place(structure);
             }
+            HirStmtKind::AssignDynamic {
+                receiver,
+                name_expr,
+                ..
+            } => {
+                if let Some(r) = receiver {
+                    self.collect_expr(r);
+                }
+                self.collect_expr(name_expr);
+            }
+            HirStmtKind::DynamicCallMethod {
+                target,
+                args,
+                param_table,
+                exception_table,
+            } => {
+                match target {
+                    DynamicCallTarget::Instance { receiver, method } => {
+                        self.collect_expr(receiver);
+                        if let DynamicName::Dynamic(me) = method {
+                            self.collect_expr(me);
+                        }
+                    }
+                    DynamicCallTarget::Static { class_name, method } => {
+                        if let DynamicName::Dynamic(ce) = class_name {
+                            self.collect_expr(ce);
+                        }
+                        if let DynamicName::Dynamic(me) = method {
+                            self.collect_expr(me);
+                        }
+                    }
+                    DynamicCallTarget::ImplicitMe { method } => {
+                        if let DynamicName::Dynamic(me) = method {
+                            self.collect_expr(me);
+                        }
+                    }
+                }
+                for a in args {
+                    self.collect_expr(&a.expr);
+                    if let Some(p) = &a.target_place {
+                        self.collect_place(p);
+                    }
+                }
+                if let Some(pt) = param_table {
+                    self.collect_expr(pt);
+                }
+                if let Some(et) = exception_table {
+                    self.collect_expr(et);
+                }
+            }
+            HirStmtKind::CreateObjectDynamic {
+                target,
+                class_name,
+                args,
+                param_table,
+                exception_table,
+            } => {
+                self.collect_place(target);
+                if let DynamicName::Dynamic(ce) = class_name {
+                    self.collect_expr(ce);
+                }
+                for a in args {
+                    self.collect_expr(&a.expr);
+                    if let Some(p) = &a.target_place {
+                        self.collect_place(p);
+                    }
+                }
+                if let Some(pt) = param_table {
+                    self.collect_expr(pt);
+                }
+                if let Some(et) = exception_table {
+                    self.collect_expr(et);
+                }
+            }
             HirStmtKind::Expr(e) | HirStmtKind::Check(e) | HirStmtKind::Assert(e) => {
                 self.collect_expr(e);
             }
@@ -343,6 +417,9 @@ impl<'a> MethodSlotTable<'a> {
             HirStmtKind::Find {
                 pattern,
                 source,
+                results,
+                submatches,
+                match_line,
                 match_offset,
                 match_length,
                 match_count,
@@ -350,13 +427,13 @@ impl<'a> MethodSlotTable<'a> {
             } => {
                 self.collect_expr(pattern);
                 self.collect_expr(source);
-                if let Some(p) = match_offset {
+                for p in [results, match_line, match_offset, match_length, match_count]
+                    .into_iter()
+                    .flatten()
+                {
                     self.collect_place(p);
                 }
-                if let Some(p) = match_length {
-                    self.collect_place(p);
-                }
-                if let Some(p) = match_count {
+                for p in submatches {
                     self.collect_place(p);
                 }
             }
@@ -434,8 +511,11 @@ impl<'a> MethodSlotTable<'a> {
             }
             HirStmtKind::LoopAt(lp) => {
                 self.collect_expr(&lp.table);
-                if let LoopTarget::Into { place, .. } = &lp.target {
-                    self.collect_place(place);
+                match &lp.target {
+                    LoopTarget::Into { place, .. } | LoopTarget::ReferenceInto { place, .. } => {
+                        self.collect_place(place);
+                    }
+                    _ => {}
                 }
                 if let Some(wc) = &lp.where_cond {
                     self.collect_expr(wc);
@@ -455,6 +535,11 @@ impl<'a> MethodSlotTable<'a> {
                     }
                 }
                 for s in &lp.body {
+                    self.collect_stmt(s);
+                }
+            }
+            HirStmtKind::AtBreak { body, .. } => {
+                for s in body {
                     self.collect_stmt(s);
                 }
             }
@@ -478,7 +563,12 @@ impl<'a> MethodSlotTable<'a> {
                     self.collect_stmt(s);
                 }
             }
-            HirStmtKind::RaiseException { args, instance, .. } => {
+            HirStmtKind::RaiseException {
+                args,
+                instance,
+                message,
+                ..
+            } => {
                 for a in args {
                     self.collect_expr(&a.expr);
                     if let Some(p) = &a.target_place {
@@ -488,22 +578,66 @@ impl<'a> MethodSlotTable<'a> {
                 if let Some(inst) = instance {
                     self.collect_expr(inst);
                 }
+                if let Some(msg) = message.as_deref()
+                    && let RaiseMessageSpec::Explicit {
+                        msg_id,
+                        msg_ty,
+                        msg_no,
+                        with_args,
+                    } = msg
+                {
+                    self.collect_expr(msg_id);
+                    self.collect_expr(msg_ty);
+                    self.collect_expr(msg_no);
+                    for w in with_args {
+                        self.collect_expr(w);
+                    }
+                }
             }
-            HirStmtKind::Append { value, table, .. } => {
+            HirStmtKind::Append {
+                value,
+                table,
+                reference_into,
+                ..
+            } => {
                 if let Some(v) = value {
                     self.collect_expr(v);
                 }
                 self.collect_place(table);
+                if let Some(p) = reference_into {
+                    self.collect_place(p);
+                }
             }
             HirStmtKind::InsertTable {
-                value,
+                source,
                 table,
                 index,
+                reference_into,
+                ..
             } => {
-                self.collect_expr(value);
+                match source {
+                    InsertSource::Row(v) => self.collect_expr(v),
+                    InsertSource::InitialLine => {}
+                    InsertSource::LinesOf {
+                        source: src,
+                        from_idx,
+                        to_idx,
+                    } => {
+                        self.collect_expr(src);
+                        if let Some(f) = from_idx {
+                            self.collect_expr(f);
+                        }
+                        if let Some(t) = to_idx {
+                            self.collect_expr(t);
+                        }
+                    }
+                }
                 self.collect_place(table);
                 if let Some(ie) = index {
                     self.collect_expr(ie);
+                }
+                if let Some(p) = reference_into {
+                    self.collect_place(p);
                 }
             }
             HirStmtKind::ReadTable {
@@ -513,20 +647,40 @@ impl<'a> MethodSlotTable<'a> {
             } => {
                 self.collect_expr(table);
                 self.collect_lookup(lookup);
-                if let ReadTarget::Into { place, .. } = target {
-                    self.collect_place(place);
+                match target {
+                    ReadTarget::Into { place, .. } | ReadTarget::ReferenceInto { place, .. } => {
+                        self.collect_place(place);
+                    }
+                    _ => {}
                 }
             }
             HirStmtKind::ModifyTable {
                 table,
                 index,
                 value,
+                where_cond,
+                ..
             } => {
                 self.collect_place(table);
                 if let Some(ie) = index {
                     self.collect_expr(ie);
                 }
                 self.collect_expr(value);
+                if let Some(wc) = where_cond {
+                    self.collect_expr(wc);
+                }
+            }
+            HirStmtKind::Collect {
+                value,
+                table,
+                reference_into,
+                ..
+            } => {
+                self.collect_expr(value);
+                self.collect_place(table);
+                if let Some(p) = reference_into {
+                    self.collect_place(p);
+                }
             }
             HirStmtKind::DeleteTable { table, selector } => {
                 self.collect_place(table);
@@ -567,11 +721,26 @@ impl<'a> MethodSlotTable<'a> {
                 pattern,
                 with,
                 target,
+                replacement_count,
+                replacement_offset,
+                replacement_length,
+                replacement_line,
                 ..
             } => {
                 self.collect_expr(pattern);
                 self.collect_expr(with);
                 self.collect_place(target);
+                for p in [
+                    replacement_count,
+                    replacement_offset,
+                    replacement_length,
+                    replacement_line,
+                ]
+                .into_iter()
+                .flatten()
+                {
+                    self.collect_place(p);
+                }
             }
             HirStmtKind::Select(sel) => {
                 match &sel.target {
@@ -729,6 +898,28 @@ impl<'a> MethodSlotTable<'a> {
                     }
                     self.collect_expr(cond_expr);
                 }
+                HirForClause::Groups {
+                    group_var,
+                    row_var,
+                    table_expr,
+                    index_into,
+                    where_cond,
+                    key_fields,
+                    ..
+                } => {
+                    self.alloc_slot(group_var);
+                    self.alloc_slot(row_var);
+                    if let Some(iv) = index_into {
+                        self.alloc_slot(iv);
+                    }
+                    self.collect_expr(table_expr);
+                    if let Some(wc) = where_cond {
+                        self.collect_expr(wc);
+                    }
+                    for (_, ke) in key_fields {
+                        self.collect_expr(ke);
+                    }
+                }
             }
         }
     }
@@ -841,17 +1032,51 @@ impl<'a> MethodSlotTable<'a> {
                     self.collect_expr(e);
                 }
             }
-            HirExpr::ConstructorCorresponding { base, source, .. } => {
+            HirExpr::ConstructorCorresponding {
+                base,
+                source,
+                lookup_from,
+                ..
+            } => {
                 if let Some(b) = base {
                     self.collect_expr(b);
                 }
                 self.collect_expr(source);
+                if let Some(lf) = lookup_from {
+                    self.collect_expr(lf);
+                }
             }
             HirExpr::ConstructorFilter {
-                table, where_cond, ..
+                table,
+                filter_table,
+                where_cond,
+                ..
             } => {
                 self.collect_expr(table);
+                if let Some(ft) = filter_table {
+                    self.collect_expr(ft);
+                }
                 self.collect_expr(where_cond);
+            }
+            HirExpr::Throw { args, message, .. } => {
+                for a in args {
+                    self.collect_expr(&a.expr);
+                }
+                if let Some(msg) = message.as_deref()
+                    && let RaiseMessageSpec::Explicit {
+                        msg_id,
+                        msg_ty,
+                        msg_no,
+                        with_args,
+                    } = msg
+                {
+                    self.collect_expr(msg_id);
+                    self.collect_expr(msg_ty);
+                    self.collect_expr(msg_no);
+                    for w in with_args {
+                        self.collect_expr(w);
+                    }
+                }
             }
             HirExpr::ConstructorReduce {
                 inits,
@@ -889,6 +1114,19 @@ impl<'a> MethodSlotTable<'a> {
                         HirValueRow::Fields(fs) => {
                             for (_, fe) in fs {
                                 self.collect_expr(fe);
+                            }
+                        }
+                        HirValueRow::LinesOf {
+                            source,
+                            from_idx,
+                            to_idx,
+                        } => {
+                            self.collect_expr(source);
+                            if let Some(f) = from_idx {
+                                self.collect_expr(f);
+                            }
+                            if let Some(t) = to_idx {
+                                self.collect_expr(t);
                             }
                         }
                     }
@@ -1688,6 +1926,7 @@ impl<'s, 'a> ChunkBuilder<'s, 'a> {
                         exprs,
                     });
                 }
+                HirValueRow::LinesOf { .. } => return false,
             }
         }
 
@@ -1762,6 +2001,7 @@ impl<'s, 'a> ChunkBuilder<'s, 'a> {
                         .is_none_or(|iv| self.slots.get(iv).is_some())
             }
             HirForClause::IterCond { var_name, .. } => self.slots.get(var_name).is_some(),
+            HirForClause::Groups { .. } => false,
         })
     }
 
@@ -1933,6 +2173,9 @@ impl<'s, 'a> ChunkBuilder<'s, 'a> {
                 self.patch_jump(exit_jump, end_ip);
                 self.chunk.emit(Op::RestoreSlot(var_slot), loc.clone());
             }
+            HirForClause::Groups { .. } => {
+                // `for_clauses_all_slotted` returns false for `Groups`, so handled by VM `exec_for_clauses`.
+            }
         }
     }
 
@@ -2064,6 +2307,7 @@ impl<'s, 'a> ChunkBuilder<'s, 'a> {
                 value: Some(val_e),
                 table: HirPlace::Ident { name, .. },
                 assigning_fs: None,
+                reference_into: None,
             } if !needs_target_type_inference(val_e) && !name.starts_with('<') => {
                 if let Some(tab_slot) = self.slots.get(name) {
                     self.emit_expr(val_e, loc);
@@ -2280,15 +2524,26 @@ impl<'s, 'a> ChunkBuilder<'s, 'a> {
                     _ => (None, false),
                 };
                 let sub_chunk = compile_stmts_in_loop(&loop_box.body, loc, self.slots);
+                let has_at_break = stmts_contain_at_break(&loop_box.body);
                 let lidx = self.chunk.loops.len() as u32;
                 self.chunk.loops.push(LoopAtDescriptor {
                     spec: (**loop_box).clone(),
                     table_slot,
                     into_slot,
                     into_inline_decl,
+                    has_at_break,
                     body: sub_chunk,
                 });
                 self.chunk.emit(Op::ExecLoopAt(lidx), loc.clone());
+            }
+            HirStmtKind::AtBreak { kind, body } => {
+                self.chunk.emit(Op::CheckAtBreak(kind.clone()), loc.clone());
+                let skip_jump = self.chunk.emit(Op::JumpIfFalse(0), loc.clone());
+                for s in body {
+                    self.compile_stmt(s);
+                }
+                let after_at = self.chunk.code.len() as u32;
+                self.patch_jump(skip_jump, after_at);
             }
             HirStmtKind::Select(sel_box) => {
                 let sub_chunk = compile_stmts_in_loop(&sel_box.loop_body, loc, self.slots);
@@ -2356,6 +2611,7 @@ impl<'s, 'a> ChunkBuilder<'s, 'a> {
                             exception_classes: c.exception_classes.clone(),
                             into_var: c.into_var.clone(),
                             into_slot,
+                            before_unwind: c.before_unwind,
                             body: compile_stmts(&c.body, loc, self.slots),
                         }
                     })
@@ -2447,6 +2703,35 @@ pub(crate) fn compile_stmts_with_existing_slots(
         b.compile_stmt(s);
     }
     (b.chunk, slots.names, slots.map)
+}
+
+fn stmts_contain_at_break(stmts: &[HirStmt]) -> bool {
+    stmts.iter().any(|s| match &s.kind {
+        HirStmtKind::AtBreak { .. } => true,
+        HirStmtKind::If {
+            branches,
+            else_body,
+        } => {
+            branches.iter().any(|(_, b)| stmts_contain_at_break(b))
+                || stmts_contain_at_break(else_body)
+        }
+        HirStmtKind::Case {
+            arms, others_body, ..
+        } => {
+            arms.iter().any(|(_, b)| stmts_contain_at_break(b))
+                || stmts_contain_at_break(others_body)
+        }
+        HirStmtKind::Try {
+            body,
+            catches,
+            cleanup,
+        } => {
+            stmts_contain_at_break(body)
+                || catches.iter().any(|c| stmts_contain_at_break(&c.body))
+                || stmts_contain_at_break(cleanup)
+        }
+        _ => false,
+    })
 }
 
 fn can_lower_cond_or_switch(branches: &[(HirExpr, HirExpr)], else_expr: Option<&HirExpr>) -> bool {

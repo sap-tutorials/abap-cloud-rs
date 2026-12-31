@@ -24,6 +24,20 @@ pub struct SyState {
     pub sysid: String,
     pub uname: String,
     pub langu: String,
+    #[serde(default)]
+    pub msgid: String,
+    #[serde(default)]
+    pub msgty: String,
+    #[serde(default)]
+    pub msgno: String,
+    #[serde(default)]
+    pub msgv1: String,
+    #[serde(default)]
+    pub msgv2: String,
+    #[serde(default)]
+    pub msgv3: String,
+    #[serde(default)]
+    pub msgv4: String,
 }
 
 impl Default for SyState {
@@ -39,6 +53,13 @@ impl Default for SyState {
             sysid: "CLD".into(),
             uname: "DEVELOPER".into(),
             langu: "E".into(),
+            msgid: String::new(),
+            msgty: String::new(),
+            msgno: String::new(),
+            msgv1: String::new(),
+            msgv2: String::new(),
+            msgv3: String::new(),
+            msgv4: String::new(),
         }
     }
 }
@@ -56,6 +77,13 @@ pub enum SyField {
     Sysid,
     Uname,
     Langu,
+    Msgid,
+    Msgty,
+    Msgno,
+    Msgv1,
+    Msgv2,
+    Msgv3,
+    Msgv4,
     Unknown,
 }
 
@@ -82,6 +110,20 @@ impl SyField {
             Self::Uname
         } else if field.eq_ignore_ascii_case("LANGU") {
             Self::Langu
+        } else if field.eq_ignore_ascii_case("MSGID") {
+            Self::Msgid
+        } else if field.eq_ignore_ascii_case("MSGTY") {
+            Self::Msgty
+        } else if field.eq_ignore_ascii_case("MSGNO") {
+            Self::Msgno
+        } else if field.eq_ignore_ascii_case("MSGV1") {
+            Self::Msgv1
+        } else if field.eq_ignore_ascii_case("MSGV2") {
+            Self::Msgv2
+        } else if field.eq_ignore_ascii_case("MSGV3") {
+            Self::Msgv3
+        } else if field.eq_ignore_ascii_case("MSGV4") {
+            Self::Msgv4
         } else {
             Self::Unknown
         }
@@ -127,7 +169,52 @@ impl SyState {
                 value: self.langu.clone(),
                 len: 1,
             },
+            SyField::Msgid => AbapValue::Char {
+                value: self.msgid.clone(),
+                len: 20,
+            },
+            SyField::Msgty => AbapValue::Char {
+                value: self.msgty.clone(),
+                len: 1,
+            },
+            SyField::Msgno => AbapValue::Numc {
+                digits: self.msgno.clone(),
+                len: 3,
+            },
+            SyField::Msgv1 => AbapValue::Char {
+                value: self.msgv1.clone(),
+                len: 50,
+            },
+            SyField::Msgv2 => AbapValue::Char {
+                value: self.msgv2.clone(),
+                len: 50,
+            },
+            SyField::Msgv3 => AbapValue::Char {
+                value: self.msgv3.clone(),
+                len: 50,
+            },
+            SyField::Msgv4 => AbapValue::Char {
+                value: self.msgv4.clone(),
+                len: 50,
+            },
             SyField::Unknown => AbapValue::Int4(0),
+        }
+    }
+
+    pub fn set_field(&mut self, field: &str, val: &AbapValue) {
+        match SyField::from_name(field) {
+            SyField::Subrc => self.subrc = val.to_i64().unwrap_or(0) as i32,
+            SyField::Tabix => self.tabix = val.to_i64().unwrap_or(0) as i32,
+            SyField::Index => self.index = val.to_i64().unwrap_or(0) as i32,
+            SyField::Dbcnt => self.dbcnt = val.to_i64().unwrap_or(0) as i32,
+            SyField::Msgid => self.msgid = val.to_abap_string(),
+            SyField::Msgty => self.msgty = val.to_abap_string(),
+            SyField::Msgno => self.msgno = val.to_abap_string(),
+            SyField::Msgv1 => self.msgv1 = val.to_abap_string(),
+            SyField::Msgv2 => self.msgv2 = val.to_abap_string(),
+            SyField::Msgv3 => self.msgv3 = val.to_abap_string(),
+            SyField::Msgv4 => self.msgv4 = val.to_abap_string(),
+            _ => {}
         }
     }
 
@@ -1557,22 +1644,6 @@ pub fn format_utclong_epoch_secs(total_secs: f64) -> String {
 
 // ─── Bounded Pure-Rust PCRE Subset Engine (`MiniRegex`) ───────────────────────
 
-/// Compile `pattern` and return all `(char_offset, char_len)` matches in `text`.
-#[must_use]
-pub(crate) fn find_all_regex_matches(
-    pattern: &str,
-    text: &str,
-    ignore_case: bool,
-) -> Vec<(usize, usize)> {
-    let Ok(re) = MiniRegex::compile(pattern, ignore_case) else {
-        return Vec::new();
-    };
-    re.find_all(text)
-        .into_iter()
-        .map(|m| (m.start_char, m.end_char.saturating_sub(m.start_char)))
-        .collect()
-}
-
 #[derive(Debug, Clone)]
 pub struct RegexMatch {
     pub start_char: usize,
@@ -1705,6 +1776,68 @@ impl MiniRegex {
             cur = next_cur;
         }
         out
+    }
+
+    /// Replace first or all regex matches, returning `(new_text, count, last_offset_chars, last_len_chars)`.
+    #[must_use]
+    pub fn replace_with_info(
+        &self,
+        text: &str,
+        replacement: &str,
+        all: bool,
+    ) -> (String, usize, usize, usize) {
+        let chars: Vec<char> = text.chars().collect();
+        let matches = self.find_all(text);
+        if matches.is_empty() {
+            return (text.to_string(), 0, 0, 0);
+        }
+        let selected: Vec<&RegexMatch> = if all {
+            matches.iter().collect()
+        } else {
+            vec![&matches[0]]
+        };
+        let count = selected.len();
+        let mut out = String::with_capacity(text.len());
+        let mut out_chars = 0usize;
+        let mut prev_end = 0usize;
+        let mut last_off = 0usize;
+        let mut last_len = 0usize;
+        let rep_chars: Vec<char> = replacement.chars().collect();
+        for m in selected {
+            let prefix = &chars[prev_end..m.start_char];
+            out.extend(prefix);
+            out_chars += prefix.len();
+            last_off = out_chars;
+
+            let mut expanded = String::new();
+            let mut ri = 0;
+            while ri < rep_chars.len() {
+                if rep_chars[ri] == '$' && ri + 1 < rep_chars.len() {
+                    if rep_chars[ri + 1] == '&' {
+                        expanded.extend(&chars[m.start_char..m.end_char]);
+                        ri += 2;
+                        continue;
+                    }
+                    if let Some(d) = rep_chars[ri + 1].to_digit(10) {
+                        if d == 0 {
+                            expanded.extend(&chars[m.start_char..m.end_char]);
+                        } else if let Some(Some((gs, ge))) = m.groups.get((d - 1) as usize) {
+                            expanded.extend(&chars[*gs..*ge]);
+                        }
+                        ri += 2;
+                        continue;
+                    }
+                }
+                expanded.push(rep_chars[ri]);
+                ri += 1;
+            }
+            last_len = expanded.chars().count();
+            out.push_str(&expanded);
+            out_chars += last_len;
+            prev_end = m.end_char;
+        }
+        out.extend(&chars[prev_end..]);
+        (out, count, last_off, last_len)
     }
 
     #[must_use]

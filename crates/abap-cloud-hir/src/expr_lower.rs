@@ -11,8 +11,8 @@ use abap_cloud_value::{
 
 use crate::model::{
     BinOp, CallReceiver, CompatibleTarget, HirCallArg, HirExpr, HirForClause, HirPlace,
-    HirTemplatePart, HirValueRow, TableLookup, TemplateAlign, TemplateCase, TemplateDateFormat,
-    TemplateNumberFormat, TemplateTimeFormat, TemplateTimestampFormat, UnaryOp,
+    HirTemplatePart, HirValueRow, RaiseMessageSpec, TableLookup, TemplateAlign, TemplateCase,
+    TemplateDateFormat, TemplateNumberFormat, TemplateTimeFormat, TemplateTimestampFormat, UnaryOp,
 };
 use crate::types_lower::{TypeScope, kw_at, parse_type_spec_tokens, read_qualified_name};
 
@@ -885,6 +885,10 @@ impl<'a, 's> ExprParser<'a, 's> {
         // Identifiers starting with `/` (`/ui2/cl_json=>serialize( ... )` or `/dmo/flight`)
         // Note: `abap-cloud-syntax` lexes `/ui2/cl_json` as a single `K::Word` token!
         let word_up = tok.text().to_ascii_uppercase();
+        if word_up == "THROW" && self.looks_like_throw_expr() {
+            return self.parse_throw_expr();
+        }
+
         if matches!(
             word_up.as_str(),
             "VALUE"
@@ -1040,6 +1044,154 @@ impl<'a, 's> ExprParser<'a, 's> {
         Err(format!("unexpected token `{}` in expression", tok.text()))
     }
 
+    fn looks_like_throw_expr(&self) -> bool {
+        let mut p = self.pos + 1;
+        while kw_at(self.toks, p, "RESUMABLE") || kw_at(self.toks, p, "SHORTDUMP") {
+            p += 1;
+        }
+        let (_, after_name) = read_qualified_name(self.toks, p);
+        after_name > p
+            && self
+                .toks
+                .get(after_name)
+                .is_some_and(|t| t.kind() == K::LParen)
+    }
+
+    fn parse_throw_expr(&mut self) -> Result<HirExpr, String> {
+        let _ = self.eat_kw("THROW");
+        let mut is_resumable = false;
+        let mut is_shortdump = false;
+        loop {
+            if self.eat_kw("RESUMABLE") {
+                is_resumable = true;
+            } else if self.eat_kw("SHORTDUMP") {
+                is_shortdump = true;
+            } else {
+                break;
+            }
+        }
+        let (name, next_i) = read_qualified_name(self.toks, self.pos);
+        self.pos = next_i;
+        let class_name = name.to_ascii_uppercase();
+        if !self.eat_kind(K::LParen) {
+            return Err(format!("expected `(` after THROW `{class_name}`"));
+        }
+        let (args, message) = self.parse_exception_args_and_message()?;
+        if !self.eat_kind(K::RParen) {
+            return Err(format!("expected `)` closing THROW `{class_name}`"));
+        }
+        Ok(HirExpr::Throw {
+            class_name,
+            args,
+            is_shortdump,
+            is_resumable,
+            message: message.map(Box::new),
+        })
+    }
+
+    /// Parse exception constructor arguments interleaved with optional `MESSAGE ...` / `USING MESSAGE`.
+    pub fn parse_exception_args_and_message(
+        &mut self,
+    ) -> Result<(Vec<HirCallArg>, Option<RaiseMessageSpec>), String> {
+        let mut args = Vec::new();
+        let mut message = None;
+        while !self.is_eof() && !self.at_kind(K::RParen) {
+            if self.at_kw("MESSAGE")
+                || (self.at_kw("USING") && kw_at(self.toks, self.pos + 1, "MESSAGE"))
+            {
+                message = Some(self.parse_raise_message_spec()?);
+                continue;
+            }
+            if self.eat_kw("EXPORTING") {
+                continue;
+            }
+            if self.looks_like_named_field_assign() {
+                let pname = self.read_field_lhs()?;
+                let val = self.parse_expr()?;
+                args.push(HirCallArg {
+                    name: Some(pname),
+                    expr: val,
+                    target_place: None,
+                });
+            } else {
+                let val = self.parse_expr()?;
+                args.push(HirCallArg {
+                    name: None,
+                    expr: val,
+                    target_place: None,
+                });
+            }
+        }
+        Ok((args, message))
+    }
+
+    pub fn parse_raise_message_spec(&mut self) -> Result<RaiseMessageSpec, String> {
+        if self.eat_kw("USING") {
+            if !self.eat_kw("MESSAGE") {
+                return Err("expected MESSAGE after USING".into());
+            }
+            return Ok(RaiseMessageSpec::UsingMessage);
+        }
+        if !self.eat_kw("MESSAGE") {
+            return Err("expected MESSAGE".into());
+        }
+        let (msg_id, msg_ty, msg_no) =
+            if self.at_kw("ID") && !self.peek_n(1).is_some_and(|t| t.kind() == K::LParen) {
+                self.pos += 1; // consume `ID`
+                let id_e = self.parse_expr()?;
+                if !self.eat_kw("TYPE") {
+                    return Err("expected TYPE in MESSAGE ID ... TYPE ... NUMBER ...".into());
+                }
+                let ty_e = self.parse_expr()?;
+                if !self.eat_kw("NUMBER") {
+                    return Err("expected NUMBER in MESSAGE ID ... TYPE ... NUMBER ...".into());
+                }
+                let no_e = self.parse_expr()?;
+                (id_e, ty_e, no_e)
+            } else {
+                // Short form `MESSAGE e001(zmsg)` (type char + 3-digit number + `(msgid)`)
+                let code_tok = self
+                    .bump()
+                    .ok_or("expected message code like `e001(zmsg)` after MESSAGE")?;
+                let code = code_tok.text().to_ascii_uppercase();
+                let mut chars = code.chars();
+                let ty_ch = chars.next().unwrap_or('E').to_string();
+                let num_str: String = chars.collect();
+                let msgid_str = if self.eat_kind(K::LParen) {
+                    let (qn, next_i) = read_qualified_name(self.toks, self.pos);
+                    self.pos = next_i;
+                    if !self.eat_kind(K::RParen) {
+                        return Err("expected `)` closing message class in MESSAGE".into());
+                    }
+                    qn.to_ascii_uppercase()
+                } else {
+                    String::new()
+                };
+                (
+                    HirExpr::Literal(AbapValue::Str(Rc::from(msgid_str))),
+                    HirExpr::Literal(AbapValue::Str(Rc::from(ty_ch))),
+                    HirExpr::Literal(AbapValue::Str(Rc::from(num_str))),
+                )
+            };
+
+        let mut with_args = Vec::new();
+        if self.eat_kw("WITH") {
+            while with_args.len() < 4
+                && !self.is_eof()
+                && !self.at_kind(K::RParen)
+                && !self.at_kw("EXPORTING")
+            {
+                with_args.push(self.parse_expr()?);
+            }
+        }
+        Ok(RaiseMessageSpec::Explicit {
+            msg_id: Box::new(msg_id),
+            msg_ty: Box::new(msg_ty),
+            msg_no: Box::new(msg_no),
+            with_args,
+        })
+    }
+
     fn looks_like_constructor_expr(&self) -> bool {
         // `KEYWORD #( ... )` or `KEYWORD ty_name( ... )`
         let Some(next) = self.peek_n(1) else {
@@ -1167,7 +1319,7 @@ impl<'a, 's> ExprParser<'a, 's> {
             }
             "CORRESPONDING" => {
                 // Optional `DEEP` modifier (`CORRESPONDING #( DEEP update_reported )`)
-                let _ = self.eat_kw("DEEP");
+                let mut is_deep = self.eat_kw("DEEP");
                 let base = if self.eat_kw("BASE") {
                     if !self.eat_kind(K::LParen) {
                         return Err("expected `(` after BASE".into());
@@ -1180,7 +1332,47 @@ impl<'a, 's> ExprParser<'a, 's> {
                 } else {
                     None
                 };
+                if self.eat_kw("DEEP") {
+                    is_deep = true;
+                }
                 let source = self.parse_expr()?;
+                // Optional lookup-table form: `FROM <lt_b> USING [KEY <k>] k1 = k2 [AND k3 = k4 ...]`
+                let mut lookup_from = None;
+                let mut using_keys = Vec::new();
+                if self.eat_kw("FROM") {
+                    let lf = self.parse_expr()?;
+                    lookup_from = Some(Box::new(lf));
+                    if self.eat_kw("USING") {
+                        if self.eat_kw("KEY") {
+                            let _ = self.bump();
+                        }
+                        while !self.is_eof()
+                            && !self.at_kind(K::RParen)
+                            && !self.at_kw("MAPPING")
+                            && !self.at_kw("EXCEPT")
+                            && !self.at_kw("DISCARDING")
+                        {
+                            if self.eat_kw("AND") {
+                                continue;
+                            }
+                            let k1 = self
+                                .bump()
+                                .ok_or("expected key field in CORRESPONDING ... USING")?
+                                .text()
+                                .to_ascii_uppercase();
+                            if !self.peek().is_some_and(|t| t.text() == "=") {
+                                return Err("expected `=` in CORRESPONDING ... USING".into());
+                            }
+                            self.pos += 1;
+                            let k2 = self
+                                .bump()
+                                .ok_or("expected RHS key field in CORRESPONDING ... USING")?
+                                .text()
+                                .to_ascii_uppercase();
+                            using_keys.push((k1, k2));
+                        }
+                    }
+                }
                 // Optional `DISCARDING DUPLICATES`
                 let discarding_duplicates = if self.eat_kw("DISCARDING") {
                     let _ = self.eat_kw("DUPLICATES");
@@ -1227,18 +1419,30 @@ impl<'a, 's> ExprParser<'a, 's> {
                     type_name,
                     base,
                     source: Box::new(source),
+                    lookup_from,
+                    using_keys,
                     mappings,
                     except_all,
                     except_fields,
                     discarding_duplicates,
+                    is_deep,
                 }
             }
             "FILTER" => {
-                let table = self.parse_expr()?;
-                let except = self.eat_kw("EXCEPT");
-                if self.eat_kw("IN") {
-                    // Skip filter table variant for Phase 0 if encountered
+                let table = self.parse_postfix()?;
+                if self.eat_kw("USING") && self.eat_kw("KEY") {
+                    let _ = self.bump();
                 }
+                let except = self.eat_kw("EXCEPT");
+                let filter_table = if self.eat_kw("IN") {
+                    let ft = self.parse_postfix()?;
+                    if self.eat_kw("USING") && self.eat_kw("KEY") {
+                        let _ = self.bump();
+                    }
+                    Some(Box::new(ft))
+                } else {
+                    None
+                };
                 if !self.eat_kw("WHERE") {
                     return Err("expected WHERE in FILTER expression".into());
                 }
@@ -1248,6 +1452,7 @@ impl<'a, 's> ExprParser<'a, 's> {
                     type_name,
                     table: Box::new(table),
                     except,
+                    filter_table,
                     where_cond: Box::new(where_cond),
                 }
             }
@@ -1444,6 +1649,31 @@ impl<'a, 's> ExprParser<'a, 's> {
                 if self.at_kind(K::RParen) {
                     self.pos += 1;
                     rows.push(HirValueRow::Fields(Vec::new()));
+                } else if self.at_kw("LINES")
+                    && self
+                        .peek_n(1)
+                        .is_some_and(|t| t.text().eq_ignore_ascii_case("OF"))
+                {
+                    self.pos += 2; // consume `LINES OF`
+                    let source = self.parse_expr()?;
+                    let from_idx = if self.eat_kw("FROM") {
+                        Some(self.parse_expr()?)
+                    } else {
+                        None
+                    };
+                    let to_idx = if self.eat_kw("TO") {
+                        Some(self.parse_expr()?)
+                    } else {
+                        None
+                    };
+                    if !self.eat_kind(K::RParen) {
+                        return Err("expected `)` closing LINES OF in VALUE".into());
+                    }
+                    rows.push(HirValueRow::LinesOf {
+                        source: Box::new(source),
+                        from_idx: from_idx.map(Box::new),
+                        to_idx: to_idx.map(Box::new),
+                    });
                 } else if self.looks_like_named_field_assign() {
                     let mut rfields = fields.clone();
                     while !self.is_eof() && !self.at_kind(K::RParen) {
@@ -1497,11 +1727,112 @@ impl<'a, 's> ExprParser<'a, 's> {
         if !self.eat_kw("FOR") {
             return Err("expected FOR".into());
         }
-        let var_name = self
-            .bump()
-            .ok_or("expected loop variable after FOR")?
-            .text()
-            .to_ascii_uppercase();
+
+        // Variant 0: `FOR GROUPS <grp> OF <wa> IN <itab> [INDEX INTO <lv_idx>] [WHERE ( <cond> )] GROUP BY ...`
+        if self.eat_kw("GROUPS") {
+            let group_var = if self.peek().is_some_and(|t| t.text().starts_with('<')) {
+                self.read_fs_name()?
+            } else {
+                self.bump()
+                    .ok_or("expected group variable after FOR GROUPS")?
+                    .text()
+                    .to_ascii_uppercase()
+            };
+            if !self.eat_kw("OF") {
+                return Err("expected OF after FOR GROUPS <grp>".into());
+            }
+            let row_var = if self.peek().is_some_and(|t| t.text().starts_with('<')) {
+                self.read_fs_name()?
+            } else {
+                self.bump()
+                    .ok_or("expected row variable after FOR GROUPS ... OF")?
+                    .text()
+                    .to_ascii_uppercase()
+            };
+            if !self.eat_kw("IN") {
+                return Err("expected IN in FOR GROUPS".into());
+            }
+            let table_expr = self.parse_expr()?;
+            let mut index_into = None;
+            let mut where_cond = None;
+            loop {
+                if self.eat_kw("INDEX") && self.eat_kw("INTO") {
+                    index_into = Some(
+                        self.bump()
+                            .ok_or("expected variable after INDEX INTO")?
+                            .text()
+                            .to_ascii_uppercase(),
+                    );
+                } else if self.eat_kw("WHERE") {
+                    let has_paren = self.eat_kind(K::LParen);
+                    let c = self.parse_cond()?;
+                    if has_paren {
+                        let _ = self.eat_kind(K::RParen);
+                    }
+                    where_cond = Some(c);
+                } else {
+                    break;
+                }
+            }
+            if !(self.eat_kw("GROUP") && self.eat_kw("BY")) {
+                return Err("expected GROUP BY in FOR GROUPS".into());
+            }
+            let mut key_fields = Vec::new();
+            if self.eat_kind(K::LParen) {
+                while !self.is_eof() && !self.at_kind(K::RParen) {
+                    let kname = self
+                        .bump()
+                        .ok_or("expected key field in GROUP BY")?
+                        .text()
+                        .to_ascii_uppercase();
+                    if self.eat_eq() {
+                        if self.at_kw("GROUP") && kw_at(self.toks, self.pos + 1, "SIZE") {
+                            self.pos += 2;
+                            key_fields.push((kname, HirExpr::Var("__GROUP_SIZE".into())));
+                        } else if self.at_kw("GROUP") && kw_at(self.toks, self.pos + 1, "INDEX") {
+                            self.pos += 2;
+                            key_fields.push((kname, HirExpr::Var("__GROUP_INDEX".into())));
+                        } else {
+                            let ke = self.parse_expr()?;
+                            key_fields.push((kname, ke));
+                        }
+                    }
+                }
+                let _ = self.eat_kind(K::RParen);
+            } else {
+                let ke = self.parse_expr()?;
+                key_fields.push((String::new(), ke));
+            }
+            let mut without_members = false;
+            loop {
+                if self.eat_kw("ASCENDING") || self.eat_kw("DESCENDING") {
+                    continue;
+                }
+                if self.eat_kw("WITHOUT") && self.eat_kw("MEMBERS") {
+                    without_members = true;
+                    continue;
+                }
+                break;
+            }
+            return Ok(HirForClause::Groups {
+                group_var,
+                row_var,
+                table_expr,
+                index_into,
+                where_cond,
+                key_fields,
+                without_members,
+            });
+        }
+
+        let var_name = if self.peek().is_some_and(|t| t.text().starts_with('<')) {
+            self.read_fs_name()?
+        } else {
+            self.bump()
+                .ok_or("expected loop variable after FOR")?
+                .text()
+                .to_ascii_uppercase()
+        };
 
         // Variant 1: `FOR row IN [GROUP] itab_or_group [INDEX INTO lv_idx] [WHERE ( cond )]`
         if self.eat_kw("IN") {
@@ -1515,26 +1846,27 @@ impl<'a, 's> ExprParser<'a, 's> {
             } else {
                 raw_table_expr
             };
-            let index_into = if self.eat_kw("INDEX") && self.eat_kw("INTO") {
-                Some(
-                    self.bump()
-                        .ok_or("expected variable after INDEX INTO")?
-                        .text()
-                        .to_ascii_uppercase(),
-                )
-            } else {
-                None
-            };
-            let where_cond = if self.eat_kw("WHERE") {
-                let has_paren = self.eat_kind(K::LParen);
-                let c = self.parse_cond()?;
-                if has_paren {
-                    let _ = self.eat_kind(K::RParen);
+            let mut index_into = None;
+            let mut where_cond = None;
+            loop {
+                if self.eat_kw("INDEX") && self.eat_kw("INTO") {
+                    index_into = Some(
+                        self.bump()
+                            .ok_or("expected variable after INDEX INTO")?
+                            .text()
+                            .to_ascii_uppercase(),
+                    );
+                } else if self.eat_kw("WHERE") {
+                    let has_paren = self.eat_kind(K::LParen);
+                    let c = self.parse_cond()?;
+                    if has_paren {
+                        let _ = self.eat_kind(K::RParen);
+                    }
+                    where_cond = Some(c);
+                } else {
+                    break;
                 }
-                Some(c)
-            } else {
-                None
-            };
+            }
             return Ok(HirForClause::InTable {
                 var_name,
                 index_into,

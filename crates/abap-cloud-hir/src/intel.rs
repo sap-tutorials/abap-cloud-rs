@@ -1265,6 +1265,7 @@ fn infer_expr_type(expr: &HirExpr, ws: &HirWorkspace, env: &MethodEnv) -> AbapTy
             crate::model::UnaryOp::BitNot => AbapType::XString,
             crate::model::UnaryOp::Neg => infer_expr_type(inner, ws, env),
         },
+        HirExpr::Throw { .. } => AbapType::Any,
         HirExpr::Let { body, .. } => infer_expr_type(body, ws, env),
     }
 }

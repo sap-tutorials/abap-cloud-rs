@@ -931,6 +931,7 @@ fn infer_expr_type(
             _ => AbapType::Any,
         },
         HirExpr::Let { body, .. } => infer_expr_type(body, env, caller_cls, ctx),
+        HirExpr::Throw { .. } => AbapType::Any,
     }
 }
 
@@ -1319,6 +1320,87 @@ fn check_stmts(
                 check_expr(caller_cls, component, None, loc, env, ctx, diagnostics);
                 check_place(caller_cls, structure, false, loc, env, ctx, diagnostics);
             }
+            HirStmtKind::AssignDynamic {
+                receiver,
+                name_expr,
+                fs_name,
+                ..
+            } => {
+                env.declared.insert(fs_name.clone());
+                if let Some(r) = receiver {
+                    check_expr(caller_cls, r, None, loc, env, ctx, diagnostics);
+                }
+                check_expr(caller_cls, name_expr, None, loc, env, ctx, diagnostics);
+            }
+            HirStmtKind::DynamicCallMethod {
+                target,
+                args,
+                param_table,
+                exception_table,
+            } => {
+                match target {
+                    crate::model::DynamicCallTarget::Instance { receiver, method } => {
+                        check_expr(caller_cls, receiver, None, loc, env, ctx, diagnostics);
+                        if let crate::model::DynamicName::Dynamic(me) = method {
+                            check_expr(caller_cls, me, None, loc, env, ctx, diagnostics);
+                        }
+                    }
+                    crate::model::DynamicCallTarget::Static { class_name, method } => {
+                        if let crate::model::DynamicName::Dynamic(ce) = class_name {
+                            check_expr(caller_cls, ce, None, loc, env, ctx, diagnostics);
+                        }
+                        if let crate::model::DynamicName::Dynamic(me) = method {
+                            check_expr(caller_cls, me, None, loc, env, ctx, diagnostics);
+                        }
+                    }
+                    crate::model::DynamicCallTarget::ImplicitMe { method } => {
+                        if let crate::model::DynamicName::Dynamic(me) = method {
+                            check_expr(caller_cls, me, None, loc, env, ctx, diagnostics);
+                        }
+                    }
+                }
+                for a in args {
+                    if let Some(tp) = &a.target_place {
+                        record_place_decls(tp, env);
+                        check_place(caller_cls, tp, true, loc, env, ctx, diagnostics);
+                    } else {
+                        check_expr(caller_cls, &a.expr, None, loc, env, ctx, diagnostics);
+                    }
+                }
+                if let Some(pt) = param_table {
+                    check_expr(caller_cls, pt, None, loc, env, ctx, diagnostics);
+                }
+                if let Some(et) = exception_table {
+                    check_expr(caller_cls, et, None, loc, env, ctx, diagnostics);
+                }
+            }
+            HirStmtKind::CreateObjectDynamic {
+                target,
+                class_name,
+                args,
+                param_table,
+                exception_table,
+            } => {
+                record_place_decls(target, env);
+                check_place(caller_cls, target, true, loc, env, ctx, diagnostics);
+                if let crate::model::DynamicName::Dynamic(ce) = class_name {
+                    check_expr(caller_cls, ce, None, loc, env, ctx, diagnostics);
+                }
+                for a in args {
+                    if let Some(tp) = &a.target_place {
+                        record_place_decls(tp, env);
+                        check_place(caller_cls, tp, true, loc, env, ctx, diagnostics);
+                    } else {
+                        check_expr(caller_cls, &a.expr, None, loc, env, ctx, diagnostics);
+                    }
+                }
+                if let Some(pt) = param_table {
+                    check_expr(caller_cls, pt, None, loc, env, ctx, diagnostics);
+                }
+                if let Some(et) = exception_table {
+                    check_expr(caller_cls, et, None, loc, env, ctx, diagnostics);
+                }
+            }
             HirStmtKind::Expr(e) | HirStmtKind::Check(e) | HirStmtKind::Assert(e) => {
                 check_expr(caller_cls, e, None, loc, env, ctx, diagnostics);
             }
@@ -1406,7 +1488,8 @@ fn check_stmts(
                     _ => None,
                 };
                 match &lp.target {
-                    crate::model::LoopTarget::Into { place, .. } => {
+                    crate::model::LoopTarget::Into { place, .. }
+                    | crate::model::LoopTarget::ReferenceInto { place, .. } => {
                         record_place_decls(place, env);
                         if let Some(rt) = &row_ty
                             && let HirPlace::Ident {
@@ -1438,6 +1521,9 @@ fn check_stmts(
                 }
                 check_stmts(caller_cls, &lp.body, env, ctx, diagnostics);
             }
+            HirStmtKind::AtBreak { body, .. } => {
+                check_stmts(caller_cls, body, env, ctx, diagnostics);
+            }
             HirStmtKind::ReadTable { table, target, .. } => {
                 check_expr(caller_cls, table, None, loc, env, ctx, diagnostics);
                 let row_ty = match resolve_type(
@@ -1459,6 +1545,19 @@ fn check_stmts(
                             } = place
                         {
                             env.types.insert(name.clone(), rt.clone());
+                        }
+                    }
+                    crate::model::ReadTarget::ReferenceInto { place, .. } => {
+                        record_place_decls(place, env);
+                        if let Some(rt) = &row_ty
+                            && let HirPlace::Ident {
+                                name,
+                                inline_decl: true,
+                                ..
+                            } = place
+                        {
+                            env.types
+                                .insert(name.clone(), AbapType::DataRef(Box::new(rt.clone())));
                         }
                     }
                     crate::model::ReadTarget::Assigning { fs_name } => {
@@ -1505,6 +1604,7 @@ fn check_stmts(
                 class_name,
                 args,
                 instance,
+                message,
                 ..
             } => {
                 if let Some(c) = class_name {
@@ -1524,17 +1624,100 @@ fn check_stmts(
                 if let Some(cx) = raised_cx {
                     check_raised_exception(caller_cls, &cx, loc, env, ctx, diagnostics);
                 }
+                if let Some(msg) = message.as_deref()
+                    && let crate::model::RaiseMessageSpec::Explicit {
+                        msg_id,
+                        msg_ty,
+                        msg_no,
+                        with_args,
+                    } = msg
+                {
+                    check_expr(caller_cls, msg_id, None, loc, env, ctx, diagnostics);
+                    check_expr(caller_cls, msg_ty, None, loc, env, ctx, diagnostics);
+                    check_expr(caller_cls, msg_no, None, loc, env, ctx, diagnostics);
+                    for w in with_args {
+                        check_expr(caller_cls, w, None, loc, env, ctx, diagnostics);
+                    }
+                }
             }
             HirStmtKind::Append {
                 value,
                 table,
                 assigning_fs,
+                reference_into,
             } => {
                 if let Some(v) = value {
                     check_expr(caller_cls, v, None, loc, env, ctx, diagnostics);
                 }
                 if let Some(fs) = assigning_fs {
                     env.declared.insert(fs.clone());
+                }
+                if let Some(p) = reference_into {
+                    record_place_decls(p, env);
+                }
+                check_place(caller_cls, table, true, loc, env, ctx, diagnostics);
+            }
+            HirStmtKind::InsertTable {
+                source,
+                table,
+                index,
+                assigning_fs,
+                reference_into,
+            } => {
+                match source {
+                    crate::model::InsertSource::Row(v) => {
+                        check_expr(caller_cls, v, None, loc, env, ctx, diagnostics);
+                    }
+                    crate::model::InsertSource::InitialLine => {}
+                    crate::model::InsertSource::LinesOf {
+                        source: src,
+                        from_idx,
+                        to_idx,
+                    } => {
+                        check_expr(caller_cls, src, None, loc, env, ctx, diagnostics);
+                        if let Some(f) = from_idx {
+                            check_expr(caller_cls, f, None, loc, env, ctx, diagnostics);
+                        }
+                        if let Some(t) = to_idx {
+                            check_expr(caller_cls, t, None, loc, env, ctx, diagnostics);
+                        }
+                    }
+                }
+                if let Some(i) = index {
+                    check_expr(caller_cls, i, None, loc, env, ctx, diagnostics);
+                }
+                if let Some(fs) = assigning_fs {
+                    env.declared.insert(fs.clone());
+                }
+                if let Some(p) = reference_into {
+                    record_place_decls(p, env);
+                }
+                check_place(caller_cls, table, true, loc, env, ctx, diagnostics);
+            }
+            HirStmtKind::ModifyTable {
+                table,
+                index,
+                value,
+                ..
+            } => {
+                check_expr(caller_cls, value, None, loc, env, ctx, diagnostics);
+                if let Some(i) = index {
+                    check_expr(caller_cls, i, None, loc, env, ctx, diagnostics);
+                }
+                check_place(caller_cls, table, true, loc, env, ctx, diagnostics);
+            }
+            HirStmtKind::Collect {
+                value,
+                table,
+                assigning_fs,
+                reference_into,
+            } => {
+                check_expr(caller_cls, value, None, loc, env, ctx, diagnostics);
+                if let Some(fs) = assigning_fs {
+                    env.declared.insert(fs.clone());
+                }
+                if let Some(p) = reference_into {
+                    record_place_decls(p, env);
                 }
                 check_place(caller_cls, table, true, loc, env, ctx, diagnostics);
             }
@@ -1589,7 +1772,7 @@ fn check_stmts(
             }
             HirStmtKind::EmlSetLocks(sl) => {
                 for lk in &sl.locks {
-                    check_expr(caller_cls, &lk.keys, None, loc, env, classes, diagnostics);
+                    check_expr(caller_cls, &lk.keys, None, loc, env, ctx, diagnostics);
                 }
                 for p in [&sl.failed_target, &sl.reported_target]
                     .into_iter()
@@ -1601,17 +1784,9 @@ fn check_stmts(
             HirStmtKind::EmlGetPermissions(gp) => {
                 for op in &gp.operations {
                     if let Some(k) = &op.keys {
-                        check_expr(caller_cls, k, None, loc, env, classes, diagnostics);
+                        check_expr(caller_cls, k, None, loc, env, ctx, diagnostics);
                     }
-                    check_expr(
-                        caller_cls,
-                        &op.request,
-                        None,
-                        loc,
-                        env,
-                        classes,
-                        diagnostics,
-                    );
+                    check_expr(caller_cls, &op.request, None, loc, env, ctx, diagnostics);
                     if let Some(rt) = &op.result_target {
                         record_place_decls(rt, env);
                     }
@@ -1624,7 +1799,7 @@ fn check_stmts(
                 }
             }
             HirStmtKind::RaiseEntityEvent { from_expr, .. } => {
-                check_expr(caller_cls, from_expr, None, loc, env, classes, diagnostics);
+                check_expr(caller_cls, from_expr, None, loc, env, ctx, diagnostics);
             }
             HirStmtKind::Split {
                 into_table,
@@ -1639,14 +1814,45 @@ fn check_stmts(
                 }
             }
             HirStmtKind::Find {
+                results,
+                submatches,
+                match_line,
                 match_offset,
                 match_length,
                 match_count,
                 ..
             } => {
-                for p in [match_offset, match_length, match_count]
+                for p in [results, match_line, match_offset, match_length, match_count]
                     .into_iter()
                     .flatten()
+                {
+                    record_place_decls(p, env);
+                }
+                for p in submatches {
+                    record_place_decls(p, env);
+                }
+            }
+            HirStmtKind::ReplaceIn {
+                pattern,
+                with,
+                target,
+                replacement_count,
+                replacement_offset,
+                replacement_length,
+                replacement_line,
+                ..
+            } => {
+                check_expr(caller_cls, pattern, None, loc, env, ctx, diagnostics);
+                check_expr(caller_cls, with, None, loc, env, ctx, diagnostics);
+                check_place(caller_cls, target, true, loc, env, ctx, diagnostics);
+                for p in [
+                    replacement_count,
+                    replacement_offset,
+                    replacement_length,
+                    replacement_line,
+                ]
+                .into_iter()
+                .flatten()
                 {
                     record_place_decls(p, env);
                 }
@@ -2151,6 +2357,32 @@ fn check_expr(
             check_expr(caller_cls, table, None, loc, env, ctx, diagnostics);
             if let Some(d) = default {
                 check_expr(caller_cls, d, None, loc, env, ctx, diagnostics);
+            }
+        }
+        HirExpr::Throw {
+            class_name,
+            args,
+            message,
+            ..
+        } => {
+            check_instantiation(caller_cls, class_name, loc, ctx.classes, diagnostics);
+            for a in args {
+                check_expr(caller_cls, &a.expr, None, loc, env, ctx, diagnostics);
+            }
+            if let Some(msg) = message.as_deref()
+                && let crate::model::RaiseMessageSpec::Explicit {
+                    msg_id,
+                    msg_ty,
+                    msg_no,
+                    with_args,
+                } = msg
+            {
+                check_expr(caller_cls, msg_id, None, loc, env, ctx, diagnostics);
+                check_expr(caller_cls, msg_ty, None, loc, env, ctx, diagnostics);
+                check_expr(caller_cls, msg_no, None, loc, env, ctx, diagnostics);
+                for w in with_args {
+                    check_expr(caller_cls, w, None, loc, env, ctx, diagnostics);
+                }
             }
         }
         HirExpr::Let { bindings, body } => {

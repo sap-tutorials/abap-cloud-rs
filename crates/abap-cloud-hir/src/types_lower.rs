@@ -267,11 +267,127 @@ pub fn builtin_type_by_name(up: &str) -> Option<AbapType> {
                 secondary_keys: Vec::new(),
             })))
         }
+        "SUBMATCH_RESULT" => Some(submatch_result_type()),
+        "SUBMATCH_RESULT_TAB" => Some(AbapType::Table(Rc::new(TableType {
+            kind: TableKind::Standard,
+            row_type: submatch_result_type(),
+            key_fields: Vec::new(),
+            unique: false,
+            secondary_keys: Vec::new(),
+        }))),
+        "MATCH_RESULT" => Some(match_result_type()),
+        "MATCH_RESULT_TAB" => Some(AbapType::Table(Rc::new(TableType {
+            kind: TableKind::Standard,
+            row_type: match_result_type(),
+            key_fields: Vec::new(),
+            unique: false,
+            secondary_keys: Vec::new(),
+        }))),
+        "ABAP_PARMBIND" => Some(abap_parmbind_type()),
+        "ABAP_PARMBIND_TAB" => Some(AbapType::Table(Rc::new(TableType {
+            kind: TableKind::Hashed,
+            row_type: abap_parmbind_type(),
+            key_fields: vec!["NAME".into()],
+            unique: true,
+            secondary_keys: Vec::new(),
+        }))),
+        "ABAP_EXCPBIND" => Some(abap_excpbind_type()),
+        "ABAP_EXCPBIND_TAB" => Some(AbapType::Table(Rc::new(TableType {
+            kind: TableKind::Hashed,
+            row_type: abap_excpbind_type(),
+            key_fields: vec!["NAME".into()],
+            unique: true,
+            secondary_keys: Vec::new(),
+        }))),
         "ANY" | "DATA" | "NUMERIC" | "SIMPLE" | "INDEX TABLE" | "ANY TABLE" | "STANDARD TABLE" => {
             Some(AbapType::Any)
         }
         _ => None,
     }
+}
+
+#[must_use]
+pub fn submatch_result_type() -> AbapType {
+    AbapType::Struct(Rc::new(StructType {
+        name: Some("SUBMATCH_RESULT".into()),
+        fields: vec![
+            StructField {
+                name: "OFFSET".into(),
+                ty: AbapType::Int4,
+            },
+            StructField {
+                name: "LENGTH".into(),
+                ty: AbapType::Int4,
+            },
+        ],
+    }))
+}
+
+#[must_use]
+pub fn match_result_type() -> AbapType {
+    AbapType::Struct(Rc::new(StructType {
+        name: Some("MATCH_RESULT".into()),
+        fields: vec![
+            StructField {
+                name: "LINE".into(),
+                ty: AbapType::Int4,
+            },
+            StructField {
+                name: "OFFSET".into(),
+                ty: AbapType::Int4,
+            },
+            StructField {
+                name: "LENGTH".into(),
+                ty: AbapType::Int4,
+            },
+            StructField {
+                name: "SUBMATCHES".into(),
+                ty: AbapType::Table(Rc::new(TableType {
+                    kind: TableKind::Standard,
+                    row_type: submatch_result_type(),
+                    key_fields: Vec::new(),
+                    unique: false,
+                    secondary_keys: Vec::new(),
+                })),
+            },
+        ],
+    }))
+}
+
+fn abap_parmbind_type() -> AbapType {
+    AbapType::Struct(Rc::new(StructType {
+        name: Some("ABAP_PARMBIND".into()),
+        fields: vec![
+            StructField {
+                name: "NAME".into(),
+                ty: AbapType::String,
+            },
+            StructField {
+                name: "KIND".into(),
+                ty: AbapType::Char(1),
+            },
+            StructField {
+                name: "VALUE".into(),
+                ty: AbapType::DataRef(Box::new(AbapType::Any)),
+            },
+        ],
+    }))
+}
+
+fn abap_excpbind_type() -> AbapType {
+    AbapType::Struct(Rc::new(StructType {
+        name: Some("ABAP_EXCPBIND".into()),
+        fields: vec![
+            StructField {
+                name: "NAME".into(),
+                ty: AbapType::String,
+            },
+            StructField {
+                name: "VALUE".into(),
+                ty: AbapType::Int4,
+            },
+        ],
+    }))
 }
 
 /// Parses a `TYPE ...` clause starting *after* the `TYPE` keyword from `toks`.

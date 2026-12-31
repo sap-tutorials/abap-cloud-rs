@@ -8796,4 +8796,646 @@ out->write( |lck={ lv_lock_ok_rc }/{ lv_lock_miss_rc }/{ ls_lfail_miss-travel[ 1
             "lck=0/4/NOT_FOUND gc=01/01 f=01/02 i1=01/01 i2=00/01 ifeat2=00"
         );
     }
+
+    fn run_wt1_adt(name: &str, code: &str) -> (abap_cloud_hir::HirWorkspace, ExecutionResult) {
+        let (ws, res) = run_sources(
+            &[SourceFileInput {
+                name: name.into(),
+                content: code.into(),
+            }],
+            VmConfig::default(),
+            false,
+        );
+        assert!(
+            ws.diagnostics.is_empty(),
+            "unexpected diagnostics: {:?}",
+            ws.diagnostics
+        );
+        (ws, res.expect("expected execution result"))
+    }
+
+    #[test]
+    fn wt1_reference_into_live_mutation_on_all_itab_stmts() {
+        let code = r#"
+CLASS zcl_wt1_ref DEFINITION PUBLIC FINAL CREATE PUBLIC.
+  PUBLIC SECTION.
+    INTERFACES if_oo_adt_classrun.
+ENDCLASS.
+
+CLASS zcl_wt1_ref IMPLEMENTATION.
+  METHOD if_oo_adt_classrun~main.
+    TYPES: BEGIN OF ty_item,
+             id    TYPE i,
+             label TYPE string,
+             price TYPE i,
+           END OF ty_item.
+    TYPES tt_items TYPE STANDARD TABLE OF ty_item WITH NON-UNIQUE KEY id.
+
+    DATA(lt_items) = VALUE tt_items(
+      ( id = 1 label = 'A' price = 10 )
+      ( id = 2 label = 'B' price = 20 )
+    ).
+
+    " 1. LOOP AT ... REFERENCE INTO DATA(...) + live field mutation
+    LOOP AT lt_items REFERENCE INTO DATA(lr_row).
+      lr_row->price += 5.
+    ENDLOOP.
+
+    " 2. LOOP AT ... REFERENCE INTO FINAL(...) + live field mutation (no SEMANTIC_FINAL_WRITE)
+    LOOP AT lt_items REFERENCE INTO FINAL(lr_fin) WHERE id = 2.
+      lr_fin->label = 'B2'.
+    ENDLOOP.
+
+    " 3. READ TABLE ... REFERENCE INTO DATA(...) + lr->* full-row overwrite
+    READ TABLE lt_items WITH KEY id = 1 REFERENCE INTO DATA(lr_hit).
+    lr_hit->* = VALUE ty_item( id = 1 label = 'A1' price = 99 ).
+
+    " 4. READ TABLE ... REFERENCE INTO pre-declared ref
+    DATA lr_pre TYPE REF TO ty_item.
+    READ TABLE lt_items INDEX 2 REFERENCE INTO lr_pre.
+    lr_pre->price += 100.
+
+    " 5. APPEND ... REFERENCE INTO DATA(...)
+    APPEND VALUE ty_item( id = 3 label = 'C' price = 30 ) TO lt_items REFERENCE INTO DATA(lr_app).
+    lr_app->price = 35.
+
+    " 6. INSERT ... INTO TABLE ... REFERENCE INTO DATA(...)
+    INSERT VALUE ty_item( id = 4 label = 'D' price = 40 ) INTO TABLE lt_items REFERENCE INTO DATA(lr_ins).
+    lr_ins->label = 'D4'.
+
+    DATA lv_out TYPE string.
+    LOOP AT lt_items INTO DATA(ls).
+      lv_out &&= |{ ls-id }:{ ls-label }={ ls-price };|.
+    ENDLOOP.
+    out->write( lv_out ).
+  ENDMETHOD.
+ENDCLASS.
+"#;
+        let (_, res) = run_wt1_adt("zcl_wt1_ref.clas.abap", code);
+        assert!(
+            res.runtime_error.is_none(),
+            "unexpected runtime error: {:?}",
+            res.runtime_error
+        );
+        assert_eq!(res.console.plain_text(), "1:A1=99;2:B2=125;3:C=35;4:D4=40;");
+    }
+
+    #[test]
+    fn wt1_internal_table_modify_insert_collect_and_at_breaks() {
+        let code = r#"
+CLASS zcl_wt1_itab DEFINITION PUBLIC FINAL CREATE PUBLIC.
+  PUBLIC SECTION.
+    INTERFACES if_oo_adt_classrun.
+ENDCLASS.
+
+CLASS zcl_wt1_itab IMPLEMENTATION.
+  METHOD if_oo_adt_classrun~main.
+    TYPES: BEGIN OF ty_prod,
+             code   TYPE c LENGTH 3,
+             name   TYPE string,
+             price  TYPE i,
+             status TYPE c LENGTH 1,
+           END OF ty_prod.
+    TYPES tt_prod TYPE STANDARD TABLE OF ty_prod WITH NON-UNIQUE KEY code.
+
+    DATA(lt_p) = VALUE tt_prod(
+      ( code = 'P01' name = 'Pen'   price = 50  status = 'O' )
+      ( code = 'P02' name = 'Book'  price = 150 status = 'O' )
+      ( code = 'P03' name = 'Chair' price = 300 status = 'O' )
+    ).
+
+    " 1. MODIFY INDEX ... TRANSPORTING (partial field update)
+    DATA(ls_upd) = VALUE ty_prod( code = 'XXX' name = 'IGNORED' price = 180 status = 'Z' ).
+    MODIFY lt_p FROM ls_upd INDEX 2 TRANSPORTING price.
+
+    " 2. MODIFY ... TRANSPORTING ... WHERE (conditional bulk update)
+    DATA(ls_bulk) = VALUE ty_prod( status = 'H' ).
+    MODIFY lt_p FROM ls_bulk TRANSPORTING status WHERE price > 100.
+
+    " 3. MODIFY TABLE ... TRANSPORTING (key lookup)
+    DATA(ls_key) = VALUE ty_prod( code = 'P01' name = 'FountainPen' ).
+    MODIFY TABLE lt_p FROM ls_key TRANSPORTING name.
+
+    " 4. INSERT INITIAL LINE ... ASSIGNING / REFERENCE INTO
+    INSERT INITIAL LINE INTO TABLE lt_p ASSIGNING FIELD-SYMBOL(<ls_i>).
+    <ls_i>-code = 'P04'.
+    <ls_i>-name = 'Lamp'.
+    <ls_i>-price = 90.
+    <ls_i>-status = 'N'.
+
+    INSERT INITIAL LINE INTO lt_p INDEX 1 REFERENCE INTO DATA(lr_first).
+    lr_first->code = 'P00'.
+    lr_first->name = 'Clip'.
+    lr_first->price = 5.
+    lr_first->status = 'N'.
+
+    " 5. INSERT LINES OF ... FROM i TO j INTO ... INDEX k
+    DATA(lt_extra) = VALUE tt_prod(
+      ( code = 'E01' name = 'Skip' price = 1 status = 'X' )
+      ( code = 'E02' name = 'Mid1' price = 2 status = 'X' )
+      ( code = 'E03' name = 'Mid2' price = 3 status = 'X' )
+    ).
+    DATA lt_sub TYPE tt_prod.
+    INSERT LINES OF lt_extra FROM 2 TO 3 INTO TABLE lt_sub.
+    INSERT LINES OF lt_sub INTO lt_p INDEX 2.
+
+    " 6. COLLECT (numeric aggregation for matching key fields)
+    TYPES: BEGIN OF ty_sum,
+             region TYPE c LENGTH 4,
+             amount TYPE i,
+             qty    TYPE i,
+           END OF ty_sum.
+    TYPES tt_sum TYPE STANDARD TABLE OF ty_sum WITH EMPTY KEY.
+    DATA lt_sum TYPE tt_sum.
+    COLLECT VALUE ty_sum( region = 'EMEA' amount = 100 qty = 2 ) INTO lt_sum.
+    COLLECT VALUE ty_sum( region = 'AMER' amount = 250 qty = 5 ) INTO lt_sum.
+    COLLECT VALUE ty_sum( region = 'EMEA' amount = 50  qty = 3 ) INTO lt_sum.
+
+    " 7. LOOP AT control-level breaks: AT FIRST / AT NEW / AT END OF / AT LAST ... ENDAT
+    TYPES: BEGIN OF ty_sale,
+             region TYPE c LENGTH 4,
+             item   TYPE string,
+             amount TYPE i,
+           END OF ty_sale.
+    TYPES tt_sales TYPE STANDARD TABLE OF ty_sale WITH EMPTY KEY.
+    DATA(lt_sales) = VALUE tt_sales(
+      ( region = 'AMER' item = 'A' amount = 10 )
+      ( region = 'AMER' item = 'B' amount = 25 )
+      ( region = 'EMEA' item = 'C' amount = 40 )
+    ).
+    DATA lv_log TYPE string.
+    DATA lv_sub_tot TYPE i.
+    DATA lv_grand TYPE i.
+    LOOP AT lt_sales INTO DATA(ls_s).
+      AT FIRST.
+        lv_log &&= '[F]'.
+      ENDAT.
+      AT NEW region.
+        lv_sub_tot = 0.
+        lv_log &&= |<{ ls_s-region }:|.
+      ENDAT.
+      lv_sub_tot += ls_s-amount.
+      lv_grand += ls_s-amount.
+      AT END OF region.
+        lv_log &&= |{ lv_sub_tot }>|.
+      ENDAT.
+      AT LAST.
+        lv_log &&= |[L={ lv_grand }]|.
+      ENDAT.
+    ENDLOOP.
+
+    out->write( |p1={ lt_p[ 1 ]-code } p2={ lt_p[ 2 ]-code } p4={ lt_p[ 4 ]-name } p5={ lt_p[ 5 ]-price }/{ lt_p[ 5 ]-status } p6={ lt_p[ 6 ]-status } cnt={ lines( lt_p ) }| ).
+    out->write( |col={ lt_sum[ 1 ]-region }:{ lt_sum[ 1 ]-amount }/{ lt_sum[ 1 ]-qty };{ lt_sum[ 2 ]-region }:{ lt_sum[ 2 ]-amount }/{ lt_sum[ 2 ]-qty }| ).
+    out->write( |at={ lv_log }| ).
+  ENDMETHOD.
+ENDCLASS.
+"#;
+        let (_, res) = run_wt1_adt("zcl_wt1_itab.clas.abap", code);
+        assert!(
+            res.runtime_error.is_none(),
+            "unexpected runtime error: {:?}",
+            res.runtime_error
+        );
+        assert_eq!(
+            res.console.plain_text(),
+            "p1=P00 p2=E02 p4=FountainPen p5=180/H p6=H cnt=7\ncol=EMEA:150/5;AMER:250/5\nat=[F]<AMER:35><EMEA:40>[L=75]"
+        );
+    }
+
+    #[test]
+    fn wt1_constructor_throw_lines_of_filter_corresponding_and_for_groups() {
+        let code = r#"
+CLASS zcx_wt1_err DEFINITION PUBLIC INHERITING FROM cx_static_check CREATE PUBLIC.
+ENDCLASS.
+CLASS zcx_wt1_err IMPLEMENTATION.
+ENDCLASS.
+
+CLASS zcl_wt1_ctor DEFINITION PUBLIC FINAL CREATE PUBLIC.
+  PUBLIC SECTION.
+    INTERFACES if_oo_adt_classrun.
+ENDCLASS.
+
+CLASS zcl_wt1_ctor IMPLEMENTATION.
+  METHOD if_oo_adt_classrun~main.
+    " 1. THROW inside COND and SWITCH
+    DATA(lv_ok) = COND i( WHEN 5 > 0 THEN 42 ELSE THROW zcx_wt1_err( text = 'neg' ) ).
+    DATA lv_c_msg TYPE string.
+    TRY.
+        DATA(lv_bad) = COND i( WHEN 0 > 1 THEN 1 ELSE THROW zcx_wt1_err( text = 'cond_boom' ) ).
+        out->write( lv_bad ).
+      CATCH zcx_wt1_err INTO DATA(lx1).
+        lv_c_msg = lx1->get_text( ).
+    ENDTRY.
+
+    DATA lv_s_msg TYPE string.
+    TRY.
+        DATA(lv_sw) = SWITCH string( 'Z'
+          WHEN 'A' THEN 'alpha'
+          ELSE THROW zcx_wt1_err( text = 'switch_boom' ) ).
+        out->write( lv_sw ).
+      CATCH zcx_wt1_err INTO DATA(lx2).
+        lv_s_msg = lx2->get_text( ).
+    ENDTRY.
+
+    " 2. VALUE #( ... ( LINES OF <itab> [FROM i] [TO j] ) ... )
+    TYPES tt_int TYPE STANDARD TABLE OF i WITH EMPTY KEY.
+    DATA(lt_mid) = VALUE tt_int( ( 10 ) ( 20 ) ( 30 ) ( 40 ) ).
+    DATA(lt_tail) = VALUE tt_int( ( 90 ) ( 99 ) ).
+    DATA(lt_merged) = VALUE tt_int( ( 1 ) ( LINES OF lt_mid FROM 2 TO 3 ) ( LINES OF lt_tail ) ).
+
+    " 3. Two-table FILTER #( <lt_src> [EXCEPT] IN <lt_filter> WHERE k1 = k2 [AND ...] )
+    TYPES: BEGIN OF ty_fl,
+             carrid TYPE c LENGTH 3,
+             connid TYPE i,
+             price  TYPE i,
+           END OF ty_fl.
+    TYPES tt_fl TYPE STANDARD TABLE OF ty_fl WITH NON-UNIQUE KEY carrid connid.
+    TYPES: BEGIN OF ty_allow,
+             carrid TYPE c LENGTH 3,
+           END OF ty_allow.
+    TYPES tt_allow TYPE SORTED TABLE OF ty_allow WITH UNIQUE KEY carrid.
+    TYPES: BEGIN OF ty_blk,
+             cid  TYPE c LENGTH 3,
+             cnum TYPE i,
+           END OF ty_blk.
+    TYPES tt_blk TYPE SORTED TABLE OF ty_blk WITH UNIQUE KEY cid cnum.
+
+    DATA(lt_src) = VALUE tt_fl(
+      ( carrid = 'LH' connid = 400 price = 500 )
+      ( carrid = 'AA' connid = 17  price = 300 )
+      ( carrid = 'LH' connid = 402 price = 600 )
+      ( carrid = 'UA' connid = 900 price = 400 )
+    ).
+    DATA(lt_allow) = VALUE tt_allow( ( carrid = 'LH' ) ( carrid = 'UA' ) ).
+    DATA(lt_in) = FILTER tt_fl( lt_src IN lt_allow WHERE carrid = carrid ).
+
+    DATA(lt_blk) = VALUE tt_blk( ( cid = 'LH' cnum = 402 ) ).
+    DATA(lt_ex) = FILTER tt_fl( lt_in EXCEPT IN lt_blk WHERE carrid = cid AND connid = cnum ).
+
+    " 4. CORRESPONDING #( <lt_a> FROM <lt_b> USING k1 = k2 [MAPPING ...] ) + DEEP
+    TYPES: BEGIN OF ty_ord,
+             ord_id    TYPE i,
+             cust_id   TYPE i,
+             cust_name TYPE string,
+             city      TYPE string,
+           END OF ty_ord.
+    TYPES tt_ord TYPE STANDARD TABLE OF ty_ord WITH EMPTY KEY.
+    TYPES: BEGIN OF ty_cust,
+             cust_id TYPE i,
+             name    TYPE string,
+             city    TYPE string,
+           END OF ty_cust.
+    TYPES tt_cust TYPE HASHED TABLE OF ty_cust WITH UNIQUE KEY cust_id.
+
+    DATA(lt_ord) = VALUE tt_ord(
+      ( ord_id = 1 cust_id = 10 )
+      ( ord_id = 2 cust_id = 20 )
+      ( ord_id = 3 cust_id = 99 )
+    ).
+    DATA(lt_cust) = VALUE tt_cust(
+      ( cust_id = 10 name = 'Acme'   city = 'Berlin' )
+      ( cust_id = 20 name = 'Globex' city = 'Walldorf' )
+    ).
+    DATA(lt_enriched) = CORRESPONDING tt_ord(
+      DEEP lt_ord FROM lt_cust USING cust_id = cust_id MAPPING cust_name = name ).
+
+    " 5. FOR ... INDEX INTO and FOR GROUPS ... GROUP BY in VALUE & REDUCE
+    TYPES: BEGIN OF ty_grp_out,
+             cat   TYPE string,
+             cnt   TYPE i,
+             total TYPE i,
+           END OF ty_grp_out.
+    TYPES tt_grp_out TYPE STANDARD TABLE OF ty_grp_out WITH EMPTY KEY.
+    DATA(lt_indexed) = VALUE string_table(
+      FOR ls_f IN lt_ex INDEX INTO lv_i ( |{ lv_i }:{ ls_f-carrid }-{ ls_f-connid }| ) ).
+    DATA(lt_grouped) = VALUE tt_grp_out(
+      FOR GROUPS grp OF ls_g IN lt_src
+      GROUP BY ( cat = ls_g-carrid size = GROUP SIZE )
+      ( cat   = grp-cat
+        cnt   = grp-size
+        total = REDUCE i( INIT s = 0 FOR m IN GROUP grp NEXT s += m-price ) ) ).
+    DATA(lv_gcount) = REDUCE i(
+      INIT gc = 0
+      FOR GROUPS g2 OF ls_g2 IN lt_src GROUP BY ls_g2-carrid
+      NEXT gc += 1 ).
+
+    out->write( |throw={ lv_ok }/{ lv_c_msg }/{ lv_s_msg } lines={ lines( lt_merged ) }:{ lt_merged[ 2 ] }:{ lt_merged[ 5 ] }| ).
+    out->write( |flt={ lines( lt_in ) }/{ lines( lt_ex ) } idx={ concat_lines_of( table = lt_indexed sep = ',' ) }| ).
+    out->write( |lkp={ lt_enriched[ 1 ]-cust_name }@{ lt_enriched[ 1 ]-city };{ lt_enriched[ 2 ]-cust_name }@{ lt_enriched[ 2 ]-city };{ lt_enriched[ 3 ]-cust_name }| ).
+    out->write( |grp={ lv_gcount }:{ lt_grouped[ 1 ]-cat }({ lt_grouped[ 1 ]-cnt })={ lt_grouped[ 1 ]-total }| ).
+  ENDMETHOD.
+ENDCLASS.
+"#;
+        let (_, res) = run_wt1_adt("zcl_wt1_ctor.clas.abap", code);
+        assert!(
+            res.runtime_error.is_none(),
+            "unexpected runtime error: {:?}",
+            res.runtime_error
+        );
+        assert_eq!(
+            res.console.plain_text(),
+            "throw=42/cond_boom/switch_boom lines=5:20:99\nflt=3/2 idx=1:LH-400,2:UA-900\nlkp=Acme@Berlin;Globex@Walldorf;\ngrp=3:LH(2)=1100"
+        );
+
+        // Also verify `THROW SHORTDUMP` inside SWITCH bypasses `CATCH cx_root`!
+        let (_, sd_res) = run_wt1_adt(
+            "zcl_wt1_sd.clas.abap",
+            r#"
+CLASS zcx_sd_test DEFINITION PUBLIC INHERITING FROM cx_no_check CREATE PUBLIC.
+ENDCLASS.
+CLASS zcx_sd_test IMPLEMENTATION.
+ENDCLASS.
+CLASS zcl_wt1_sd DEFINITION PUBLIC FINAL CREATE PUBLIC.
+  PUBLIC SECTION.
+    INTERFACES if_oo_adt_classrun.
+ENDCLASS.
+CLASS zcl_wt1_sd IMPLEMENTATION.
+  METHOD if_oo_adt_classrun~main.
+    TRY.
+        DATA(lv) = SWITCH i( 'X' WHEN 'A' THEN 1 ELSE THROW SHORTDUMP zcx_sd_test( text = 'sd_switch' ) ).
+        out->write( lv ).
+      CATCH cx_root.
+        out->write( 'MUST_NOT_CATCH' ).
+    ENDTRY.
+  ENDMETHOD.
+ENDCLASS.
+"#,
+        );
+        assert_eq!(sd_res.console.plain_text(), "");
+        let err = sd_res
+            .runtime_error
+            .expect("THROW SHORTDUMP must bypass CATCH cx_root");
+        assert_eq!(err.exception_class, "ZCX_SD_TEST");
+        assert_eq!(err.message, "sd_switch");
+    }
+
+    #[test]
+    fn wt1_rich_find_and_replace_pcre_results_submatches_and_tables() {
+        let code = r#"
+CLASS zcl_wt1_regex DEFINITION PUBLIC FINAL CREATE PUBLIC.
+  PUBLIC SECTION.
+    INTERFACES if_oo_adt_classrun.
+ENDCLASS.
+
+CLASS zcl_wt1_regex IMPLEMENTATION.
+  METHOD if_oo_adt_classrun~main.
+    " 1. FIND ALL OCCURRENCES OF PCRE ... RESULTS + SUBMATCHES + MATCH OFFSET/LENGTH/COUNT
+    DATA(lv_str) = |Order ab-101 and XY-202 done|.
+    FIND ALL OCCURRENCES OF PCRE '([A-Z]{2})-(\d{3})' IN lv_str
+      IGNORING CASE
+      RESULTS DATA(lt_res)
+      SUBMATCHES DATA(lv_g1) DATA(lv_g2)
+      MATCH OFFSET DATA(lv_off)
+      MATCH LENGTH DATA(lv_len)
+      MATCH COUNT DATA(lv_cnt).
+
+    DATA(ls_r1) = lt_res[ 1 ].
+    DATA(ls_r1_sm1) = ls_r1-submatches[ 1 ].
+    DATA(ls_r1_sm2) = ls_r1-submatches[ 2 ].
+
+    " 2. FIND FIRST OCCURRENCE OF PCRE ... IN TABLE ... RESULTS + SUBMATCHES + MATCH LINE
+    DATA(lt_lines) = VALUE string_table(
+      ( |no match here| )
+      ( |host=server01 port=8080| )
+      ( |port=9090| )
+    ).
+    FIND FIRST OCCURRENCE OF PCRE '(\w+)=(\d+)' IN TABLE lt_lines
+      IGNORING CASE
+      RESULTS DATA(ls_tmatch)
+      SUBMATCHES DATA(lv_k) DATA(lv_v)
+      MATCH LINE DATA(lv_ln)
+      MATCH OFFSET DATA(lv_to)
+      MATCH LENGTH DATA(lv_tl).
+
+    " 3. REPLACE ALL OCCURRENCES OF PCRE ... WITH backreferences + REPLACEMENT COUNT/OFFSET/LENGTH
+    DATA(lv_txt) = |item1 and ITEM22|.
+    REPLACE ALL OCCURRENCES OF PCRE '([a-z]+)(\d+)' IN lv_txt
+      WITH '$1#$2'
+      IGNORING CASE
+      REPLACEMENT COUNT DATA(lv_rc)
+      REPLACEMENT OFFSET DATA(lv_ro)
+      REPLACEMENT LENGTH DATA(lv_rl).
+
+    " 4. REPLACE ALL OCCURRENCES OF PCRE ... IN TABLE
+    DATA(lt_doc) = VALUE string_table(
+      ( |Foo and foo| )
+      ( |foobar stays, FOO changes| )
+    ).
+    REPLACE ALL OCCURRENCES OF PCRE '\bfoo\b' IN TABLE lt_doc
+      WITH 'bar'
+      IGNORING CASE
+      REPLACEMENT COUNT DATA(lv_tc).
+
+    out->write( |find={ lv_cnt }/{ lv_off }:{ lv_len }/{ lv_g1 }-{ lv_g2 } r1={ ls_r1-offset }:{ ls_r1-length }({ ls_r1_sm1-offset }:{ ls_r1_sm1-length },{ ls_r1_sm2-offset }:{ ls_r1_sm2-length })| ).
+    out->write( |tfind={ lv_ln }/{ ls_tmatch-line }:{ lv_to }:{ lv_tl }/{ lv_k }={ lv_v }| ).
+    out->write( |rep=[{ lv_txt }] { lv_rc }/{ lv_ro }:{ lv_rl }| ).
+    out->write( |trep={ lv_tc }/[{ lt_doc[ 1 ] }];[{ lt_doc[ 2 ] }]| ).
+  ENDMETHOD.
+ENDCLASS.
+"#;
+        let (_, res) = run_wt1_adt("zcl_wt1_regex.clas.abap", code);
+        assert!(
+            res.runtime_error.is_none(),
+            "unexpected runtime error: {:?}",
+            res.runtime_error
+        );
+        assert_eq!(
+            res.console.plain_text(),
+            "find=2/17:6/XY-202 r1=6:6(6:2,9:3)\ntfind=2/2:14:9/port=8080\nrep=[item#1 and ITEM#22] 2/11:7\ntrep=3/[bar and bar];[foobar stays, bar changes]"
+        );
+    }
+
+    #[test]
+    fn wt1_dynamic_oo_and_exceptions_message_shortdump_before_unwind() {
+        let code = r#"
+CLASS zcx_wt1_msg DEFINITION PUBLIC INHERITING FROM cx_static_check CREATE PUBLIC.
+ENDCLASS.
+CLASS zcx_wt1_msg IMPLEMENTATION.
+ENDCLASS.
+
+CLASS zcx_wt1_res DEFINITION PUBLIC INHERITING FROM cx_static_check CREATE PUBLIC.
+ENDCLASS.
+CLASS zcx_wt1_res IMPLEMENTATION.
+ENDCLASS.
+
+CLASS zcl_wt1_worker DEFINITION PUBLIC CREATE PUBLIC.
+  PUBLIC SECTION.
+    DATA mv_val TYPE i.
+    METHODS constructor IMPORTING iv_seed TYPE i DEFAULT 1.
+    METHODS compute
+      IMPORTING iv_add TYPE i
+      EXPORTING ev_dbl TYPE i
+      CHANGING  cv_acc TYPE i
+      RETURNING VALUE(rv_res) TYPE i.
+    METHODS run_resumable
+      RETURNING VALUE(rv_trace) TYPE string
+      RAISING RESUMABLE(zcx_wt1_res).
+    CLASS-METHODS static_mul
+      IMPORTING iv_a TYPE i iv_b TYPE i
+      RETURNING VALUE(rv_p) TYPE i.
+ENDCLASS.
+
+CLASS zcl_wt1_worker IMPLEMENTATION.
+  METHOD constructor.
+    mv_val = iv_seed.
+  ENDMETHOD.
+  METHOD compute.
+    mv_val += iv_add.
+    ev_dbl = mv_val * 2.
+    cv_acc += mv_val.
+    rv_res = mv_val.
+  ENDMETHOD.
+  METHOD run_resumable.
+    DATA(lv_step) = `before`.
+    RAISE RESUMABLE EXCEPTION TYPE zcx_wt1_res EXPORTING text = 'soft_warn'.
+    lv_step &&= `_after`.
+    rv_trace = lv_step.
+  ENDMETHOD.
+  METHOD static_mul.
+    rv_p = iv_a * iv_b.
+  ENDMETHOD.
+ENDCLASS.
+
+CLASS zcl_wt1_dynoo DEFINITION PUBLIC FINAL CREATE PUBLIC.
+  PUBLIC SECTION.
+    INTERFACES if_oo_adt_classrun.
+ENDCLASS.
+
+CLASS zcl_wt1_dynoo IMPLEMENTATION.
+  METHOD if_oo_adt_classrun~main.
+    " 1. Dynamic ASSIGN (lv_name) TO <fs> and ASSIGN lo->(lv_attr) TO <fs>
+    DATA lv_target TYPE i VALUE 10.
+    DATA(lv_vname) = 'LV_TARGET'.
+    ASSIGN (lv_vname) TO FIELD-SYMBOL(<lv_dyn>).
+    <lv_dyn> = 25.
+
+    " 2. Dynamic CREATE OBJECT TYPE (lv_cls) EXPORTING ... & PARAMETER-TABLE
+    DATA(lv_cls) = 'ZCL_WT1_WORKER'.
+    DATA lo_obj TYPE REF TO object.
+    CREATE OBJECT lo_obj TYPE (lv_cls) EXPORTING iv_seed = 7.
+
+    " Also test CREATE OBJECT ... TYPE (lv_cls) PARAMETER-TABLE ...
+    DATA(lv_seed2) = 50.
+    DATA(lt_ctor_ptab) = VALUE abap_parmbind_tab(
+      ( name = 'IV_SEED' kind = cl_abap_objectdescr=>exporting value = REF #( lv_seed2 ) )
+    ).
+    DATA lo_obj2 TYPE REF TO object.
+    CREATE OBJECT lo_obj2 TYPE (lv_cls) PARAMETER-TABLE lt_ctor_ptab.
+    ASSIGN lo_obj2->('MV_VAL') TO FIELD-SYMBOL(<lv_v2>).
+
+    DATA(lv_aname) = 'MV_VAL'.
+    ASSIGN lo_obj->(lv_aname) TO FIELD-SYMBOL(<lv_attr>).
+    <lv_attr> += 3.
+
+    " 3. Dynamic CALL METHOD lo->(lv_meth) PARAMETER-TABLE ...
+    DATA(lv_add) = 5.
+    DATA lv_dbl TYPE i.
+    DATA lv_acc TYPE i VALUE 100.
+    DATA lv_ret TYPE i.
+    DATA(lt_ptab) = VALUE abap_parmbind_tab(
+      ( name = 'IV_ADD' kind = cl_abap_objectdescr=>exporting value = REF #( lv_add ) )
+      ( name = 'EV_DBL' kind = cl_abap_objectdescr=>importing value = REF #( lv_dbl ) )
+      ( name = 'CV_ACC' kind = cl_abap_objectdescr=>changing  value = REF #( lv_acc ) )
+      ( name = 'RV_RES' kind = cl_abap_objectdescr=>receiving value = REF #( lv_ret ) )
+    ).
+    DATA(lv_meth) = 'COMPUTE'.
+    CALL METHOD lo_obj->(lv_meth) PARAMETER-TABLE lt_ptab.
+
+    " 4. Dynamic static CALL METHOD (lv_cls)=>(lv_smeth) PARAMETER-TABLE ...
+    DATA(lv_a) = 6.
+    DATA(lv_b) = 7.
+    DATA lv_prod TYPE i.
+    DATA(lt_sptab) = VALUE abap_parmbind_tab(
+      ( name = 'IV_A' kind = cl_abap_objectdescr=>exporting value = REF #( lv_a ) )
+      ( name = 'IV_B' kind = cl_abap_objectdescr=>exporting value = REF #( lv_b ) )
+      ( name = 'RV_P' kind = cl_abap_objectdescr=>receiving value = REF #( lv_prod ) )
+    ).
+    DATA(lv_smeth) = 'STATIC_MUL'.
+    CALL METHOD (lv_cls)=>(lv_smeth) PARAMETER-TABLE lt_sptab.
+
+    " 5. RAISE EXCEPTION ... MESSAGE ID/TYPE/NUMBER, MESSAGE e001(zmsg), and USING MESSAGE
+    DATA lv_m1 TYPE string.
+    TRY.
+        RAISE EXCEPTION TYPE zcx_wt1_msg MESSAGE ID 'ZAPP' TYPE 'E' NUMBER '042' WITH 'ORDER' '99'.
+      CATCH zcx_wt1_msg INTO DATA(lx_m1).
+        lv_m1 = lx_m1->get_text( ).
+    ENDTRY.
+
+    DATA lv_m2 TYPE string.
+    TRY.
+        RAISE EXCEPTION TYPE zcx_wt1_msg MESSAGE e001(zmsg) WITH 'FOO' 'BAR'.
+      CATCH zcx_wt1_msg INTO DATA(lx_m2).
+        lv_m2 = lx_m2->get_text( ).
+    ENDTRY.
+
+    DATA lv_m3 TYPE string.
+    sy-msgid = 'ZSYS'.
+    sy-msgty = 'W'.
+    sy-msgno = '123'.
+    sy-msgv1 = 'WARN1'.
+    sy-msgv2 = ''.
+    TRY.
+        RAISE EXCEPTION TYPE zcx_wt1_msg USING MESSAGE.
+      CATCH zcx_wt1_msg INTO DATA(lx_m3).
+        lv_m3 = lx_m3->get_text( ).
+    ENDTRY.
+
+    " 6. CATCH BEFORE UNWIND + RESUME (preserves raising method's stack frame & resumes right after RAISE!)
+    DATA(lo_w) = NEW zcl_wt1_worker( ).
+    DATA lv_res_caught TYPE string.
+    DATA lv_trace TYPE string.
+    TRY.
+        lv_trace = lo_w->run_resumable( ).
+      CATCH BEFORE UNWIND zcx_wt1_res INTO DATA(lx_r).
+        lv_res_caught = |{ lx_r->get_text( ) }:{ lx_r->is_resumable }|.
+        RESUME.
+    ENDTRY.
+
+    out->write( |dyn={ lv_target }/{ lv_ret }/{ lv_dbl }/{ lv_acc }/{ lv_prod }/{ <lv_v2> }| ).
+    out->write( |msg={ lv_m1 };{ lv_m2 };{ lv_m3 }| ).
+    out->write( |bu={ lv_res_caught }->{ lv_trace }| ).
+  ENDMETHOD.
+ENDCLASS.
+"#;
+        let (_, res) = run_wt1_adt("zcl_wt1_dynoo.clas.abap", code);
+        assert!(
+            res.runtime_error.is_none(),
+            "unexpected runtime error: {:?}",
+            res.runtime_error
+        );
+        assert_eq!(
+            res.console.plain_text(),
+            "dyn=25/15/30/115/42/50\nmsg=E042(ZAPP): ORDER 99;E001(ZMSG): FOO BAR;W123(ZSYS): WARN1\nbu=soft_warn:X->before_after"
+        );
+
+        // 7. Verify `RAISE SHORTDUMP TYPE ...` bypasses `CATCH cx_root`!
+        let (_, sd_res) = run_wt1_adt(
+            "zcl_wt1_shortdump.clas.abap",
+            r#"
+CLASS zcx_wt1_fatal DEFINITION PUBLIC INHERITING FROM cx_no_check CREATE PUBLIC.
+ENDCLASS.
+CLASS zcx_wt1_fatal IMPLEMENTATION.
+ENDCLASS.
+CLASS zcl_wt1_shortdump DEFINITION PUBLIC FINAL CREATE PUBLIC.
+  PUBLIC SECTION.
+    INTERFACES if_oo_adt_classrun.
+ENDCLASS.
+CLASS zcl_wt1_shortdump IMPLEMENTATION.
+  METHOD if_oo_adt_classrun~main.
+    TRY.
+        RAISE SHORTDUMP TYPE zcx_wt1_fatal EXPORTING text = 'unrecoverable_dump'.
+      CATCH cx_root.
+        out->write( 'SHOULD_NOT_RUN' ).
+    ENDTRY.
+  ENDMETHOD.
+ENDCLASS.
+"#,
+        );
+        assert_eq!(sd_res.console.plain_text(), "");
+        let err = sd_res
+            .runtime_error
+            .expect("RAISE SHORTDUMP must bypass CATCH cx_root");
+        assert_eq!(err.exception_class, "ZCX_WT1_FATAL");
+        assert_eq!(err.message, "unrecoverable_dump");
+    }
 }

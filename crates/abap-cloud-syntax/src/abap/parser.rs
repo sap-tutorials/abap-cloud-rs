@@ -28,6 +28,7 @@ const HYPHENATED_KEYWORDS: &[&str] = &[
     "CLIENT-SPECIFIED",
     "END-OF-DEFINITION",
     "END-OF-SELECTION",
+    "EXCEPTION-TABLE",
     "FIELD-SYMBOL",
     "FIELD-SYMBOLS",
     "LEFT-DELETED",
@@ -42,6 +43,7 @@ const HYPHENATED_KEYWORDS: &[&str] = &[
     "NO-SIGN",
     "NO-ZERO",
     "NON-UNIQUE",
+    "PARAMETER-TABLE",
     "PF-STATUS",
     "READ-ONLY",
     "RIGHT-DELETED",
@@ -427,6 +429,10 @@ fn classify_statement(src: &str, sig: &[RawToken]) -> SyntaxKind {
         "ENDWHILE" => SyntaxKind::EndWhileStmt,
         "LOOP" => SyntaxKind::LoopStmt,
         "ENDLOOP" => SyntaxKind::EndLoopStmt,
+        "AT" if matches!(w1.as_deref(), Some("FIRST" | "LAST" | "NEW" | "END")) => {
+            SyntaxKind::AtStmt
+        }
+        "ENDAT" => SyntaxKind::EndAtStmt,
         "TRY" => SyntaxKind::TryStmt,
         "CATCH" => SyntaxKind::CatchStmt,
         "CLEANUP" => SyntaxKind::CleanupStmt,
@@ -480,6 +486,7 @@ fn classify_statement(src: &str, sig: &[RawToken]) -> SyntaxKind {
             _ => SyntaxKind::ReadTableStmt,
         },
         "SORT" => SyntaxKind::SortStmt,
+        "COLLECT" => SyntaxKind::CollectStmt,
         "FIND" => SyntaxKind::FindStmt,
         "REPLACE" => SyntaxKind::ReplaceStmt,
         "SPLIT" => SyntaxKind::SplitStmt,
@@ -712,6 +719,7 @@ enum StopContext {
     Do,
     While,
     Loop,
+    At,
     Try,
     Select,
     With,
@@ -733,6 +741,7 @@ fn is_stop_for(kind: SyntaxKind, ctx: StopContext) -> bool {
         StopContext::Do => kind == SyntaxKind::EndDoStmt,
         StopContext::While => kind == SyntaxKind::EndWhileStmt,
         StopContext::Loop => kind == SyntaxKind::EndLoopStmt,
+        StopContext::At => kind == SyntaxKind::EndAtStmt,
         StopContext::Try => matches!(
             kind,
             SyntaxKind::CatchStmt | SyntaxKind::CleanupStmt | SyntaxKind::EndTryStmt
@@ -840,6 +849,17 @@ fn emit_sequence(
                 builder,
                 errors,
             ),
+            SyntaxKind::AtStmt => emit_simple_block(
+                src,
+                units,
+                idx,
+                SyntaxKind::AtBlock,
+                StopContext::At,
+                SyntaxKind::EndAtStmt,
+                "ENDAT",
+                builder,
+                errors,
+            ),
             SyntaxKind::IfStmt => emit_if_block(src, units, idx, builder, errors),
             SyntaxKind::CaseStmt | SyntaxKind::CaseTypeStmt => {
                 emit_case_block(src, units, idx, builder, errors)
@@ -883,6 +903,7 @@ fn emit_sequence(
             | SyntaxKind::EndDoStmt
             | SyntaxKind::EndWhileStmt
             | SyntaxKind::EndLoopStmt
+            | SyntaxKind::EndAtStmt
             | SyntaxKind::EndTryStmt
             | SyntaxKind::EndSelectStmt
             | SyntaxKind::EndWithStmt
@@ -1656,9 +1677,9 @@ fn is_contextual_keyword(
         // Control flow & boolean ops
             | "IF" | "ELSEIF" | "ELSE" | "ENDIF" | "CASE" | "WHEN" | "OTHERS" | "ENDCASE"
             | "DO" | "TIMES" | "ENDDO" | "WHILE" | "ENDWHILE" | "LOOP" | "AT" | "ENDLOOP"
-            | "GROUP" | "BY" | "ASCENDING" | "DESCENDING" | "MEMBERS" | "TRY"
-            | "CATCH" | "CLEANUP" | "ENDTRY" | "CHECK" | "EXIT" | "CONTINUE" | "RETURN"
-            | "RAISE" | "EXCEPTION" | "SHORTDUMP" | "MESSAGE" | "ASSERT" | "BREAK-POINT"
+            | "ENDAT" | "GROUP" | "GROUPS" | "BY" | "ASCENDING" | "DESCENDING" | "MEMBERS" | "TRY"
+            | "CATCH" | "BEFORE" | "UNWIND" | "CLEANUP" | "ENDTRY" | "CHECK" | "EXIT" | "CONTINUE" | "RETURN"
+            | "RAISE" | "EXCEPTION" | "SHORTDUMP" | "THROW" | "RESUME" | "RETRY" | "MESSAGE" | "ASSERT" | "BREAK-POINT"
             | "AND" | "OR" | "EQUIV" | "EQ" | "NE" | "LT" | "LE" | "GT" | "GE" | "BETWEEN"
             | "IN" | "CS" | "NS" | "CP" | "NP" | "CA" | "NA" | "CO" | "CN" | "DIV" | "MOD"
             | "BIT-AND" | "BIT-OR" | "BIT-XOR" | "BIT-NOT"
@@ -1666,7 +1687,7 @@ fn is_contextual_keyword(
             | "LET" | "THEN" | "INIT" | "NEXT" | "UNTIL" | "WHERE" | "EXCEPT" | "MAPPING"
             | "DISCARDING" | "DUPLICATES" | "USING" | "LINES"
         // Statements & table ops
-            | "APPEND" | "INSERT" | "MODIFY" | "DELETE" | "READ" | "SORT" | "CLEAR" | "FREE"
+            | "APPEND" | "INSERT" | "MODIFY" | "DELETE" | "READ" | "SORT" | "COLLECT" | "CLEAR" | "FREE"
             | "REFRESH" | "ASSIGN" | "UNASSIGN" | "ASSIGNING" | "INTO" | "TRANSPORTING"
             | "NO" | "FIELDS" | "COMPARING" | "ALL" | "ADJACENT" | "BINARY" | "SEARCH"
             | "AS" | "TEXT" | "STABLE" | "FIND" | "FIRST" | "OCCURRENCE" | "OCCURRENCES"
@@ -1674,7 +1695,7 @@ fn is_contextual_keyword(
             | "RESPECTING" | "BLANKS" | "CONDENSE" | "NO-GAPS" | "SHIFT" | "LEFT" | "RIGHT"
             | "CIRCULAR" | "DELETING" | "LEADING" | "TRAILING" | "PLACES" | "TRANSLATE"
             | "UPPER" | "LOWER" | "CALL" | "TRANSFORMATION" | "SOURCE" | "RESULT" | "OPTIONS"
-            | "GET" | "OBJECT" | "CASTING" | "COMPONENT"
+            | "GET" | "OBJECT" | "CASTING" | "COMPONENT" | "PARAMETER-TABLE" | "EXCEPTION-TABLE"
         // ABAP SQL
             | "SELECT" | "ENDSELECT" | "ENDWITH" | "SINGLE" | "DISTINCT" | "INNER" | "OUTER"
             | "JOIN" | "ON" | "APPENDING" | "CORRESPONDING" | "UP" | "ROWS" | "OFFSET"
