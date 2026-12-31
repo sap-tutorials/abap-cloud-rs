@@ -62,6 +62,8 @@ pub struct DebugStepSnapshot {
     pub variables: Vec<(String, DebugValueView)>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub rap_buffer: Vec<RapBufferEntitySnapshot>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rap_events: Vec<crate::rap_exec::RapRaisedEvent>,
     pub console_entry_count: usize,
 }
 

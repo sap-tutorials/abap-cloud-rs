@@ -1969,7 +1969,12 @@ fn lower_abstract_entity(def: &Definition) -> Option<(String, StructType)> {
                 if fname.is_empty() {
                     continue;
                 }
-                let ty = crate::table_lower::parse_ddl_column_type(rhs.trim());
+                let rhs_trimmed = rhs.trim();
+                let rhs_low = rhs_trimmed.to_ascii_lowercase();
+                if rhs_low.starts_with("composition") || rhs_low.starts_with("association") {
+                    continue;
+                }
+                let ty = crate::table_lower::parse_ddl_column_type(rhs_trimmed);
                 fields.push(StructField { name: fname, ty });
             }
         }

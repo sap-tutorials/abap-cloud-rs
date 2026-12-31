@@ -25,7 +25,7 @@ use crate::debug::{
     DebugRecorder, DebugSessionTrace, DebugStepSnapshot, snapshot_abap_value, snapshot_rap_buffer,
 };
 use crate::dmo_seed::InMemoryDb;
-use crate::rap_exec::RapTransactionalBuffer;
+use crate::rap_exec::{RapRaisedEvent, RapTransactionalBuffer};
 use crate::stdlib::{
     SyState, eval_in_range_table, eval_pure_builtin, eval_pure_builtin_parts,
     std_exception_superclass,
@@ -117,6 +117,8 @@ pub struct ExecutionResult {
     pub sy: SyState,
     pub unit_tests: Vec<UnitMethodResult>,
     pub fuel_used: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rap_events: Vec<RapRaisedEvent>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub runtime_error: Option<RuntimeError>,
 }
@@ -340,6 +342,10 @@ pub struct Vm<'p> {
     pub(crate) pending_http_request: Option<crate::http_client::OutboundHttpRequest>,
     pub(crate) db: InMemoryDb,
     pub(crate) rap_buffer: RapTransactionalBuffer,
+    /// Committed RAP business events flushed on `COMMIT ENTITIES`.
+    pub rap_events: Vec<RapRaisedEvent>,
+    /// Uncommitted RAP business events raised in the current LUW (flushed on `COMMIT`, cleared on `ROLLBACK`).
+    pub(crate) rap_pending_events: Vec<RapRaisedEvent>,
     pub(crate) test_double_backups: HashMap<HeapId, HashMap<String, Vec<StructValue>>>,
     pub(crate) number_range_counters: HashMap<String, i64>,
     pub(crate) rtti_types: HashMap<HeapId, AbapType>,
@@ -417,6 +423,8 @@ impl<'p> Vm<'p> {
             pending_http_request: None,
             db,
             rap_buffer: RapTransactionalBuffer::default(),
+            rap_events: Vec::new(),
+            rap_pending_events: Vec::new(),
             test_double_backups: HashMap::new(),
             number_range_counters: HashMap::new(),
             rtti_types: HashMap::new(),
@@ -436,6 +444,18 @@ impl<'p> Vm<'p> {
         transport: Box<dyn crate::http_client::OutboundHttpTransport>,
     ) {
         self.outbound_transport = Some(transport);
+    }
+
+    /// Return all committed RAP business events raised via `RAISE ENTITY EVENT` and flushed by `COMMIT ENTITIES`.
+    #[must_use]
+    pub fn rap_events(&self) -> &[RapRaisedEvent] {
+        &self.rap_events
+    }
+
+    /// Return uncommitted RAP business events currently buffered in the active LUW.
+    #[must_use]
+    pub fn pending_rap_events(&self) -> &[RapRaisedEvent] {
+        &self.rap_pending_events
     }
 
     pub(crate) fn push_host_frame(
@@ -649,6 +669,7 @@ impl<'p> Vm<'p> {
             sy: self.sy.clone(),
             unit_tests,
             fuel_used: self.config.max_fuel.saturating_sub(self.fuel_left),
+            rap_events: self.rap_events.clone(),
             runtime_error,
         }
     }
@@ -1388,9 +1409,28 @@ impl<'p> Vm<'p> {
 
         // Enforce ABAP OO method visibility (`PRIVATE` / `PROTECTED` / `PUBLIC`);
         // `CONSTRUCTOR` instantiation access is governed by `CREATE PUBLIC|PROTECTED|PRIVATE` in `instantiate_object`,
-        // and RAP behavior handler methods (`FOR DETERMINE|VALIDATE|MODIFY|...`) are declared PRIVATE by convention
-        // and invoked by the RAP runtime framework.
-        if resolved_mname != "CONSTRUCTOR" && cmethod.sig.rap_handler.is_none() {
+        // RAP behavior handler methods (`FOR DETERMINE|VALIDATE|MODIFY|...`) are declared PRIVATE by convention,
+        // and `CL_ABAP_BEHAVIOR_SAVER` hook methods (`SAVE`, `SAVE_MODIFIED`, `ADJUST_NUMBERS`, ...) are declared
+        // PROTECTED and invoked by the RAP runtime framework.
+        let is_rap_saver_hook = self.program.classes.get(&defining_cls).is_some_and(|c| {
+            matches!(
+                c.superclass.as_deref(),
+                Some("CL_ABAP_BEHAVIOR_SAVER" | "CL_ABAP_BEHAVIOR_SAVER_FAILED")
+            )
+        }) && matches!(
+            resolved_mname.as_str(),
+            "SAVE"
+                | "SAVE_MODIFIED"
+                | "ADJUST_NUMBERS"
+                | "FINALIZE"
+                | "CHECK_BEFORE_SAVE"
+                | "CLEANUP"
+                | "CLEANUP_FINALIZE"
+        );
+        if resolved_mname != "CONSTRUCTOR"
+            && cmethod.sig.rap_handler.is_none()
+            && !is_rap_saver_hook
+        {
             self.check_member_visibility(
                 &defining_cls,
                 cmethod.sig.visibility,
@@ -2959,6 +2999,12 @@ impl<'p> Vm<'p> {
         }
 
         let rap_snap = snapshot_rap_buffer(&self.rap_buffer);
+        let rap_events_snap: Vec<RapRaisedEvent> = self
+            .rap_events
+            .iter()
+            .chain(&self.rap_pending_events)
+            .cloned()
+            .collect();
         let console_len = self.console.entries.len();
 
         if let Some(rec) = &mut self.debug_recorder {
@@ -2972,6 +3018,7 @@ impl<'p> Vm<'p> {
                 sy: self.sy.clone(),
                 variables,
                 rap_buffer: rap_snap,
+                rap_events: rap_events_snap,
                 console_entry_count: console_len,
             });
         }
@@ -3068,6 +3115,15 @@ impl<'p> Vm<'p> {
         let direct_table_var = match &desc.spec.table {
             HirExpr::Var(v) => Some(v.clone()),
             _ => None,
+        };
+        // Also support in-place write-back for `LOOP AT <struct>-<field> ASSIGNING <fs>` (e.g. `mapped-travel`)
+        // and `LOOP AT <class>=><static_itab> ASSIGNING <fs>` (e.g. unmanaged RAP `CLASS-DATA` buffers)!
+        let writeback_table_place = if direct_table_var.is_none()
+            && matches!(desc.spec.target, LoopTarget::Assigning { .. })
+        {
+            expr_to_place(&desc.spec.table)
+        } else {
+            None
         };
 
         let table_val = if let Some(tslot) = desc.table_slot
@@ -3174,7 +3230,25 @@ impl<'p> Vm<'p> {
                     LoopTarget::TransportingNoFields => {}
                 }
 
-                match self.run_chunk(&desc.body)? {
+                let body_outcome = self.run_chunk(&desc.body)?;
+
+                // Write back mutations made through `ASSIGNING <fs>` on struct-field / static-attr tables
+                if let (Some(tp), LoopTarget::Assigning { fs_name }) =
+                    (&writeback_table_place, &desc.spec.target)
+                {
+                    let tmp = format!("__FS_TMP_{fs_name}");
+                    if let Ok(updated_row) = self.read_var(&tmp, loc) {
+                        let row_place = HirPlace::TableRow {
+                            table: Box::new(tp.clone()),
+                            lookup: TableLookup::Index(Box::new(HirExpr::Literal(
+                                AbapValue::Int4(idx_1 as i32),
+                            ))),
+                        };
+                        self.write_place(&row_place, AssignOp::Assign, updated_row, loc)?;
+                    }
+                }
+
+                match body_outcome {
                     FlowOutcome::Normal | FlowOutcome::LoopContinue => {}
                     FlowOutcome::LoopExit => break,
                     other @ (FlowOutcome::MethodReturn(_)
@@ -3934,6 +4008,22 @@ impl<'p> Vm<'p> {
             }
             HirStmtKind::EmlRollback => {
                 self.exec_eml_rollback();
+                Ok(FlowOutcome::Normal)
+            }
+            HirStmtKind::EmlSetLocks(eml) => {
+                self.exec_eml_set_locks(eml, loc)?;
+                Ok(FlowOutcome::Normal)
+            }
+            HirStmtKind::EmlGetPermissions(eml) => {
+                self.exec_eml_get_permissions(eml, loc)?;
+                Ok(FlowOutcome::Normal)
+            }
+            HirStmtKind::RaiseEntityEvent {
+                entity,
+                event,
+                from_expr,
+            } => {
+                self.exec_raise_entity_event(entity, event, from_expr, loc)?;
                 Ok(FlowOutcome::Normal)
             }
             HirStmtKind::Retry => Ok(FlowOutcome::Retry),
@@ -7718,6 +7808,25 @@ fn apply_indicators(
         } else {
             AbapValue::initial_for(&fdef.ty)
         };
+    }
+}
+
+fn expr_to_place(expr: &HirExpr) -> Option<HirPlace> {
+    match expr {
+        HirExpr::Var(v) => Some(HirPlace::Ident {
+            name: v.clone(),
+            inline_decl: false,
+            is_final: false,
+        }),
+        HirExpr::Field { base, field } => Some(HirPlace::Field {
+            base: Box::new(expr_to_place(base)?),
+            field: field.clone(),
+        }),
+        HirExpr::StaticMember { class_name, member } => Some(HirPlace::StaticAttr {
+            class_name: class_name.clone(),
+            attr: member.clone(),
+        }),
+        _ => None,
     }
 }
 

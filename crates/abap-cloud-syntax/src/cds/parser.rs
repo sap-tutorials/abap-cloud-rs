@@ -1461,7 +1461,7 @@ impl<'a> CdsParser<'a> {
             if self.is_eof() {
                 break;
             }
-            if self.at_kw("define") && self.at_kw_n(1, "behavior") {
+            if (self.at_kw("define") || self.at_kw("extend")) && self.at_kw_n(1, "behavior") {
                 self.parse_behavior_def();
             } else {
                 self.parse_bdef_stmt();
@@ -1472,13 +1472,15 @@ impl<'a> CdsParser<'a> {
     fn parse_behavior_def(&mut self) {
         self.emit_trivia();
         self.builder.start_node(SyntaxKind::BehaviorDef.into());
-        self.eat_kw("define");
+        if !self.eat_kw("define") {
+            let _ = self.eat_kw("extend");
+        }
         self.eat_kw("behavior");
         let _ = self.eat_kw("for");
         self.parse_name_node();
 
-        // Header clauses until `{`
-        while !self.is_eof() && !self.at_punct("{") {
+        // Header clauses until `{` or `;` (abstract BDEFs may terminate with `;`)
+        while !self.is_eof() && !self.at_punct("{") && !self.at_punct(";") {
             if self.at_kw("alias") {
                 self.parse_alias_node();
             } else if self.at_kind(SyntaxKind::Ident)
@@ -1492,6 +1494,8 @@ impl<'a> CdsParser<'a> {
 
         if self.at_punct("{") {
             self.parse_bdef_block();
+        } else {
+            let _ = self.eat_punct(";");
         }
 
         self.builder.finish_node();
@@ -1526,8 +1530,8 @@ impl<'a> CdsParser<'a> {
                 self.parse_bdef_group();
                 continue;
             }
-            // Stop before a top-level `define behavior` if a header statement omitted `;`
-            if self.at_kw("define") && self.at_kw_n(1, "behavior") {
+            // Stop before a top-level `define behavior` / `extend behavior` if a header statement omitted `;`
+            if (self.at_kw("define") || self.at_kw("extend")) && self.at_kw_n(1, "behavior") {
                 break;
             }
             if self.at_kind(SyntaxKind::Ident) && is_bdef_keyword(self.peek_text(0).unwrap_or("")) {
@@ -1730,5 +1734,16 @@ fn is_bdef_keyword(word: &str) -> bool {
             | "total"
             | "external"
             | "deep"
+            | "additional"
+            | "full"
+            | "data"
+            | "precheck"
+            | "extend"
+            | "extension"
+            | "affects"
+            | "permissions"
+            | "entity"
+            | "hierarchy"
+            | "messages"
     )
 }

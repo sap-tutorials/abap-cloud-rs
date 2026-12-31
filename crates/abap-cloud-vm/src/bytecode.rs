@@ -297,6 +297,7 @@ pub struct CompiledClass {
     pub methods: HashMap<String, CompiledMethod>,
     pub method_order: Vec<String>,
     pub types: HashMap<String, AbapType>,
+    pub behavior_pool_for: Option<String>,
 }
 
 #[derive(Debug, Clone)]

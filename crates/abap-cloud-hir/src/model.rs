@@ -8,7 +8,9 @@ use serde::{Deserialize, Serialize};
 use crate::ddlx_lower::EntityUiMetadata;
 use crate::diagnostics::{CloudDiagnostic, SourceLoc};
 use crate::dmo_schema::DdicTableSchema;
-use crate::rap_ir::{HirEmlCommit, HirEmlModify, HirEmlRead, RapBdef};
+use crate::rap_ir::{
+    HirEmlCommit, HirEmlGetPermissions, HirEmlModify, HirEmlRead, HirEmlSetLocks, RapBdef,
+};
 use crate::sql_ir::{CdsViewDef, DbDmlKind, HirSelect};
 use crate::srvd_dcl_lower::{DclRoleDef, ServiceDefinition};
 
@@ -84,6 +86,8 @@ pub struct HirClass {
     pub attributes: Vec<HirAttrDecl>,
     pub methods: Vec<HirMethod>,
     pub types: HashMap<String, AbapType>,
+    /// Optional uppercase BDEF root entity or behavior pool class name associating this class with a RAP BDEF.
+    pub behavior_pool_for: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -115,7 +119,38 @@ pub struct HirParam {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RapPrecheckOp {
+    Create,
+    Update,
+    Delete,
+    Action(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RapHandlerKind {
+    Create {
+        entity: String,
+    },
+    Update {
+        entity: String,
+    },
+    Delete {
+        entity: String,
+    },
+    CreateByAssoc {
+        entity: String,
+        assoc: String,
+    },
+    Read {
+        entity: String,
+    },
+    ReadByAssoc {
+        entity: String,
+        assoc: String,
+    },
+    Lock {
+        entity: String,
+    },
     Action {
         entity: String,
         action: String,
@@ -137,6 +172,13 @@ pub enum RapHandlerKind {
     },
     GlobalAuthorization {
         entity: String,
+    },
+    InstanceAuthorization {
+        entity: String,
+    },
+    Precheck {
+        entity: String,
+        op: RapPrecheckOp,
     },
 }
 
@@ -390,6 +432,13 @@ pub enum HirStmtKind {
     EmlRead(Box<HirEmlRead>),
     EmlCommit(Box<HirEmlCommit>),
     EmlRollback,
+    EmlSetLocks(Box<HirEmlSetLocks>),
+    EmlGetPermissions(Box<HirEmlGetPermissions>),
+    RaiseEntityEvent {
+        entity: String,
+        event: String,
+        from_expr: HirExpr,
+    },
     BreakPoint,
 }
 

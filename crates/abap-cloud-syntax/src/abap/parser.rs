@@ -438,6 +438,8 @@ fn classify_statement(src: &str, sig: &[RawToken]) -> SyntaxKind {
         "RAISE" => {
             if w1.as_deref() == Some("EVENT") {
                 SyntaxKind::RaiseEventStmt
+            } else if w1.as_deref() == Some("ENTITY") && w2.as_deref() == Some("EVENT") {
+                SyntaxKind::RaiseEntityEventStmt
             } else {
                 SyntaxKind::RaiseExceptionStmt
             }
@@ -464,6 +466,7 @@ fn classify_statement(src: &str, sig: &[RawToken]) -> SyntaxKind {
         },
         "GET" if w1.as_deref() == Some("REFERENCE") => SyntaxKind::GetReferenceStmt,
         "GET" if w1.as_deref() == Some("TIME") => SyntaxKind::GetTimeStampStmt,
+        "GET" if w1.as_deref() == Some("PERMISSIONS") => SyntaxKind::GetPermissionsStmt,
         "ASSIGN" => SyntaxKind::AssignStmt,
         "UNASSIGN" => SyntaxKind::UnassignStmt,
         "CLEAR" => SyntaxKind::ClearStmt,
@@ -522,6 +525,7 @@ fn classify_statement(src: &str, sig: &[RawToken]) -> SyntaxKind {
         "SELECTION-SCREEN" => SyntaxKind::SelectionScreenStmt,
         "SET" => match w1.as_deref() {
             Some("HANDLER") => SyntaxKind::SetHandlerStmt,
+            Some("LOCKS") => SyntaxKind::SetLocksStmt,
             Some("SCREEN") => SyntaxKind::SetScreenStmt,
             Some("PF-STATUS") => SyntaxKind::SetPfStatusStmt,
             Some("TITLEBAR") => SyntaxKind::SetTitlebarStmt,

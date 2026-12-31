@@ -30,7 +30,7 @@ pub use http_client::{
 };
 pub use http_runtime::{HttpInvokeResult, HttpRequestData, HttpResponseData};
 pub use odata_runtime::{ODataServiceInfo, ServiceActionInfo, ServiceEntityInfo, ServiceFieldInfo};
-pub use rap_exec::InstanceFeatureFlags;
+pub use rap_exec::{InstanceFeatureFlags, RapRaisedEvent};
 pub use script::{JsonKeyMode, RuntimeContext, ScriptInvokeResult, TableDelta, TableSnapshot};
 pub use sql_compiler::{
     CompiledSql, MethodTableAccess, SqlDialect, SqlParam, analyze_method_table_access,
@@ -7377,6 +7377,1423 @@ ENDCLASS.
             !ok_ws.has_errors(),
             "unexpected diagnostics on properly handled CX_STATIC_CHECK: {:?}",
             ok_ws.diagnostics
+        );
+    }
+
+    // ─── WT3: Unmanaged RAP, Additional/Unmanaged Save, Late Numbering, Events, Side Effects,
+    //          Auth/Precheck, BDEF Extensions & Abstract BDEFs, SET LOCKS & GET PERMISSIONS ───
+
+    #[test]
+    fn wt3_01_unmanaged_rap_crud_cba_read_lock_and_saver_save() {
+        let cds_travel = r#"
+@AccessControl.authorizationCheck: #NOT_REQUIRED
+define root view entity ZI_UM_Travel
+  as select from /dmo/travel
+  composition [0..*] of ZI_UM_Booking as _Booking
+{
+  key travel_id      as TravelId,
+      agency_id      as AgencyId,
+      customer_id    as CustomerId,
+      total_price    as TotalPrice,
+      currency_code  as CurrencyCode,
+      description    as Description,
+      overall_status as OverallStatus,
+      _Booking
+}
+"#;
+        let cds_booking = r#"
+@AccessControl.authorizationCheck: #NOT_REQUIRED
+define view entity ZI_UM_Booking
+  as select from /dmo/booking
+  association to parent ZI_UM_Travel as _Travel
+    on $projection.TravelId = _Travel.TravelId
+{
+  key travel_id     as TravelId,
+  key booking_id    as BookingId,
+      carrier_id    as CarrierId,
+      flight_price  as FlightPrice,
+      currency_code as CurrencyCode,
+      _Travel
+}
+"#;
+        let bdef = r#"
+unmanaged implementation in class zbp_i_um_travel unique;
+strict ( 2 );
+
+define behavior for ZI_UM_Travel alias Travel
+lock master
+authorization master ( instance )
+{
+  create;
+  update;
+  delete;
+  association _Booking { create; }
+}
+
+define behavior for ZI_UM_Booking alias Booking
+lock dependent by _Travel
+authorization dependent by _Travel
+{
+  update;
+  delete;
+  association _Travel;
+}
+"#;
+        let bhp = r#"
+CLASS zbp_i_um_travel DEFINITION PUBLIC ABSTRACT FINAL FOR BEHAVIOR OF zi_um_travel.
+ENDCLASS.
+CLASS zbp_i_um_travel IMPLEMENTATION.
+ENDCLASS.
+
+CLASS lcl_um_buf DEFINITION CREATE PUBLIC.
+  PUBLIC SECTION.
+    CLASS-DATA gt_travels  TYPE STANDARD TABLE OF /dmo/travel WITH EMPTY KEY.
+    CLASS-DATA gt_bookings TYPE STANDARD TABLE OF /dmo/booking WITH EMPTY KEY.
+    CLASS-DATA gt_deleted  TYPE STANDARD TABLE OF /dmo/travel_id WITH EMPTY KEY.
+    CLASS-DATA gv_locked   TYPE i VALUE 0.
+    CLASS-DATA gv_saved    TYPE i VALUE 0.
+ENDCLASS.
+CLASS lcl_um_buf IMPLEMENTATION.
+ENDCLASS.
+
+CLASS lhc_travel DEFINITION INHERITING FROM cl_abap_behavior_handler.
+  PRIVATE SECTION.
+    METHODS create FOR MODIFY
+      IMPORTING entities FOR CREATE Travel.
+    METHODS update FOR MODIFY
+      IMPORTING entities FOR UPDATE Travel.
+    METHODS delete FOR MODIFY
+      IMPORTING keys FOR DELETE Travel.
+    METHODS read FOR READ
+      IMPORTING keys FOR READ Travel RESULT result.
+    METHODS lock FOR LOCK
+      IMPORTING keys FOR LOCK Travel.
+    METHODS cba_booking FOR MODIFY
+      IMPORTING entities_cba FOR CREATE Travel\_Booking.
+    METHODS rba_booking FOR READ
+      IMPORTING keys_rba FOR READ Travel\_Booking FULL result_requested RESULT result LINK association_links.
+ENDCLASS.
+
+CLASS lhc_travel IMPLEMENTATION.
+  METHOD create.
+    LOOP AT entities INTO FINAL(ls_ent).
+      APPEND VALUE /dmo/travel(
+        travel_id      = ls_ent-TravelId
+        agency_id      = ls_ent-AgencyId
+        customer_id    = ls_ent-CustomerId
+        total_price    = ls_ent-TotalPrice
+        currency_code  = ls_ent-CurrencyCode
+        description    = ls_ent-Description
+        overall_status = ls_ent-OverallStatus
+      ) TO lcl_um_buf=>gt_travels.
+      APPEND VALUE #( %cid = ls_ent-%cid TravelId = ls_ent-TravelId ) TO mapped-travel.
+    ENDLOOP.
+  ENDMETHOD.
+
+  METHOD update.
+    LOOP AT entities INTO FINAL(ls_upd).
+      LOOP AT lcl_um_buf=>gt_travels ASSIGNING FIELD-SYMBOL(<ls_t>) WHERE travel_id = ls_upd-TravelId.
+        IF ls_upd-%control-Description = if_abap_behv=>mk-on.
+          <ls_t>-description = ls_upd-Description.
+        ENDIF.
+        IF ls_upd-%control-OverallStatus = if_abap_behv=>mk-on.
+          <ls_t>-overall_status = ls_upd-OverallStatus.
+        ENDIF.
+      ENDLOOP.
+    ENDLOOP.
+  ENDMETHOD.
+
+  METHOD delete.
+    LOOP AT keys INTO FINAL(ls_k).
+      DELETE lcl_um_buf=>gt_travels WHERE travel_id = ls_k-TravelId.
+      APPEND ls_k-TravelId TO lcl_um_buf=>gt_deleted.
+    ENDLOOP.
+  ENDMETHOD.
+
+  METHOD read.
+    LOOP AT keys INTO FINAL(ls_k).
+      LOOP AT lcl_um_buf=>gt_travels INTO FINAL(ls_t) WHERE travel_id = ls_k-TravelId.
+        APPEND VALUE #(
+          TravelId      = ls_t-travel_id
+          AgencyId      = ls_t-agency_id
+          CustomerId    = ls_t-customer_id
+          TotalPrice    = ls_t-total_price
+          CurrencyCode  = ls_t-currency_code
+          Description   = ls_t-description
+          OverallStatus = ls_t-overall_status
+        ) TO result.
+      ENDLOOP.
+    ENDLOOP.
+  ENDMETHOD.
+
+  METHOD lock.
+    lcl_um_buf=>gv_locked = lcl_um_buf=>gv_locked + lines( keys ).
+  ENDMETHOD.
+
+  METHOD cba_booking.
+    LOOP AT entities_cba INTO FINAL(ls_wrap).
+      LOOP AT ls_wrap-%target INTO FINAL(ls_b).
+        APPEND VALUE /dmo/booking(
+          travel_id     = ls_wrap-TravelId
+          booking_id    = ls_b-BookingId
+          carrier_id    = ls_b-CarrierId
+          flight_price  = ls_b-FlightPrice
+          currency_code = ls_b-CurrencyCode
+        ) TO lcl_um_buf=>gt_bookings.
+        APPEND VALUE #( %cid = ls_b-%cid TravelId = ls_wrap-TravelId BookingId = ls_b-BookingId ) TO mapped-booking.
+      ENDLOOP.
+    ENDLOOP.
+  ENDMETHOD.
+
+  METHOD rba_booking.
+    LOOP AT keys_rba INTO FINAL(ls_k).
+      LOOP AT lcl_um_buf=>gt_bookings INTO FINAL(ls_b) WHERE travel_id = ls_k-TravelId.
+        IF result_requested = abap_true.
+          APPEND VALUE #(
+            TravelId     = ls_b-travel_id
+            BookingId    = ls_b-booking_id
+            CarrierId    = ls_b-carrier_id
+            FlightPrice  = ls_b-flight_price
+            CurrencyCode = ls_b-currency_code
+          ) TO result.
+        ENDIF.
+        APPEND VALUE #(
+          source-TravelId  = ls_k-TravelId
+          target-TravelId  = ls_b-travel_id
+          target-BookingId = ls_b-booking_id
+        ) TO association_links.
+      ENDLOOP.
+    ENDLOOP.
+  ENDMETHOD.
+ENDCLASS.
+
+CLASS lsc_travel DEFINITION INHERITING FROM cl_abap_behavior_saver.
+  PROTECTED SECTION.
+    METHODS save REDEFINITION.
+ENDCLASS.
+CLASS lsc_travel IMPLEMENTATION.
+  METHOD save.
+    lcl_um_buf=>gv_saved += 1.
+    LOOP AT lcl_um_buf=>gt_travels INTO FINAL(ls_t).
+      INSERT /dmo/travel FROM @ls_t.
+    ENDLOOP.
+    LOOP AT lcl_um_buf=>gt_bookings INTO FINAL(ls_b).
+      INSERT /dmo/booking FROM @ls_b.
+    ENDLOOP.
+  ENDMETHOD.
+ENDCLASS.
+"#;
+        let runner = r#"
+MODIFY ENTITIES OF ZI_UM_Travel
+  ENTITY Travel
+  CREATE FIELDS ( TravelId AgencyId CustomerId TotalPrice CurrencyCode Description OverallStatus )
+  WITH VALUE #(
+    ( %cid = 't1' TravelId = '00008101' AgencyId = '070001' CustomerId = '000001'
+      TotalPrice = 950 CurrencyCode = 'EUR' Description = 'Unmanaged Trip' OverallStatus = 'O' )
+    ( %cid = 't2' TravelId = '00008102' AgencyId = '070001' CustomerId = '000002'
+      TotalPrice = 400 CurrencyCode = 'USD' Description = 'Temp Trip' OverallStatus = 'O' )
+  )
+  CREATE BY \_Booking
+  FIELDS ( BookingId CarrierId FlightPrice CurrencyCode )
+  WITH VALUE #(
+    ( TravelId = '00008101'
+      %target = VALUE #( ( %cid = 'b1' BookingId = '0001' CarrierId = 'LH' FlightPrice = 450 CurrencyCode = 'EUR' ) ) )
+  )
+  MAPPED FINAL(ls_mapped)
+  FAILED FINAL(ls_failed).
+
+SET LOCKS OF ZI_UM_Travel
+  ENTITY Travel
+  FROM VALUE #( ( TravelId = '00008101' ) )
+  FAILED DATA(ls_lfail).
+
+MODIFY ENTITIES OF ZI_UM_Travel
+  ENTITY Travel
+  UPDATE FIELDS ( Description OverallStatus )
+  WITH VALUE #( ( TravelId = '00008101' Description = 'Updated Unmanaged' OverallStatus = 'A' ) )
+  DELETE FROM VALUE #( ( TravelId = '00008102' ) ).
+
+READ ENTITIES OF ZI_UM_Travel
+  ENTITY Travel
+  ALL FIELDS WITH VALUE #( ( TravelId = '00008101' ) )
+  RESULT FINAL(lt_read)
+  BY \_Booking
+  ALL FIELDS WITH VALUE #( ( TravelId = '00008101' ) )
+  RESULT FINAL(lt_bk)
+  LINK FINAL(lt_links).
+
+COMMIT ENTITIES.
+
+SELECT SINGLE description, overall_status
+  FROM /dmo/travel
+  WHERE travel_id = '00008101'
+  INTO @DATA(ls_db_t).
+
+SELECT SINGLE carrier_id
+  FROM /dmo/booking
+  WHERE travel_id = '00008101' AND booking_id = '0001'
+  INTO @DATA(lv_db_carr).
+
+out->write( |map={ lines( ls_mapped-travel ) }/{ lines( ls_mapped-booking ) } rd={ lt_read[ 1 ]-Description }/{ lt_read[ 1 ]-OverallStatus } bk={ lines( lt_bk ) }/{ lines( lt_links ) }/{ lt_bk[ 1 ]-CarrierId } lck={ lcl_um_buf=>gv_locked } sav={ lcl_um_buf=>gv_saved } db={ ls_db_t-description }/{ ls_db_t-overall_status }/{ lv_db_carr }| ).
+"#;
+        let files = vec![
+            SourceFileInput {
+                name: "zi_um_travel.ddls.asddls".into(),
+                content: cds_travel.into(),
+            },
+            SourceFileInput {
+                name: "zi_um_booking.ddls.asddls".into(),
+                content: cds_booking.into(),
+            },
+            SourceFileInput {
+                name: "zi_um_travel.bdef.asbdef".into(),
+                content: bdef.into(),
+            },
+            SourceFileInput {
+                name: "zbp_i_um_travel.clas.abap".into(),
+                content: bhp.into(),
+            },
+            SourceFileInput {
+                name: "zcl_um_runner.abap".into(),
+                content: runner.into(),
+            },
+        ];
+        let (ws, res) = run_sources(&files, VmConfig::default(), false);
+        assert!(!ws.has_errors(), "compile errors: {:?}", ws.diagnostics);
+        assert!(ws.bdefs[0].is_unmanaged);
+        assert!(ws.bdefs[0].entities[0].is_unmanaged);
+        let exec = res.expect("exec result");
+        assert!(
+            exec.runtime_error.is_none(),
+            "runtime error: {:?}",
+            exec.runtime_error
+        );
+        assert_eq!(
+            exec.console.plain_text(),
+            "map=2/1 rd=Updated Unmanaged/A bk=1/1/LH lck=1 sav=1 db=Updated Unmanaged/A/LH"
+        );
+    }
+
+    #[test]
+    fn wt3_02_additional_save_and_unmanaged_save_invoke_save_modified() {
+        let audit_tbl = r#"
+define table z_travel_audit {
+  key travel_id : /dmo/travel_id;
+  key op_kind   : abap.char(10);
+      note      : abap.char(40);
+}
+"#;
+        let cds = r#"
+@AccessControl.authorizationCheck: #NOT_REQUIRED
+define root view entity ZI_AddSave_Travel
+  as select from /dmo/travel
+{
+  key travel_id      as TravelId,
+      agency_id      as AgencyId,
+      description    as Description,
+      overall_status as OverallStatus
+}
+"#;
+        let bdef_add = r#"
+managed implementation in class zbp_i_addsave unique;
+strict ( 2 );
+
+define behavior for ZI_AddSave_Travel alias Travel
+persistent table /dmo/travel
+with additional save
+lock master
+authorization master ( instance )
+{
+  create;
+  update;
+  delete;
+
+  mapping for /dmo/travel
+  {
+    TravelId      = travel_id;
+    AgencyId      = agency_id;
+    Description   = description;
+    OverallStatus = overall_status;
+  }
+}
+"#;
+        let saver = r#"
+CLASS zbp_i_addsave DEFINITION PUBLIC ABSTRACT FINAL FOR BEHAVIOR OF zi_addsave_travel.
+ENDCLASS.
+CLASS zbp_i_addsave IMPLEMENTATION.
+ENDCLASS.
+
+CLASS lsc_addsave DEFINITION INHERITING FROM cl_abap_behavior_saver.
+  PROTECTED SECTION.
+    METHODS save_modified REDEFINITION.
+ENDCLASS.
+CLASS lsc_addsave IMPLEMENTATION.
+  METHOD save_modified.
+    LOOP AT create-travel INTO FINAL(ls_c).
+      INSERT z_travel_audit FROM @( VALUE z_travel_audit(
+        travel_id = ls_c-TravelId op_kind = 'CREATE' note = ls_c-Description ) ).
+    ENDLOOP.
+    LOOP AT update-travel INTO FINAL(ls_u).
+      INSERT z_travel_audit FROM @( VALUE z_travel_audit(
+        travel_id = ls_u-TravelId op_kind = 'UPDATE' note = ls_u-Description ) ).
+    ENDLOOP.
+    LOOP AT delete-travel INTO FINAL(ls_d).
+      INSERT z_travel_audit FROM @( VALUE z_travel_audit(
+        travel_id = ls_d-TravelId op_kind = 'DELETE' note = 'REMOVED' ) ).
+    ENDLOOP.
+  ENDMETHOD.
+ENDCLASS.
+"#;
+        let runner_add = r#"
+MODIFY ENTITIES OF ZI_AddSave_Travel
+  ENTITY Travel
+  CREATE FIELDS ( TravelId AgencyId Description OverallStatus )
+  WITH VALUE #( ( %cid = 'c1' TravelId = '00008201' AgencyId = '070001' Description = 'CreatedAudit' OverallStatus = 'O' ) )
+  UPDATE FIELDS ( Description )
+  WITH VALUE #( ( TravelId = '00000001' Description = 'UpdatedAudit' ) )
+  DELETE FROM VALUE #( ( TravelId = '00000002' ) ).
+
+COMMIT ENTITIES.
+
+SELECT COUNT( * ) FROM z_travel_audit INTO @DATA(lv_audit_cnt).
+SELECT SINGLE description FROM /dmo/travel WHERE travel_id = '00008201' INTO @DATA(lv_persisted).
+SELECT SINGLE op_kind, note FROM z_travel_audit WHERE travel_id = '00000001' INTO @DATA(ls_uaudit).
+SELECT SINGLE op_kind FROM z_travel_audit WHERE travel_id = '00000002' INTO @DATA(lv_dop).
+out->write( |cnt={ lv_audit_cnt } db={ lv_persisted } upd={ ls_uaudit-op_kind }:{ ls_uaudit-note } del={ lv_dop }| ).
+"#;
+        let files_add = vec![
+            SourceFileInput {
+                name: "z_travel_audit.tabl.abap".into(),
+                content: audit_tbl.into(),
+            },
+            SourceFileInput {
+                name: "zi_addsave_travel.ddls.asddls".into(),
+                content: cds.into(),
+            },
+            SourceFileInput {
+                name: "zi_addsave_travel.bdef.asbdef".into(),
+                content: bdef_add.into(),
+            },
+            SourceFileInput {
+                name: "zbp_i_addsave.clas.abap".into(),
+                content: saver.into(),
+            },
+            SourceFileInput {
+                name: "zcl_add_run.abap".into(),
+                content: runner_add.into(),
+            },
+        ];
+        let (ws, res) = run_sources(&files_add, VmConfig::default(), false);
+        assert!(
+            !ws.has_errors(),
+            "additional save errors: {:?}",
+            ws.diagnostics
+        );
+        assert!(ws.bdefs[0].with_additional_save);
+        let exec = res.expect("exec");
+        assert!(exec.runtime_error.is_none(), "{:?}", exec.runtime_error);
+        assert_eq!(
+            exec.console.plain_text(),
+            "cnt=3 db=CreatedAudit upd=UPDATE:UpdatedAudit del=DELETE"
+        );
+
+        // Part B: `with unmanaged save` invokes `save_modified` and SKIPS managed DB flush!
+        let bdef_um_save = bdef_add.replace("with additional save", "with unmanaged save");
+        let runner_um_save = r#"
+MODIFY ENTITIES OF ZI_AddSave_Travel
+  ENTITY Travel
+  CREATE FIELDS ( TravelId AgencyId Description OverallStatus )
+  WITH VALUE #( ( %cid = 'c1' TravelId = '00008299' AgencyId = '070001' Description = 'OnlyInSaveMod' OverallStatus = 'O' ) ).
+COMMIT ENTITIES.
+SELECT COUNT( * ) FROM /dmo/travel WHERE travel_id = '00008299' INTO @DATA(lv_std_cnt).
+SELECT SINGLE note FROM z_travel_audit WHERE travel_id = '00008299' INTO @DATA(lv_custom_note).
+out->write( |std={ lv_std_cnt } custom={ lv_custom_note }| ).
+"#;
+        let files_um_save = vec![
+            SourceFileInput {
+                name: "z_travel_audit.tabl.abap".into(),
+                content: audit_tbl.into(),
+            },
+            SourceFileInput {
+                name: "zi_addsave_travel.ddls.asddls".into(),
+                content: cds.into(),
+            },
+            SourceFileInput {
+                name: "zi_addsave_travel.bdef.asbdef".into(),
+                content: bdef_um_save,
+            },
+            SourceFileInput {
+                name: "zbp_i_addsave.clas.abap".into(),
+                content: saver.into(),
+            },
+            SourceFileInput {
+                name: "zcl_umsave_run.abap".into(),
+                content: runner_um_save.into(),
+            },
+        ];
+        let (ws2, res2) = run_sources(&files_um_save, VmConfig::default(), false);
+        assert!(
+            !ws2.has_errors(),
+            "unmanaged save errors: {:?}",
+            ws2.diagnostics
+        );
+        assert!(ws2.bdefs[0].with_unmanaged_save);
+        let exec2 = res2.expect("exec2");
+        assert!(exec2.runtime_error.is_none(), "{:?}", exec2.runtime_error);
+        assert_eq!(exec2.console.plain_text(), "std=0 custom=OnlyInSaveMod");
+    }
+
+    #[test]
+    fn wt3_03_late_numbering_adjust_numbers_assigns_final_keys_before_persist() {
+        let cds = r#"
+@AccessControl.authorizationCheck: #NOT_REQUIRED
+define root view entity ZI_Late_Travel
+  as select from /dmo/travel
+{
+  key travel_id      as TravelId,
+      agency_id      as AgencyId,
+      description    as Description,
+      overall_status as OverallStatus
+}
+"#;
+        let bdef = r#"
+managed implementation in class zbp_i_late unique;
+strict ( 2 );
+
+define behavior for ZI_Late_Travel alias Travel
+persistent table /dmo/travel
+late numbering
+lock master
+authorization master ( instance )
+{
+  create;
+  update;
+  delete;
+
+  field ( readonly ) TravelId;
+
+  mapping for /dmo/travel
+  {
+    TravelId      = travel_id;
+    AgencyId      = agency_id;
+    Description   = description;
+    OverallStatus = overall_status;
+  }
+}
+"#;
+        let saver = r#"
+CLASS zbp_i_late DEFINITION PUBLIC ABSTRACT FINAL FOR BEHAVIOR OF zi_late_travel.
+ENDCLASS.
+CLASS zbp_i_late IMPLEMENTATION.
+ENDCLASS.
+
+CLASS lsc_late DEFINITION INHERITING FROM cl_abap_behavior_saver.
+  PROTECTED SECTION.
+    METHODS adjust_numbers REDEFINITION.
+ENDCLASS.
+CLASS lsc_late IMPLEMENTATION.
+  METHOD adjust_numbers.
+    DATA lv_next TYPE i VALUE 9500.
+    LOOP AT mapped-travel ASSIGNING FIELD-SYMBOL(<ls_m>).
+      lv_next += 1.
+      <ls_m>-TravelId = |0000{ lv_next }|.
+    ENDLOOP.
+  ENDMETHOD.
+ENDCLASS.
+"#;
+        let runner = r#"
+MODIFY ENTITIES OF ZI_Late_Travel
+  ENTITY Travel
+  CREATE FIELDS ( AgencyId Description OverallStatus )
+  WITH VALUE #(
+    ( %cid = 'l1' AgencyId = '070001' Description = 'Late One' OverallStatus = 'O' )
+    ( %cid = 'l2' AgencyId = '070001' Description = 'Late Two' OverallStatus = 'O' )
+  )
+  MAPPED FINAL(ls_early_map).
+
+COMMIT ENTITIES.
+
+SELECT SINGLE description FROM /dmo/travel WHERE travel_id = '00009501' INTO @DATA(lv_d1).
+SELECT SINGLE description FROM /dmo/travel WHERE travel_id = '00009502' INTO @DATA(lv_d2).
+out->write( |pid1={ ls_early_map-travel[ 1 ]-%pid } d1={ lv_d1 } d2={ lv_d2 }| ).
+"#;
+        let files = vec![
+            SourceFileInput {
+                name: "zi_late_travel.ddls.asddls".into(),
+                content: cds.into(),
+            },
+            SourceFileInput {
+                name: "zi_late_travel.bdef.asbdef".into(),
+                content: bdef.into(),
+            },
+            SourceFileInput {
+                name: "zbp_i_late.clas.abap".into(),
+                content: saver.into(),
+            },
+            SourceFileInput {
+                name: "zcl_late_run.abap".into(),
+                content: runner.into(),
+            },
+        ];
+        let (ws, res) = run_sources(&files, VmConfig::default(), false);
+        assert!(
+            !ws.has_errors(),
+            "late numbering errors: {:?}",
+            ws.diagnostics
+        );
+        assert!(ws.bdefs[0].entities[0].late_numbering);
+        let exec = res.expect("exec");
+        assert!(exec.runtime_error.is_none(), "{:?}", exec.runtime_error);
+        assert_eq!(exec.console.plain_text(), "pid1=l1 d1=Late One d2=Late Two");
+    }
+
+    #[test]
+    fn wt3_04_rap_business_events_raise_commit_rollback_and_trace() {
+        let abs_param = r#"
+define abstract entity ZA_TravelEvtParam
+{
+  Reason : abap.char(30);
+}
+"#;
+        let cds = r#"
+@AccessControl.authorizationCheck: #NOT_REQUIRED
+define root view entity ZI_Evt_Travel
+  as select from /dmo/travel
+{
+  key travel_id      as TravelId,
+      description    as Description,
+      overall_status as OverallStatus
+}
+"#;
+        let bdef = r#"
+managed implementation in class zbp_i_evt unique;
+strict ( 2 );
+
+define behavior for ZI_Evt_Travel alias Travel
+persistent table /dmo/travel
+with additional save
+lock master
+authorization master ( instance )
+{
+  create;
+  update;
+  delete;
+
+  action emitEvent result [1] $self;
+
+  event TravelCreated parameter ZA_TravelEvtParam;
+  event TravelApproved;
+
+  mapping for /dmo/travel
+  {
+    TravelId      = travel_id;
+    Description   = description;
+    OverallStatus = overall_status;
+  }
+}
+"#;
+        let bhp = r#"
+CLASS zbp_i_evt DEFINITION PUBLIC ABSTRACT FINAL FOR BEHAVIOR OF zi_evt_travel.
+ENDCLASS.
+CLASS zbp_i_evt IMPLEMENTATION.
+ENDCLASS.
+
+CLASS lhc_evt DEFINITION INHERITING FROM cl_abap_behavior_handler.
+  PRIVATE SECTION.
+    METHODS emitEvent FOR MODIFY
+      IMPORTING keys FOR ACTION Travel~emitEvent RESULT result.
+ENDCLASS.
+CLASS lhc_evt IMPLEMENTATION.
+  METHOD emitEvent.
+    DATA lt_ev TYPE TABLE FOR EVENT ZI_Evt_Travel~TravelCreated.
+    LOOP AT keys INTO FINAL(ls_k).
+      APPEND VALUE #( TravelId = ls_k-TravelId %param-Reason = 'APPROVED_BY_ACTION' ) TO lt_ev.
+    ENDLOOP.
+    RAISE ENTITY EVENT ZI_Evt_Travel~TravelCreated FROM lt_ev.
+  ENDMETHOD.
+ENDCLASS.
+
+CLASS lsc_evt DEFINITION INHERITING FROM cl_abap_behavior_saver.
+  PROTECTED SECTION.
+    METHODS save_modified REDEFINITION.
+ENDCLASS.
+CLASS lsc_evt IMPLEMENTATION.
+  METHOD save_modified.
+    IF create-travel IS NOT INITIAL.
+      RAISE ENTITY EVENT ZI_Evt_Travel~TravelApproved
+        FROM VALUE #( FOR t IN create-travel ( TravelId = t-TravelId ) ).
+    ENDIF.
+  ENDMETHOD.
+ENDCLASS.
+"#;
+        let runner = r#"
+" 1. Raise event then ROLLBACK -> must NOT appear in committed rap_events!
+MODIFY ENTITIES OF ZI_Evt_Travel
+  ENTITY Travel
+  EXECUTE emitEvent FROM VALUE #( ( TravelId = '00000001' ) ).
+ROLLBACK ENTITIES.
+
+" 2. Create + Raise event + COMMIT -> both early & save_modified events flushed!
+MODIFY ENTITIES OF ZI_Evt_Travel
+  ENTITY Travel
+  CREATE FIELDS ( TravelId Description OverallStatus )
+  WITH VALUE #( ( %cid = 'e1' TravelId = '00008401' Description = 'EventTrip' OverallStatus = 'O' ) )
+  EXECUTE emitEvent FROM VALUE #( ( TravelId = '00000002' ) ).
+COMMIT ENTITIES.
+out->write( 'EVENTS_OK' ).
+"#;
+        let files = vec![
+            SourceFileInput {
+                name: "za_travelevtparam.ddls.asddls".into(),
+                content: abs_param.into(),
+            },
+            SourceFileInput {
+                name: "zi_evt_travel.ddls.asddls".into(),
+                content: cds.into(),
+            },
+            SourceFileInput {
+                name: "zi_evt_travel.bdef.asbdef".into(),
+                content: bdef.into(),
+            },
+            SourceFileInput {
+                name: "zbp_i_evt.clas.abap".into(),
+                content: bhp.into(),
+            },
+            SourceFileInput {
+                name: "zcl_evt_run.abap".into(),
+                content: runner.into(),
+            },
+        ];
+        let ws = lower_workspace(&files);
+        assert!(!ws.has_errors(), "event errors: {:?}", ws.diagnostics);
+        assert_eq!(ws.bdefs[0].entities[0].events.len(), 2);
+        assert_eq!(ws.bdefs[0].entities[0].events[0].name, "TRAVELCREATED");
+        assert_eq!(
+            ws.bdefs[0].entities[0].events[0].param_entity.as_deref(),
+            Some("ZA_TRAVELEVTPARAM")
+        );
+
+        let prog = compile_workspace(&ws);
+        let mut vm = Vm::new(&prog, VmConfig::default());
+        let trace = vm.execute_with_trace(false, 500);
+        assert!(
+            trace.execution.runtime_error.is_none(),
+            "{:?}",
+            trace.execution.runtime_error
+        );
+        assert_eq!(trace.execution.console.plain_text(), "EVENTS_OK");
+        assert_eq!(trace.execution.rap_events.len(), 2);
+        assert_eq!(trace.execution.rap_events[0].entity, "ZI_EVT_TRAVEL");
+        assert_eq!(trace.execution.rap_events[0].event, "TRAVELCREATED");
+        assert!(trace.execution.rap_events[0].committed);
+        // Rolled-back TravelId '00000001' must NOT be present; committed '00000002' must be!
+        let p0 = trace.execution.rap_events[0].payloads[0].to_string();
+        assert!(p0.contains("00000002"), "payload0: {p0}");
+        assert!(p0.contains("APPROVED_BY_ACTION"), "payload0: {p0}");
+        assert_eq!(trace.execution.rap_events[1].event, "TRAVELAPPROVED");
+        assert!(
+            trace.execution.rap_events[1].payloads[0]
+                .to_string()
+                .contains("00008401")
+        );
+        // Debugger trace must capture rap_events snapshots too!
+        assert!(
+            trace.steps.iter().any(|s| !s.rap_events.is_empty()),
+            "expected debugger trace to include rap_events"
+        );
+    }
+
+    #[test]
+    fn wt3_05_rap_side_effects_bdef_lowering_and_odata_v4_metadata_xml() {
+        let cds_t = r#"
+@AccessControl.authorizationCheck: #NOT_REQUIRED
+define root view entity ZI_SE_Travel
+  as select from /dmo/travel
+  composition [0..*] of ZI_SE_Booking as _Booking
+{
+  key travel_id      as TravelId,
+      agency_id      as AgencyId,
+      currency_code  as CurrencyCode,
+      total_price    as TotalPrice,
+      overall_status as OverallStatus,
+      _Booking
+}
+"#;
+        let cds_b = r#"
+@AccessControl.authorizationCheck: #NOT_REQUIRED
+define view entity ZI_SE_Booking
+  as select from /dmo/booking
+{
+  key travel_id  as TravelId,
+  key booking_id as BookingId
+}
+"#;
+        let bdef = r#"
+managed implementation in class zbp_i_se unique;
+strict ( 2 );
+
+define behavior for ZI_SE_Travel alias Travel
+persistent table /dmo/travel
+lock master
+authorization master ( instance )
+{
+  create;
+  update;
+  delete;
+  action acceptTravel result [1] $self;
+  association _Booking { create; }
+
+  side effects
+  {
+    field AgencyId affects field TotalPrice;
+    field CurrencyCode affects entity _Booking, $self;
+    field OverallStatus affects permissions ( update, delete, action acceptTravel );
+    action acceptTravel affects $self;
+  }
+}
+
+define behavior for ZI_SE_Booking alias Booking
+persistent table /dmo/booking
+lock dependent by _Travel
+authorization dependent by _Travel
+{
+  update;
+  delete;
+}
+"#;
+        let srvd = r#"
+define service ZUI_SE_Travel {
+  expose ZI_SE_Travel as Travel;
+  expose ZI_SE_Booking as Booking;
+}
+"#;
+        let files = vec![
+            SourceFileInput {
+                name: "zi_se_travel.ddls.asddls".into(),
+                content: cds_t.into(),
+            },
+            SourceFileInput {
+                name: "zi_se_booking.ddls.asddls".into(),
+                content: cds_b.into(),
+            },
+            SourceFileInput {
+                name: "zi_se_travel.bdef.asbdef".into(),
+                content: bdef.into(),
+            },
+            SourceFileInput {
+                name: "zui_se_travel.srvd.assrvd".into(),
+                content: srvd.into(),
+            },
+        ];
+        let ws = lower_workspace(&files);
+        assert!(
+            !ws.has_errors(),
+            "side effects errors: {:?}",
+            ws.diagnostics
+        );
+        assert_eq!(ws.bdefs[0].entities[0].side_effects.len(), 4);
+
+        let prog = compile_workspace(&ws);
+        let mut vm = Vm::new(&prog, VmConfig::default());
+        let resp = vm.handle_odata_request(
+            Some("ZUI_SE_Travel"),
+            &HttpRequestData {
+                method: "GET".into(),
+                path: "/odata/v4/ZUI_SE_Travel/$metadata".into(),
+                headers: Default::default(),
+                query: Default::default(),
+                body: String::new(),
+            },
+            JsonKeyMode::CamelCase,
+        );
+        assert_eq!(resp.response.status, 200);
+        let xml = &resp.response.body;
+        assert!(
+            xml.contains(r#"Term="com.sap.vocabularies.Common.v1.SideEffects""#),
+            "missing SideEffects annotation in:\n{xml}"
+        );
+        assert!(
+            xml.contains("<PropertyPath>agencyId</PropertyPath>"),
+            "missing SourceProperties agencyId:\n{xml}"
+        );
+        assert!(
+            xml.contains("<String>totalPrice</String>"),
+            "missing TargetProperties totalPrice:\n{xml}"
+        );
+        assert!(
+            xml.contains("<NavigationPropertyPath>_BOOKING</NavigationPropertyPath>"),
+            "missing TargetEntities _BOOKING:\n{xml}"
+        );
+        assert!(
+            xml.contains("<NavigationPropertyPath/>"),
+            "missing $self NavigationPropertyPath:\n{xml}"
+        );
+        assert!(
+            xml.contains("__OperationControl"),
+            "missing permissions TargetProperties:\n{xml}"
+        );
+        assert!(
+            xml.contains(r#"Target="com.sap.gateway.srvd.ZUI_SE_Travel.ACCEPTTRAVEL(com.sap.gateway.srvd.ZUI_SE_Travel.TravelType)""#),
+            "missing bound action SideEffects target:\n{xml}"
+        );
+    }
+
+    #[test]
+    fn wt3_06_global_and_instance_authorization_plus_precheck() {
+        let cds = r#"
+@AccessControl.authorizationCheck: #NOT_REQUIRED
+define root view entity ZI_Auth_Travel
+  as select from /dmo/travel
+{
+  key travel_id      as TravelId,
+      total_price    as TotalPrice,
+      description    as Description,
+      overall_status as OverallStatus
+}
+"#;
+        let bdef = r#"
+managed implementation in class zbp_i_auth unique;
+strict ( 2 );
+
+define behavior for ZI_Auth_Travel alias Travel
+persistent table /dmo/travel
+lock master
+authorization master ( global, instance )
+{
+  create ( precheck );
+  update ( precheck );
+  delete ( precheck );
+
+  mapping for /dmo/travel
+  {
+    TravelId      = travel_id;
+    TotalPrice    = total_price;
+    Description   = description;
+    OverallStatus = overall_status;
+  }
+}
+"#;
+        let bhp = r#"
+CLASS zbp_i_auth DEFINITION PUBLIC ABSTRACT FINAL FOR BEHAVIOR OF zi_auth_travel.
+  PUBLIC SECTION.
+    CLASS-DATA gv_block_global_create TYPE abap_bool VALUE abap_false.
+ENDCLASS.
+CLASS zbp_i_auth IMPLEMENTATION.
+ENDCLASS.
+
+CLASS lhc_auth DEFINITION INHERITING FROM cl_abap_behavior_handler.
+  PRIVATE SECTION.
+    METHODS get_global_authorizations FOR GLOBAL AUTHORIZATION
+      IMPORTING REQUEST requested_authorizations FOR Travel RESULT result.
+    METHODS get_instance_authorizations FOR INSTANCE AUTHORIZATION
+      IMPORTING keys REQUEST requested_authorizations FOR Travel RESULT result.
+    METHODS precheck_create FOR PRECHECK
+      IMPORTING entities FOR CREATE Travel.
+    METHODS precheck_update FOR PRECHECK
+      IMPORTING entities FOR UPDATE Travel.
+    METHODS precheck_delete FOR PRECHECK
+      IMPORTING keys FOR DELETE Travel.
+ENDCLASS.
+
+CLASS lhc_auth IMPLEMENTATION.
+  METHOD get_global_authorizations.
+    IF requested_authorizations-%create = if_abap_behv=>mk-on
+       AND zbp_i_auth=>gv_block_global_create = abap_true.
+      result-%create = if_abap_behv=>auth-unauthorized.
+    ENDIF.
+  ENDMETHOD.
+
+  METHOD get_instance_authorizations.
+    READ ENTITIES OF ZI_Auth_Travel IN LOCAL MODE
+      ENTITY Travel
+      FIELDS ( OverallStatus ) WITH CORRESPONDING #( keys )
+      RESULT FINAL(lt_travels).
+    LOOP AT lt_travels INTO FINAL(ls_t).
+      APPEND VALUE #(
+        %tky    = ls_t-%tky
+        %update = COND #( WHEN ls_t-OverallStatus = 'X' THEN if_abap_behv=>auth-unauthorized
+                          ELSE if_abap_behv=>auth-allowed )
+        %delete = COND #( WHEN ls_t-OverallStatus = 'X' THEN if_abap_behv=>auth-unauthorized
+                          ELSE if_abap_behv=>auth-allowed )
+      ) TO result.
+    ENDLOOP.
+  ENDMETHOD.
+
+  METHOD precheck_create.
+    LOOP AT entities INTO FINAL(ls_e).
+      IF ls_e-TotalPrice < 0.
+        APPEND VALUE #( %cid = ls_e-%cid ) TO failed-travel.
+        APPEND VALUE #( %cid = ls_e-%cid %msg = new_message_with_text( text = `Negative price` ) ) TO reported-travel.
+      ENDIF.
+    ENDLOOP.
+  ENDMETHOD.
+
+  METHOD precheck_update.
+    LOOP AT entities INTO FINAL(ls_e).
+      IF ls_e-Description = 'FORBIDDEN'.
+        APPEND VALUE #( %tky = ls_e-%tky ) TO failed-travel.
+        APPEND VALUE #( %tky = ls_e-%tky %msg = new_message_with_text( text = `Forbidden desc` ) ) TO reported-travel.
+      ENDIF.
+    ENDLOOP.
+  ENDMETHOD.
+
+  METHOD precheck_delete.
+    LOOP AT keys INTO FINAL(ls_k).
+      IF ls_k-TravelId = '00000001'.
+        APPEND VALUE #( %tky = ls_k-%tky ) TO failed-travel.
+      ENDIF.
+    ENDLOOP.
+  ENDMETHOD.
+ENDCLASS.
+"#;
+        let runner = r#"
+" 1. precheck_create rejects negative TotalPrice while accepting positive row!
+MODIFY ENTITIES OF ZI_Auth_Travel
+  ENTITY Travel
+  CREATE FIELDS ( TravelId TotalPrice Description OverallStatus )
+  WITH VALUE #(
+    ( %cid = 'bad'  TravelId = '00008601' TotalPrice = -50 Description = 'Bad'  OverallStatus = 'O' )
+    ( %cid = 'good' TravelId = '00008602' TotalPrice = 200 Description = 'Good' OverallStatus = 'X' )
+  )
+  MAPPED FINAL(ls_m1)
+  FAILED FINAL(ls_f1)
+  REPORTED FINAL(ls_r1).
+
+" 2. Instance authorization blocks UPDATE on status 'X' ('00008602')
+MODIFY ENTITIES OF ZI_Auth_Travel
+  ENTITY Travel
+  UPDATE FIELDS ( Description )
+  WITH VALUE #( ( TravelId = '00008602' Description = 'Hacked' ) )
+  FAILED FINAL(ls_f2).
+
+" 3. precheck_update blocks Description = 'FORBIDDEN' on active '00000001'
+MODIFY ENTITIES OF ZI_Auth_Travel
+  ENTITY Travel
+  UPDATE FIELDS ( Description )
+  WITH VALUE #( ( TravelId = '00000001' Description = 'FORBIDDEN' ) )
+  FAILED FINAL(ls_f3).
+
+" 4. precheck_delete blocks deleting '00000001'
+MODIFY ENTITIES OF ZI_Auth_Travel
+  ENTITY Travel
+  DELETE FROM VALUE #( ( TravelId = '00000001' ) )
+  FAILED FINAL(ls_f4).
+
+" 5. Global authorization blocks external CREATE, but IN LOCAL MODE bypasses it!
+zbp_i_auth=>gv_block_global_create = abap_true.
+MODIFY ENTITIES OF ZI_Auth_Travel
+  ENTITY Travel
+  CREATE FIELDS ( TravelId TotalPrice Description OverallStatus )
+  WITH VALUE #( ( %cid = 'g1' TravelId = '00008603' TotalPrice = 100 Description = 'Blocked' OverallStatus = 'O' ) )
+  FAILED FINAL(ls_f5).
+
+MODIFY ENTITIES OF ZI_Auth_Travel IN LOCAL MODE
+  ENTITY Travel
+  CREATE FIELDS ( TravelId TotalPrice Description OverallStatus )
+  WITH VALUE #( ( %cid = 'g2' TravelId = '00008604' TotalPrice = 100 Description = 'LocalOK' OverallStatus = 'O' ) )
+  MAPPED FINAL(ls_m6)
+  FAILED FINAL(ls_f6).
+
+out->write( |m1={ lines( ls_m1-travel ) } f1={ lines( ls_f1-travel ) } r1={ lines( ls_r1-travel ) } f2={ lines( ls_f2-travel ) }/{ ls_f2-travel[ 1 ]-%fail-cause } f3={ lines( ls_f3-travel ) } f4={ lines( ls_f4-travel ) } f5={ lines( ls_f5-travel ) }/{ ls_f5-travel[ 1 ]-%fail-cause } m6={ lines( ls_m6-travel ) } f6={ lines( ls_f6-travel ) }| ).
+"#;
+        let files = vec![
+            SourceFileInput {
+                name: "zi_auth_travel.ddls.asddls".into(),
+                content: cds.into(),
+            },
+            SourceFileInput {
+                name: "zi_auth_travel.bdef.asbdef".into(),
+                content: bdef.into(),
+            },
+            SourceFileInput {
+                name: "zbp_i_auth.clas.abap".into(),
+                content: bhp.into(),
+            },
+            SourceFileInput {
+                name: "zcl_auth_run.abap".into(),
+                content: runner.into(),
+            },
+        ];
+        let (ws, res) = run_sources(&files, VmConfig::default(), false);
+        assert!(
+            !ws.has_errors(),
+            "auth/precheck errors: {:?}",
+            ws.diagnostics
+        );
+        let eb = &ws.bdefs[0].entities[0];
+        assert!(eb.global_authorization && eb.instance_authorization);
+        assert!(eb.create_precheck && eb.update_precheck && eb.delete_precheck);
+        let exec = res.expect("exec");
+        assert!(exec.runtime_error.is_none(), "{:?}", exec.runtime_error);
+        assert_eq!(
+            exec.console.plain_text(),
+            "m1=1 f1=1 r1=1 f2=1/UNAUTHORIZED f3=1 f4=1 f5=1/UNAUTHORIZED m6=1 f6=0"
+        );
+    }
+
+    #[test]
+    fn wt3_07_bdef_extensions_and_abstract_bdef_derived_types() {
+        let abs_order = r#"
+define root abstract entity ZA_Order
+{
+  OrderId  : abap.char(10);
+  Customer : abap.char(20);
+  _Items   : composition [0..*] of ZA_OrderItem;
+}
+"#;
+        let abs_item = r#"
+define abstract entity ZA_OrderItem
+{
+  ItemNo : abap.int4;
+  Amount : abap.int4;
+}
+"#;
+        let abs_bdef = r#"
+abstract;
+strict ( 2 );
+with hierarchy;
+
+define behavior for ZA_Order
+{
+  association _Items;
+}
+
+define behavior for ZA_OrderItem;
+"#;
+        let cds_travel = r#"
+@AccessControl.authorizationCheck: #NOT_REQUIRED
+define root view entity ZI_Ext_Travel
+  as select from /dmo/travel
+{
+  key travel_id      as TravelId,
+      agency_id      as AgencyId,
+      total_price    as TotalPrice,
+      description    as Description,
+      overall_status as OverallStatus
+}
+"#;
+        let base_bdef = r#"
+managed implementation in class zbp_ext_base unique;
+strict ( 2 );
+extensible;
+
+define behavior for ZI_Ext_Travel alias Travel
+persistent table /dmo/travel
+lock master
+authorization master ( instance )
+{
+  create;
+  update;
+  delete;
+
+  mapping for /dmo/travel
+  {
+    TravelId      = travel_id;
+    AgencyId      = agency_id;
+    TotalPrice    = total_price;
+    Description   = description;
+    OverallStatus = overall_status;
+  }
+}
+"#;
+        let ext_bdef = r#"
+extension implementation in class zbp_ext_travel unique;
+
+extend behavior for ZI_Ext_Travel
+{
+  field ( readonly ) AgencyId;
+  action extBoost parameter ZA_Order result [1] $self;
+  validation extCheck on save { create; }
+  event TravelBoosted;
+  side effects
+  {
+    action extBoost affects $self;
+  }
+}
+"#;
+        let ext_bhp = r#"
+CLASS zbp_ext_travel DEFINITION PUBLIC ABSTRACT FINAL FOR BEHAVIOR OF zi_ext_travel.
+ENDCLASS.
+CLASS zbp_ext_travel IMPLEMENTATION.
+ENDCLASS.
+
+CLASS lhc_ext DEFINITION INHERITING FROM cl_abap_behavior_handler.
+  PRIVATE SECTION.
+    METHODS extBoost FOR MODIFY
+      IMPORTING keys FOR ACTION Travel~extBoost RESULT result.
+    METHODS extCheck FOR VALIDATE ON SAVE
+      IMPORTING keys FOR Travel~extCheck.
+ENDCLASS.
+CLASS lhc_ext IMPLEMENTATION.
+  METHOD extBoost.
+    LOOP AT keys INTO FINAL(ls_k).
+      DATA lv_bonus TYPE i VALUE 0.
+      LOOP AT ls_k-%param-_items INTO FINAL(ls_it).
+        lv_bonus += ls_it-Amount.
+      ENDLOOP.
+      MODIFY ENTITIES OF ZI_Ext_Travel IN LOCAL MODE
+        ENTITY Travel
+        UPDATE FIELDS ( TotalPrice Description )
+        WITH VALUE #( ( %tky = ls_k-%tky TotalPrice = lv_bonus Description = ls_k-%param-OrderId ) ).
+      RAISE ENTITY EVENT ZI_Ext_Travel~TravelBoosted
+        FROM VALUE #( ( TravelId = ls_k-TravelId ) ).
+    ENDLOOP.
+    READ ENTITIES OF ZI_Ext_Travel IN LOCAL MODE
+      ENTITY Travel
+      ALL FIELDS WITH CORRESPONDING #( keys )
+      RESULT FINAL(lt_res).
+    result = VALUE #( FOR r IN lt_res ( %tky = r-%tky %param = r ) ).
+  ENDMETHOD.
+
+  METHOD extCheck.
+    READ ENTITIES OF ZI_Ext_Travel IN LOCAL MODE
+      ENTITY Travel
+      FIELDS ( Description ) WITH CORRESPONDING #( keys )
+      RESULT FINAL(lt_t).
+    LOOP AT lt_t INTO FINAL(ls_t).
+      IF ls_t-Description = 'INVALID_EXT'.
+        APPEND VALUE #( %tky = ls_t-%tky ) TO failed-travel.
+      ENDIF.
+    ENDLOOP.
+  ENDMETHOD.
+ENDCLASS.
+"#;
+        let runner = r#"
+DATA ls_hier TYPE STRUCTURE FOR HIERARCHY ZA_Order.
+ls_hier-OrderId = 'ORD-77'.
+ls_hier-Customer = 'ACME'.
+APPEND VALUE #( ItemNo = 1 Amount = 120 ) TO ls_hier-_items.
+APPEND VALUE #( ItemNo = 2 Amount = 80 )  TO ls_hier-_items.
+
+DATA lt_hier TYPE TABLE FOR HIERARCHY ZA_Order.
+APPEND ls_hier TO lt_hier.
+
+DATA lt_imp TYPE TABLE FOR ACTION IMPORT ZI_Ext_Travel~extBoost.
+APPEND VALUE #( TravelId = '00000001' %param = ls_hier ) TO lt_imp.
+
+MODIFY ENTITIES OF ZI_Ext_Travel
+  ENTITY Travel
+  EXECUTE extBoost FROM lt_imp
+  RESULT FINAL(lt_boosted).
+
+COMMIT ENTITIES.
+
+out->write( |hier={ lines( lt_hier ) }/{ lines( ls_hier-_items ) } boosted={ lt_boosted[ 1 ]-%param-Description }/{ lt_boosted[ 1 ]-%param-TotalPrice }| ).
+"#;
+        let files = vec![
+            SourceFileInput {
+                name: "za_order.ddls.asddls".into(),
+                content: abs_order.into(),
+            },
+            SourceFileInput {
+                name: "za_orderitem.ddls.asddls".into(),
+                content: abs_item.into(),
+            },
+            SourceFileInput {
+                name: "za_order.bdef.asbdef".into(),
+                content: abs_bdef.into(),
+            },
+            SourceFileInput {
+                name: "zi_ext_travel.ddls.asddls".into(),
+                content: cds_travel.into(),
+            },
+            SourceFileInput {
+                name: "zi_ext_travel.bdef.asbdef".into(),
+                content: base_bdef.into(),
+            },
+            SourceFileInput {
+                name: "zext_travel.bdef.asbdef".into(),
+                content: ext_bdef.into(),
+            },
+            SourceFileInput {
+                name: "zbp_ext_travel.clas.abap".into(),
+                content: ext_bhp.into(),
+            },
+            SourceFileInput {
+                name: "zcl_ext_run.abap".into(),
+                content: runner.into(),
+            },
+        ];
+        let (ws, res) = run_sources(&files, VmConfig::default(), false);
+        assert!(
+            !ws.has_errors(),
+            "ext/abstract bdef errors: {:?}",
+            ws.diagnostics
+        );
+        let abs_b = ws
+            .bdefs
+            .iter()
+            .find(|b| b.root_entity == "ZA_ORDER")
+            .expect("abstract BDEF");
+        assert!(abs_b.is_abstract);
+        let base_b = ws
+            .bdefs
+            .iter()
+            .find(|b| b.root_entity == "ZI_EXT_TRAVEL")
+            .expect("base BDEF");
+        let base_eb = &base_b.entities[0];
+        assert!(base_eb.actions.iter().any(|a| a.name == "EXTBOOST"));
+        assert!(base_eb.validations.iter().any(|v| v.name == "EXTCHECK"));
+        assert!(base_eb.events.iter().any(|e| e.name == "TRAVELBOOSTED"));
+        assert_eq!(base_eb.side_effects.len(), 1);
+        assert!(base_eb.readonly_fields.contains(&"AGENCYID".to_string()));
+
+        let exec = res.expect("exec");
+        assert!(exec.runtime_error.is_none(), "{:?}", exec.runtime_error);
+        assert_eq!(exec.console.plain_text(), "hier=1/2 boosted=ORD-77/200.00");
+        assert_eq!(exec.rap_events.len(), 1);
+        assert_eq!(exec.rap_events[0].event, "TRAVELBOOSTED");
+    }
+
+    #[test]
+    fn wt3_08_set_locks_of_and_get_permissions_of_eml() {
+        let cds = r#"
+@AccessControl.authorizationCheck: #NOT_REQUIRED
+define root view entity ZI_Perm_Travel
+  as select from /dmo/travel
+{
+  key travel_id      as TravelId,
+      customer_id    as CustomerId,
+      overall_status as OverallStatus
+}
+"#;
+        let bdef = r#"
+managed implementation in class zbp_i_perm unique;
+strict ( 2 );
+
+define behavior for ZI_Perm_Travel alias Travel
+persistent table /dmo/travel
+lock master
+authorization master ( global, instance )
+{
+  create;
+  update ( features : instance );
+  delete ( features : instance );
+
+  field ( readonly ) TravelId;
+  field ( mandatory ) CustomerId;
+
+  action ( features : instance ) acceptTravel result [1] $self;
+}
+"#;
+        let bhp = r#"
+CLASS zbp_i_perm DEFINITION PUBLIC ABSTRACT FINAL FOR BEHAVIOR OF zi_perm_travel.
+ENDCLASS.
+CLASS zbp_i_perm IMPLEMENTATION.
+ENDCLASS.
+
+CLASS lhc_perm DEFINITION INHERITING FROM cl_abap_behavior_handler.
+  PRIVATE SECTION.
+    METHODS get_global_authorizations FOR GLOBAL AUTHORIZATION
+      IMPORTING REQUEST requested_authorizations FOR Travel RESULT result.
+    METHODS get_instance_authorizations FOR INSTANCE AUTHORIZATION
+      IMPORTING keys REQUEST requested_authorizations FOR Travel RESULT result.
+    METHODS get_instance_features FOR INSTANCE FEATURES
+      IMPORTING keys REQUEST requested_features FOR Travel RESULT result.
+ENDCLASS.
+
+CLASS lhc_perm IMPLEMENTATION.
+  METHOD get_global_authorizations.
+    result-%create = if_abap_behv=>auth-unauthorized.
+  ENDMETHOD.
+
+  METHOD get_instance_authorizations.
+    LOOP AT keys INTO FINAL(ls_k).
+      APPEND VALUE #(
+        %tky    = ls_k-%tky
+        %delete = COND #( WHEN ls_k-TravelId = '00000002' THEN if_abap_behv=>auth-unauthorized
+                          ELSE if_abap_behv=>auth-allowed )
+      ) TO result.
+    ENDLOOP.
+  ENDMETHOD.
+
+  METHOD get_instance_features.
+    LOOP AT keys INTO FINAL(ls_k).
+      APPEND VALUE #(
+        %tky                 = ls_k-%tky
+        %update              = COND #( WHEN ls_k-TravelId = '00000001' THEN if_abap_behv=>fc-o-disabled
+                                       ELSE if_abap_behv=>fc-o-enabled )
+        %action-acceptTravel = COND #( WHEN ls_k-TravelId = '00000001' THEN if_abap_behv=>fc-o-disabled
+                                       ELSE if_abap_behv=>fc-o-enabled )
+      ) TO result.
+    ENDLOOP.
+  ENDMETHOD.
+ENDCLASS.
+"#;
+        let runner = r#"
+" 1. SET LOCKS OF on valid + missing key (with inline DATA(...) targets!)
+SET LOCKS OF ZI_Perm_Travel
+  ENTITY Travel
+  FROM VALUE #( ( TravelId = '00000001' ) )
+  FAILED DATA(ls_lfail_ok)
+  REPORTED DATA(ls_lrep_ok).
+FINAL(lv_lock_ok_rc) = sy-subrc.
+
+SET LOCKS OF ZI_Perm_Travel
+  ENTITY Travel
+  FROM VALUE #( ( TravelId = '99999999' ) )
+  FAILED FINAL(ls_lfail_miss).
+FINAL(lv_lock_miss_rc) = sy-subrc.
+
+" 2. GET PERMISSIONS OF (full: global + instance features + instance auth)
+DATA ls_req TYPE STRUCTURE FOR PERMISSIONS REQUEST ZI_Perm_Travel.
+ls_req-%create = if_abap_behv=>mk-on.
+ls_req-%update = if_abap_behv=>mk-on.
+ls_req-%delete = if_abap_behv=>mk-on.
+ls_req-%action-acceptTravel = if_abap_behv=>mk-on.
+
+GET PERMISSIONS OF ZI_Perm_Travel
+  ENTITY Travel
+  FROM VALUE #( ( TravelId = '00000001' ) ( TravelId = '00000002' ) )
+  REQUEST ls_req
+  RESULT DATA(ls_perm)
+  FAILED DATA(ls_pfail)
+  REPORTED DATA(ls_prep).
+
+" 3. GET PERMISSIONS ONLY GLOBAL AUTHORIZATION
+GET PERMISSIONS ONLY GLOBAL AUTHORIZATION OF ZI_Perm_Travel
+  ENTITY Travel
+  REQUEST ls_req
+  RESULT FINAL(ls_gperm).
+
+" 4. GET PERMISSIONS ONLY INSTANCE FEATURES (excludes instance auth!)
+GET PERMISSIONS ONLY INSTANCE FEATURES OF ZI_Perm_Travel
+  ENTITY Travel
+  FROM VALUE #( ( TravelId = '00000002' ) )
+  REQUEST ls_req
+  RESULT DATA(ls_iperm).
+
+out->write( |lck={ lv_lock_ok_rc }/{ lv_lock_miss_rc }/{ ls_lfail_miss-travel[ 1 ]-%fail-cause } gc={ ls_perm-global-%create }/{ ls_gperm-%create } f={ ls_perm-global-%field-TravelId }/{ ls_perm-global-%field-CustomerId } i1={ ls_perm-instances[ 1 ]-%update }/{ ls_perm-instances[ 1 ]-%action-acceptTravel } i2={ ls_perm-instances[ 2 ]-%update }/{ ls_perm-instances[ 2 ]-%delete } ifeat2={ ls_iperm-instances[ 1 ]-%delete }| ).
+"#;
+        let files = vec![
+            SourceFileInput {
+                name: "zi_perm_travel.ddls.asddls".into(),
+                content: cds.into(),
+            },
+            SourceFileInput {
+                name: "zi_perm_travel.bdef.asbdef".into(),
+                content: bdef.into(),
+            },
+            SourceFileInput {
+                name: "zbp_i_perm.clas.abap".into(),
+                content: bhp.into(),
+            },
+            SourceFileInput {
+                name: "zcl_perm_run.abap".into(),
+                content: runner.into(),
+            },
+        ];
+        let (ws, res) = run_sources(&files, VmConfig::default(), false);
+        assert!(
+            !ws.has_errors(),
+            "locks/permissions errors: {:?}",
+            ws.diagnostics
+        );
+        let exec = res.expect("exec");
+        assert!(exec.runtime_error.is_none(), "{:?}", exec.runtime_error);
+        assert_eq!(
+            exec.console.plain_text(),
+            "lck=0/4/NOT_FOUND gc=01/01 f=01/02 i1=01/01 i2=00/01 ifeat2=00"
         );
     }
 }

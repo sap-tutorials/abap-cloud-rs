@@ -1587,6 +1587,45 @@ fn check_stmts(
                     record_place_decls(p, env);
                 }
             }
+            HirStmtKind::EmlSetLocks(sl) => {
+                for lk in &sl.locks {
+                    check_expr(caller_cls, &lk.keys, None, loc, env, classes, diagnostics);
+                }
+                for p in [&sl.failed_target, &sl.reported_target]
+                    .into_iter()
+                    .flatten()
+                {
+                    record_place_decls(p, env);
+                }
+            }
+            HirStmtKind::EmlGetPermissions(gp) => {
+                for op in &gp.operations {
+                    if let Some(k) = &op.keys {
+                        check_expr(caller_cls, k, None, loc, env, classes, diagnostics);
+                    }
+                    check_expr(
+                        caller_cls,
+                        &op.request,
+                        None,
+                        loc,
+                        env,
+                        classes,
+                        diagnostics,
+                    );
+                    if let Some(rt) = &op.result_target {
+                        record_place_decls(rt, env);
+                    }
+                }
+                for p in [&gp.failed_target, &gp.reported_target]
+                    .into_iter()
+                    .flatten()
+                {
+                    record_place_decls(p, env);
+                }
+            }
+            HirStmtKind::RaiseEntityEvent { from_expr, .. } => {
+                check_expr(caller_cls, from_expr, None, loc, env, classes, diagnostics);
+            }
             HirStmtKind::Split {
                 into_table,
                 into_vars,

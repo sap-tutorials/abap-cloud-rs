@@ -367,6 +367,149 @@ impl Vm<'_> {
                     ],
                 })))
             }
+            ("IF_ABAP_BEHV", "AUTH") => {
+                let st = Rc::new(StructType {
+                    name: Some("IF_ABAP_BEHV_AUTH".into()),
+                    fields: vec![
+                        StructField {
+                            name: "ALLOWED".into(),
+                            ty: AbapType::Numc(2),
+                        },
+                        StructField {
+                            name: "UNAUTHORIZED".into(),
+                            ty: AbapType::Numc(2),
+                        },
+                    ],
+                });
+                Some(AbapValue::Struct(Box::new(StructValue {
+                    ty: st,
+                    fields: vec![
+                        AbapValue::Numc {
+                            digits: "00".into(),
+                            len: 2,
+                        },
+                        AbapValue::Numc {
+                            digits: "01".into(),
+                            len: 2,
+                        },
+                    ],
+                })))
+            }
+            ("IF_ABAP_BEHV", "CAUSE") => {
+                let names = [
+                    "UNSPECIFIC",
+                    "NOT_FOUND",
+                    "UNAUTHORIZED",
+                    "LOCKED",
+                    "CONFLICT",
+                    "FAIL",
+                    "DISABLED",
+                    "DEPENDENCY",
+                    "UNSUPPORTED",
+                ];
+                let st = Rc::new(StructType {
+                    name: Some("IF_ABAP_BEHV_CAUSE".into()),
+                    fields: names
+                        .iter()
+                        .map(|n| StructField {
+                            name: (*n).into(),
+                            ty: AbapType::String,
+                        })
+                        .collect(),
+                });
+                Some(AbapValue::Struct(Box::new(StructValue {
+                    ty: st,
+                    fields: names.iter().map(|n| AbapValue::Str(Rc::from(*n))).collect(),
+                })))
+            }
+            ("IF_ABAP_BEHV", "PERM") => {
+                let op_st = Rc::new(StructType {
+                    name: Some("IF_ABAP_BEHV_PERM_O".into()),
+                    fields: vec![
+                        StructField {
+                            name: "ENABLED".into(),
+                            ty: AbapType::Numc(2),
+                        },
+                        StructField {
+                            name: "DISABLED".into(),
+                            ty: AbapType::Numc(2),
+                        },
+                        StructField {
+                            name: "UNAUTHORIZED".into(),
+                            ty: AbapType::Numc(2),
+                        },
+                    ],
+                });
+                let fld_st = Rc::new(StructType {
+                    name: Some("IF_ABAP_BEHV_PERM_F".into()),
+                    fields: vec![
+                        StructField {
+                            name: "UNRESTRICTED".into(),
+                            ty: AbapType::Numc(2),
+                        },
+                        StructField {
+                            name: "READ_ONLY".into(),
+                            ty: AbapType::Numc(2),
+                        },
+                        StructField {
+                            name: "MANDATORY".into(),
+                            ty: AbapType::Numc(2),
+                        },
+                    ],
+                });
+                let perm_st = Rc::new(StructType {
+                    name: Some("IF_ABAP_BEHV_PERM".into()),
+                    fields: vec![
+                        StructField {
+                            name: "O".into(),
+                            ty: AbapType::Struct(Rc::clone(&op_st)),
+                        },
+                        StructField {
+                            name: "F".into(),
+                            ty: AbapType::Struct(Rc::clone(&fld_st)),
+                        },
+                    ],
+                });
+                Some(AbapValue::Struct(Box::new(StructValue {
+                    ty: perm_st,
+                    fields: vec![
+                        AbapValue::Struct(Box::new(StructValue {
+                            ty: op_st,
+                            fields: vec![
+                                AbapValue::Numc {
+                                    digits: "00".into(),
+                                    len: 2,
+                                },
+                                AbapValue::Numc {
+                                    digits: "01".into(),
+                                    len: 2,
+                                },
+                                AbapValue::Numc {
+                                    digits: "02".into(),
+                                    len: 2,
+                                },
+                            ],
+                        })),
+                        AbapValue::Struct(Box::new(StructValue {
+                            ty: fld_st,
+                            fields: vec![
+                                AbapValue::Numc {
+                                    digits: "00".into(),
+                                    len: 2,
+                                },
+                                AbapValue::Numc {
+                                    digits: "01".into(),
+                                    len: 2,
+                                },
+                                AbapValue::Numc {
+                                    digits: "02".into(),
+                                    len: 2,
+                                },
+                            ],
+                        })),
+                    ],
+                })))
+            }
             ("IF_ABAP_BEHV_MESSAGE", "SEVERITY") => {
                 let sev_st = Rc::new(StructType {
                     name: Some("IF_ABAP_BEHV_MESSAGE_SEVERITY".into()),

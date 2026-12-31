@@ -926,6 +926,55 @@ fn infer_stmts_symbols(stmts: &[HirStmt], ws: &HirWorkspace, env: &mut MethodEnv
                     env,
                 );
             }
+            HirStmtKind::EmlSetLocks(eml) => {
+                let root = eml.root_bdef.as_deref().unwrap_or("");
+                register_inline_eml_response(&eml.failed_target, "RESPONSE_FAILED", root, ws, env);
+                register_inline_eml_response(
+                    &eml.reported_target,
+                    "RESPONSE_REPORTED",
+                    root,
+                    ws,
+                    env,
+                );
+            }
+            HirStmtKind::EmlGetPermissions(eml) => {
+                let root = eml.root_bdef.as_deref().unwrap_or("");
+                register_inline_eml_response(&eml.failed_target, "RESPONSE_FAILED", root, ws, env);
+                register_inline_eml_response(
+                    &eml.reported_target,
+                    "RESPONSE_REPORTED",
+                    root,
+                    ws,
+                    env,
+                );
+                for op in &eml.operations {
+                    if let Some(HirPlace::Ident {
+                        name,
+                        inline_decl: true,
+                        ..
+                    }) = &op.result_target
+                        && let Some(ty) = ws
+                            .global_types
+                            .get(&format!(
+                                "RAP::STRUCT_FOR_PERMISSIONS_RESULT::{}",
+                                op.entity
+                            ))
+                            .cloned()
+                    {
+                        env.symbols.insert(
+                            name.clone(),
+                            SymbolEntry {
+                                name: name.to_ascii_lowercase(),
+                                category: "RAP permissions result",
+                                ty,
+                                doc: Some(
+                                    "Inferred from RAP EML `GET PERMISSIONS ... RESULT`.".into(),
+                                ),
+                            },
+                        );
+                    }
+                }
+            }
             _ => {}
         }
     }

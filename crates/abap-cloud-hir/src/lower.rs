@@ -13,14 +13,17 @@ use crate::cds_lower::lower_cds_files;
 use crate::ddlx_lower::{collect_projection_bases, lower_ui_metadata};
 use crate::diagnostics::{CloudDiagnostic, Severity, SourceLoc, Utf16Map};
 use crate::dmo_schema::{DdicTableSchema, register_dmo_types, register_table_schemas};
-use crate::eml_lower::{lower_commit_entities, lower_modify_entities, lower_read_entities};
+use crate::eml_lower::{
+    lower_commit_entities, lower_get_permissions, lower_modify_entities, lower_read_entities,
+    lower_set_locks,
+};
 use crate::expr_lower::ExprParser;
 use crate::gatekeeper::check_abap_cloud_rules;
 use crate::model::{
     AssignOp, DeleteSelector, ExecutionMode, HirAttrDecl, HirCatch, HirClass, HirExpr,
     HirInterface, HirLocalDecl, HirLoopAt, HirMethod, HirMethodSig, HirParam, HirPlace, HirStmt,
-    HirStmtKind, HirWorkspace, LoopGroupBySpec, LoopTarget, ParamKind, RapHandlerKind, ReadTarget,
-    SourceFileInput, TableLookup, Visibility,
+    HirStmtKind, HirWorkspace, LoopGroupBySpec, LoopTarget, ParamKind, RapHandlerKind,
+    RapPrecheckOp, ReadTarget, SourceFileInput, TableLookup, Visibility,
 };
 use crate::sql_lower::{lower_abap_db_dml, lower_abap_select, lower_abap_with_select};
 use crate::srvd_dcl_lower::{lower_dcl_files, lower_srvd_files};
@@ -310,6 +313,7 @@ pub fn lower_workspace_with_tables(
         "CL_ABAP_BEHAVIOR_HANDLER",
         "CL_ABAP_BEHAVIOR_SAVER",
         "CL_ABAP_BEHV",
+        "CL_ABAP_BEHAVIOR_SAVER_FAILED",
         "IF_ABAP_BEHV_MESSAGE",
         "IF_ABAP_BEHV",
         "CL_CSV_WRITER",
@@ -452,7 +456,21 @@ pub fn lower_workspace_with_tables(
     // Collect interfaces & class definitions first so cross-class types & signatures exist
     let mut local_friends_map: HashMap<String, Vec<String>> = HashMap::new();
     for u in &units {
+        let file_pool_hint = u
+            .name
+            .rsplit('/')
+            .next()
+            .unwrap_or(&u.name)
+            .split(".clas.")
+            .next()
+            .filter(|stem| {
+                let low = stem.to_ascii_lowercase();
+                low.starts_with("zbp_") || low.starts_with("ybp_")
+            })
+            .map(str::to_ascii_uppercase);
         let items = collect_body_items(u.parse.source_file().syntax());
+        let mut unit_classes: Vec<String> = Vec::new();
+        let mut unit_behavior_root: Option<String> = None;
         for item in &items {
             match item {
                 BodyItem::Block(blk) => match blk.kind() {
@@ -462,10 +480,14 @@ pub fn lower_workspace_with_tables(
                     }
                     K::ClassDefinitionBlock => {
                         let cls = lower_class_def_block(blk, &mut global_types, &known_nominals);
+                        if unit_behavior_root.is_none() && cls.behavior_pool_for.is_some() {
+                            unit_behavior_root = cls.behavior_pool_for.clone();
+                        }
                         let cname = cls.name.clone();
                         if !class_defs.contains_key(&cname) {
                             class_order.push(cname.clone());
                         }
+                        unit_classes.push(cname.clone());
                         class_defs.insert(cname, cls);
                     }
                     _ => {}
@@ -489,6 +511,16 @@ pub fn lower_workspace_with_tables(
                     }
                 }
                 _ => {}
+            }
+        }
+        let unit_pool = unit_behavior_root.or(file_pool_hint);
+        if let Some(pool) = unit_pool {
+            for cname in unit_classes {
+                if let Some(c) = class_defs.get_mut(&cname)
+                    && c.behavior_pool_for.is_none()
+                {
+                    c.behavior_pool_for = Some(pool.clone());
+                }
             }
         }
     }
@@ -638,6 +670,7 @@ pub fn lower_workspace_with_tables(
             attributes: Vec::new(),
             methods: vec![main_method],
             types: local_types,
+            behavior_pool_for: None,
         });
 
         (
@@ -766,6 +799,8 @@ fn sniff_acds_dialect(content: &str) -> abap_cloud_syntax::cds::Dialect {
             || low.starts_with("unmanaged")
             || low.starts_with("projection")
             || low.starts_with("abstract")
+            || low.starts_with("extension")
+            || low.starts_with("extend behavior")
             || low.starts_with("interface;")
             || low.starts_with("define behavior")
         {
@@ -879,6 +914,7 @@ fn lower_class_def_block(
         .to_ascii_uppercase();
 
     let mut superclass = None;
+    let mut behavior_pool_for = None;
     let mut friends = Vec::new();
     let mut create_visibility = Visibility::Public;
     let mut is_for_testing = false;
@@ -895,6 +931,16 @@ fn lower_class_def_block(
             {
                 superclass = Some(toks[idx + 2].text().to_ascii_uppercase());
                 idx += 3;
+                continue;
+            }
+            if kw_at(&toks, idx, "FOR")
+                && kw_at(&toks, idx + 1, "BEHAVIOR")
+                && kw_at(&toks, idx + 2, "OF")
+                && idx + 3 < toks.len()
+            {
+                let (root, next_i) = read_qualified_name(&toks, idx + 3);
+                behavior_pool_for = Some(root.to_ascii_uppercase());
+                idx = next_i;
                 continue;
             }
             if kw_at(&toks, idx, "CREATE") && idx + 1 < toks.len() {
@@ -1150,6 +1196,7 @@ fn lower_class_def_block(
         attributes,
         methods,
         types,
+        behavior_pool_for,
     }
 }
 
@@ -1186,6 +1233,7 @@ fn lower_class_impl_block(
                 attributes: Vec::new(),
                 methods: Vec::new(),
                 types: HashMap::new(),
+                behavior_pool_for: None,
             },
         );
     }
@@ -1243,6 +1291,10 @@ fn lower_class_impl_block(
         let stmts = lower_body_items(&body_items, &mut ctx);
 
         let cls = class_defs.get_mut(&cls_name).unwrap();
+        let is_rap_saver = matches!(
+            cls.superclass.as_deref(),
+            Some("CL_ABAP_BEHAVIOR_SAVER" | "CL_ABAP_BEHAVIOR_SAVER_FAILED")
+        );
         for (k, v) in local_types {
             cls.types.entry(k).or_insert(v);
         }
@@ -1251,6 +1303,8 @@ fn lower_class_impl_block(
             if existing.sig.params.is_empty() {
                 if let Some(inh) = inherited_sigs.get(&mname) {
                     existing.sig.params.clone_from(&inh.params);
+                } else if is_rap_saver && let Some(saver_sig) = default_rap_saver_sig(&mname) {
+                    existing.sig.params = saver_sig.params;
                 } else {
                     existing.sig.params = default_known_interface_sig(&mname).params;
                 }
@@ -1269,6 +1323,11 @@ fn lower_class_impl_block(
             let sig = inherited_sigs
                 .get(&mname)
                 .cloned()
+                .or_else(|| {
+                    is_rap_saver
+                        .then(|| default_rap_saver_sig(&mname))
+                        .flatten()
+                })
                 .unwrap_or_else(|| default_known_interface_sig(&mname));
             cls.methods.push(HirMethod {
                 sig,
@@ -1327,6 +1386,53 @@ fn collect_inherited_sigs(
         }
     }
     map
+}
+
+fn default_rap_saver_sig(mname: &str) -> Option<HirMethodSig> {
+    let opt_param = |name: &str, kind: ParamKind| HirParam {
+        name: name.into(),
+        ty: AbapType::Any,
+        kind,
+        is_optional: true,
+        default_expr: None,
+    };
+    let params = match mname {
+        "SAVE" => vec![
+            opt_param("FAILED", ParamKind::Changing),
+            opt_param("REPORTED", ParamKind::Changing),
+        ],
+        "SAVE_MODIFIED" => vec![
+            opt_param("CREATE", ParamKind::Importing),
+            opt_param("UPDATE", ParamKind::Importing),
+            opt_param("DELETE", ParamKind::Importing),
+            opt_param("FAILED", ParamKind::Changing),
+            opt_param("REPORTED", ParamKind::Changing),
+        ],
+        "ADJUST_NUMBERS" => vec![
+            opt_param("MAPPED", ParamKind::Changing),
+            opt_param("FAILED", ParamKind::Changing),
+            opt_param("REPORTED", ParamKind::Changing),
+        ],
+        "FINALIZE" | "CHECK_BEFORE_SAVE" => vec![
+            opt_param("FAILED", ParamKind::Changing),
+            opt_param("REPORTED", ParamKind::Changing),
+        ],
+        "CLEANUP" | "CLEANUP_FINALIZE" => Vec::new(),
+        _ => return None,
+    };
+    Some(HirMethodSig {
+        name: mname.into(),
+        is_static: false,
+        is_abstract: false,
+        is_final: false,
+        is_redefinition: true,
+        is_for_testing: false,
+        visibility: Visibility::Protected,
+        params,
+        raising: Vec::new(),
+        rap_handler: None,
+        event_handler: None,
+    })
 }
 
 fn default_known_interface_sig(mname: &str) -> HirMethodSig {
@@ -1737,12 +1843,20 @@ fn parse_method_sig_stmt(
     let mname = mname_raw.to_ascii_uppercase();
 
     // RAP Behavior Handler method signature:
-    // `METHODS <m> FOR (MODIFY | DETERMINE ON MODIFY|SAVE | VALIDATE ON SAVE | INSTANCE AUTHORIZATION | ...)`
+    // `METHODS <m> FOR (MODIFY | DETERMINE ON MODIFY|SAVE | VALIDATE ON SAVE | READ | LOCK | PRECHECK | INSTANCE AUTHORIZATION|FEATURES | GLOBAL AUTHORIZATION | NUMBERING)`
     if kw_at(&toks, cur, "FOR")
         && toks.get(cur + 1).is_some_and(|t| {
             matches!(
                 t.text().to_ascii_uppercase().as_str(),
-                "MODIFY" | "DETERMINE" | "VALIDATE" | "READ" | "INSTANCE" | "GLOBAL" | "NUMBERING"
+                "MODIFY"
+                    | "DETERMINE"
+                    | "VALIDATE"
+                    | "READ"
+                    | "LOCK"
+                    | "PRECHECK"
+                    | "INSTANCE"
+                    | "GLOBAL"
+                    | "NUMBERING"
             )
         })
     {
@@ -1907,20 +2021,29 @@ fn parse_rap_handler_method_sig(
 ) -> HirMethodSig {
     // Examples:
     // 1. `FOR MODIFY [IMPORTING] keys FOR ACTION Travel~acceptTravel [RESULT result]`
-    // 2. `FOR DETERMINE ON MODIFY [IMPORTING] keys FOR Travel~setInitialStatus`
-    // 3. `FOR VALIDATE ON SAVE [IMPORTING] keys FOR Travel~validateDates`
-    // 4. `FOR NUMBERING IMPORTING entities FOR CREATE Travel`
-    // 5. `FOR INSTANCE FEATURES IMPORTING keys REQUEST requested_features FOR Travel RESULT result`
-    // 6. `FOR GLOBAL AUTHORIZATION IMPORTING REQUEST requested_authorizations FOR Travel RESULT result`
+    // 2. `FOR MODIFY IMPORTING entities FOR CREATE Travel` / `FOR UPDATE Travel` / `FOR DELETE Travel` / `FOR CREATE Travel\_Booking`
+    // 3. `FOR READ IMPORTING keys FOR READ Travel RESULT result` / `FOR READ Travel\_Booking [FULL full] RESULT result [LINK link]`
+    // 4. `FOR LOCK IMPORTING keys FOR LOCK Travel`
+    // 5. `FOR DETERMINE ON MODIFY [IMPORTING] keys FOR Travel~setInitialStatus`
+    // 6. `FOR VALIDATE ON SAVE [IMPORTING] keys FOR Travel~validateDates`
+    // 7. `FOR NUMBERING IMPORTING entities FOR CREATE Travel`
+    // 8. `FOR INSTANCE FEATURES IMPORTING keys REQUEST requested_features FOR Travel RESULT result`
+    // 9. `FOR INSTANCE AUTHORIZATION IMPORTING keys REQUEST requested_authorizations FOR Travel RESULT result`
+    // 10. `FOR GLOBAL AUTHORIZATION IMPORTING REQUEST requested_authorizations FOR Travel RESULT result`
+    // 11. `FOR PRECHECK IMPORTING entities FOR CREATE|UPDATE|DELETE Travel` / `FOR ACTION Travel~act`
     let kind_word = toks.get(1).map_or("", |t| t.text()).to_ascii_uppercase();
     let sub_kind_word = toks.get(2).map_or("", |t| t.text()).to_ascii_uppercase();
     let on_save = toks.iter().any(|t| t.text().eq_ignore_ascii_case("SAVE"));
 
     let mut keys_param_name: Option<String> = None;
     let mut request_param_name: Option<String> = None;
+    let mut full_param_name: Option<String> = None;
     let mut result_param_name: Option<String> = None;
+    let mut link_param_name: Option<String> = None;
+    let mut target_op = String::new();
     let mut target_entity = String::new();
     let mut target_item = String::new();
+    let mut target_assoc = String::new();
 
     let mut i = 2;
     while i < toks.len() {
@@ -1928,7 +2051,10 @@ fn parse_rap_handler_method_sig(
             i += 2;
             continue;
         }
-        if kw_at(toks, i, "FEATURES") || kw_at(toks, i, "AUTHORIZATION") {
+        if kw_at(toks, i, "FEATURES")
+            || kw_at(toks, i, "AUTHORIZATION")
+            || kw_at(toks, i, "AUTHORIZATIONS")
+        {
             i += 1;
             continue;
         }
@@ -1945,20 +2071,31 @@ fn parse_rap_handler_method_sig(
             i += 2;
             continue;
         }
+        if kw_at(toks, i, "FULL") && i + 1 < toks.len() {
+            full_param_name = Some(toks[i + 1].text().to_ascii_uppercase());
+            i += 2;
+            continue;
+        }
         if kw_at(toks, i, "FOR") {
             i += 1;
             if kw_at(toks, i, "ACTION")
                 || kw_at(toks, i, "CREATE")
                 || kw_at(toks, i, "UPDATE")
                 || kw_at(toks, i, "DELETE")
+                || kw_at(toks, i, "READ")
+                || kw_at(toks, i, "LOCK")
             {
+                target_op = toks[i].text().to_ascii_uppercase();
                 i += 1;
             }
             let (qual, next_i) = read_qualified_name(toks, i);
-            let qual_up = qual.to_ascii_uppercase();
+            let qual_up = qual.replace("\\\\", "\\").to_ascii_uppercase();
             if let Some((ent, item)) = qual_up.split_once('~') {
                 target_entity = ent.to_string();
                 target_item = item.to_string();
+            } else if let Some((ent, assoc)) = qual_up.split_once('\\') {
+                target_entity = ent.to_string();
+                target_assoc = assoc.to_string();
             } else {
                 target_entity = qual_up;
             }
@@ -1967,6 +2104,11 @@ fn parse_rap_handler_method_sig(
         }
         if kw_at(toks, i, "RESULT") && i + 1 < toks.len() {
             result_param_name = Some(toks[i + 1].text().to_ascii_uppercase());
+            i += 2;
+            continue;
+        }
+        if kw_at(toks, i, "LINK") && i + 1 < toks.len() {
+            link_param_name = Some(toks[i + 1].text().to_ascii_uppercase());
             i += 2;
             continue;
         }
@@ -1985,6 +2127,46 @@ fn parse_rap_handler_method_sig(
             entity: target_entity.clone(),
             action: target_item.clone(),
         }),
+        ("MODIFY", _) if target_op == "CREATE" && !target_assoc.is_empty() => {
+            Some(RapHandlerKind::CreateByAssoc {
+                entity: target_entity.clone(),
+                assoc: target_assoc.clone(),
+            })
+        }
+        ("MODIFY", _) if target_op == "CREATE" => Some(RapHandlerKind::Create {
+            entity: target_entity.clone(),
+        }),
+        ("MODIFY", _) if target_op == "UPDATE" => Some(RapHandlerKind::Update {
+            entity: target_entity.clone(),
+        }),
+        ("MODIFY", _) if target_op == "DELETE" => Some(RapHandlerKind::Delete {
+            entity: target_entity.clone(),
+        }),
+        ("READ", _) if !target_assoc.is_empty() => Some(RapHandlerKind::ReadByAssoc {
+            entity: target_entity.clone(),
+            assoc: target_assoc.clone(),
+        }),
+        ("READ", _) => Some(RapHandlerKind::Read {
+            entity: target_entity.clone(),
+        }),
+        ("LOCK", _) => Some(RapHandlerKind::Lock {
+            entity: target_entity.clone(),
+        }),
+        ("PRECHECK", _) => {
+            let op = match target_op.as_str() {
+                "CREATE" => Some(RapPrecheckOp::Create),
+                "UPDATE" => Some(RapPrecheckOp::Update),
+                "DELETE" => Some(RapPrecheckOp::Delete),
+                "ACTION" if !target_item.is_empty() => {
+                    Some(RapPrecheckOp::Action(target_item.clone()))
+                }
+                _ => None,
+            };
+            op.map(|op| RapHandlerKind::Precheck {
+                entity: target_entity.clone(),
+                op,
+            })
+        }
         ("DETERMINE", _) => Some(RapHandlerKind::Determination {
             entity: target_entity.clone(),
             name: target_item.clone(),
@@ -2000,17 +2182,69 @@ fn parse_rap_handler_method_sig(
         ("INSTANCE", "FEATURES") => Some(RapHandlerKind::InstanceFeatures {
             entity: target_entity.clone(),
         }),
-        ("GLOBAL", "AUTHORIZATION") => Some(RapHandlerKind::GlobalAuthorization {
-            entity: target_entity.clone(),
-        }),
+        ("INSTANCE", "AUTHORIZATION" | "AUTHORIZATIONS") => {
+            Some(RapHandlerKind::InstanceAuthorization {
+                entity: target_entity.clone(),
+            })
+        }
+        ("GLOBAL", "AUTHORIZATION" | "AUTHORIZATIONS") => {
+            Some(RapHandlerKind::GlobalAuthorization {
+                entity: target_entity.clone(),
+            })
+        }
         _ => None,
     };
 
     let keys_ty = match &rap_handler {
-        Some(RapHandlerKind::Numbering { .. }) => scope
+        Some(
+            RapHandlerKind::Numbering { .. }
+            | RapHandlerKind::Create { .. }
+            | RapHandlerKind::Precheck {
+                op: RapPrecheckOp::Create,
+                ..
+            },
+        ) => scope
             .resolve_named(&format!("RAP::TABLE_FOR_CREATE::{target_entity}"))
             .unwrap_or(AbapType::Any),
-        Some(RapHandlerKind::Action { action, .. }) => scope
+        Some(
+            RapHandlerKind::Update { .. }
+            | RapHandlerKind::Precheck {
+                op: RapPrecheckOp::Update,
+                ..
+            },
+        ) => scope
+            .resolve_named(&format!("RAP::TABLE_FOR_UPDATE::{target_entity}"))
+            .unwrap_or(AbapType::Any),
+        Some(
+            RapHandlerKind::Delete { .. }
+            | RapHandlerKind::Precheck {
+                op: RapPrecheckOp::Delete,
+                ..
+            },
+        ) => scope
+            .resolve_named(&format!("RAP::TABLE_FOR_DELETE::{target_entity}"))
+            .or_else(|| scope.resolve_named(&format!("RAP::TABLE_FOR_KEY::{target_entity}")))
+            .unwrap_or(AbapType::Any),
+        Some(RapHandlerKind::CreateByAssoc { assoc, .. }) => scope
+            .resolve_named(&format!("RAP::TABLE_FOR_CREATE::{target_entity}\\{assoc}"))
+            .unwrap_or(AbapType::Any),
+        Some(RapHandlerKind::ReadByAssoc { assoc, .. }) => scope
+            .resolve_named(&format!(
+                "RAP::TABLE_FOR_READ_IMPORT::{target_entity}\\{assoc}"
+            ))
+            .or_else(|| scope.resolve_named(&format!("RAP::TABLE_FOR_KEY::{target_entity}")))
+            .unwrap_or(AbapType::Any),
+        Some(RapHandlerKind::Read { .. }) => scope
+            .resolve_named(&format!("RAP::TABLE_FOR_READ_IMPORT::{target_entity}"))
+            .or_else(|| scope.resolve_named(&format!("RAP::TABLE_FOR_KEY::{target_entity}")))
+            .unwrap_or(AbapType::Any),
+        Some(
+            RapHandlerKind::Action { action, .. }
+            | RapHandlerKind::Precheck {
+                op: RapPrecheckOp::Action(action),
+                ..
+            },
+        ) => scope
             .resolve_named(&format!(
                 "RAP::TABLE_FOR_ACTION_IMPORT::{target_entity}~{action}"
             ))
@@ -2062,9 +2296,22 @@ fn parse_rap_handler_method_sig(
         });
     }
 
+    if let Some(full_p) = full_param_name {
+        params.push(HirParam {
+            name: full_p,
+            ty: AbapType::Char(1),
+            kind: ParamKind::Importing,
+            is_optional: true,
+            default_expr: None,
+        });
+    }
+
     if let Some(res_p) = result_param_name {
         let res_ty = match &rap_handler {
-            Some(RapHandlerKind::InstanceFeatures { .. }) => scope
+            Some(
+                RapHandlerKind::InstanceFeatures { .. }
+                | RapHandlerKind::InstanceAuthorization { .. },
+            ) => scope
                 .resolve_named(&format!(
                     "RAP::TABLE_FOR_INSTANCE_FEATURES::{target_entity}"
                 ))
@@ -2074,6 +2321,14 @@ fn parse_rap_handler_method_sig(
                     "RAP::STRUCT_FOR_REQUESTED_FEATURES::{target_entity}"
                 ))
                 .unwrap_or(AbapType::Any),
+            Some(RapHandlerKind::Read { .. }) => scope
+                .resolve_named(&format!("RAP::TABLE_FOR_READ_RESULT::{target_entity}"))
+                .unwrap_or(AbapType::Any),
+            Some(RapHandlerKind::ReadByAssoc { assoc, .. }) => scope
+                .resolve_named(&format!(
+                    "RAP::TABLE_FOR_READ_RESULT::{target_entity}\\{assoc}"
+                ))
+                .unwrap_or(AbapType::Any),
             _ => scope
                 .resolve_named(&format!("RAP::TABLE_FOR_ACTION_RESULT::{target_entity}"))
                 .unwrap_or(AbapType::Any),
@@ -2081,6 +2336,25 @@ fn parse_rap_handler_method_sig(
         params.push(HirParam {
             name: res_p,
             ty: res_ty,
+            kind: ParamKind::Changing,
+            is_optional: true,
+            default_expr: None,
+        });
+    }
+
+    if let Some(link_p) = link_param_name {
+        let link_ty = if !target_assoc.is_empty() {
+            scope
+                .resolve_named(&format!(
+                    "RAP::TABLE_FOR_READ_LINK::{target_entity}\\{target_assoc}"
+                ))
+                .unwrap_or(AbapType::Any)
+        } else {
+            AbapType::Any
+        };
+        params.push(HirParam {
+            name: link_p,
+            ty: link_ty,
             kind: ParamKind::Changing,
             is_optional: true,
             default_expr: None,
@@ -3292,6 +3566,27 @@ fn lower_single_stmt(stmt: &Statement, ctx: &mut MethodLowerCtx<'_>) -> Option<H
             kind: HirStmtKind::EmlRollback,
             loc,
         }),
+        K::SetLocksStmt => match lower_set_locks(&toks, &scope) {
+            Ok(eml) => Some(HirStmt {
+                kind: HirStmtKind::EmlSetLocks(Box::new(eml)),
+                loc,
+            }),
+            Err(err) => {
+                ctx.report_err(loc, err);
+                None
+            }
+        },
+        K::GetPermissionsStmt => match lower_get_permissions(&toks, &scope) {
+            Ok(eml) => Some(HirStmt {
+                kind: HirStmtKind::EmlGetPermissions(Box::new(eml)),
+                loc,
+            }),
+            Err(err) => {
+                ctx.report_err(loc, err);
+                None
+            }
+        },
+        K::RaiseEntityEventStmt => lower_raise_entity_event_stmt(&toks, loc, &scope),
         K::CreateDataStmt => lower_create_data_stmt(&toks, loc, &scope),
         K::GetReferenceStmt => lower_get_reference_stmt(&toks, loc, &scope),
         K::CallTransformationStmt => lower_call_transformation_stmt(&toks, loc, &scope),
@@ -4098,6 +4393,37 @@ fn lower_raise_event_stmt(
     let args = ep.parse_call_args_until_rparen().unwrap_or_default();
     Some(HirStmt {
         kind: HirStmtKind::RaiseEvent { event_name, args },
+        loc,
+    })
+}
+
+fn lower_raise_entity_event_stmt(
+    toks: &[abap_cloud_syntax::abap::SyntaxToken],
+    loc: SourceLoc,
+    scope: &TypeScope<'_>,
+) -> Option<HirStmt> {
+    // `RAISE ENTITY EVENT <Entity>~<Event> FROM <lt_events>.`
+    if toks.len() < 5 {
+        return None;
+    }
+    let (qual, mut cur) = read_qualified_name(toks, 3);
+    let qual_up = qual.to_ascii_uppercase();
+    let (entity, event) = qual_up
+        .split_once('~')
+        .map_or((qual_up.clone(), String::new()), |(e, ev)| {
+            (e.to_string(), ev.to_string())
+        });
+    if kw_at(toks, cur, "FROM") {
+        cur += 1;
+    }
+    let mut ep = ExprParser::new(&toks[cur..], scope);
+    let from_expr = ep.parse_expr().ok()?;
+    Some(HirStmt {
+        kind: HirStmtKind::RaiseEntityEvent {
+            entity,
+            event,
+            from_expr,
+        },
         loc,
     })
 }

@@ -212,6 +212,11 @@ pub enum SyntaxKind {
     ExecSqlStmt,
     EndExecStmt,
 
+    // Extended RAP EML statements
+    RaiseEntityEventStmt,
+    SetLocksStmt,
+    GetPermissionsStmt,
+
     #[doc(hidden)]
     __Last,
 }
@@ -476,6 +481,9 @@ const fn kind_from_u16(v: u16) -> SyntaxKind {
         185 => SyntaxKind::MacroCallStmt,
         186 => SyntaxKind::ExecSqlStmt,
         187 => SyntaxKind::EndExecStmt,
+        188 => SyntaxKind::RaiseEntityEventStmt,
+        189 => SyntaxKind::SetLocksStmt,
+        190 => SyntaxKind::GetPermissionsStmt,
         _ => SyntaxKind::UnknownToken,
     }
 }

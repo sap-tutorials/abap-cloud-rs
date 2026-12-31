@@ -5,7 +5,10 @@ use abap_cloud_syntax::abap::SyntaxToken;
 
 use crate::expr_lower::ExprParser;
 use crate::model::{HirExpr, HirPlace};
-use crate::rap_ir::{EmlModifyOp, EmlReadOp, HirEmlCommit, HirEmlModify, HirEmlRead};
+use crate::rap_ir::{
+    EmlGetPermissionsOp, EmlModifyOp, EmlPermissionsAspect, EmlPermissionsScope, EmlReadOp,
+    EmlSetLockOp, HirEmlCommit, HirEmlGetPermissions, HirEmlModify, HirEmlRead, HirEmlSetLocks,
+};
 use crate::types_lower::{TypeScope, kw_at, read_qualified_name};
 
 pub fn lower_modify_entities(
@@ -413,6 +416,194 @@ pub fn lower_commit_entities(
     Ok(HirEmlCommit {
         root_bdef,
         simulation,
+        failed_target,
+        reported_target,
+    })
+}
+
+pub fn lower_set_locks(
+    toks: &[SyntaxToken],
+    scope: &TypeScope<'_>,
+) -> Result<HirEmlSetLocks, String> {
+    // `SET LOCKS OF <Root> [IN LOCAL MODE] ENTITY <Alias> FROM <lt_keys> [FAILED <f>] [REPORTED <r>].`
+    let mut cur = 2; // skip `SET LOCKS`
+    let mut root_bdef = None;
+    let mut in_local_mode = false;
+
+    if kw_at(toks, cur, "OF") {
+        cur += 1;
+        let (rname, next_c) = read_qualified_name(toks, cur);
+        root_bdef = Some(rname.to_ascii_uppercase());
+        cur = next_c;
+        if kw_at(toks, cur, "IN") && kw_at(toks, cur + 1, "LOCAL") && kw_at(toks, cur + 2, "MODE") {
+            in_local_mode = true;
+            cur += 3;
+        }
+    }
+
+    let mut current_entity = root_bdef.clone().unwrap_or_default();
+    let mut locks = Vec::new();
+    let mut failed_target = None;
+    let mut reported_target = None;
+
+    while cur < toks.len() {
+        if kw_at(toks, cur, "IN") && kw_at(toks, cur + 1, "LOCAL") && kw_at(toks, cur + 2, "MODE") {
+            in_local_mode = true;
+            cur += 3;
+            continue;
+        }
+        if kw_at(toks, cur, "ENTITY") {
+            let (ename, next_c) = read_qualified_name(toks, cur + 1);
+            current_entity = ename.to_ascii_uppercase();
+            if root_bdef.is_none() {
+                root_bdef = Some(current_entity.clone());
+            }
+            cur = next_c;
+            continue;
+        }
+        if kw_at(toks, cur, "FROM") || kw_at(toks, cur, "WITH") {
+            let (keys, next_c) = parse_eml_operand_expr(toks, cur + 1, scope)?;
+            locks.push(EmlSetLockOp {
+                entity: current_entity.clone(),
+                keys,
+            });
+            cur = next_c;
+            continue;
+        }
+        if kw_at(toks, cur, "FAILED") {
+            let (p, next_c) = parse_eml_place(toks, cur + 1, scope)?;
+            failed_target = Some(p);
+            cur = next_c;
+            continue;
+        }
+        if kw_at(toks, cur, "REPORTED") {
+            let (p, next_c) = parse_eml_place(toks, cur + 1, scope)?;
+            reported_target = Some(p);
+            cur = next_c;
+            continue;
+        }
+        cur += 1;
+    }
+
+    Ok(HirEmlSetLocks {
+        root_bdef,
+        in_local_mode,
+        locks,
+        failed_target,
+        reported_target,
+    })
+}
+
+pub fn lower_get_permissions(
+    toks: &[SyntaxToken],
+    scope: &TypeScope<'_>,
+) -> Result<HirEmlGetPermissions, String> {
+    // `GET PERMISSIONS [ONLY GLOBAL | ONLY INSTANCE] [FEATURES | AUTHORIZATION] OF <Root> [IN LOCAL MODE]
+    //    ENTITY <Alias> [FROM <lt_keys>] REQUEST <ls_req> RESULT <ls_res> [FAILED <f>] [REPORTED <r>].`
+    let mut cur = 2; // skip `GET PERMISSIONS`
+    let mut scope_mode = EmlPermissionsScope::All;
+    let mut aspect = EmlPermissionsAspect::All;
+    let mut root_bdef = None;
+    let mut in_local_mode = false;
+
+    loop {
+        if kw_at(toks, cur, "ONLY") && kw_at(toks, cur + 1, "GLOBAL") {
+            scope_mode = EmlPermissionsScope::OnlyGlobal;
+            cur += 2;
+        } else if kw_at(toks, cur, "ONLY") && kw_at(toks, cur + 1, "INSTANCE") {
+            scope_mode = EmlPermissionsScope::OnlyInstance;
+            cur += 2;
+        } else if kw_at(toks, cur, "FEATURES") {
+            aspect = EmlPermissionsAspect::Features;
+            cur += 1;
+        } else if kw_at(toks, cur, "AUTHORIZATION") || kw_at(toks, cur, "AUTHORIZATIONS") {
+            aspect = EmlPermissionsAspect::Authorization;
+            cur += 1;
+        } else {
+            break;
+        }
+    }
+
+    if kw_at(toks, cur, "OF") {
+        cur += 1;
+        let (rname, next_c) = read_qualified_name(toks, cur);
+        root_bdef = Some(rname.to_ascii_uppercase());
+        cur = next_c;
+        if kw_at(toks, cur, "IN") && kw_at(toks, cur + 1, "LOCAL") && kw_at(toks, cur + 2, "MODE") {
+            in_local_mode = true;
+            cur += 3;
+        }
+    }
+
+    let mut current_entity = root_bdef.clone().unwrap_or_default();
+    let mut operations = Vec::new();
+    let mut failed_target = None;
+    let mut reported_target = None;
+
+    while cur < toks.len() {
+        if kw_at(toks, cur, "IN") && kw_at(toks, cur + 1, "LOCAL") && kw_at(toks, cur + 2, "MODE") {
+            in_local_mode = true;
+            cur += 3;
+            continue;
+        }
+        if kw_at(toks, cur, "ENTITY") {
+            let (ename, next_c) = read_qualified_name(toks, cur + 1);
+            current_entity = ename.to_ascii_uppercase();
+            if root_bdef.is_none() {
+                root_bdef = Some(current_entity.clone());
+            }
+            cur = next_c;
+            continue;
+        }
+        if kw_at(toks, cur, "FAILED") {
+            let (p, next_c) = parse_eml_place(toks, cur + 1, scope)?;
+            failed_target = Some(p);
+            cur = next_c;
+            continue;
+        }
+        if kw_at(toks, cur, "REPORTED") {
+            let (p, next_c) = parse_eml_place(toks, cur + 1, scope)?;
+            reported_target = Some(p);
+            cur = next_c;
+            continue;
+        }
+        if kw_at(toks, cur, "FROM") || kw_at(toks, cur, "WITH") || kw_at(toks, cur, "REQUEST") {
+            let mut keys = None;
+            if kw_at(toks, cur, "FROM") || kw_at(toks, cur, "WITH") {
+                let (k, next_c) = parse_eml_operand_expr(toks, cur + 1, scope)?;
+                keys = Some(k);
+                cur = next_c;
+            }
+            let request = if kw_at(toks, cur, "REQUEST") {
+                let (req, next_c) = parse_eml_operand_expr(toks, cur + 1, scope)?;
+                cur = next_c;
+                req
+            } else {
+                HirExpr::Literal(abap_cloud_value::AbapValue::Int4(0))
+            };
+            let mut result_target = None;
+            if kw_at(toks, cur, "RESULT") {
+                let (rp, next_c) = parse_eml_place(toks, cur + 1, scope)?;
+                result_target = Some(rp);
+                cur = next_c;
+            }
+            operations.push(EmlGetPermissionsOp {
+                entity: current_entity.clone(),
+                keys,
+                request,
+                result_target,
+            });
+            continue;
+        }
+        cur += 1;
+    }
+
+    Ok(HirEmlGetPermissions {
+        scope: scope_mode,
+        aspect,
+        root_bdef,
+        in_local_mode,
+        operations,
         failed_target,
         reported_target,
     })

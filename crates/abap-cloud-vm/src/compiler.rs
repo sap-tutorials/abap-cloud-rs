@@ -625,6 +625,37 @@ impl<'a> MethodSlotTable<'a> {
                     self.collect_place(p);
                 }
             }
+            HirStmtKind::EmlSetLocks(eml) => {
+                for lk in &eml.locks {
+                    self.collect_expr(&lk.keys);
+                }
+                for p in [&eml.failed_target, &eml.reported_target]
+                    .into_iter()
+                    .flatten()
+                {
+                    self.collect_place(p);
+                }
+            }
+            HirStmtKind::EmlGetPermissions(eml) => {
+                for op in &eml.operations {
+                    if let Some(k) = &op.keys {
+                        self.collect_expr(k);
+                    }
+                    self.collect_expr(&op.request);
+                    if let Some(p) = &op.result_target {
+                        self.collect_place(p);
+                    }
+                }
+                for p in [&eml.failed_target, &eml.reported_target]
+                    .into_iter()
+                    .flatten()
+                {
+                    self.collect_place(p);
+                }
+            }
+            HirStmtKind::RaiseEntityEvent { from_expr, .. } => {
+                self.collect_expr(from_expr);
+            }
             HirStmtKind::DeclareFieldSymbol { .. }
             | HirStmtKind::UnassignFieldSymbol { .. }
             | HirStmtKind::Exit
@@ -944,6 +975,7 @@ pub fn compile_workspace(ws: &HirWorkspace) -> CompiledProgram {
                 methods,
                 method_order,
                 types,
+                behavior_pool_for: hcls.behavior_pool_for.clone(),
             },
         );
     }
