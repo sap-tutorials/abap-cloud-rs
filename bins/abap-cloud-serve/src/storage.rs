@@ -2,12 +2,15 @@
 //! - `MemoryJsonBackend`: in-memory `RwLock` store with optional JSON file persistence.
 //! - `SqliteBackend`: ACID transactional SQLite persistence (`--sqlite <path.db | :memory:>`).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, RwLock};
 
-use abap_cloud_hir::{DdicTableSchema, ExternalTableDef};
+use abap_cloud_hir::{
+    DdicTableSchema, ExternalColumnDef, ExternalTableDef, HirWorkspace, RapEntityBehavior,
+    builtin_dmo_schemas,
+};
 use abap_cloud_value::AbapType;
 use abap_cloud_vm::{SqlDialect, TableDelta, compile_create_table_ddl, quote_ident};
 use rusqlite::types::{Value as SqliteValue, ValueRef};
@@ -514,14 +517,190 @@ fn find_seed_rows(
         .unwrap_or_default()
 }
 
+fn normalize_col_key(s: &str) -> String {
+    s.chars()
+        .filter(|c| *c != '_')
+        .map(|c| c.to_ascii_uppercase())
+        .collect()
+}
+
 fn json_field_ci<'a>(v: &'a serde_json::Value, key: &str) -> Option<&'a serde_json::Value> {
     let obj = v.as_object()?;
     if let Some(exact) = obj.get(key) {
         return Some(exact);
     }
+    if let Some((_, val)) = obj.iter().find(|(k, _)| k.eq_ignore_ascii_case(key)) {
+        return Some(val);
+    }
+    let norm = normalize_col_key(key);
     obj.iter()
-        .find(|(k, _)| k.eq_ignore_ascii_case(key))
+        .find(|(k, _)| normalize_col_key(k) == norm)
         .map(|(_, val)| val)
+}
+
+fn abap_type_to_external_col(ty: &AbapType) -> (String, Option<usize>, Option<u8>) {
+    match ty {
+        AbapType::Int4 => ("int4".into(), None, None),
+        AbapType::Int8 => ("int8".into(), None, None),
+        AbapType::Float => ("float".into(), None, None),
+        AbapType::Bool => ("bool".into(), None, None),
+        AbapType::Date => ("date".into(), None, None),
+        AbapType::Time => ("time".into(), None, None),
+        AbapType::XString => ("xstring".into(), None, None),
+        AbapType::Char(n) => ("char".into(), Some(*n), None),
+        AbapType::Numc(n) => ("numc".into(), Some(*n), None),
+        AbapType::Packed { len, decimals } => {
+            ("packed".into(), Some(usize::from(*len)), Some(*decimals))
+        }
+        _ => ("string".into(), None, None),
+    }
+}
+
+/// Convert a lowered [`DdicTableSchema`] (e.g. from `DEFINE TABLE` or synthesized draft table)
+/// into an [`ExternalTableDef`] suitable for [`StorageBackend`] provisioning.
+#[must_use]
+pub fn ddic_schema_to_external_table(schema: &DdicTableSchema) -> ExternalTableDef {
+    let columns = schema
+        .row_type
+        .fields
+        .iter()
+        .map(|f| {
+            let (col_type, length, decimals) = abap_type_to_external_col(&f.ty);
+            let is_key = schema.key_fields.iter().any(|k| k == &f.name);
+            ExternalColumnDef {
+                name: f.name.clone(),
+                external_name: schema.external_field_names.get(&f.name).cloned(),
+                col_type,
+                length,
+                decimals,
+                key: is_key,
+            }
+        })
+        .collect();
+    ExternalTableDef {
+        name: schema.name.clone(),
+        external_name: schema.external_name.clone(),
+        key_fields: schema.key_fields.clone(),
+        columns,
+    }
+}
+
+fn synthesize_bdef_table_def(
+    table_name_upper: &str,
+    eb: &RapEntityBehavior,
+    is_draft: bool,
+) -> ExternalTableDef {
+    let map_col = |cds_field: &str| -> String {
+        if !is_draft
+            && let Some((_, db_col)) = eb
+                .field_mapping
+                .iter()
+                .find(|(cf, _)| cf.eq_ignore_ascii_case(cds_field))
+        {
+            return db_col.to_ascii_uppercase();
+        }
+        cds_field.to_ascii_uppercase()
+    };
+
+    let mut key_fields = Vec::new();
+    let mut columns = Vec::new();
+    let mut seen_cols = HashSet::new();
+
+    for (cds_name, ty) in &eb.all_fields {
+        let col_name = map_col(cds_name);
+        if !seen_cols.insert(col_name.clone()) {
+            continue;
+        }
+        let is_key = eb
+            .key_fields
+            .iter()
+            .any(|k| k.eq_ignore_ascii_case(cds_name));
+        if is_key {
+            key_fields.push(col_name.clone());
+        }
+        let (col_type, length, decimals) = abap_type_to_external_col(ty);
+        columns.push(ExternalColumnDef {
+            name: col_name,
+            external_name: None,
+            col_type,
+            length,
+            decimals,
+            key: is_key,
+        });
+    }
+
+    if is_draft && seen_cols.insert("DRAFTUUID".into()) {
+        columns.push(ExternalColumnDef {
+            name: "DRAFTUUID".into(),
+            external_name: None,
+            col_type: "char".into(),
+            length: Some(36),
+            decimals: None,
+            key: false,
+        });
+    }
+
+    ExternalTableDef {
+        name: table_name_upper.to_string(),
+        external_name: None,
+        key_fields,
+        columns,
+    }
+}
+
+/// Automatically collect all workspace table schemas that should be provisioned in [`StorageBackend`]:
+/// 1. Explicitly configured `--tables` (`explicit_tables`),
+/// 2. Lowered `DEFINE TABLE` schemas and HIR-registered draft tables from `ws.extra_tables`,
+/// 3. Any missing BDEF `persistent_table` and `draft_table` declarations from `ws.bdefs`
+///    (skipping built-in `/DMO/*` reference tables unless explicitly listed).
+#[must_use]
+pub fn collect_workspace_storage_tables(
+    ws: &HirWorkspace,
+    explicit_tables: &[ExternalTableDef],
+) -> Vec<ExternalTableDef> {
+    let mut out: Vec<ExternalTableDef> =
+        Vec::with_capacity(explicit_tables.len() + ws.extra_tables.len());
+    let mut seen: HashSet<String> = HashSet::new();
+
+    for t in explicit_tables {
+        let up = t.name.trim().to_ascii_uppercase();
+        if seen.insert(up) {
+            out.push(t.clone());
+        }
+    }
+
+    let dmo_names: HashSet<String> = builtin_dmo_schemas()
+        .into_iter()
+        .map(|s| s.name.to_ascii_uppercase())
+        .collect();
+
+    // 1. Workspace `DEFINE TABLE` schemas + HIR auto-registered draft tables
+    for schema in &ws.extra_tables {
+        let up = schema.name.trim().to_ascii_uppercase();
+        if !dmo_names.contains(&up) && seen.insert(up) {
+            out.push(ddic_schema_to_external_table(schema));
+        }
+    }
+
+    // 2. BDEF `persistent_table` and `draft_table` declarations not yet registered
+    for bdef in &ws.bdefs {
+        for eb in &bdef.entities {
+            if let Some(ptab) = &eb.persistent_table {
+                let up = ptab.trim().to_ascii_uppercase();
+                if !up.is_empty() && !dmo_names.contains(&up) && seen.insert(up.clone()) {
+                    out.push(synthesize_bdef_table_def(&up, eb, false));
+                }
+            }
+            if let Some(dtab) = &eb.draft_table {
+                let up = dtab.trim().to_ascii_uppercase();
+                if !up.is_empty() && !dmo_names.contains(&up) && seen.insert(up.clone()) {
+                    out.push(synthesize_bdef_table_def(&up, eb, true));
+                }
+            }
+        }
+    }
+
+    out
 }
 
 /// Convert a decimal string to a JSON number when it fits losslessly in IEEE-754 `f64`
@@ -547,4 +726,113 @@ pub(crate) fn decimal_str_to_json(s: String) -> serde_json::Value {
         return serde_json::Value::Number(num);
     }
     serde_json::Value::String(s)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use abap_cloud_hir::{SourceFileInput, lower_workspace};
+
+    #[test]
+    fn collects_define_table_and_bdef_persistent_and_draft_tables_automatically() {
+        let define_tbl = r#"
+define table zauto_head {
+  key head_id : abap.char(10) not null;
+  title       : abap.char(40);
+}
+"#;
+        let cds_head = r#"
+@AccessControl.authorizationCheck: #NOT_REQUIRED
+define root view entity ZI_AUTO_HEAD as select from zauto_head {
+  key head_id as HeadId,
+      title   as Title
+}
+"#;
+        let cds_synth = r#"
+@AccessControl.authorizationCheck: #NOT_REQUIRED
+define root view entity ZI_AUTO_SYNTH as select from /dmo/travel {
+  key travel_id   as TravelId,
+      description as Description
+}
+"#;
+        let bdef_head = r#"
+managed implementation in class zbp_auto_head unique;
+strict ( 2 );
+with draft;
+define behavior for ZI_AUTO_HEAD alias Head
+persistent table zauto_head
+draft table zauto_dhead
+lock master total etag HeadId
+authorization master ( global )
+{
+  create;
+  update;
+  delete;
+  draft action Edit;
+  draft action Activate optimized;
+  draft action Discard;
+  draft action Resume;
+  draft determine action Prepare;
+}
+"#;
+        let bdef_synth = r#"
+managed implementation in class zbp_auto_synth unique;
+strict ( 2 );
+define behavior for ZI_AUTO_SYNTH alias Synth
+persistent table zauto_synth_persist
+lock master
+authorization master ( global )
+{
+  create;
+  update;
+  delete;
+  mapping for zauto_synth_persist {
+    TravelId    = trv_id;
+    Description = descr;
+  }
+}
+"#;
+        let ws = lower_workspace(&[
+            SourceFileInput {
+                name: "zauto_head.tabl.acds".into(),
+                content: define_tbl.into(),
+            },
+            SourceFileInput {
+                name: "zi_auto_head.ddls.asddls".into(),
+                content: cds_head.into(),
+            },
+            SourceFileInput {
+                name: "zi_auto_synth.ddls.asddls".into(),
+                content: cds_synth.into(),
+            },
+            SourceFileInput {
+                name: "zi_auto_head.bdef.asbdef".into(),
+                content: bdef_head.into(),
+            },
+            SourceFileInput {
+                name: "zi_auto_synth.bdef.asbdef".into(),
+                content: bdef_synth.into(),
+            },
+        ]);
+        assert!(!ws.has_errors(), "{:?}", ws.diagnostics);
+
+        let tables = collect_workspace_storage_tables(&ws, &[]);
+        let names: Vec<&str> = tables.iter().map(|t| t.name.as_str()).collect();
+        assert!(names.contains(&"ZAUTO_HEAD"), "names={names:?}");
+        assert!(names.contains(&"ZAUTO_DHEAD"), "names={names:?}");
+        assert!(names.contains(&"ZAUTO_SYNTH_PERSIST"), "names={names:?}");
+        assert!(!names.contains(&"/DMO/TRAVEL"), "should skip built-in DMO");
+
+        // Verify field_mapping was honored on synthesized persistent table
+        let synth = tables
+            .iter()
+            .find(|t| t.name == "ZAUTO_SYNTH_PERSIST")
+            .unwrap();
+        assert_eq!(synth.key_fields, vec!["TRV_ID"]);
+        assert!(synth.columns.iter().any(|c| c.name == "DESCR"));
+
+        // Verify draft table has DRAFTUUID column
+        let draft = tables.iter().find(|t| t.name == "ZAUTO_DHEAD").unwrap();
+        assert!(draft.columns.iter().any(|c| c.name == "DRAFTUUID"));
+    }
 }
