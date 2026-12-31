@@ -745,7 +745,9 @@ fn infer_stmts_symbols(stmts: &[HirStmt], ws: &HirWorkspace, env: &mut MethodEnv
                 }
                 infer_stmts_symbols(others_body, ws, env);
             }
-            HirStmtKind::Do { body, .. } | HirStmtKind::While { body, .. } => {
+            HirStmtKind::Do { body, .. }
+            | HirStmtKind::While { body, .. }
+            | HirStmtKind::TestSeam { body, .. } => {
                 infer_stmts_symbols(body, ws, env);
             }
             HirStmtKind::Try {

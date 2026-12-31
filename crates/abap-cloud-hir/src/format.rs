@@ -81,7 +81,7 @@ fn format_abap_source(src: &SourceText) -> String {
                 d
             }
             "ENDINTERFACE" | "ENDMETHOD" | "ENDIF" | "ENDDO" | "ENDWHILE" | "ENDLOOP" | "ENDAT"
-            | "ENDTRY" | "ENDSELECT" => 1,
+            | "ENDTRY" | "ENDSELECT" | "END-TEST-SEAM" | "END-TEST-INJECTION" => 1,
             _ if is_section_hdr => i32::from(in_class_section),
             "ELSEIF" | "ELSE" | "CATCH" | "CLEANUP" => 1,
             "WHEN" => 1,
@@ -129,7 +129,8 @@ fn format_abap_source(src: &SourceText) -> String {
             "IF" | "ELSEIF" | "ELSE" => 1,
             "CASE" => 2, // `WHEN` dedents 1 and re-indents 1; `ENDCASE` dedents 2
             "WHEN" => 1,
-            "DO" | "WHILE" | "LOOP" | "TRY" | "CATCH" | "CLEANUP" => 1,
+            "DO" | "WHILE" | "LOOP" | "TRY" | "CATCH" | "CLEANUP" | "TEST-SEAM"
+            | "TEST-INJECTION" => 1,
             "AT" if matches!(second_word.as_str(), "FIRST" | "LAST" | "NEW" | "END") => 1,
             "TYPES" | "DATA" | "CONSTANTS" | "CLASS-DATA"
                 if second_word == "BEGIN" || contains_begin_of(code_no_comment) =>

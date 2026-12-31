@@ -310,6 +310,11 @@ fn is_known_stdlib_nominal(name_upper: &str) -> bool {
             | "CX_WEB_HTTP_CLIENT_ERROR"
             | "CX_HTTP_DEST_PROVIDER_ERROR"
             | "CL_ABAP_UNIT_ASSERT"
+            | "IF_AUNIT_CONSTANTS"
+            | "IF_CONSTRAINT"
+            | "CL_ABAP_TESTDOUBLE"
+            | "IF_ABAP_TESTDOUBLE_CONFIG"
+            | "IF_ABAP_TESTDOUBLE_MATCHER"
             | "CX_ROOT"
             | "CX_STATIC_CHECK"
             | "CX_DYNAMIC_CHECK"
@@ -1665,6 +1670,13 @@ fn check_stmts(
             }
             HirStmtKind::AtBreak { body, .. } => {
                 check_stmts(caller_cls, body, env, ctx, diagnostics);
+            }
+            HirStmtKind::TestSeam { body, .. } => {
+                check_stmts(caller_cls, body, env, ctx, diagnostics);
+            }
+            HirStmtKind::TestInjection { .. } => {
+                // Injection body executes in the target production TEST-SEAM's scope,
+                // not the test method's local scope.
             }
             HirStmtKind::ReadTable { table, target, .. } => {
                 check_expr(caller_cls, table, None, loc, env, ctx, diagnostics);

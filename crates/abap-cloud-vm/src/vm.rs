@@ -100,6 +100,8 @@ pub struct UnitMethodResult {
     pub class_name: String,
     pub method_name: String,
     pub passed: bool,
+    #[serde(default)]
+    pub skipped: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub failure_message: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -166,6 +168,11 @@ enum VmSignalKind {
         expected: Option<String>,
         actual: Option<String>,
         loc: SourceLoc,
+        quit: u8,
+    },
+    UnitSkipped {
+        message: Option<String>,
+        loc: SourceLoc,
     },
     Fatal(RuntimeError),
 }
@@ -175,6 +182,14 @@ pub(crate) struct SqlCursorState {
     pub(crate) rel: crate::sql_exec::RelationResult,
     pub(crate) offset: usize,
     pub(crate) single_scalar_proj: bool,
+}
+
+#[derive(Debug, Clone)]
+struct UnitFailureRecord {
+    message: String,
+    expected: Option<String>,
+    actual: Option<String>,
+    loc: SourceLoc,
 }
 
 #[derive(Debug, Clone)]
@@ -401,6 +416,10 @@ pub struct Vm<'p> {
     /// Uncommitted RAP business events raised in the current LUW (flushed on `COMMIT`, cleared on `ROLLBACK`).
     pub(crate) rap_pending_events: Vec<RapRaisedEvent>,
     pub(crate) test_double_backups: HashMap<HeapId, HashMap<String, Vec<StructValue>>>,
+    pub(crate) test_doubles: HashMap<HeapId, crate::stdlib_classes::TestDoubleState>,
+    pub(crate) active_test_injections: HashMap<String, Chunk>,
+    pub(crate) in_unit_test: bool,
+    unit_nonfatal_failures: Vec<UnitFailureRecord>,
     pub(crate) number_range_counters: HashMap<String, i64>,
     pub(crate) rtti_types: HashMap<HeapId, AbapType>,
     data_ref_targets: HashMap<HeapId, DataRefTarget>,
@@ -486,6 +505,10 @@ impl<'p> Vm<'p> {
             rap_events: Vec::new(),
             rap_pending_events: Vec::new(),
             test_double_backups: HashMap::new(),
+            test_doubles: HashMap::new(),
+            active_test_injections: HashMap::new(),
+            in_unit_test: false,
+            unit_nonfatal_failures: Vec::new(),
             number_range_counters: HashMap::new(),
             rtti_types: HashMap::new(),
             data_ref_targets: HashMap::new(),
@@ -766,8 +789,13 @@ impl<'p> Vm<'p> {
     fn run_all_unit_tests(&mut self) -> Vec<UnitMethodResult> {
         let mut results = Vec::new();
         let test_classes = self.program.test_classes.clone();
+        self.in_unit_test = true;
+        let mut quit_all_tests = false;
 
         for tcls in test_classes {
+            if quit_all_tests {
+                break;
+            }
             let Some(cdef) = self.program.classes.get(&tcls) else {
                 continue;
             };
@@ -775,10 +803,12 @@ impl<'p> Vm<'p> {
             if self.ensure_class_initialized(&tcls, &synth_loc).is_err() {
                 continue;
             }
+            self.active_test_injections.clear();
             // Optional `CLASS_SETUP`
             if cdef.methods.contains_key("CLASS_SETUP") {
                 let _ = self.invoke_method(None, &tcls, &tcls, "CLASS_SETUP", &[], &synth_loc);
             }
+            let class_setup_injections = self.active_test_injections.clone();
 
             let test_methods: Vec<String> = cdef
                 .method_order
@@ -792,6 +822,8 @@ impl<'p> Vm<'p> {
                 .collect();
 
             for mname in test_methods {
+                self.active_test_injections = class_setup_injections.clone();
+                self.unit_nonfatal_failures.clear();
                 let Ok(inst_id) = self.instantiate_object(&tcls, &[], &synth_loc) else {
                     continue;
                 };
@@ -813,38 +845,97 @@ impl<'p> Vm<'p> {
                         &synth_loc,
                     );
                 }
+                self.active_test_injections.clear();
 
+                let mut quit_class = false;
                 match outcome {
-                    Ok(_) => results.push(UnitMethodResult {
-                        class_name: tcls.clone(),
-                        method_name: mname,
-                        passed: true,
-                        failure_message: None,
-                        expected: None,
-                        actual: None,
-                        loc: None,
-                    }),
+                    Ok(_) => {
+                        if self.unit_nonfatal_failures.is_empty() {
+                            results.push(UnitMethodResult {
+                                class_name: tcls.clone(),
+                                method_name: mname,
+                                passed: true,
+                                skipped: false,
+                                failure_message: None,
+                                expected: None,
+                                actual: None,
+                                loc: None,
+                            });
+                        } else {
+                            let failures = std::mem::take(&mut self.unit_nonfatal_failures);
+                            let combined_msg = failures
+                                .iter()
+                                .map(|f| f.message.as_str())
+                                .collect::<Vec<_>>()
+                                .join("; ");
+                            let first = &failures[0];
+                            results.push(UnitMethodResult {
+                                class_name: tcls.clone(),
+                                method_name: mname,
+                                passed: false,
+                                skipped: false,
+                                failure_message: Some(combined_msg),
+                                expected: first.expected.clone(),
+                                actual: first.actual.clone(),
+                                loc: Some(first.loc.clone()),
+                            });
+                        }
+                    }
                     Err(sig) => match *sig.0 {
+                        VmSignalKind::UnitSkipped { message, loc } => {
+                            results.push(UnitMethodResult {
+                                class_name: tcls.clone(),
+                                method_name: mname,
+                                passed: true,
+                                skipped: true,
+                                failure_message: message,
+                                expected: None,
+                                actual: None,
+                                loc: Some(loc),
+                            });
+                        }
                         VmSignalKind::UnitAssertFailed {
                             message,
                             expected,
                             actual,
                             loc,
-                        } => results.push(UnitMethodResult {
-                            class_name: tcls.clone(),
-                            method_name: mname,
-                            passed: false,
-                            failure_message: Some(message),
-                            expected,
-                            actual,
-                            loc: Some(loc),
-                        }),
+                            quit,
+                        } => {
+                            let full_msg = if self.unit_nonfatal_failures.is_empty() {
+                                message
+                            } else {
+                                let mut msgs: Vec<String> = self
+                                    .unit_nonfatal_failures
+                                    .drain(..)
+                                    .map(|f| f.message)
+                                    .collect();
+                                msgs.push(message);
+                                msgs.join("; ")
+                            };
+                            results.push(UnitMethodResult {
+                                class_name: tcls.clone(),
+                                method_name: mname,
+                                passed: false,
+                                skipped: false,
+                                failure_message: Some(full_msg),
+                                expected,
+                                actual,
+                                loc: Some(loc),
+                            });
+                            if quit == 2 {
+                                quit_class = true;
+                            } else if quit >= 3 {
+                                quit_class = true;
+                                quit_all_tests = true;
+                            }
+                        }
                         other => {
                             let rerr = self.signal_to_runtime_error(VmSignal::from(other));
                             results.push(UnitMethodResult {
                                 class_name: tcls.clone(),
                                 method_name: mname,
                                 passed: false,
+                                skipped: false,
                                 failure_message: Some(format!(
                                     "{}: {}",
                                     rerr.exception_class, rerr.message
@@ -856,13 +947,20 @@ impl<'p> Vm<'p> {
                         }
                     },
                 }
+                self.unit_nonfatal_failures.clear();
+                if quit_class {
+                    break;
+                }
             }
 
             if cdef.methods.contains_key("CLASS_TEARDOWN") {
                 let _ = self.invoke_method(None, &tcls, &tcls, "CLASS_TEARDOWN", &[], &synth_loc);
             }
+            self.active_test_injections.clear();
         }
 
+        self.in_unit_test = false;
+        self.active_test_injections.clear();
         results
     }
 
@@ -915,6 +1013,12 @@ impl<'p> Vm<'p> {
                 loc,
                 stack_trace: self.capture_stack_trace(),
             },
+            VmSignalKind::UnitSkipped { message, loc } => RuntimeError {
+                exception_class: "CX_AUNIT_SKIPPED".into(),
+                message: message.unwrap_or_else(|| "Unit test skipped".into()),
+                loc,
+                stack_trace: self.capture_stack_trace(),
+            },
             VmSignalKind::BeforeUnwindDone { result, .. } => match result {
                 Err(inner) => self.signal_to_runtime_error(inner),
                 Ok(_) => RuntimeError {
@@ -951,6 +1055,67 @@ impl<'p> Vm<'p> {
 
     pub(crate) fn raise_value_error(&mut self, err: ValueError, loc: &SourceLoc) -> VmSignal {
         self.raise_system_exception(err.abap_exception_class(), err.to_string(), loc)
+    }
+
+    pub(crate) fn raise_unit_assert_failed(
+        &self,
+        message: String,
+        expected: Option<String>,
+        actual: Option<String>,
+        loc: &SourceLoc,
+    ) -> VmSignal {
+        VmSignalKind::UnitAssertFailed {
+            message,
+            expected,
+            actual,
+            loc: loc.clone(),
+            quit: 1,
+        }
+        .into()
+    }
+
+    pub(crate) fn raise_exception_value(
+        &mut self,
+        exc_val: &AbapValue,
+        loc: &SourceLoc,
+    ) -> VmSignal {
+        if let Some(frame) = self.frames.last_mut() {
+            frame.current_loc.clone_from(loc);
+        }
+        match exc_val {
+            AbapValue::ObjRef {
+                class_name,
+                target: Some(obj_id),
+            } => {
+                let actual_cls = self
+                    .heap
+                    .get(*obj_id)
+                    .map_or_else(|| class_name.to_ascii_uppercase(), |o| o.class_name.clone());
+                let msg = self
+                    .heap
+                    .get(*obj_id)
+                    .and_then(|o| o.attrs.get("MV_TEXT"))
+                    .map(AbapValue::to_abap_string)
+                    .unwrap_or_else(|| actual_cls.clone());
+                VmSignalKind::AbapException {
+                    class_name: actual_cls,
+                    message: msg,
+                    obj_id: *obj_id,
+                    loc: loc.clone(),
+                    stack_trace: self.capture_stack_trace(),
+                }
+                .into()
+            }
+            other => {
+                let cls = other.to_abap_string().trim().to_ascii_uppercase();
+                let exc_cls = if cls.is_empty() {
+                    "CX_STATIC_CHECK".to_string()
+                } else {
+                    cls
+                };
+                self.raise_system_exception(&exc_cls, format!("Exception `{exc_cls}` raised"), loc)
+            }
+        }
     }
 
     fn alloc_exception_object(&mut self, class_name: &str, msg: &str) -> HeapId {
@@ -1706,6 +1871,34 @@ impl<'p> Vm<'p> {
         }
     }
 
+    fn handle_unit_assert_failure(
+        &mut self,
+        quit: u8,
+        message: String,
+        expected: Option<String>,
+        actual: Option<String>,
+        loc: &SourceLoc,
+    ) -> Result<AbapValue, VmSignal> {
+        if quit == 0 {
+            self.unit_nonfatal_failures.push(UnitFailureRecord {
+                message,
+                expected,
+                actual,
+                loc: loc.clone(),
+            });
+            Ok(AbapValue::Bool(true))
+        } else {
+            Err(VmSignalKind::UnitAssertFailed {
+                message,
+                expected,
+                actual,
+                loc: loc.clone(),
+                quit,
+            }
+            .into())
+        }
+    }
+
     fn invoke_unit_assert(
         &mut self,
         method_name: &str,
@@ -1723,6 +1916,10 @@ impl<'p> Vm<'p> {
             }
         }
         let msg_opt = evaled.get("MSG").map(AbapValue::to_abap_string);
+        let quit: u8 = evaled
+            .get("QUIT")
+            .and_then(|v| v.to_i64().ok())
+            .map_or(1, |n| n.clamp(0, 3) as u8);
 
         match method_name {
             "ASSERT_EQUALS" => {
@@ -1736,34 +1933,83 @@ impl<'p> Vm<'p> {
                     .or_else(|| positional.get(1))
                     .cloned()
                     .unwrap_or(AbapValue::Int4(0));
-                if !act.abap_eq(&exp) {
+                let equal = if let Some(tol_v) = evaled.get("TOL") {
+                    if let (Ok(af), Ok(ef), Ok(tf)) = (act.to_f64(), exp.to_f64(), tol_v.to_f64()) {
+                        !af.is_nan() && !ef.is_nan() && (af - ef).abs() <= tf.abs()
+                    } else {
+                        act.abap_eq(&exp)
+                    }
+                } else {
+                    act.abap_eq(&exp)
+                };
+                if !equal {
                     let exp_s = exp.to_abap_string();
                     let act_s = act.to_abap_string();
                     let m =
                         msg_opt.unwrap_or_else(|| format!("Expected `{exp_s}`, but got `{act_s}`"));
-                    return Err(VmSignalKind::UnitAssertFailed {
-                        message: m,
-                        expected: Some(exp_s),
-                        actual: Some(act_s),
-                        loc: loc.clone(),
+                    return self.handle_unit_assert_failure(quit, m, Some(exp_s), Some(act_s), loc);
+                }
+                Ok(AbapValue::Bool(false))
+            }
+            "ASSERT_EQUALS_FLOAT" => {
+                let act = evaled
+                    .get("ACT")
+                    .or_else(|| positional.first())
+                    .cloned()
+                    .unwrap_or(AbapValue::Float(0.0));
+                let exp = evaled
+                    .get("EXP")
+                    .or_else(|| positional.get(1))
+                    .cloned()
+                    .unwrap_or(AbapValue::Float(0.0));
+                let rtol = evaled
+                    .get("RTOL")
+                    .and_then(|v| v.to_f64().ok())
+                    .unwrap_or(1e-12_f64)
+                    .abs();
+                let equal = match (act.to_f64(), exp.to_f64()) {
+                    (Ok(af), Ok(ef)) => {
+                        if af.is_nan() || ef.is_nan() {
+                            false
+                        } else if af == ef {
+                            true
+                        } else {
+                            let scale = af.abs().max(ef.abs()).max(1.0);
+                            (af - ef).abs() <= rtol * scale
+                        }
                     }
-                    .into());
+                    _ => act.abap_eq(&exp),
+                };
+                if !equal {
+                    let exp_s = exp.to_abap_string();
+                    let act_s = act.to_abap_string();
+                    let m = msg_opt.unwrap_or_else(|| {
+                        format!("Expected float `{exp_s}` (rtol {rtol}), but got `{act_s}`")
+                    });
+                    return self.handle_unit_assert_failure(quit, m, Some(exp_s), Some(act_s), loc);
                 }
                 Ok(AbapValue::Bool(false))
             }
             "ASSERT_DIFFERS" => {
-                let act = evaled.get("ACT").cloned().unwrap_or(AbapValue::Int4(0));
-                let exp = evaled.get("EXP").cloned().unwrap_or(AbapValue::Int4(0));
+                let act = evaled
+                    .get("ACT")
+                    .or_else(|| positional.first())
+                    .cloned()
+                    .unwrap_or(AbapValue::Int4(0));
+                let exp = evaled
+                    .get("EXP")
+                    .or_else(|| positional.get(1))
+                    .cloned()
+                    .unwrap_or(AbapValue::Int4(0));
                 if act.abap_eq(&exp) {
                     let s = act.to_abap_string();
-                    return Err(VmSignalKind::UnitAssertFailed {
-                        message: msg_opt
-                            .unwrap_or_else(|| format!("Expected values to differ, both `{s}`")),
-                        expected: Some(format!("<> {s}")),
-                        actual: Some(s),
-                        loc: loc.clone(),
-                    }
-                    .into());
+                    return self.handle_unit_assert_failure(
+                        quit,
+                        msg_opt.unwrap_or_else(|| format!("Expected values to differ, both `{s}`")),
+                        Some(format!("<> {s}")),
+                        Some(s),
+                        loc,
+                    );
                 }
                 Ok(AbapValue::Bool(false))
             }
@@ -1778,13 +2024,13 @@ impl<'p> Vm<'p> {
                     other => other.to_abap_string() == "X",
                 };
                 if !truthy {
-                    return Err(VmSignalKind::UnitAssertFailed {
-                        message: msg_opt.unwrap_or_else(|| "Expected `abap_true` ('X')".into()),
-                        expected: Some("X".into()),
-                        actual: Some(act.to_abap_string()),
-                        loc: loc.clone(),
-                    }
-                    .into());
+                    return self.handle_unit_assert_failure(
+                        quit,
+                        msg_opt.unwrap_or_else(|| "Expected `abap_true` ('X')".into()),
+                        Some("X".into()),
+                        Some(act.to_abap_string()),
+                        loc,
+                    );
                 }
                 Ok(AbapValue::Bool(false))
             }
@@ -1799,13 +2045,13 @@ impl<'p> Vm<'p> {
                     other => other.to_abap_string() == "X",
                 };
                 if truthy {
-                    return Err(VmSignalKind::UnitAssertFailed {
-                        message: msg_opt.unwrap_or_else(|| "Expected `abap_false` (' ')".into()),
-                        expected: Some(String::new()),
-                        actual: Some(act.to_abap_string()),
-                        loc: loc.clone(),
-                    }
-                    .into());
+                    return self.handle_unit_assert_failure(
+                        quit,
+                        msg_opt.unwrap_or_else(|| "Expected `abap_false` (' ')".into()),
+                        Some(String::new()),
+                        Some(act.to_abap_string()),
+                        loc,
+                    );
                 }
                 Ok(AbapValue::Bool(false))
             }
@@ -1816,13 +2062,13 @@ impl<'p> Vm<'p> {
                     .cloned()
                     .unwrap_or(AbapValue::Int4(0));
                 if !act.is_initial() {
-                    return Err(VmSignalKind::UnitAssertFailed {
-                        message: msg_opt.unwrap_or_else(|| "Expected initial value".into()),
-                        expected: Some("<initial>".into()),
-                        actual: Some(act.to_abap_string()),
-                        loc: loc.clone(),
-                    }
-                    .into());
+                    return self.handle_unit_assert_failure(
+                        quit,
+                        msg_opt.unwrap_or_else(|| "Expected initial value".into()),
+                        Some("<initial>".into()),
+                        Some(act.to_abap_string()),
+                        loc,
+                    );
                 }
                 Ok(AbapValue::Bool(false))
             }
@@ -1833,13 +2079,13 @@ impl<'p> Vm<'p> {
                     .cloned()
                     .unwrap_or(AbapValue::Int4(0));
                 if act.is_initial() {
-                    return Err(VmSignalKind::UnitAssertFailed {
-                        message: msg_opt.unwrap_or_else(|| "Expected non-initial value".into()),
-                        expected: Some("<not initial>".into()),
-                        actual: Some("<initial>".into()),
-                        loc: loc.clone(),
-                    }
-                    .into());
+                    return self.handle_unit_assert_failure(
+                        quit,
+                        msg_opt.unwrap_or_else(|| "Expected non-initial value".into()),
+                        Some("<not initial>".into()),
+                        Some("<initial>".into()),
+                        loc,
+                    );
                 }
                 Ok(AbapValue::Bool(false))
             }
@@ -1850,13 +2096,215 @@ impl<'p> Vm<'p> {
                     .cloned()
                     .unwrap_or(AbapValue::Int4(0));
                 if !act.is_bound() {
-                    return Err(VmSignalKind::UnitAssertFailed {
-                        message: msg_opt.unwrap_or_else(|| "Expected bound reference".into()),
-                        expected: Some("<bound>".into()),
-                        actual: Some("<unbound>".into()),
-                        loc: loc.clone(),
-                    }
-                    .into());
+                    return self.handle_unit_assert_failure(
+                        quit,
+                        msg_opt.unwrap_or_else(|| "Expected bound reference".into()),
+                        Some("<bound>".into()),
+                        Some("<unbound>".into()),
+                        loc,
+                    );
+                }
+                Ok(AbapValue::Bool(false))
+            }
+            "ASSERT_NOT_BOUND" => {
+                let act = evaled
+                    .get("ACT")
+                    .or_else(|| positional.first())
+                    .cloned()
+                    .unwrap_or(AbapValue::Int4(0));
+                if act.is_bound() {
+                    return self.handle_unit_assert_failure(
+                        quit,
+                        msg_opt.unwrap_or_else(|| "Expected unbound (initial) reference".into()),
+                        Some("<unbound>".into()),
+                        Some("<bound>".into()),
+                        loc,
+                    );
+                }
+                Ok(AbapValue::Bool(false))
+            }
+            "ASSERT_CHAR_CP" => {
+                let act = evaled
+                    .get("ACT")
+                    .or_else(|| positional.first())
+                    .cloned()
+                    .unwrap_or_else(|| AbapValue::Str(Rc::from("")));
+                let exp = evaled
+                    .get("EXP")
+                    .or_else(|| positional.get(1))
+                    .cloned()
+                    .unwrap_or_else(|| AbapValue::Str(Rc::from("")));
+                if !act.covers_pattern(&exp) {
+                    let act_s = act.to_abap_string();
+                    let exp_s = exp.to_abap_string();
+                    return self.handle_unit_assert_failure(
+                        quit,
+                        msg_opt.unwrap_or_else(|| {
+                            format!("Expected `{act_s}` to cover pattern `{exp_s}`")
+                        }),
+                        Some(exp_s),
+                        Some(act_s),
+                        loc,
+                    );
+                }
+                Ok(AbapValue::Bool(false))
+            }
+            "ASSERT_CHAR_NP" => {
+                let act = evaled
+                    .get("ACT")
+                    .or_else(|| positional.first())
+                    .cloned()
+                    .unwrap_or_else(|| AbapValue::Str(Rc::from("")));
+                let exp = evaled
+                    .get("EXP")
+                    .or_else(|| positional.get(1))
+                    .cloned()
+                    .unwrap_or_else(|| AbapValue::Str(Rc::from("")));
+                if act.covers_pattern(&exp) {
+                    let act_s = act.to_abap_string();
+                    let exp_s = exp.to_abap_string();
+                    return self.handle_unit_assert_failure(
+                        quit,
+                        msg_opt.unwrap_or_else(|| {
+                            format!("Expected `{act_s}` NOT to cover pattern `{exp_s}`")
+                        }),
+                        Some(format!("NP {exp_s}")),
+                        Some(act_s),
+                        loc,
+                    );
+                }
+                Ok(AbapValue::Bool(false))
+            }
+            "ASSERT_TABLE_CONTAINS" => {
+                let line = evaled
+                    .get("LINE")
+                    .or_else(|| positional.first())
+                    .cloned()
+                    .unwrap_or(AbapValue::Int4(0));
+                let table = evaled
+                    .get("TABLE")
+                    .or_else(|| positional.get(1))
+                    .cloned()
+                    .unwrap_or(AbapValue::Int4(0));
+                let found = match &table {
+                    AbapValue::Table(t) => t.rows.iter().any(|r| r.abap_eq(&line)),
+                    _ => false,
+                };
+                if !found {
+                    let line_s = line.to_abap_string();
+                    return self.handle_unit_assert_failure(
+                        quit,
+                        msg_opt
+                            .unwrap_or_else(|| format!("Expected table to contain row `{line_s}`")),
+                        Some(line_s),
+                        Some("<not found in table>".into()),
+                        loc,
+                    );
+                }
+                Ok(AbapValue::Bool(false))
+            }
+            "ASSERT_THAT" => {
+                let act = evaled
+                    .get("ACT")
+                    .or_else(|| positional.first())
+                    .cloned()
+                    .unwrap_or(AbapValue::Int4(0));
+                let exp = evaled
+                    .get("EXP")
+                    .or_else(|| positional.get(1))
+                    .cloned()
+                    .unwrap_or(AbapValue::Int4(0));
+                let AbapValue::ObjRef {
+                    class_name: static_ref,
+                    target: Some(constraint_id),
+                } = exp
+                else {
+                    return self.handle_unit_assert_failure(
+                        quit,
+                        msg_opt.unwrap_or_else(|| {
+                            "ASSERT_THAT expects a bound constraint object in `EXP`".into()
+                        }),
+                        Some("<constraint object>".into()),
+                        Some(exp.to_abap_string()),
+                        loc,
+                    );
+                };
+                let dyn_cls = self.heap[constraint_id].class_name.clone();
+                let is_valid_mname = if self
+                    .resolve_method(&dyn_cls, &static_ref, "IF_CONSTRAINT~IS_VALID")
+                    .is_some()
+                {
+                    "IF_CONSTRAINT~IS_VALID"
+                } else {
+                    "IS_VALID"
+                };
+                let has_data_object_param = self
+                    .resolve_method(&dyn_cls, &static_ref, is_valid_mname)
+                    .and_then(|(dcls, rm)| {
+                        self.program
+                            .classes
+                            .get(&dcls)
+                            .and_then(|c| c.methods.get(&rm))
+                    })
+                    .is_some_and(|cm| {
+                        cm.sig
+                            .params
+                            .iter()
+                            .any(|p| p.name.eq_ignore_ascii_case("DATA_OBJECT"))
+                    });
+                let call_args = vec![HirCallArg {
+                    name: has_data_object_param.then(|| "DATA_OBJECT".to_string()),
+                    expr: HirExpr::Literal(act.clone()),
+                    target_place: None,
+                }];
+                let valid_val = self.invoke_method(
+                    Some(constraint_id),
+                    &dyn_cls,
+                    &static_ref,
+                    is_valid_mname,
+                    &call_args,
+                    loc,
+                )?;
+                if !is_truthy(&valid_val) {
+                    let desc_mname = if self
+                        .resolve_method(&dyn_cls, &static_ref, "IF_CONSTRAINT~GET_DESCRIPTION")
+                        .is_some()
+                    {
+                        Some("IF_CONSTRAINT~GET_DESCRIPTION")
+                    } else if self
+                        .resolve_method(&dyn_cls, &static_ref, "GET_DESCRIPTION")
+                        .is_some()
+                    {
+                        Some("GET_DESCRIPTION")
+                    } else {
+                        None
+                    };
+                    let constraint_desc = desc_mname
+                        .and_then(|dm| {
+                            self.invoke_method(
+                                Some(constraint_id),
+                                &dyn_cls,
+                                &static_ref,
+                                dm,
+                                &[],
+                                loc,
+                            )
+                            .ok()
+                        })
+                        .map(|v| v.to_abap_string())
+                        .filter(|s| !s.is_empty());
+                    let act_s = act.to_abap_string();
+                    let default_msg = match &constraint_desc {
+                        Some(d) => format!("Constraint `{d}` failed for actual value `{act_s}`"),
+                        None => format!("Constraint `{dyn_cls}` failed for actual value `{act_s}`"),
+                    };
+                    return self.handle_unit_assert_failure(
+                        quit,
+                        msg_opt.unwrap_or(default_msg),
+                        constraint_desc.or(Some(dyn_cls)),
+                        Some(act_s),
+                        loc,
+                    );
                 }
                 Ok(AbapValue::Bool(false))
             }
@@ -1867,24 +2315,37 @@ impl<'p> Vm<'p> {
                     .and_then(|v| v.to_i64().ok())
                     .map_or(self.sy.subrc, |v| v as i32);
                 if act != exp {
-                    return Err(VmSignalKind::UnitAssertFailed {
-                        message: msg_opt
-                            .unwrap_or_else(|| format!("Expected sy-subrc = {exp}, got {act}")),
-                        expected: Some(exp.to_string()),
-                        actual: Some(act.to_string()),
-                        loc: loc.clone(),
-                    }
-                    .into());
+                    return self.handle_unit_assert_failure(
+                        quit,
+                        msg_opt.unwrap_or_else(|| format!("Expected sy-subrc = {exp}, got {act}")),
+                        Some(exp.to_string()),
+                        Some(act.to_string()),
+                        loc,
+                    );
                 }
                 Ok(AbapValue::Bool(false))
             }
-            "FAIL" => Err(VmSignalKind::UnitAssertFailed {
-                message: msg_opt.unwrap_or_else(|| "Explicit cl_abap_unit_assert=>fail( )".into()),
-                expected: None,
-                actual: None,
-                loc: loc.clone(),
+            "SKIP" => {
+                let detail_opt = evaled.get("DETAIL").map(AbapValue::to_abap_string);
+                let combined = match (msg_opt, detail_opt) {
+                    (Some(m), Some(d)) if !d.is_empty() => Some(format!("{m}: {d}")),
+                    (Some(m), _) => Some(m),
+                    (None, Some(d)) if !d.is_empty() => Some(d),
+                    _ => None,
+                };
+                Err(VmSignalKind::UnitSkipped {
+                    message: combined,
+                    loc: loc.clone(),
+                }
+                .into())
             }
-            .into()),
+            "FAIL" => self.handle_unit_assert_failure(
+                quit,
+                msg_opt.unwrap_or_else(|| "Explicit cl_abap_unit_assert=>fail( )".into()),
+                None,
+                None,
+                loc,
+            ),
             _ => Ok(AbapValue::Bool(false)),
         }
     }
@@ -2637,6 +3098,26 @@ impl<'p> Vm<'p> {
                     if matches!(outcome, FlowOutcome::MethodReturn(_)) {
                         return Ok(outcome);
                     }
+                    ip += 1;
+                }
+                Op::ExecTestSeam(tidx) => {
+                    let desc = &chunk.test_seams[*tidx as usize];
+                    let outcome = if self.in_unit_test
+                        && let Some(inj) = self.active_test_injections.get(&desc.name).cloned()
+                    {
+                        self.run_chunk(&inj)?
+                    } else {
+                        self.run_chunk(&desc.default_body)?
+                    };
+                    if !matches!(outcome, FlowOutcome::Normal) {
+                        return Ok(outcome);
+                    }
+                    ip += 1;
+                }
+                Op::RegisterTestInjection(iidx) => {
+                    let desc = &chunk.test_injections[*iidx as usize];
+                    self.active_test_injections
+                        .insert(desc.name.clone(), desc.body.clone());
                     ip += 1;
                 }
                 Op::ExecStmt(sidx) => {
@@ -5577,6 +6058,13 @@ impl<'p> Vm<'p> {
                 }
                 if !others_body.is_empty() {
                     let sub_chunk = self.compile_stmts_for_current_frame(others_body);
+                    return self.run_chunk(&sub_chunk);
+                }
+                Ok(FlowOutcome::Normal)
+            }
+            HirStmtKind::TestSeam { body, .. } => {
+                if !body.is_empty() {
+                    let sub_chunk = self.compile_stmts_for_current_frame(body);
                     return self.run_chunk(&sub_chunk);
                 }
                 Ok(FlowOutcome::Normal)
@@ -9641,7 +10129,11 @@ impl<'p> Vm<'p> {
 
     fn is_subtype_of(&self, actual_cls: &str, target_type: &str) -> bool {
         let target = target_type.to_ascii_uppercase();
-        let mut cur = Some(actual_cls.to_ascii_uppercase());
+        let actual_up = actual_cls.to_ascii_uppercase();
+        if let Some(mocked) = actual_up.strip_prefix("__TESTDOUBLE_") {
+            return mocked == target || target == "OBJECT" || self.is_subtype_of(mocked, &target);
+        }
+        let mut cur = Some(actual_up);
         let mut seen = HashSet::new();
         while let Some(c) = cur.take() {
             if c == target {

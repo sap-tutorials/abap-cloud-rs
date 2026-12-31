@@ -6,8 +6,8 @@ use std::rc::Rc;
 
 use abap_cloud_hir::{
     AssignOp, AtBreakKind, BinOp, CdsViewDef, DclRoleDef, DdicTableSchema, ExecutionMode,
-    HirAttrDecl, HirExpr, HirLoopAt, HirMethodSig, HirPlace, HirSelect, HirStmtKind, RapBdef,
-    ServiceDefinition, SourceLoc, TemplateAlign, TemplateCase, TemplateDateFormat,
+    HirAttrDecl, HirExpr, HirInterface, HirLoopAt, HirMethodSig, HirPlace, HirSelect, HirStmtKind,
+    RapBdef, ServiceDefinition, SourceLoc, TemplateAlign, TemplateCase, TemplateDateFormat,
     TemplateNumberFormat, TemplateTimeFormat, TemplateTimestampFormat, UnaryOp, Visibility,
 };
 use abap_cloud_value::{AbapType, AbapValue};
@@ -143,6 +143,10 @@ pub enum Op {
     CheckAtBreak(AtBreakKind),
     /// Execute ABAP SQL `SELECT` descriptor `selects[idx]`.
     ExecSelect(u32),
+    /// Execute `TEST-SEAM` descriptor `test_seams[idx]` (runs active injection if in unit test mode, else default body).
+    ExecTestSeam(u32),
+    /// Register `TEST-INJECTION` descriptor `test_injections[idx]` into VM `active_test_injections`.
+    RegisterTestInjection(u32),
     /// Execute high-level statement descriptor `stmts[idx]` (`APPEND`, `READ TABLE`, `SORT`, `RAISE`, `ASSERT`, DB DML, string stmts).
     ExecStmt(u32),
 }
@@ -222,6 +226,18 @@ pub struct SelectDescriptor {
 }
 
 #[derive(Debug, Clone)]
+pub struct TestSeamDescriptor {
+    pub name: String,
+    pub default_body: Chunk,
+}
+
+#[derive(Debug, Clone)]
+pub struct TestInjectionDescriptor {
+    pub name: String,
+    pub body: Chunk,
+}
+
+#[derive(Debug, Clone)]
 pub struct Chunk {
     pub code: Vec<Op>,
     pub locs: Vec<SourceLoc>,
@@ -237,6 +253,8 @@ pub struct Chunk {
     pub tries: Vec<TryDescriptor>,
     pub loops: Vec<LoopAtDescriptor>,
     pub selects: Vec<SelectDescriptor>,
+    pub test_seams: Vec<TestSeamDescriptor>,
+    pub test_injections: Vec<TestInjectionDescriptor>,
     pub stmts: Vec<HirStmtKind>,
 }
 
@@ -264,6 +282,8 @@ impl Chunk {
             tries: Vec::new(),
             loops: Vec::new(),
             selects: Vec::new(),
+            test_seams: Vec::new(),
+            test_injections: Vec::new(),
             stmts: Vec::new(),
         }
     }
@@ -309,6 +329,7 @@ pub struct CompiledProgram {
     pub mode: ExecutionMode,
     pub entrypoint_class: Option<String>,
     pub test_classes: Vec<String>,
+    pub interfaces: HashMap<String, HirInterface>,
     pub classes: HashMap<String, CompiledClass>,
     pub class_order: Vec<String>,
     pub cds_views: HashMap<String, CdsViewDef>,

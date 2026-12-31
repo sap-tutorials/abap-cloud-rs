@@ -19,7 +19,8 @@ use abap_cloud_value::{AbapType, AbapValue, StructType};
 use crate::bytecode::{
     BuiltinCallDescriptor, CatchDescriptor, Chunk, CompiledClass, CompiledMethod, CompiledProgram,
     LoopAtDescriptor, Op, SelectDescriptor, StructBuildDescriptor, TableLookupDescriptor,
-    TemplateDescriptor, TemplateSegment, TryDescriptor,
+    TemplateDescriptor, TemplateSegment, TestInjectionDescriptor, TestSeamDescriptor,
+    TryDescriptor,
 };
 use crate::stdlib::SyField;
 
@@ -538,11 +539,12 @@ impl<'a> MethodSlotTable<'a> {
                     self.collect_stmt(s);
                 }
             }
-            HirStmtKind::AtBreak { body, .. } => {
+            HirStmtKind::AtBreak { body, .. } | HirStmtKind::TestSeam { body, .. } => {
                 for s in body {
                     self.collect_stmt(s);
                 }
             }
+            HirStmtKind::TestInjection { .. } => {}
             HirStmtKind::Try {
                 body,
                 catches,
@@ -1257,10 +1259,17 @@ pub fn compile_workspace(ws: &HirWorkspace) -> CompiledProgram {
         services.insert(srv.name.clone(), srv.clone());
     }
 
+    let interfaces: HashMap<String, _> = ws
+        .interfaces
+        .iter()
+        .map(|i| (i.name.clone(), i.clone()))
+        .collect();
+
     CompiledProgram {
         mode: ws.mode,
         entrypoint_class: ws.entrypoint_class.clone(),
         test_classes: ws.test_classes.clone(),
+        interfaces,
         classes,
         class_order,
         cds_views,
@@ -2565,6 +2574,43 @@ impl<'s, 'a> ChunkBuilder<'s, 'a> {
                 let after_at = self.chunk.code.len() as u32;
                 self.patch_jump(skip_jump, after_at);
             }
+            HirStmtKind::TestSeam { name, body } => {
+                let default_body = compile_stmts_in_loop(body, loc, self.slots);
+                let idx = self.chunk.test_seams.len() as u32;
+                self.chunk.test_seams.push(TestSeamDescriptor {
+                    name: name.to_ascii_uppercase(),
+                    default_body,
+                });
+                self.chunk.emit(Op::ExecTestSeam(idx), loc.clone());
+            }
+            HirStmtKind::TestInjection { name, body } => {
+                let inj_chunk = if body.is_empty() {
+                    Chunk::new()
+                } else {
+                    let mut empty_slots =
+                        MethodSlotTable::new(self.slots.class_types, self.slots.global_types);
+                    let compiled = compile_stmts_in_loop(body, loc, &mut empty_slots);
+                    if empty_slots.names.is_empty() {
+                        compiled
+                    } else {
+                        // Injection used synthetic slots (e.g. DO/CASE/VALUE/FOR); defer slot binding
+                        // until execution inside the target production frame.
+                        let mut deferred = Chunk::new();
+                        deferred.stmts.push(HirStmtKind::TestSeam {
+                            name: name.to_ascii_uppercase(),
+                            body: body.clone(),
+                        });
+                        deferred.emit(Op::ExecStmt(0), loc.clone());
+                        deferred
+                    }
+                };
+                let idx = self.chunk.test_injections.len() as u32;
+                self.chunk.test_injections.push(TestInjectionDescriptor {
+                    name: name.to_ascii_uppercase(),
+                    body: inj_chunk,
+                });
+                self.chunk.emit(Op::RegisterTestInjection(idx), loc.clone());
+            }
             HirStmtKind::Select(sel_box) => {
                 let sub_chunk = compile_stmts_in_loop(&sel_box.loop_body, loc, self.slots);
                 let sidx = self.chunk.selects.len() as u32;
@@ -2728,6 +2774,7 @@ pub(crate) fn compile_stmts_with_existing_slots(
 fn stmts_contain_at_break(stmts: &[HirStmt]) -> bool {
     stmts.iter().any(|s| match &s.kind {
         HirStmtKind::AtBreak { .. } => true,
+        HirStmtKind::TestSeam { body, .. } => stmts_contain_at_break(body),
         HirStmtKind::If {
             branches,
             else_body,

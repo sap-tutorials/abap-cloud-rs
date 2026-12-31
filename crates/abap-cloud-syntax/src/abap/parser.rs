@@ -28,6 +28,8 @@ const HYPHENATED_KEYWORDS: &[&str] = &[
     "CLIENT-SPECIFIED",
     "END-OF-DEFINITION",
     "END-OF-SELECTION",
+    "END-TEST-INJECTION",
+    "END-TEST-SEAM",
     "EXCEPTION-TABLE",
     "FIELD-GROUPS",
     "FIELD-SYMBOL",
@@ -54,6 +56,8 @@ const HYPHENATED_KEYWORDS: &[&str] = &[
     "SELECTION-SCREEN",
     "START-OF-SELECTION",
     "SYSTEM-CALL",
+    "TEST-INJECTION",
+    "TEST-SEAM",
 ];
 
 /// Tokens representing a parsed statement before block-nesting.
@@ -496,6 +500,10 @@ fn classify_statement(src: &str, sig: &[RawToken]) -> SyntaxKind {
         "ASSERT" => SyntaxKind::AssertStmt,
         "BREAK-POINT" => SyntaxKind::BreakPointStmt,
         "BREAK" => SyntaxKind::BreakStmt,
+        "TEST-SEAM" => SyntaxKind::TestSeamStmt,
+        "END-TEST-SEAM" => SyntaxKind::EndTestSeamStmt,
+        "TEST-INJECTION" => SyntaxKind::TestInjectionStmt,
+        "END-TEST-INJECTION" => SyntaxKind::EndTestInjectionStmt,
 
         // OO, dynamic & memory
         "CALL" => match w1.as_deref() {
@@ -864,6 +872,8 @@ enum StopContext {
     Try,
     Select,
     With,
+    TestSeam,
+    TestInjection,
 }
 
 fn is_stop_for(kind: SyntaxKind, ctx: StopContext) -> bool {
@@ -889,6 +899,8 @@ fn is_stop_for(kind: SyntaxKind, ctx: StopContext) -> bool {
         ),
         StopContext::Select => kind == SyntaxKind::EndSelectStmt,
         StopContext::With => kind == SyntaxKind::EndWithStmt,
+        StopContext::TestSeam => kind == SyntaxKind::EndTestSeamStmt,
+        StopContext::TestInjection => kind == SyntaxKind::EndTestInjectionStmt,
     }
 }
 
@@ -1001,6 +1013,28 @@ fn emit_sequence(
                 builder,
                 errors,
             ),
+            SyntaxKind::TestSeamStmt => emit_simple_block(
+                src,
+                units,
+                idx,
+                SyntaxKind::TestSeamBlock,
+                StopContext::TestSeam,
+                SyntaxKind::EndTestSeamStmt,
+                "END-TEST-SEAM",
+                builder,
+                errors,
+            ),
+            SyntaxKind::TestInjectionStmt => emit_simple_block(
+                src,
+                units,
+                idx,
+                SyntaxKind::TestInjectionBlock,
+                StopContext::TestInjection,
+                SyntaxKind::EndTestInjectionStmt,
+                "END-TEST-INJECTION",
+                builder,
+                errors,
+            ),
             SyntaxKind::IfStmt => emit_if_block(src, units, idx, builder, errors),
             SyntaxKind::CaseStmt | SyntaxKind::CaseTypeStmt => {
                 emit_case_block(src, units, idx, builder, errors)
@@ -1048,6 +1082,8 @@ fn emit_sequence(
             | SyntaxKind::EndTryStmt
             | SyntaxKind::EndSelectStmt
             | SyntaxKind::EndWithStmt
+            | SyntaxKind::EndTestSeamStmt
+            | SyntaxKind::EndTestInjectionStmt
             | SyntaxKind::ElseIfStmt
             | SyntaxKind::ElseStmt
             | SyntaxKind::WhenStmt

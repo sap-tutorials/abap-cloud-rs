@@ -306,6 +306,11 @@ pub fn lower_workspace_with_tables(
         "CX_WEB_HTTP_CLIENT_ERROR",
         "CX_HTTP_DEST_PROVIDER_ERROR",
         "CL_ABAP_UNIT_ASSERT",
+        "IF_AUNIT_CONSTANTS",
+        "IF_CONSTRAINT",
+        "CL_ABAP_TESTDOUBLE",
+        "IF_ABAP_TESTDOUBLE_CONFIG",
+        "IF_ABAP_TESTDOUBLE_MATCHER",
         "CX_ROOT",
         "CX_STATIC_CHECK",
         "CX_DYNAMIC_CHECK",
@@ -2880,6 +2885,38 @@ fn lower_control_block(blk: &Block, ctx: &mut MethodLowerCtx<'_>) -> Option<HirS
             let body = lower_body_items(&b_items, ctx);
             Some(HirStmt {
                 kind: HirStmtKind::AtBreak { kind, body },
+                loc,
+            })
+        }
+        K::TestSeamBlock => {
+            let name = opener
+                .tokens()
+                .get(1)
+                .map(|t| t.text().to_ascii_uppercase())
+                .unwrap_or_default();
+            let b_items = blk
+                .body()
+                .map(|b| collect_body_items(&b))
+                .unwrap_or_default();
+            let body = lower_body_items(&b_items, ctx);
+            Some(HirStmt {
+                kind: HirStmtKind::TestSeam { name, body },
+                loc,
+            })
+        }
+        K::TestInjectionBlock => {
+            let name = opener
+                .tokens()
+                .get(1)
+                .map(|t| t.text().to_ascii_uppercase())
+                .unwrap_or_default();
+            let b_items = blk
+                .body()
+                .map(|b| collect_body_items(&b))
+                .unwrap_or_default();
+            let body = lower_body_items(&b_items, ctx);
+            Some(HirStmt {
+                kind: HirStmtKind::TestInjection { name, body },
                 loc,
             })
         }

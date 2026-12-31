@@ -10074,4 +10074,624 @@ ENDCLASS.
             sqlite_bin.sql
         );
     }
+
+    #[test]
+    fn s2_wt3_aunit_assertions_not_bound_float_tol_cp_np_table_that() {
+        let code = r#"
+CLASS lcl_dummy DEFINITION.
+ENDCLASS.
+CLASS lcl_dummy IMPLEMENTATION.
+ENDCLASS.
+
+CLASS lcl_positive_constraint DEFINITION.
+  PUBLIC SECTION.
+    INTERFACES if_constraint.
+    METHODS if_constraint~is_valid
+      IMPORTING data_object TYPE any
+      RETURNING VALUE(result) TYPE abap_bool.
+    METHODS if_constraint~get_description
+      RETURNING VALUE(result) TYPE string.
+ENDCLASS.
+
+CLASS lcl_positive_constraint IMPLEMENTATION.
+  METHOD if_constraint~is_valid.
+    DATA lv_n TYPE i.
+    lv_n = data_object.
+    result = xsdbool( lv_n > 0 ).
+  ENDMETHOD.
+
+  METHOD if_constraint~get_description.
+    result = 'value must be positive'.
+  ENDMETHOD.
+ENDCLASS.
+
+CLASS ltcl_assert_suite DEFINITION FOR TESTING RISK LEVEL HARMLESS DURATION SHORT.
+  PRIVATE SECTION.
+    METHODS test_all_passing FOR TESTING.
+    METHODS test_not_bound_fails_obj FOR TESTING.
+    METHODS test_not_bound_fails_dref FOR TESTING.
+    METHODS test_float_fails FOR TESTING.
+    METHODS test_tol_fails FOR TESTING.
+    METHODS test_cp_fails FOR TESTING.
+    METHODS test_np_fails FOR TESTING.
+    METHODS test_table_contains_fails FOR TESTING.
+    METHODS test_that_fails FOR TESTING.
+ENDCLASS.
+
+CLASS ltcl_assert_suite IMPLEMENTATION.
+  METHOD test_all_passing.
+    " 1. ASSERT_NOT_BOUND on unbound ObjRef and unbound DataRef
+    DATA lo_empty TYPE REF TO lcl_dummy.
+    DATA lr_empty TYPE REF TO i.
+    cl_abap_unit_assert=>assert_not_bound( act = lo_empty ).
+    cl_abap_unit_assert=>assert_not_bound( act = lr_empty ).
+
+    " 2. ASSERT_EQUALS_FLOAT (default rtol=1e-12 & custom rtol)
+    DATA lv_f1 TYPE f VALUE '1.0'.
+    DATA lv_f2 TYPE f VALUE '1.0000000000001'.
+    cl_abap_unit_assert=>assert_equals_float( act = lv_f2 exp = lv_f1 ).
+    cl_abap_unit_assert=>assert_equals_float( act = '100.5' exp = '100.0' rtol = '0.01' ).
+
+    " 3. ASSERT_EQUALS with optional TOL
+    cl_abap_unit_assert=>assert_equals( act = '10.05' exp = '10.00' tol = '0.1' ).
+
+    " 4. ASSERT_CHAR_CP & ASSERT_CHAR_NP
+    cl_abap_unit_assert=>assert_char_cp( act = 'Hello ABAP Cloud' exp = '*ABAP*' ).
+    cl_abap_unit_assert=>assert_char_cp( act = 'A7Z' exp = 'A+Z' ).
+    cl_abap_unit_assert=>assert_char_np( act = 'Hello ABAP Cloud' exp = '*COBOL*' ).
+
+    " 5. ASSERT_TABLE_CONTAINS (structured and scalar tables)
+    TYPES: BEGIN OF ty_item,
+             id   TYPE string,
+             qty  TYPE i,
+           END OF ty_item,
+           tt_items TYPE STANDARD TABLE OF ty_item WITH EMPTY KEY.
+    DATA(lt_items) = VALUE tt_items(
+      ( id = 'A' qty = 3 )
+      ( id = 'B' qty = 7 ) ).
+    cl_abap_unit_assert=>assert_table_contains(
+      line  = VALUE ty_item( id = 'B' qty = 7 )
+      table = lt_items ).
+
+    TYPES tt_str TYPE STANDARD TABLE OF string WITH EMPTY KEY.
+    DATA(lt_names) = VALUE tt_str( ( `alpha` ) ( `beta` ) ).
+    cl_abap_unit_assert=>assert_table_contains( line = `beta` table = lt_names ).
+
+    " 6. ASSERT_THAT with IF_CONSTRAINT object
+    DATA(lo_pos) = NEW lcl_positive_constraint( ).
+    cl_abap_unit_assert=>assert_that( act = 42 exp = lo_pos ).
+  ENDMETHOD.
+
+  METHOD test_not_bound_fails_obj.
+    DATA(lo_obj) = NEW lcl_dummy( ).
+    cl_abap_unit_assert=>assert_not_bound( act = lo_obj msg = 'obj should be unbound' ).
+  ENDMETHOD.
+
+  METHOD test_not_bound_fails_dref.
+    DATA lv_x TYPE i VALUE 5.
+    DATA(lr_x) = REF #( lv_x ).
+    cl_abap_unit_assert=>assert_not_bound( act = lr_x msg = 'dref should be unbound' ).
+  ENDMETHOD.
+
+  METHOD test_float_fails.
+    cl_abap_unit_assert=>assert_equals_float( act = '1.01' exp = '1.00' ).
+  ENDMETHOD.
+
+  METHOD test_tol_fails.
+    cl_abap_unit_assert=>assert_equals( act = '10.50' exp = '10.00' tol = '0.1' ).
+  ENDMETHOD.
+
+  METHOD test_cp_fails.
+    cl_abap_unit_assert=>assert_char_cp( act = 'Hello' exp = '*WORLD*' ).
+  ENDMETHOD.
+
+  METHOD test_np_fails.
+    cl_abap_unit_assert=>assert_char_np( act = 'Hello World' exp = '*WORLD*' ).
+  ENDMETHOD.
+
+  METHOD test_table_contains_fails.
+    TYPES tt_i TYPE STANDARD TABLE OF i WITH EMPTY KEY.
+    DATA(lt_nums) = VALUE tt_i( ( 1 ) ( 2 ) ( 3 ) ).
+    cl_abap_unit_assert=>assert_table_contains( line = 99 table = lt_nums ).
+  ENDMETHOD.
+
+  METHOD test_that_fails.
+    DATA(lo_pos) = NEW lcl_positive_constraint( ).
+    cl_abap_unit_assert=>assert_that( act = -5 exp = lo_pos ).
+  ENDMETHOD.
+ENDCLASS.
+"#;
+        let (ws, res) = run_sources(
+            &[SourceFileInput {
+                name: "zcl_s2_assert.clas.abap".into(),
+                content: code.into(),
+            }],
+            VmConfig::default(),
+            true,
+        );
+        assert!(
+            !ws.has_errors(),
+            "unexpected diagnostics: {:?}",
+            ws.diagnostics
+        );
+        let exec = res.unwrap();
+        assert!(exec.runtime_error.is_none());
+        assert_eq!(exec.unit_tests.len(), 9);
+
+        let by_name = |name: &str| {
+            exec.unit_tests
+                .iter()
+                .find(|t| t.method_name == name)
+                .unwrap_or_else(|| panic!("missing test {name}"))
+        };
+        assert!(
+            by_name("TEST_ALL_PASSING").passed,
+            "passing test failed: {:?}",
+            by_name("TEST_ALL_PASSING")
+        );
+        assert!(!by_name("TEST_ALL_PASSING").skipped);
+        assert!(!by_name("TEST_NOT_BOUND_FAILS_OBJ").passed);
+        assert_eq!(
+            by_name("TEST_NOT_BOUND_FAILS_OBJ")
+                .failure_message
+                .as_deref(),
+            Some("obj should be unbound")
+        );
+        assert!(!by_name("TEST_NOT_BOUND_FAILS_DREF").passed);
+        assert!(!by_name("TEST_FLOAT_FAILS").passed);
+        assert!(!by_name("TEST_TOL_FAILS").passed);
+        assert!(!by_name("TEST_CP_FAILS").passed);
+        assert!(!by_name("TEST_NP_FAILS").passed);
+        assert!(!by_name("TEST_TABLE_CONTAINS_FAILS").passed);
+        assert!(!by_name("TEST_THAT_FAILS").passed);
+        assert!(
+            by_name("TEST_THAT_FAILS")
+                .failure_message
+                .as_deref()
+                .unwrap_or("")
+                .contains("value must be positive"),
+            "expected constraint description in failure message: {:?}",
+            by_name("TEST_THAT_FAILS").failure_message
+        );
+    }
+
+    #[test]
+    fn s2_wt3_aunit_skip_and_quit_modes() {
+        let code = r#"
+CLASS lcl_log DEFINITION.
+  PUBLIC SECTION.
+    CLASS-DATA gv_trace TYPE string.
+ENDCLASS.
+CLASS lcl_log IMPLEMENTATION.
+ENDCLASS.
+
+CLASS ltcl_quit_and_skip DEFINITION FOR TESTING RISK LEVEL HARMLESS DURATION SHORT.
+  PRIVATE SECTION.
+    METHODS test_skip FOR TESTING.
+    METHODS test_quit_no FOR TESTING.
+    METHODS test_quit_class FOR TESTING.
+    METHODS test_should_not_run_after_quit_class FOR TESTING.
+ENDCLASS.
+
+CLASS ltcl_quit_and_skip IMPLEMENTATION.
+  METHOD test_skip.
+    cl_abap_unit_assert=>skip( msg = 'Feature gated' detail = 'Requires HANA Cloud' ).
+    " Must not reach this line
+    cl_abap_unit_assert=>fail( msg = 'unreachable after skip' ).
+  ENDMETHOD.
+
+  METHOD test_quit_no.
+    DATA(lv_failed1) = cl_abap_unit_assert=>assert_equals(
+      act  = 1
+      exp  = 2
+      msg  = 'first soft failure'
+      quit = if_aunit_constants=>quit-no ).
+    IF lv_failed1 = abap_true.
+      lcl_log=>gv_trace = |{ lcl_log=>gv_trace }AFTER_SOFT1;|.
+    ENDIF.
+    cl_abap_unit_assert=>assert_equals(
+      act  = 'a'
+      exp  = 'b'
+      msg  = 'second soft failure'
+      quit = if_aunit_constants=>quit-no ).
+    lcl_log=>gv_trace = |{ lcl_log=>gv_trace }AFTER_SOFT2;|.
+  ENDMETHOD.
+
+  METHOD test_quit_class.
+    cl_abap_unit_assert=>fail(
+      msg  = 'aborting class'
+      quit = if_aunit_constants=>quit-class ).
+  ENDMETHOD.
+
+  METHOD test_should_not_run_after_quit_class.
+    lcl_log=>gv_trace = |{ lcl_log=>gv_trace }BAD_CLASS_CONT;|.
+  ENDMETHOD.
+ENDCLASS.
+
+CLASS ltcl_second_class DEFINITION FOR TESTING RISK LEVEL HARMLESS DURATION SHORT.
+  PRIVATE SECTION.
+    METHODS test_quit_test FOR TESTING.
+ENDCLASS.
+
+CLASS ltcl_second_class IMPLEMENTATION.
+  METHOD test_quit_test.
+    cl_abap_unit_assert=>assert_equals(
+      act = lcl_log=>gv_trace
+      exp = 'AFTER_SOFT1;AFTER_SOFT2;' ).
+    lcl_log=>gv_trace = |{ lcl_log=>gv_trace }SECOND_CLASS_RAN;|.
+    cl_abap_unit_assert=>fail(
+      msg  = 'aborting whole test run'
+      quit = if_aunit_constants=>quit-test ).
+  ENDMETHOD.
+ENDCLASS.
+
+CLASS ltcl_third_class DEFINITION FOR TESTING RISK LEVEL HARMLESS DURATION SHORT.
+  PRIVATE SECTION.
+    METHODS test_must_be_aborted FOR TESTING.
+ENDCLASS.
+
+CLASS ltcl_third_class IMPLEMENTATION.
+  METHOD test_must_be_aborted.
+    cl_abap_unit_assert=>assert_true( abap_true ).
+  ENDMETHOD.
+ENDCLASS.
+"#;
+        let (ws, res) = run_sources(
+            &[SourceFileInput {
+                name: "zcl_s2_quit.clas.abap".into(),
+                content: code.into(),
+            }],
+            VmConfig::default(),
+            true,
+        );
+        assert!(
+            !ws.has_errors(),
+            "unexpected diagnostics: {:?}",
+            ws.diagnostics
+        );
+        let exec = res.unwrap();
+        assert!(exec.runtime_error.is_none());
+
+        // Expected methods run: TEST_SKIP, TEST_QUIT_NO, TEST_QUIT_CLASS (skips 4th method in class 1),
+        // TEST_QUIT_TEST (in class 2, aborts class 3).
+        let names: Vec<&str> = exec
+            .unit_tests
+            .iter()
+            .map(|u| u.method_name.as_str())
+            .collect();
+        assert_eq!(
+            names,
+            vec![
+                "TEST_SKIP",
+                "TEST_QUIT_NO",
+                "TEST_QUIT_CLASS",
+                "TEST_QUIT_TEST"
+            ]
+        );
+
+        // 1. SKIP
+        assert!(exec.unit_tests[0].passed);
+        assert!(exec.unit_tests[0].skipped);
+        assert_eq!(
+            exec.unit_tests[0].failure_message.as_deref(),
+            Some("Feature gated: Requires HANA Cloud")
+        );
+
+        // 2. QUIT-NO: ran both assertions AND failed overall with both messages
+        assert!(!exec.unit_tests[1].passed);
+        assert!(!exec.unit_tests[1].skipped);
+        let qn_msg = exec.unit_tests[1].failure_message.as_deref().unwrap_or("");
+        assert!(qn_msg.contains("first soft failure"), "msg: {qn_msg}");
+        assert!(qn_msg.contains("second soft failure"), "msg: {qn_msg}");
+
+        // 3. QUIT-CLASS & QUIT-TEST
+        assert!(!exec.unit_tests[2].passed);
+        assert!(!exec.unit_tests[3].passed);
+        assert_eq!(
+            exec.unit_tests[3].failure_message.as_deref(),
+            Some("aborting whole test run")
+        );
+    }
+
+    #[test]
+    fn s2_wt3_testdouble_stubbing_params_raising_and_verify() {
+        let code = r#"
+INTERFACE zif_s2_price_svc.
+  METHODS get_price
+    IMPORTING iv_id TYPE string
+    RETURNING VALUE(rv_price) TYPE i
+    RAISING cx_sy_zerodivide.
+  METHODS fetch_details
+    IMPORTING iv_id TYPE string
+    EXPORTING ev_label TYPE string
+    CHANGING cv_hits TYPE i.
+  METHODS audit_ping
+    IMPORTING iv_code TYPE string.
+ENDINTERFACE.
+
+INTERFACE zif_s2_other.
+  METHODS noop.
+ENDINTERFACE.
+
+CLASS zcx_s2_price_err DEFINITION PUBLIC INHERITING FROM cx_dynamic_check CREATE PUBLIC.
+ENDCLASS.
+CLASS zcx_s2_price_err IMPLEMENTATION.
+ENDCLASS.
+
+CLASS zcl_s2_order_calc DEFINITION PUBLIC FINAL CREATE PUBLIC.
+  PUBLIC SECTION.
+    METHODS constructor IMPORTING io_svc TYPE REF TO zif_s2_price_svc.
+    METHODS total_for_pair
+      IMPORTING iv_a TYPE string iv_b TYPE string
+      RETURNING VALUE(rv_sum) TYPE i.
+  PRIVATE SECTION.
+    DATA mo_svc TYPE REF TO zif_s2_price_svc.
+ENDCLASS.
+
+CLASS zcl_s2_order_calc IMPLEMENTATION.
+  METHOD constructor.
+    mo_svc = io_svc.
+  ENDMETHOD.
+  METHOD total_for_pair.
+    rv_sum = mo_svc->get_price( iv_id = iv_a ) + mo_svc->zif_s2_price_svc~get_price( iv_b ).
+  ENDMETHOD.
+ENDCLASS.
+
+CLASS ltcl_td_suite DEFINITION FOR TESTING RISK LEVEL HARMLESS DURATION SHORT.
+  PRIVATE SECTION.
+    METHODS test_stub_match_export_raise_and_verify_pass FOR TESTING.
+    METHODS test_verify_fails_on_wrong_count FOR TESTING.
+    METHODS test_verify_fails_on_never_called FOR TESTING.
+    METHODS test_verify_fails_on_at_least FOR TESTING.
+ENDCLASS.
+
+CLASS ltcl_td_suite IMPLEMENTATION.
+  METHOD test_stub_match_export_raise_and_verify_pass.
+    DATA lo_dbl TYPE REF TO zif_s2_price_svc.
+    lo_dbl ?= cl_abap_testdouble=>create( 'ZIF_S2_PRICE_SVC' ).
+
+    " Check IS INSTANCE OF & CAST compatibility
+    cl_abap_unit_assert=>assert_true( xsdbool( lo_dbl IS INSTANCE OF zif_s2_price_svc ) ).
+    cl_abap_unit_assert=>assert_true( xsdbool( lo_dbl IS INSTANCE OF object ) ).
+    cl_abap_unit_assert=>assert_false( xsdbool( lo_dbl IS INSTANCE OF zif_s2_other ) ).
+
+    DATA lv_cast_err TYPE abap_bool.
+    TRY.
+        DATA(lo_bad) = CAST zif_s2_other( lo_dbl ).
+      CATCH cx_sy_move_cast_error.
+        lv_cast_err = abap_true.
+    ENDTRY.
+    cl_abap_unit_assert=>assert_true( lv_cast_err ).
+
+    " Named OBJECT_NAME + CAST works too
+    DATA(lo_dbl2) = CAST zif_s2_price_svc( cl_abap_testdouble=>create( object_name = 'ZIF_S2_PRICE_SVC' ) ).
+    cl_abap_unit_assert=>assert_bound( lo_dbl2 ).
+
+    " Configure stub rules: last matching rule wins, exact arg matching + expectations
+    cl_abap_testdouble=>configure_call( lo_dbl )->returning( 50 ).
+    lo_dbl->get_price( iv_id = 'A' ).
+
+    " Override 'A' with 100 and expect called once
+    cl_abap_testdouble=>configure_call( lo_dbl )->returning( 100 )->and_expect( )->is_called_once( ).
+    lo_dbl->get_price( iv_id = 'A' ).
+
+    " 'B' -> 250, expected called once
+    cl_abap_testdouble=>configure_call( lo_dbl )->returning( value = 250 )->and_expect( )->is_called_times( 1 ).
+    lo_dbl->get_price( iv_id = 'B' ).
+
+    " 'ERR' -> raises custom exception
+    cl_abap_testdouble=>configure_call( lo_dbl )->raising_exception( NEW zcx_s2_price_err( ) ).
+    lo_dbl->get_price( iv_id = 'ERR' ).
+
+    " EXPORTING & CHANGING via SET_PARAMETER + IGNORE_PARAMETER
+    cl_abap_testdouble=>configure_call( lo_dbl
+      )->ignore_parameter( name = 'IV_ID'
+      )->set_parameter( name = 'EV_LABEL' value = 'Widget'
+      )->set_parameter( name = 'CV_HITS' value = 7
+      )->and_expect( )->is_called_at_least_times( 2 ).
+    DATA lv_dummy_lbl TYPE string.
+    DATA lv_dummy_hits TYPE i.
+    lo_dbl->fetch_details(
+      EXPORTING iv_id    = 'IGNORED'
+      IMPORTING ev_label = lv_dummy_lbl
+      CHANGING  cv_hits  = lv_dummy_hits ).
+
+    " IS_NEVER_CALLED + IGNORE_ALL_PARAMETERS
+    cl_abap_testdouble=>configure_call( lo_dbl )->ignore_all_parameters( )->and_expect( )->is_never_called( ).
+    lo_dbl->audit_ping( iv_code = 'ANY' ).
+
+    " Exercise production class using mock
+    DATA(lo_calc) = NEW zcl_s2_order_calc( lo_dbl ).
+    cl_abap_unit_assert=>assert_equals( act = lo_calc->total_for_pair( iv_a = 'A' iv_b = 'B' ) exp = 350 ).
+    " Unmatched argument returns typed initial value (0)
+    cl_abap_unit_assert=>assert_equals( act = lo_dbl->get_price( iv_id = 'UNKNOWN' ) exp = 0 ).
+
+    " Exercise configured EXPORTING/CHANGING twice (with different ignored iv_id)
+    DATA lv_lbl TYPE string.
+    DATA lv_hits TYPE i VALUE 1.
+    lo_dbl->fetch_details( EXPORTING iv_id = 'X1' IMPORTING ev_label = lv_lbl CHANGING cv_hits = lv_hits ).
+    cl_abap_unit_assert=>assert_equals( act = lv_lbl exp = 'Widget' ).
+    cl_abap_unit_assert=>assert_equals( act = lv_hits exp = 7 ).
+    lo_dbl->fetch_details( EXPORTING iv_id = 'X2' IMPORTING ev_label = lv_lbl CHANGING cv_hits = lv_hits ).
+
+    " Exercise configured exception
+    DATA lv_raised TYPE abap_bool.
+    TRY.
+        lo_dbl->get_price( iv_id = 'ERR' ).
+      CATCH zcx_s2_price_err.
+        lv_raised = abap_true.
+    ENDTRY.
+    cl_abap_unit_assert=>assert_true( lv_raised ).
+
+    " All expectations satisfied -> passes!
+    cl_abap_testdouble=>verify_expectations( lo_dbl ).
+  ENDMETHOD.
+
+  METHOD test_verify_fails_on_wrong_count.
+    DATA(lo_dbl) = CAST zif_s2_price_svc( cl_abap_testdouble=>create( 'ZIF_S2_PRICE_SVC' ) ).
+    cl_abap_testdouble=>configure_call( lo_dbl )->returning( 10 )->and_expect( )->is_called_times( 2 ).
+    lo_dbl->get_price( iv_id = 'A' ).
+    lo_dbl->get_price( iv_id = 'A' ).
+    cl_abap_testdouble=>verify_expectations( lo_dbl ).
+  ENDMETHOD.
+
+  METHOD test_verify_fails_on_never_called.
+    DATA(lo_dbl) = CAST zif_s2_price_svc( cl_abap_testdouble=>create( 'ZIF_S2_PRICE_SVC' ) ).
+    cl_abap_testdouble=>configure_call( lo_dbl )->ignore_all_parameters( )->and_expect( )->is_never_called( ).
+    lo_dbl->audit_ping( iv_code = 'X' ).
+    lo_dbl->audit_ping( iv_code = 'Y' ).
+    cl_abap_testdouble=>verify_expectations( lo_dbl ).
+  ENDMETHOD.
+
+  METHOD test_verify_fails_on_at_least.
+    DATA(lo_dbl) = CAST zif_s2_price_svc( cl_abap_testdouble=>create( 'ZIF_S2_PRICE_SVC' ) ).
+    cl_abap_testdouble=>configure_call( lo_dbl )->returning( 1 )->and_expect( )->is_called_at_least_times( 3 ).
+    lo_dbl->get_price( iv_id = 'Z' ).
+    lo_dbl->get_price( iv_id = 'Z' ).
+    cl_abap_testdouble=>verify_expectations( lo_dbl ).
+  ENDMETHOD.
+ENDCLASS.
+"#;
+        let (ws, res) = run_sources(
+            &[SourceFileInput {
+                name: "zcl_s2_td.clas.abap".into(),
+                content: code.into(),
+            }],
+            VmConfig::default(),
+            true,
+        );
+        assert!(
+            !ws.has_errors(),
+            "unexpected diagnostics: {:?}",
+            ws.diagnostics
+        );
+        let exec = res.unwrap();
+        assert!(exec.runtime_error.is_none());
+        assert_eq!(exec.unit_tests.len(), 4);
+
+        assert!(
+            exec.unit_tests[0].passed,
+            "passing testdouble test failed: {:?}",
+            exec.unit_tests[0]
+        );
+        assert!(!exec.unit_tests[1].passed);
+        assert_eq!(exec.unit_tests[1].expected.as_deref(), Some("2"));
+        assert_eq!(exec.unit_tests[1].actual.as_deref(), Some("1"));
+
+        assert!(!exec.unit_tests[2].passed);
+        assert_eq!(exec.unit_tests[2].expected.as_deref(), Some("0"));
+        assert_eq!(exec.unit_tests[2].actual.as_deref(), Some("1"));
+
+        assert!(!exec.unit_tests[3].passed);
+        assert_eq!(exec.unit_tests[3].expected.as_deref(), Some(">= 3"));
+        assert_eq!(exec.unit_tests[3].actual.as_deref(), Some("1"));
+    }
+
+    #[test]
+    fn s2_wt3_test_seam_and_test_injection() {
+        let code = r#"
+CLASS zcl_s2_tax_engine DEFINITION PUBLIC FINAL CREATE PUBLIC.
+  PUBLIC SECTION.
+    INTERFACES if_oo_adt_classrun.
+    DATA mv_audit TYPE string.
+    METHODS compute_total
+      IMPORTING iv_base TYPE i
+      RETURNING VALUE(rv_total) TYPE i.
+ENDCLASS.
+
+CLASS zcl_s2_tax_engine IMPLEMENTATION.
+  METHOD if_oo_adt_classrun~main.
+    DATA(lv_res) = compute_total( 100 ).
+    out->write( |prod={ lv_res };audit={ mv_audit }| ).
+  ENDMETHOD.
+
+  METHOD compute_total.
+    DATA lv_tax TYPE i.
+    TEST-SEAM calc_tax.
+      lv_tax = iv_base * 20 / 100.
+    END-TEST-SEAM.
+
+    TEST-SEAM audit_log.
+      mv_audit = 'DEFAULT_AUDIT'.
+    END-TEST-SEAM.
+
+    rv_total = iv_base + lv_tax.
+  ENDMETHOD.
+ENDCLASS.
+
+CLASS ltcl_seam_test DEFINITION FOR TESTING RISK LEVEL HARMLESS DURATION SHORT.
+  PRIVATE SECTION.
+    METHODS test_default_seam FOR TESTING.
+    METHODS test_injected_and_empty_noop FOR TESTING.
+    METHODS test_cleared_between_methods FOR TESTING.
+    METHODS test_injection_with_loop_synthetics FOR TESTING.
+ENDCLASS.
+
+CLASS ltcl_seam_test IMPLEMENTATION.
+  METHOD test_default_seam.
+    DATA(lo_cut) = NEW zcl_s2_tax_engine( ).
+    cl_abap_unit_assert=>assert_equals( act = lo_cut->compute_total( 100 ) exp = 120 ).
+    cl_abap_unit_assert=>assert_equals( act = lo_cut->mv_audit exp = 'DEFAULT_AUDIT' ).
+  ENDMETHOD.
+
+  METHOD test_injected_and_empty_noop.
+    TEST-INJECTION calc_tax.
+      lv_tax = 99.
+    END-TEST-INJECTION.
+    TEST-INJECTION audit_log.
+    END-TEST-INJECTION.
+
+    DATA(lo_cut) = NEW zcl_s2_tax_engine( ).
+    cl_abap_unit_assert=>assert_equals( act = lo_cut->compute_total( 100 ) exp = 199 ).
+    cl_abap_unit_assert=>assert_initial( act = lo_cut->mv_audit ).
+  ENDMETHOD.
+
+  METHOD test_cleared_between_methods.
+    DATA(lo_cut) = NEW zcl_s2_tax_engine( ).
+    cl_abap_unit_assert=>assert_equals( act = lo_cut->compute_total( 100 ) exp = 120 ).
+    cl_abap_unit_assert=>assert_equals( act = lo_cut->mv_audit exp = 'DEFAULT_AUDIT' ).
+  ENDMETHOD.
+
+  METHOD test_injection_with_loop_synthetics.
+    TEST-INJECTION calc_tax.
+      DO 3 TIMES.
+        lv_tax += 10.
+      ENDDO.
+    END-TEST-INJECTION.
+
+    DATA(lo_cut) = NEW zcl_s2_tax_engine( ).
+    cl_abap_unit_assert=>assert_equals( act = lo_cut->compute_total( 100 ) exp = 130 ).
+  ENDMETHOD.
+ENDCLASS.
+"#;
+        let (ws, res) = run_sources(
+            &[SourceFileInput {
+                name: "zcl_s2_tax_engine.clas.abap".into(),
+                content: code.into(),
+            }],
+            VmConfig::default(),
+            true,
+        );
+        assert!(
+            !ws.has_errors(),
+            "unexpected diagnostics: {:?}",
+            ws.diagnostics
+        );
+        let exec = res.unwrap();
+        assert!(
+            exec.runtime_error.is_none(),
+            "runtime error: {:?}",
+            exec.runtime_error
+        );
+        // Normal classrun executes default seam!
+        assert_eq!(exec.console.plain_text(), "prod=120;audit=DEFAULT_AUDIT");
+        assert_eq!(exec.unit_tests.len(), 4);
+        for ut in &exec.unit_tests {
+            assert!(
+                ut.passed,
+                "seam test {} failed: {:?}",
+                ut.method_name, ut.failure_message
+            );
+        }
+    }
 }

@@ -503,6 +503,14 @@ pub enum HirStmtKind {
     },
     CommitWork,
     RollbackWork,
+    TestSeam {
+        name: String,
+        body: Vec<HirStmt>,
+    },
+    TestInjection {
+        name: String,
+        body: Vec<HirStmt>,
+    },
     BreakPoint,
 }
 
