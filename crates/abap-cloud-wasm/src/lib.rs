@@ -9,22 +9,158 @@
 pub mod wasm;
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 
+use abap_cloud_aff::{AffObjectType, DEFAULT_PACKAGE, scaffold_object, validate_object_creation};
 use abap_cloud_hir::{
-    CloudDiagnostic, DefinitionLocation, ExecutionMode, ExternalTableDef, HighlightSpan, HoverInfo,
-    ReferenceLocation, SignatureHelp, SourceFileInput, complete_at, expand_scratchpad_to_adt_class,
-    find_definition_at, find_references_at, format_source, highlight_source, hover_at,
-    lower_workspace, lower_workspace_with_tables, signature_help_at,
+    AppliedQuickFix, CloudDiagnostic, DefinitionLocation, ExecutionMode, ExternalTableDef,
+    HighlightSpan, HoverInfo, ReferenceLocation, SignatureHelp, SourceFileInput, apply_quick_fixes,
+    complete_at, expand_scratchpad_to_adt_class, find_definition_at, find_references_at,
+    format_source, highlight_source, hover_at, lower_workspace, lower_workspace_with_tables,
+    signature_help_at,
 };
 use abap_cloud_vm::{
-    CompiledProgram, DataPreviewResult, DebugSessionTrace, ExecutionResult, HARD_MAX_PREVIEW_ROWS,
-    HARD_MAX_TRACE_STEPS, HttpInvokeResult, HttpRequestData, JsonKeyMode, ODataServiceInfo,
-    RuntimeContext, ScriptInvokeResult, SqlDialect, TableDelta, Vm, VmConfig,
-    analyze_method_table_access, compile_dml_delta_to_sql, compile_query_plan_with_string_params,
-    compile_workspace, disassemble_program,
+    CompiledProgram, ConsoleEntry, DataPreviewResult, DebugSessionTrace, ExecutionResult,
+    HARD_MAX_PREVIEW_ROWS, HARD_MAX_TRACE_STEPS, HttpInvokeResult, HttpRequestData, JsonKeyMode,
+    ODataServiceInfo, RapRaisedEvent, RuntimeContext, ScriptInvokeResult, SqlDialect, TableDelta,
+    Vm, VmConfig, analyze_method_table_access, compile_dml_delta_to_sql,
+    compile_query_plan_with_string_params, compile_workspace, disassemble_program,
 };
 use serde::{Deserialize, Serialize};
+
+/// User-friendly runtime context accepted by `runWorkspaceJson`, `debugWorkspaceJson`,
+/// and `previewEntityJson`.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WasmRuntimeContext {
+    #[serde(default, alias = "uname")]
+    pub user: Option<String>,
+    #[serde(default)]
+    pub roles: Vec<String>,
+    #[serde(default, alias = "datum")]
+    pub date: Option<String>,
+    #[serde(default)]
+    pub timezone: Option<String>,
+    #[serde(default, alias = "langu")]
+    pub locale: Option<String>,
+    #[serde(default, alias = "mandt")]
+    pub tenant: Option<String>,
+    #[serde(default)]
+    pub uzeit: Option<String>,
+    #[serde(default)]
+    pub sysid: Option<String>,
+    #[serde(default)]
+    pub uuid_seed: Option<u64>,
+    #[serde(default)]
+    pub seed_dmo: Option<bool>,
+}
+
+/// Optional ABAP Unit test filter (`{ className?, methodName? }` or `{ testClass?, testMethod? }`).
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UnitTestFilter {
+    #[serde(default, alias = "testClass")]
+    pub class_name: Option<String>,
+    #[serde(default, alias = "testMethod")]
+    pub method_name: Option<String>,
+}
+
+fn normalize_abap_date(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let bytes = trimmed.as_bytes();
+    if bytes.len() == 10 && bytes[4] == b'-' && bytes[7] == b'-' {
+        Some(format!(
+            "{}{}{}",
+            &trimmed[0..4],
+            &trimmed[5..7],
+            &trimmed[8..10]
+        ))
+    } else {
+        Some(trimmed.to_owned())
+    }
+}
+
+fn build_vm_with_wasm_context<'p>(
+    prog: &'p CompiledProgram,
+    cfg: VmConfig,
+    wasm_ctx: Option<&WasmRuntimeContext>,
+) -> Vm<'p> {
+    let Some(ctx) = wasm_ctx else {
+        return Vm::new(prog, cfg);
+    };
+    let norm_date = ctx.date.as_deref().and_then(normalize_abap_date);
+    let langu = ctx
+        .locale
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|s| s.chars().next())
+        .map(|c| c.to_ascii_uppercase().to_string());
+    let rt_ctx = RuntimeContext {
+        uname: ctx
+            .user
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned),
+        mandt: ctx
+            .tenant
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned),
+        datum: norm_date.clone(),
+        uzeit: ctx
+            .uzeit
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned),
+        langu,
+        sysid: ctx
+            .sysid
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned),
+        uuid_seed: ctx.uuid_seed,
+        seed_dmo: ctx.seed_dmo.unwrap_or(true),
+        roles: ctx.roles.clone(),
+        ..RuntimeContext::default()
+    };
+    let mut vm = Vm::with_context(prog, cfg, &rt_ctx);
+    if let Some(d) = norm_date {
+        vm.set_user_date(d);
+    }
+    if let Some(tz) = ctx
+        .timezone
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        vm.set_user_timezone(tz);
+    }
+    vm
+}
+
+fn resolve_test_filter<'a>(
+    test_class: Option<&'a str>,
+    test_method: Option<&'a str>,
+    test_filter: Option<&'a UnitTestFilter>,
+) -> (Option<&'a str>, Option<&'a str>) {
+    let cls = test_class
+        .or_else(|| test_filter.and_then(|f| f.class_name.as_deref()))
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let meth = test_method
+        .or_else(|| test_filter.and_then(|f| f.method_name.as_deref()))
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    (cls, meth)
+}
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -32,6 +168,12 @@ pub struct WorkspaceRequest {
     pub files: Vec<SourceFileInput>,
     #[serde(default)]
     pub run_unit_tests: bool,
+    #[serde(default)]
+    pub test_class: Option<String>,
+    #[serde(default)]
+    pub test_method: Option<String>,
+    #[serde(default)]
+    pub test_filter: Option<UnitTestFilter>,
     #[serde(default)]
     pub max_fuel: Option<u64>,
     #[serde(default)]
@@ -42,6 +184,8 @@ pub struct WorkspaceRequest {
     pub entry_class: Option<String>,
     #[serde(default)]
     pub active_file: Option<String>,
+    #[serde(default)]
+    pub context: Option<WasmRuntimeContext>,
 }
 
 #[derive(Debug, Serialize)]
@@ -164,14 +308,32 @@ pub fn run_workspace_json(req_json: &str) -> String {
     }
     let cfg = cfg.clamped();
 
-    let prog = compile_workspace(&ws);
+    let (filter_class, filter_method) = resolve_test_filter(
+        req.test_class.as_deref(),
+        req.test_method.as_deref(),
+        req.test_filter.as_ref(),
+    );
+
+    let mut prog = compile_workspace(&ws);
+    if req.run_unit_tests
+        && let Some(fc) = filter_class
+    {
+        prog.test_classes.retain(|tc| tc.eq_ignore_ascii_case(fc));
+    }
     let entry_cls = prog.resolve_entrypoint(req.entry_class.as_deref(), req.active_file.as_deref());
-    let mut vm = Vm::new(&prog, cfg);
+    let mut vm = build_vm_with_wasm_context(&prog, cfg, req.context.as_ref());
     if !req.tables.is_empty() {
         vm.load_table_rows(&req.tables);
     }
     let before_snap = (!req.run_unit_tests).then(|| vm.snapshot_all_tables());
-    let exec = vm.execute_with_entrypoint(entry_cls.as_deref(), req.run_unit_tests);
+    let mut exec = vm.execute_with_entrypoint(entry_cls.as_deref(), req.run_unit_tests);
+    if req.run_unit_tests && (filter_class.is_some() || filter_method.is_some()) {
+        exec.unit_tests.retain(|u| {
+            let class_ok = filter_class.is_none_or(|fc| u.class_name.eq_ignore_ascii_case(fc));
+            let method_ok = filter_method.is_none_or(|fm| u.method_name.eq_ignore_ascii_case(fm));
+            class_ok && method_ok
+        });
+    }
     let plain = exec.console.plain_text();
     let ok = exec.runtime_error.is_none() && exec.unit_tests.iter().all(|u| u.passed);
     let (table_deltas, updated_tables) = if ok && let Some(snap) = &before_snap {
@@ -309,6 +471,10 @@ pub struct PreviewRequest {
     pub max_rows: usize,
     #[serde(default)]
     pub tables: HashMap<String, Vec<serde_json::Value>>,
+    #[serde(default)]
+    pub context: Option<WasmRuntimeContext>,
+    #[serde(default)]
+    pub privileged_access: Option<bool>,
 }
 
 fn default_preview_limit() -> usize {
@@ -327,7 +493,44 @@ pub struct PreviewResponse {
     pub error: Option<String>,
 }
 
+fn build_dcl_preview_helper_abap(
+    entity_name: &str,
+    params: &HashMap<String, String>,
+    max_rows: usize,
+) -> Result<String, String> {
+    let trimmed = entity_name.trim();
+    if trimmed.is_empty()
+        || !trimmed
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '/'))
+    {
+        return Err(format!("Invalid entity name for preview: `{entity_name}`"));
+    }
+    let param_clause = if params.is_empty() {
+        String::new()
+    } else {
+        let mut pairs: Vec<(&String, &String)> = params.iter().collect();
+        pairs.sort_by(|a, b| a.0.cmp(b.0));
+        let mut rendered = Vec::with_capacity(pairs.len());
+        for (k, v) in pairs {
+            let pk = k.trim();
+            if pk.is_empty() || !pk.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+                return Err(format!("Invalid CDS view parameter name: `{k}`"));
+            }
+            let escaped = v.replace('\'', "''");
+            rendered.push(format!("{pk} = '{escaped}'"));
+        }
+        format!("( {} )", rendered.join(", "))
+    };
+    Ok(format!(
+        "CLASS zcl_wasm_dcl_preview DEFINITION PUBLIC FINAL CREATE PUBLIC.\n  PUBLIC SECTION.\n    INTERFACES if_oo_adt_classrun.\nENDCLASS.\nCLASS zcl_wasm_dcl_preview IMPLEMENTATION.\n  METHOD if_oo_adt_classrun~main.\n    SELECT FROM {trimmed}{param_clause}\n      FIELDS *\n      INTO TABLE @DATA(lt_preview)\n      UP TO {max_rows} ROWS.\n    out->write( lt_preview ).\n  ENDMETHOD.\nENDCLASS.\n"
+    ))
+}
+
 /// Execute ADT-style `F8` Data Preview on a workspace CDS View Entity or `/DMO/*` database table.
+///
+/// Defaults to `privilegedAccess: true` for ADT F8 compatibility; pass `privilegedAccess: false`
+/// together with `context` (`user`, `roles`, ...) to enforce CDS DCL row-level authorization.
 #[must_use]
 pub fn preview_entity_json(req_json: &str) -> String {
     let req: PreviewRequest = match serde_json::from_str(req_json) {
@@ -356,34 +559,129 @@ pub fn preview_entity_json(req_json: &str) -> String {
         .filter(|s| !s.trim().is_empty())
         .or_else(|| ws.cds_views.first().map(|v| v.name.clone()))
         .unwrap_or_else(|| "/DMO/TRAVEL".into());
+    let clamped_rows = req.max_rows.clamp(1, HARD_MAX_PREVIEW_ROWS);
+    let privileged = req.privileged_access.unwrap_or(true);
 
     let prog = compile_workspace(&ws);
-    let mut vm = Vm::new(&prog, VmConfig::default());
-    if !req.tables.is_empty() {
-        vm.load_table_rows(&req.tables);
+    if privileged {
+        let mut vm = build_vm_with_wasm_context(&prog, VmConfig::default(), req.context.as_ref());
+        if !req.tables.is_empty() {
+            vm.load_table_rows(&req.tables);
+        }
+        return match vm.preview_entity(&target_entity, &req.params, clamped_rows) {
+            Ok(prev) => serde_json::to_string(&PreviewResponse {
+                ok: true,
+                diagnostics: ws.diagnostics,
+                available_entities,
+                preview: Some(prev),
+                error: None,
+            })
+            .unwrap_or_else(|e| err_json(e.to_string())),
+            Err(rerr) => serde_json::to_string(&PreviewResponse {
+                ok: false,
+                diagnostics: ws.diagnostics,
+                available_entities,
+                preview: None,
+                error: Some(format!("{}: {}", rerr.exception_class, rerr.message)),
+            })
+            .unwrap_or_else(|e| err_json(e.to_string())),
+        };
     }
-    match vm.preview_entity(
-        &target_entity,
-        &req.params,
-        req.max_rows.clamp(1, HARD_MAX_PREVIEW_ROWS),
-    ) {
-        Ok(prev) => serde_json::to_string(&PreviewResponse {
-            ok: true,
+
+    // Non-privileged preview (`privilegedAccess: false`): fetch column metadata via privileged 1-row
+    // schema probe, then run an unprivileged ABAP SQL `SELECT` so CDS DCL rules apply!
+    let mut meta_vm = build_vm_with_wasm_context(&prog, VmConfig::default(), req.context.as_ref());
+    if !req.tables.is_empty() {
+        meta_vm.load_table_rows(&req.tables);
+    }
+    let meta = match meta_vm.preview_entity(&target_entity, &req.params, 1) {
+        Ok(m) => m,
+        Err(rerr) => {
+            return serde_json::to_string(&PreviewResponse {
+                ok: false,
+                diagnostics: ws.diagnostics,
+                available_entities,
+                preview: None,
+                error: Some(format!("{}: {}", rerr.exception_class, rerr.message)),
+            })
+            .unwrap_or_else(|e| err_json(e.to_string()));
+        }
+    };
+
+    let helper_src = match build_dcl_preview_helper_abap(&target_entity, &req.params, clamped_rows)
+    {
+        Ok(src) => src,
+        Err(msg) => {
+            return serde_json::to_string(&PreviewResponse {
+                ok: false,
+                diagnostics: ws.diagnostics,
+                available_entities,
+                preview: None,
+                error: Some(msg),
+            })
+            .unwrap_or_else(|e| err_json(e.to_string()));
+        }
+    };
+    let mut preview_files = req.files;
+    preview_files.push(SourceFileInput {
+        name: "zcl_wasm_dcl_preview.clas.abap".into(),
+        content: helper_src,
+    });
+    let dcl_ws = lower_workspace(&preview_files);
+    if dcl_ws.has_errors() {
+        return serde_json::to_string(&PreviewResponse {
+            ok: false,
             diagnostics: ws.diagnostics,
             available_entities,
-            preview: Some(prev),
-            error: None,
+            preview: None,
+            error: Some(format!(
+                "Failed to compile DCL-enforced preview query for `{target_entity}`."
+            )),
         })
-        .unwrap_or_else(|e| err_json(e.to_string())),
-        Err(rerr) => serde_json::to_string(&PreviewResponse {
+        .unwrap_or_else(|e| err_json(e.to_string()));
+    }
+    let dcl_prog = compile_workspace(&dcl_ws);
+    let mut dcl_vm =
+        build_vm_with_wasm_context(&dcl_prog, VmConfig::default(), req.context.as_ref());
+    if !req.tables.is_empty() {
+        dcl_vm.load_table_rows(&req.tables);
+    }
+    let exec = dcl_vm.execute_with_entrypoint(Some("ZCL_WASM_DCL_PREVIEW"), false);
+    if let Some(rerr) = exec.runtime_error {
+        return serde_json::to_string(&PreviewResponse {
             ok: false,
             diagnostics: ws.diagnostics,
             available_entities,
             preview: None,
             error: Some(format!("{}: {}", rerr.exception_class, rerr.message)),
         })
-        .unwrap_or_else(|e| err_json(e.to_string())),
+        .unwrap_or_else(|e| err_json(e.to_string()));
     }
+    let rows = exec
+        .console
+        .entries
+        .into_iter()
+        .find_map(|entry| match entry {
+            ConsoleEntry::Table { rows, .. } => Some(rows),
+            _ => None,
+        })
+        .unwrap_or_default();
+    let row_count = rows.len();
+    serde_json::to_string(&PreviewResponse {
+        ok: true,
+        diagnostics: ws.diagnostics,
+        available_entities,
+        preview: Some(DataPreviewResult {
+            entity_name: meta.entity_name,
+            label: meta.label,
+            columns: meta.columns,
+            rows,
+            row_count,
+            fuel_used: exec.fuel_used,
+        }),
+        error: None,
+    })
+    .unwrap_or_else(|e| err_json(e.to_string()))
 }
 
 #[derive(Debug, Deserialize)]
@@ -392,6 +690,12 @@ pub struct DebugRequest {
     pub files: Vec<SourceFileInput>,
     #[serde(default)]
     pub run_unit_tests: bool,
+    #[serde(default)]
+    pub test_class: Option<String>,
+    #[serde(default)]
+    pub test_method: Option<String>,
+    #[serde(default)]
+    pub test_filter: Option<UnitTestFilter>,
     #[serde(default)]
     pub max_fuel: Option<u64>,
     #[serde(default = "default_max_trace_steps")]
@@ -402,6 +706,8 @@ pub struct DebugRequest {
     pub entry_class: Option<String>,
     #[serde(default)]
     pub active_file: Option<String>,
+    #[serde(default)]
+    pub context: Option<WasmRuntimeContext>,
 }
 
 fn default_max_trace_steps() -> usize {
@@ -440,17 +746,35 @@ pub fn debug_workspace_json(req_json: &str) -> String {
     }
     let cfg = cfg.clamped();
 
-    let prog = compile_workspace(&ws);
+    let (filter_class, filter_method) = resolve_test_filter(
+        req.test_class.as_deref(),
+        req.test_method.as_deref(),
+        req.test_filter.as_ref(),
+    );
+
+    let mut prog = compile_workspace(&ws);
+    if req.run_unit_tests
+        && let Some(fc) = filter_class
+    {
+        prog.test_classes.retain(|tc| tc.eq_ignore_ascii_case(fc));
+    }
     let entry_cls = prog.resolve_entrypoint(req.entry_class.as_deref(), req.active_file.as_deref());
-    let mut vm = Vm::new(&prog, cfg);
+    let mut vm = build_vm_with_wasm_context(&prog, cfg, req.context.as_ref());
     if !req.tables.is_empty() {
         vm.load_table_rows(&req.tables);
     }
-    let trace = vm.execute_with_trace_and_entrypoint(
+    let mut trace = vm.execute_with_trace_and_entrypoint(
         entry_cls.as_deref(),
         req.run_unit_tests,
         req.max_trace_steps.clamp(10, HARD_MAX_TRACE_STEPS),
     );
+    if req.run_unit_tests && (filter_class.is_some() || filter_method.is_some()) {
+        trace.execution.unit_tests.retain(|u| {
+            let class_ok = filter_class.is_none_or(|fc| u.class_name.eq_ignore_ascii_case(fc));
+            let method_ok = filter_method.is_none_or(|fm| u.method_name.eq_ignore_ascii_case(fm));
+            class_ok && method_ok
+        });
+    }
     let ok = trace.execution.runtime_error.is_none();
 
     serde_json::to_string(&DebugResponse {
@@ -536,19 +860,290 @@ pub fn signature_help_at_json(req_json: &str) -> String {
         .unwrap_or_else(|e| err_json(e.to_string()))
 }
 
+// ─── Quick Fixes & AFF Object Scaffolding Exports ────────────────────────────
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ApplyQuickFixesRequest {
+    pub files: Vec<SourceFileInput>,
+    #[serde(default)]
+    pub file_name: Option<String>,
+    #[serde(default)]
+    pub codes: Vec<String>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PatchedFile {
+    pub name: String,
+    pub content: String,
+    pub applied: Vec<AppliedQuickFix>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ApplyQuickFixesResponse {
+    pub ok: bool,
+    pub patched_files: Vec<PatchedFile>,
+    pub applied_count: usize,
+}
+
+/// Apply deterministic ABAP Cloud Gatekeeper Quick Fixes across workspace files (optionally
+/// filtered by `fileName` and/or diagnostic `codes`).
+#[must_use]
+pub fn apply_quick_fixes_json(req_json: &str) -> String {
+    let req: ApplyQuickFixesRequest = match serde_json::from_str(req_json) {
+        Ok(r) => r,
+        Err(e) => return err_json(format!("invalid applyQuickFixes request JSON: {e}")),
+    };
+    let ws = lower_workspace(&req.files);
+    let mut diags_by_file: HashMap<String, Vec<CloudDiagnostic>> = HashMap::new();
+    for d in ws.diagnostics {
+        diags_by_file.entry(d.loc.file.clone()).or_default().push(d);
+    }
+
+    let target_file = req
+        .file_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let mut patched_files = Vec::new();
+    let mut applied_count = 0usize;
+
+    for f in &req.files {
+        if let Some(tf) = target_file
+            && !f.name.eq_ignore_ascii_case(tf)
+        {
+            continue;
+        }
+        let Some(file_diags) = diags_by_file.remove(&f.name) else {
+            continue;
+        };
+        let (updated, applied) = apply_quick_fixes(&f.content, &file_diags, &req.codes);
+        if !applied.is_empty() {
+            applied_count += applied.len();
+            patched_files.push(PatchedFile {
+                name: f.name.clone(),
+                content: updated,
+                applied,
+            });
+        }
+    }
+
+    serde_json::to_string(&ApplyQuickFixesResponse {
+        ok: true,
+        patched_files,
+        applied_count,
+    })
+    .unwrap_or_else(|e| err_json(e.to_string()))
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ObjectTypeInfo {
+    pub code: &'static str,
+    pub description: &'static str,
+    pub default_extension: String,
+    pub acds_extension: String,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ListObjectTypesResponse {
+    pub ok: bool,
+    pub object_types: Vec<ObjectTypeInfo>,
+}
+
+/// List all creatable ABAP Cloud AFF object types with code, description, and default extension.
+#[must_use]
+pub fn list_object_types_json() -> String {
+    let object_types = AffObjectType::all()
+        .iter()
+        .map(|ty| ObjectTypeInfo {
+            code: ty.code(),
+            description: ty.description(),
+            default_extension: ty
+                .main_file_name("x", false)
+                .strip_prefix('x')
+                .unwrap_or_default()
+                .to_owned(),
+            acds_extension: ty
+                .main_file_name("x", true)
+                .strip_prefix('x')
+                .unwrap_or_default()
+                .to_owned(),
+        })
+        .collect();
+    serde_json::to_string(&ListObjectTypesResponse {
+        ok: true,
+        object_types,
+    })
+    .unwrap_or_else(|e| err_json(e.to_string()))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ValidateObjectCreationRequest {
+    pub object_type: String,
+    pub object_name: String,
+    #[serde(default)]
+    pub package: Option<String>,
+}
+
+/// Validate a candidate ABAP Cloud object name and package against playground namespace rules.
+#[must_use]
+pub fn validate_object_creation_json(req_json: &str) -> String {
+    let req: ValidateObjectCreationRequest = match serde_json::from_str(req_json) {
+        Ok(r) => r,
+        Err(e) => return err_json(format!("invalid validateObjectCreation request JSON: {e}")),
+    };
+    let Some(obj_type) = AffObjectType::parse(&req.object_type) else {
+        return serde_json::json!({
+            "ok": false,
+            "errors": [{
+                "code": "UNSUPPORTED_OBJECT_TYPE",
+                "message": format!("Unsupported ABAP Cloud object type `{}`.", req.object_type)
+            }]
+        })
+        .to_string();
+    };
+    match validate_object_creation(obj_type, &req.object_name, req.package.as_deref()) {
+        Ok(valid_name) => serde_json::json!({
+            "ok": true,
+            "objectType": obj_type.code(),
+            "objectName": valid_name,
+            "package": req.package.as_deref().map(str::trim).filter(|s| !s.is_empty()).unwrap_or(DEFAULT_PACKAGE),
+            "errors": []
+        })
+        .to_string(),
+        Err(errors) => serde_json::json!({
+            "ok": false,
+            "objectType": obj_type.code(),
+            "objectName": req.object_name,
+            "errors": errors
+        })
+        .to_string(),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScaffoldObjectRequest {
+    pub object_type: String,
+    pub object_name: String,
+    #[serde(default)]
+    pub package: Option<String>,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub interfaces: Vec<String>,
+    #[serde(default)]
+    pub include_test_class: bool,
+    #[serde(default)]
+    pub use_acds: bool,
+}
+
+/// Validate and scaffold clean-core ABAP Cloud AFF skeleton file(s) for a new object.
+#[must_use]
+pub fn scaffold_object_json(req_json: &str) -> String {
+    let req: ScaffoldObjectRequest = match serde_json::from_str(req_json) {
+        Ok(r) => r,
+        Err(e) => return err_json(format!("invalid scaffoldObject request JSON: {e}")),
+    };
+    let Some(obj_type) = AffObjectType::parse(&req.object_type) else {
+        return serde_json::json!({
+            "ok": false,
+            "errors": [{
+                "code": "UNSUPPORTED_OBJECT_TYPE",
+                "message": format!("Unsupported ABAP Cloud object type `{}`.", req.object_type)
+            }]
+        })
+        .to_string();
+    };
+    let valid_name =
+        match validate_object_creation(obj_type, &req.object_name, req.package.as_deref()) {
+            Ok(n) => n,
+            Err(errors) => {
+                return serde_json::json!({
+                    "ok": false,
+                    "objectType": obj_type.code(),
+                    "objectName": req.object_name,
+                    "errors": errors
+                })
+                .to_string();
+            }
+        };
+    let files = scaffold_object(
+        obj_type,
+        &valid_name,
+        req.description.as_deref(),
+        &req.interfaces,
+        req.include_test_class,
+        req.use_acds,
+    );
+    serde_json::json!({
+        "ok": true,
+        "objectType": obj_type.code(),
+        "objectName": valid_name,
+        "files": files
+    })
+    .to_string()
+}
+
 // ─── Scripting & Microservice Runtime Cache + Exports ────────────────────────
 
-#[derive(Default)]
+/// Deterministic upper bound on cached compiled programs per WASM worker / thread.
+pub const MAX_CACHED_PROGRAMS: usize = 64;
+
 struct ProgramCache {
     next_id: u64,
     programs: HashMap<u64, CompiledProgram>,
+    lru_order: VecDeque<u64>,
+}
+
+impl ProgramCache {
+    fn new() -> Self {
+        Self {
+            next_id: 1,
+            programs: HashMap::new(),
+            lru_order: VecDeque::new(),
+        }
+    }
+
+    fn insert(&mut self, prog: CompiledProgram) -> u64 {
+        while self.programs.len() >= MAX_CACHED_PROGRAMS {
+            if let Some(oldest_id) = self.lru_order.pop_front() {
+                self.programs.remove(&oldest_id);
+            } else {
+                break;
+            }
+        }
+        let id = self.next_id;
+        self.next_id = self.next_id.wrapping_add(1).max(1);
+        self.programs.insert(id, prog);
+        self.lru_order.push_back(id);
+        id
+    }
+
+    fn touch(&mut self, id: u64) {
+        if self.programs.contains_key(&id) {
+            if let Some(pos) = self.lru_order.iter().position(|&x| x == id) {
+                self.lru_order.remove(pos);
+            }
+            self.lru_order.push_back(id);
+        }
+    }
+
+    fn remove(&mut self, id: u64) -> bool {
+        if let Some(pos) = self.lru_order.iter().position(|&x| x == id) {
+            self.lru_order.remove(pos);
+        }
+        self.programs.remove(&id).is_some()
+    }
 }
 
 thread_local! {
-    static PROGRAM_CACHE: RefCell<ProgramCache> = RefCell::new(ProgramCache {
-        next_id: 1,
-        programs: HashMap::new(),
-    });
+    static PROGRAM_CACHE: RefCell<ProgramCache> = RefCell::new(ProgramCache::new());
 }
 
 #[derive(Debug, Deserialize)]
@@ -624,6 +1219,8 @@ pub struct InvokeScriptResponse {
     pub result: Option<ScriptInvokeResult>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    #[serde(default)]
+    pub rap_events: Vec<RapRaisedEvent>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -661,6 +1258,8 @@ pub struct HandleHttpResponse {
     pub error: Option<String>,
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub updated_tables: HashMap<String, Vec<serde_json::Value>>,
+    #[serde(default)]
+    pub rap_events: Vec<RapRaisedEvent>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -736,13 +1335,7 @@ pub fn compile_script_workspace_json(req_json: &str) -> String {
     let services = prog.odata_services();
     let tables = prog.extra_tables.iter().map(|t| t.name.clone()).collect();
 
-    let program_id = PROGRAM_CACHE.with(|cache| {
-        let mut c = cache.borrow_mut();
-        let id = c.next_id;
-        c.next_id = c.next_id.wrapping_add(1).max(1);
-        c.programs.insert(id, prog);
-        id
-    });
+    let program_id = PROGRAM_CACHE.with(|cache| cache.borrow_mut().insert(prog));
 
     serde_json::to_string(&CompileScriptResponse {
         ok: true,
@@ -773,17 +1366,20 @@ pub fn invoke_script_json(req_json: &str) -> String {
         }
         let res =
             vm.invoke_script_method(&req.class_name, &req.method_name, &req.params, req.key_mode);
+        let rap_events = vm.committed_rap_events().to_vec();
         serde_json::to_string(&InvokeScriptResponse {
             ok: res.ok,
             diagnostics,
             result: Some(res),
             error: None,
+            rap_events,
         })
         .unwrap_or_else(|e| err_json(e.to_string()))
     };
 
     if let Some(pid) = req.program_id {
         return PROGRAM_CACHE.with(|cache| {
+            cache.borrow_mut().touch(pid);
             let c = cache.borrow();
             match c.programs.get(&pid) {
                 Some(prog) => run_with_prog(prog, Vec::new()),
@@ -792,6 +1388,7 @@ pub fn invoke_script_json(req_json: &str) -> String {
                     diagnostics: Vec::new(),
                     result: None,
                     error: Some(format!("Unknown or disposed programId `{pid}`")),
+                    rap_events: Vec::new(),
                 })
                 .unwrap_or_else(|e| err_json(e.to_string())),
             }
@@ -810,6 +1407,7 @@ pub fn invoke_script_json(req_json: &str) -> String {
             diagnostics: ws.diagnostics,
             result: None,
             error: Some("Workspace failed ABAP Cloud compilation.".into()),
+            rap_events: Vec::new(),
         })
         .unwrap_or_else(|e| err_json(e.to_string()));
     }
@@ -837,18 +1435,21 @@ pub fn handle_http_json(req_json: &str) -> String {
         } else {
             HashMap::new()
         };
+        let rap_events = vm.committed_rap_events().to_vec();
         serde_json::to_string(&HandleHttpResponse {
             ok: res.ok,
             diagnostics,
             result: Some(res),
             error: None,
             updated_tables,
+            rap_events,
         })
         .unwrap_or_else(|e| err_json(e.to_string()))
     };
 
     if let Some(pid) = req.program_id {
         return PROGRAM_CACHE.with(|cache| {
+            cache.borrow_mut().touch(pid);
             let c = cache.borrow();
             match c.programs.get(&pid) {
                 Some(prog) => run_with_prog(prog, Vec::new()),
@@ -858,6 +1459,7 @@ pub fn handle_http_json(req_json: &str) -> String {
                     result: None,
                     error: Some(format!("Unknown or disposed programId `{pid}`")),
                     updated_tables: HashMap::new(),
+                    rap_events: Vec::new(),
                 })
                 .unwrap_or_else(|e| err_json(e.to_string())),
             }
@@ -877,6 +1479,7 @@ pub fn handle_http_json(req_json: &str) -> String {
             result: None,
             error: Some("Workspace failed ABAP Cloud compilation.".into()),
             updated_tables: HashMap::new(),
+            rap_events: Vec::new(),
         })
         .unwrap_or_else(|e| err_json(e.to_string()));
     }
@@ -891,13 +1494,7 @@ pub fn dispose_program_json(req_json: &str) -> String {
         Ok(r) => r,
         Err(e) => return err_json(format!("invalid disposeProgram request JSON: {e}")),
     };
-    let disposed = PROGRAM_CACHE.with(|cache| {
-        cache
-            .borrow_mut()
-            .programs
-            .remove(&req.program_id)
-            .is_some()
-    });
+    let disposed = PROGRAM_CACHE.with(|cache| cache.borrow_mut().remove(req.program_id));
     serde_json::json!({
         "ok": true,
         "disposed": disposed,
@@ -947,6 +1544,7 @@ pub fn compile_sql_json(req_json: &str) -> String {
 
     if let Some(pid) = req.program_id {
         return PROGRAM_CACHE.with(|cache| {
+            cache.borrow_mut().touch(pid);
             let c = cache.borrow();
             match c.programs.get(&pid) {
                 Some(prog) => emit_from_prog(prog),
@@ -1017,18 +1615,21 @@ pub fn handle_odata_json(req_json: &str) -> String {
         } else {
             HashMap::new()
         };
+        let rap_events = vm.committed_rap_events().to_vec();
         serde_json::to_string(&HandleHttpResponse {
             ok: res.ok,
             diagnostics,
             result: Some(res),
             error: None,
             updated_tables,
+            rap_events,
         })
         .unwrap_or_else(|e| err_json(e.to_string()))
     };
 
     if let Some(pid) = req.program_id {
         return PROGRAM_CACHE.with(|cache| {
+            cache.borrow_mut().touch(pid);
             let c = cache.borrow();
             match c.programs.get(&pid) {
                 Some(prog) => run_with_prog(prog, Vec::new()),
@@ -1038,6 +1639,7 @@ pub fn handle_odata_json(req_json: &str) -> String {
                     result: None,
                     error: Some(format!("Unknown or disposed programId `{pid}`")),
                     updated_tables: HashMap::new(),
+                    rap_events: Vec::new(),
                 })
                 .unwrap_or_else(|e| err_json(e.to_string())),
             }
@@ -1057,6 +1659,7 @@ pub fn handle_odata_json(req_json: &str) -> String {
             result: None,
             error: Some("Workspace failed ABAP Cloud compilation.".into()),
             updated_tables: HashMap::new(),
+            rap_events: Vec::new(),
         })
         .unwrap_or_else(|e| err_json(e.to_string()));
     }
@@ -1086,6 +1689,7 @@ pub fn compile_delta_sql_json(req_json: &str) -> String {
 
     let schemas: Vec<abap_cloud_hir::DdicTableSchema> = if let Some(pid) = req.program_id {
         let found = PROGRAM_CACHE.with(|cache| {
+            cache.borrow_mut().touch(pid);
             cache
                 .borrow()
                 .programs
@@ -1448,5 +2052,513 @@ ENDCLASS.
             sh["label"],
             "greet( IMPORTING iv_name TYPE string, iv_loud TYPE b OPTIONAL ) -> string"
         );
+    }
+
+    #[test]
+    fn wasm_apply_quick_fixes_json_filters_by_file_and_code() {
+        let files = serde_json::json!([
+            {
+                "name": "legacy1.abap",
+                "content": "DATA lv_x TYPE i VALUE 1.\nMOVE lv_x TO DATA(lv_y).\nWRITE lv_y.\n"
+            },
+            {
+                "name": "legacy2.abap",
+                "content": "WRITE 'hello'.\n"
+            }
+        ]);
+
+        // Filter by fileName + diagnostic code
+        let only_write: serde_json::Value = serde_json::from_str(&apply_quick_fixes_json(
+            &serde_json::json!({
+                "files": files,
+                "fileName": "legacy1.abap",
+                "codes": ["CLOUD_NO_WRITE"]
+            })
+            .to_string(),
+        ))
+        .unwrap();
+        assert_eq!(only_write["ok"], true);
+        assert_eq!(only_write["appliedCount"], 1);
+        let pf = only_write["patchedFiles"].as_array().unwrap();
+        assert_eq!(pf.len(), 1);
+        assert_eq!(pf[0]["name"], "legacy1.abap");
+        assert!(pf[0]["content"].as_str().unwrap().contains("out->write("));
+        assert!(pf[0]["content"].as_str().unwrap().contains("MOVE lv_x"));
+
+        // Apply all fixes across workspace
+        let all_fixed: serde_json::Value = serde_json::from_str(&apply_quick_fixes_json(
+            &serde_json::json!({ "files": files }).to_string(),
+        ))
+        .unwrap();
+        assert_eq!(all_fixed["ok"], true);
+        assert!(all_fixed["appliedCount"].as_u64().unwrap() >= 3);
+        assert_eq!(all_fixed["patchedFiles"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn wasm_context_applies_to_run_debug_and_preview_with_dcl() {
+        // 1. Run & Debug respect user, date, timezone, locale, tenant (including CDS $session.*)
+        let ctx_files = serde_json::json!([
+            {
+                "name": "zi_ctx_sess.ddls.asddls",
+                "content": r#"
+@AccessControl.authorizationCheck: #NOT_REQUIRED
+define view entity ZI_Ctx_Sess as select from /dmo/carrier {
+  key carrier_id             as CarrierId,
+      $session.user          as SessUser,
+      $session.user_date     as SessDate,
+      $session.user_timezone as SessTz
+}
+"#
+            },
+            {
+                "name": "zcl_ctx.clas.abap",
+                "content": r#"
+CLASS zcl_ctx DEFINITION PUBLIC FINAL CREATE PUBLIC.
+  PUBLIC SECTION.
+    INTERFACES if_oo_adt_classrun.
+ENDCLASS.
+CLASS zcl_ctx IMPLEMENTATION.
+  METHOD if_oo_adt_classrun~main.
+    SELECT SINGLE SessUser, SessDate, SessTz FROM ZI_Ctx_Sess INTO @FINAL(ls_s).
+    FINAL(lv_u)   = cl_abap_context_info=>get_user_technical_name( ).
+    FINAL(lv_d)   = cl_abap_context_info=>get_system_date( ).
+    FINAL(lv_out) = |{ lv_u }:{ lv_d }:{ ls_s-sessdate }:{ ls_s-sesstz }:{ sy-langu }:{ sy-mandt }|.
+    out->write( lv_out ).
+  ENDMETHOD.
+ENDCLASS.
+"#
+            }
+        ]);
+        let ctx = serde_json::json!({
+            "user": "ALICE",
+            "roles": ["Z_ADMIN:03"],
+            "date": "2027-05-16",
+            "timezone": "EST",
+            "locale": "de",
+            "tenant": "200"
+        });
+
+        let run_resp: serde_json::Value = serde_json::from_str(&run_workspace_json(
+            &serde_json::json!({ "files": ctx_files, "context": ctx }).to_string(),
+        ))
+        .unwrap();
+        assert_eq!(run_resp["ok"], true, "run_resp: {run_resp}");
+        assert_eq!(
+            run_resp["plainConsole"],
+            "ALICE:20270516:20270516:EST:D:200"
+        );
+
+        let dbg_resp: serde_json::Value = serde_json::from_str(&debug_workspace_json(
+            &serde_json::json!({ "files": ctx_files, "context": ctx }).to_string(),
+        ))
+        .unwrap();
+        assert_eq!(dbg_resp["ok"], true, "dbg_resp: {dbg_resp}");
+        assert_eq!(
+            dbg_resp["trace"]["execution"]["console"]["entries"][0]["text"],
+            "ALICE:20270516:20270516:EST:D:200"
+        );
+
+        // 2. Preview: privilegedAccess defaults to true (ADT F8 sees all rows),
+        //    while privilegedAccess: false enforces DCL row-level authorization using context.user & context.roles!
+        let dcl_files = serde_json::json!([
+            {
+                "name": "zdoc_prev.tabl.abap",
+                "content": r#"
+@EndUserText.label : 'Preview Docs'
+define table zdoc_prev {
+  key client     : abap.clnt not null;
+  key doc_id     : abap.char(4) not null;
+  owner_user     : abap.char(12);
+  title          : abap.char(40);
+}
+"#
+            },
+            {
+                "name": "zi_prev_doc.ddls.asddls",
+                "content": r#"
+@AccessControl.authorizationCheck: #CHECK
+@EndUserText.label: 'Preview Docs View'
+define view entity ZI_Prev_Doc as select from zdoc_prev {
+  key doc_id     as DocId,
+      owner_user as OwnerUser,
+      title      as Title
+}
+"#
+            },
+            {
+                "name": "zi_prev_doc.dcls.asdcls",
+                "content": r#"
+@MappingRole: true
+define role ZR_Prev_Doc {
+  grant select on ZI_Prev_Doc
+    where OwnerUser = aspect user;
+}
+"#
+            }
+        ]);
+        let table_rows = serde_json::json!({
+            "ZDOC_PREV": [
+                { "CLIENT": "100", "DOC_ID": "D1", "OWNER_USER": "ALICE", "TITLE": "Alice Doc" },
+                { "CLIENT": "100", "DOC_ID": "D2", "OWNER_USER": "BOB",   "TITLE": "Bob Doc" }
+            ]
+        });
+
+        // Default privilegedAccess (true) -> sees both rows
+        let priv_resp: serde_json::Value = serde_json::from_str(&preview_entity_json(
+            &serde_json::json!({
+                "files": dcl_files,
+                "entityName": "ZI_Prev_Doc",
+                "tables": table_rows,
+                "context": { "user": "ALICE" }
+            })
+            .to_string(),
+        ))
+        .unwrap();
+        assert_eq!(priv_resp["ok"], true, "priv_resp: {priv_resp}");
+        assert_eq!(priv_resp["preview"]["rowCount"], 2);
+
+        // Explicit privilegedAccess: false -> DCL restricts ALICE to her own row
+        let dcl_resp: serde_json::Value = serde_json::from_str(&preview_entity_json(
+            &serde_json::json!({
+                "files": dcl_files,
+                "entityName": "ZI_Prev_Doc",
+                "tables": table_rows,
+                "context": { "user": "ALICE" },
+                "privilegedAccess": false
+            })
+            .to_string(),
+        ))
+        .unwrap();
+        assert_eq!(dcl_resp["ok"], true, "dcl_resp: {dcl_resp}");
+        assert_eq!(dcl_resp["preview"]["rowCount"], 1);
+        assert!(
+            dcl_resp["preview"]["rows"]
+                .to_string()
+                .contains("Alice Doc"),
+            "expected Alice Doc in DCL preview: {dcl_resp}"
+        );
+        assert!(
+            !dcl_resp["preview"]["rows"].to_string().contains("Bob Doc"),
+            "Bob Doc must be filtered by DCL: {dcl_resp}"
+        );
+    }
+
+    #[test]
+    fn wasm_filtered_abap_unit_execution() {
+        let files = serde_json::json!([{
+            "name": "zcl_unit_filter.clas.abap",
+            "content": r#"
+CLASS ltcl_alpha DEFINITION FOR TESTING.
+  PRIVATE SECTION.
+    METHODS test_ok FOR TESTING.
+    METHODS test_fail FOR TESTING.
+ENDCLASS.
+CLASS ltcl_alpha IMPLEMENTATION.
+  METHOD test_ok.
+    cl_abap_unit_assert=>assert_equals( act = 2 exp = 2 ).
+  ENDMETHOD.
+  METHOD test_fail.
+    cl_abap_unit_assert=>assert_equals( act = 1 exp = 99 ).
+  ENDMETHOD.
+ENDCLASS.
+
+CLASS ltcl_beta DEFINITION FOR TESTING.
+  PRIVATE SECTION.
+    METHODS test_beta_ok FOR TESTING.
+ENDCLASS.
+CLASS ltcl_beta IMPLEMENTATION.
+  METHOD test_beta_ok.
+    cl_abap_unit_assert=>assert_true( abap_true ).
+  ENDMETHOD.
+ENDCLASS.
+"#
+        }]);
+
+        // Filter to ltcl_beta only -> passes and skips ltcl_alpha's failing test
+        let beta_resp: serde_json::Value = serde_json::from_str(&run_workspace_json(
+            &serde_json::json!({
+                "files": files,
+                "runUnitTests": true,
+                "testClass": "ltcl_beta"
+            })
+            .to_string(),
+        ))
+        .unwrap();
+        assert_eq!(beta_resp["ok"], true, "beta_resp: {beta_resp}");
+        let beta_tests = beta_resp["execution"]["unitTests"].as_array().unwrap();
+        assert_eq!(beta_tests.len(), 1);
+        assert_eq!(beta_tests[0]["className"], "LTCL_BETA");
+
+        // Filter to ltcl_alpha + test_ok -> passes and returns only test_ok
+        let method_resp: serde_json::Value = serde_json::from_str(&run_workspace_json(
+            &serde_json::json!({
+                "files": files,
+                "runUnitTests": true,
+                "testClass": "ltcl_alpha",
+                "testMethod": "test_ok"
+            })
+            .to_string(),
+        ))
+        .unwrap();
+        assert_eq!(method_resp["ok"], true, "method_resp: {method_resp}");
+        let meth_tests = method_resp["execution"]["unitTests"].as_array().unwrap();
+        assert_eq!(meth_tests.len(), 1);
+        assert_eq!(meth_tests[0]["methodName"], "TEST_OK");
+    }
+
+    #[test]
+    fn wasm_aff_list_validate_and_scaffold_object_json() {
+        let list_resp: serde_json::Value = serde_json::from_str(&list_object_types_json()).unwrap();
+        assert_eq!(list_resp["ok"], true);
+        let types = list_resp["objectTypes"].as_array().unwrap();
+        assert_eq!(types.len(), 13);
+        let codes: Vec<&str> = types.iter().map(|t| t["code"].as_str().unwrap()).collect();
+        for expected in [
+            "CLAS", "INTF", "DDLS", "BDEF", "DDLX", "DCLS", "SRVD", "TABL", "DTEL", "DOMA", "STRU",
+            "MSAG", "SRVB",
+        ] {
+            assert!(codes.contains(&expected), "missing object type {expected}");
+        }
+        let clas_info = types.iter().find(|t| t["code"] == "CLAS").unwrap();
+        assert_eq!(clas_info["defaultExtension"], ".clas.abap");
+
+        let ok_val: serde_json::Value = serde_json::from_str(&validate_object_creation_json(
+            &serde_json::json!({
+                "objectType": "CLAS",
+                "objectName": "zcl_demo_new",
+                "package": "$TMP"
+            })
+            .to_string(),
+        ))
+        .unwrap();
+        assert_eq!(ok_val["ok"], true);
+        assert_eq!(ok_val["objectName"], "ZCL_DEMO_NEW");
+
+        let bad_val: serde_json::Value = serde_json::from_str(&validate_object_creation_json(
+            &serde_json::json!({
+                "objectType": "CLAS",
+                "objectName": "cl_sap_reserved"
+            })
+            .to_string(),
+        ))
+        .unwrap();
+        assert_eq!(bad_val["ok"], false);
+        assert_eq!(bad_val["errors"][0]["code"], "CLOUD_SAP_NAMESPACE");
+
+        let scaff: serde_json::Value = serde_json::from_str(&scaffold_object_json(
+            &serde_json::json!({
+                "objectType": "CLAS",
+                "objectName": "zcl_scaff_demo",
+                "description": "Scaffolded Demo",
+                "includeTestClass": true
+            })
+            .to_string(),
+        ))
+        .unwrap();
+        assert_eq!(scaff["ok"], true);
+        let scaff_files = scaff["files"].as_array().unwrap();
+        assert_eq!(scaff_files.len(), 2);
+        assert_eq!(scaff_files[0]["name"], "zcl_scaff_demo.clas.abap");
+        assert_eq!(
+            scaff_files[1]["name"],
+            "zcl_scaff_demo.clas.testclasses.abap"
+        );
+    }
+
+    #[test]
+    fn wasm_program_cache_enforces_lru_capacity_cap() {
+        let req = serde_json::json!({
+            "files": [{
+                "name": "zcl_cap_test.clas.abap",
+                "content": "CLASS zcl_cap_test DEFINITION PUBLIC FINAL CREATE PUBLIC.\n  PUBLIC SECTION.\n    CLASS-METHODS ping RETURNING VALUE(rv) TYPE i.\nENDCLASS.\nCLASS zcl_cap_test IMPLEMENTATION.\n  METHOD ping.\n    rv = 7.\n  ENDMETHOD.\nENDCLASS.\n"
+            }]
+        })
+        .to_string();
+
+        let mut ids = Vec::new();
+        for _ in 0..MAX_CACHED_PROGRAMS {
+            let resp: serde_json::Value =
+                serde_json::from_str(&compile_script_workspace_json(&req)).unwrap();
+            assert_eq!(resp["ok"], true);
+            ids.push(resp["programId"].as_u64().unwrap());
+        }
+
+        // Touch ids[0] so ids[1] becomes the least-recently-used entry!
+        let touch_resp: serde_json::Value = serde_json::from_str(&invoke_script_json(
+            &serde_json::json!({
+                "programId": ids[0],
+                "className": "zcl_cap_test",
+                "methodName": "ping"
+            })
+            .to_string(),
+        ))
+        .unwrap();
+        assert_eq!(touch_resp["ok"], true);
+        assert_eq!(touch_resp["result"]["returning"], 7);
+
+        // Compile one more program -> evicts ids[1], keeps ids[0] and the new id!
+        let extra: serde_json::Value =
+            serde_json::from_str(&compile_script_workspace_json(&req)).unwrap();
+        let extra_id = extra["programId"].as_u64().unwrap();
+
+        let cache_len = PROGRAM_CACHE.with(|c| c.borrow().programs.len());
+        assert_eq!(cache_len, MAX_CACHED_PROGRAMS);
+
+        let evicted_resp: serde_json::Value = serde_json::from_str(&invoke_script_json(
+            &serde_json::json!({
+                "programId": ids[1],
+                "className": "zcl_cap_test",
+                "methodName": "ping"
+            })
+            .to_string(),
+        ))
+        .unwrap();
+        assert_eq!(evicted_resp["ok"], false);
+
+        let kept_resp: serde_json::Value = serde_json::from_str(&invoke_script_json(
+            &serde_json::json!({
+                "programId": ids[0],
+                "className": "zcl_cap_test",
+                "methodName": "ping"
+            })
+            .to_string(),
+        ))
+        .unwrap();
+        assert_eq!(kept_resp["ok"], true);
+
+        let _ = dispose_program_json(&serde_json::json!({ "programId": extra_id }).to_string());
+    }
+
+    #[test]
+    fn wasm_exposes_rap_events_on_invoke_script_and_handle_odata() {
+        let files = serde_json::json!([
+            {
+                "name": "zi_ev_travel.ddls.asddls",
+                "content": r#"
+@AccessControl.authorizationCheck: #NOT_REQUIRED
+@EndUserText.label: 'Event Travel'
+define root view entity ZI_Ev_Travel as select from /dmo/travel {
+  key travel_id   as TravelId,
+      description as Description
+}
+"#
+            },
+            {
+                "name": "zi_ev_travel.bdef.asbdef",
+                "content": r#"
+managed implementation in class zbp_ev_travel unique;
+strict ( 2 );
+define behavior for ZI_Ev_Travel alias Travel
+persistent table /dmo/travel
+lock master
+with additional save
+{
+  create;
+  update;
+  delete;
+  field ( readonly, numbering : managed ) TravelId;
+  event TravelCreated;
+  mapping for /dmo/travel {
+    TravelId    = travel_id;
+    Description = description;
+  }
+}
+"#
+            },
+            {
+                "name": "zbp_ev_travel.clas.abap",
+                "content": r#"
+CLASS zbp_ev_travel DEFINITION PUBLIC ABSTRACT FINAL FOR BEHAVIOR OF zi_ev_travel.
+ENDCLASS.
+CLASS zbp_ev_travel IMPLEMENTATION.
+ENDCLASS.
+
+CLASS lsc_ev_travel DEFINITION INHERITING FROM cl_abap_behavior_saver.
+  PROTECTED SECTION.
+    METHODS save_modified REDEFINITION.
+ENDCLASS.
+CLASS lsc_ev_travel IMPLEMENTATION.
+  METHOD save_modified.
+    IF create-travel IS NOT INITIAL.
+      RAISE ENTITY EVENT zi_ev_travel~TravelCreated
+        FROM VALUE #( FOR c IN create-travel ( TravelId = c-TravelId ) ).
+    ENDIF.
+  ENDMETHOD.
+ENDCLASS.
+"#
+            },
+            {
+                "name": "zui_ev_travel.srvd.assrvd",
+                "content": r#"
+define service ZUI_Ev_Travel {
+  expose ZI_Ev_Travel as Travel;
+}
+"#
+            },
+            {
+                "name": "zcl_ev_script.clas.abap",
+                "content": r#"
+CLASS zcl_ev_script DEFINITION PUBLIC FINAL CREATE PUBLIC.
+  PUBLIC SECTION.
+    CLASS-METHODS create_trip RETURNING VALUE(rv_id) TYPE string.
+ENDCLASS.
+CLASS zcl_ev_script IMPLEMENTATION.
+  METHOD create_trip.
+    MODIFY ENTITIES OF zi_ev_travel ENTITY Travel
+      CREATE FIELDS ( Description )
+      WITH VALUE #( ( %cid = 'E1' Description = `Event Trip` ) )
+      MAPPED FINAL(ls_m).
+    COMMIT ENTITIES.
+    rv_id = ls_m-travel[ 1 ]-TravelId.
+  ENDMETHOD.
+ENDCLASS.
+"#
+            }
+        ]);
+
+        let comp: serde_json::Value = serde_json::from_str(&compile_script_workspace_json(
+            &serde_json::json!({ "files": files }).to_string(),
+        ))
+        .unwrap();
+        assert_eq!(comp["ok"], true, "comp: {comp}");
+        let pid = comp["programId"].as_u64().unwrap();
+
+        // 1. invoke_script_json exposes committed rapEvents
+        let inv: serde_json::Value = serde_json::from_str(&invoke_script_json(
+            &serde_json::json!({
+                "programId": pid,
+                "className": "zcl_ev_script",
+                "methodName": "create_trip"
+            })
+            .to_string(),
+        ))
+        .unwrap();
+        assert_eq!(inv["ok"], true, "inv: {inv}");
+        let inv_events = inv["rapEvents"].as_array().unwrap();
+        assert_eq!(inv_events.len(), 1, "inv: {inv}");
+        assert_eq!(inv_events[0]["event"], "TRAVELCREATED");
+        assert_eq!(inv_events[0]["committed"], true);
+
+        // 2. handle_odata_json exposes committed rapEvents on OData POST
+        let odata: serde_json::Value = serde_json::from_str(&handle_odata_json(
+            &serde_json::json!({
+                "programId": pid,
+                "request": {
+                    "method": "POST",
+                    "path": "/odata/v4/ZUI_Ev_Travel/Travel",
+                    "body": serde_json::json!({ "Description": "OData Event Trip" }).to_string()
+                }
+            })
+            .to_string(),
+        ))
+        .unwrap();
+        assert_eq!(odata["ok"], true, "odata: {odata}");
+        let odata_events = odata["rapEvents"].as_array().unwrap();
+        assert_eq!(odata_events.len(), 1, "odata: {odata}");
+        assert_eq!(odata_events[0]["event"], "TRAVELCREATED");
+        assert_eq!(odata_events[0]["committed"], true);
+
+        let _ = dispose_program_json(&serde_json::json!({ "programId": pid }).to_string());
     }
 }

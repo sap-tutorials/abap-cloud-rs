@@ -16,6 +16,7 @@ crate-type = ["cdylib", "rlib"]
 all = { level = "warn", priority = -1 }
 
 [dependencies]
+abap-cloud-aff = { path = "../abap-cloud-aff", version = "0.1.0" }
 abap-cloud-hir = { path = "../abap-cloud-hir", version = "0.1.0" }
 abap-cloud-vm = { path = "../abap-cloud-vm", version = "0.1.0" }
 serde.workspace = true

@@ -122,6 +122,7 @@ dependencies = [
 name = "abap-cloud-wasm"
 version = "0.1.0"
 dependencies = [
+ "abap-cloud-aff",
  "abap-cloud-hir",
  "abap-cloud-vm",
  "serde",
