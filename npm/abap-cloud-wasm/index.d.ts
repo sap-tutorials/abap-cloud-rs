@@ -7,6 +7,8 @@ export function debugWorkspaceJson(req_json: string): string;
 export function disassembleWorkspaceJson(req_json: string): string;
 export function disposeProgramJson(req_json: string): string;
 export function expandScratchpadJson(req_json: string): string;
+export function findDefinitionAtJson(req_json: string): string;
+export function findReferencesAtJson(req_json: string): string;
 export function formatSourceJson(req_json: string): string;
 export function handleHttpJson(req_json: string): string;
 export function handleOdataJson(req_json: string): string;

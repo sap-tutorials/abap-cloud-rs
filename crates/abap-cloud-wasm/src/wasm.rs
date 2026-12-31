@@ -37,6 +37,16 @@ pub fn hover_at_json_wasm(req_json: &str) -> String {
     crate::hover_at_json(req_json)
 }
 
+#[wasm_bindgen(js_name = findDefinitionAtJson)]
+pub fn find_definition_at_json_wasm(req_json: &str) -> String {
+    crate::find_definition_at_json(req_json)
+}
+
+#[wasm_bindgen(js_name = findReferencesAtJson)]
+pub fn find_references_at_json_wasm(req_json: &str) -> String {
+    crate::find_references_at_json(req_json)
+}
+
 #[wasm_bindgen(js_name = previewEntityJson)]
 pub fn preview_entity_json_wasm(req_json: &str) -> String {
     crate::preview_entity_json(req_json)

@@ -12,8 +12,9 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 
 use abap_cloud_hir::{
-    CloudDiagnostic, ExecutionMode, ExternalTableDef, HighlightSpan, HoverInfo, SourceFileInput,
-    complete_at, expand_scratchpad_to_adt_class, format_source, highlight_source, hover_at,
+    CloudDiagnostic, DefinitionLocation, ExecutionMode, ExternalTableDef, HighlightSpan, HoverInfo,
+    ReferenceLocation, SourceFileInput, complete_at, expand_scratchpad_to_adt_class,
+    find_definition_at, find_references_at, format_source, highlight_source, hover_at,
     lower_workspace, lower_workspace_with_tables,
 };
 use abap_cloud_vm::{
@@ -469,6 +470,52 @@ pub fn hover_at_json(req_json: &str) -> String {
     };
     let hover = hover_at(&req.files, &req.active_file, req.utf16_offset);
     serde_json::to_string(&HoverResponse { hover }).unwrap_or_else(|e| err_json(e.to_string()))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PositionRequest {
+    pub files: Vec<SourceFileInput>,
+    #[serde(alias = "fileName", alias = "targetFile")]
+    pub active_file: String,
+    pub line: u32,
+    pub column: u32,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DefinitionResponse {
+    pub definition: Option<DefinitionLocation>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReferencesResponse {
+    pub references: Vec<ReferenceLocation>,
+}
+
+/// Workspace-wide `F3` Go-to-Definition lookup at a 1-based `(line, column)` cursor position.
+#[must_use]
+pub fn find_definition_at_json(req_json: &str) -> String {
+    let req: PositionRequest = match serde_json::from_str(req_json) {
+        Ok(r) => r,
+        Err(e) => return err_json(format!("invalid findDefinitionAt request JSON: {e}")),
+    };
+    let definition = find_definition_at(&req.files, &req.active_file, req.line, req.column);
+    serde_json::to_string(&DefinitionResponse { definition })
+        .unwrap_or_else(|e| err_json(e.to_string()))
+}
+
+/// Workspace-wide `Ctrl+Shift+G` Where-Used / Find All References at a 1-based `(line, column)` cursor position.
+#[must_use]
+pub fn find_references_at_json(req_json: &str) -> String {
+    let req: PositionRequest = match serde_json::from_str(req_json) {
+        Ok(r) => r,
+        Err(e) => return err_json(format!("invalid findReferencesAt request JSON: {e}")),
+    };
+    let references = find_references_at(&req.files, &req.active_file, req.line, req.column);
+    serde_json::to_string(&ReferencesResponse { references })
+        .unwrap_or_else(|e| err_json(e.to_string()))
 }
 
 // ─── Scripting & Microservice Runtime Cache + Exports ────────────────────────
@@ -1319,5 +1366,40 @@ ENDCLASS.
             prev_json.contains("Created via OData POST"),
             "missing OData POST row: {prev_json}"
         );
+    }
+
+    #[test]
+    fn s2_wt5_wasm_find_definition_and_references_json_roundtrip() {
+        let files = serde_json::json!([{
+            "name": "zcl_wasm_nav.clas.abap",
+            "content": "CLASS zcl_wasm_nav DEFINITION PUBLIC FINAL CREATE PUBLIC.\n  PUBLIC SECTION.\n    CLASS-METHODS double IMPORTING iv_n TYPE i RETURNING VALUE(rv) TYPE i.\nENDCLASS.\nCLASS zcl_wasm_nav IMPLEMENTATION.\n  METHOD double.\n    FINAL(lv_out) = iv_n * 2.\n    rv = lv_out.\n  ENDMETHOD.\nENDCLASS.\n"
+        }]);
+
+        let def_resp: serde_json::Value = serde_json::from_str(&find_definition_at_json(
+            &serde_json::json!({
+                "files": files,
+                "activeFile": "zcl_wasm_nav.clas.abap",
+                "line": 8,
+                "column": 11
+            })
+            .to_string(),
+        ))
+        .unwrap();
+        assert_eq!(def_resp["definition"]["symbol"], "LV_OUT");
+        assert_eq!(def_resp["definition"]["kind"], "variable");
+        assert_eq!(def_resp["definition"]["line"], 7);
+
+        let ref_resp: serde_json::Value = serde_json::from_str(&find_references_at_json(
+            &serde_json::json!({
+                "files": files,
+                "activeFile": "zcl_wasm_nav.clas.abap",
+                "line": 8,
+                "column": 11
+            })
+            .to_string(),
+        ))
+        .unwrap();
+        assert_eq!(ref_resp["references"].as_array().unwrap().len(), 2);
+        assert_eq!(ref_resp["references"][0]["isDefinition"], true);
     }
 }

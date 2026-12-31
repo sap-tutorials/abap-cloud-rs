@@ -6,7 +6,8 @@ use std::sync::{Arc, Mutex};
 
 use abap_cloud_hir::{
     CloudDiagnostic, SourceFileInput, apply_quick_fixes, builtin_dmo_schemas, document_symbols,
-    expand_scratchpad_to_adt_class, format_source, lower_workspace,
+    expand_scratchpad_to_adt_class, find_definition_at, find_references_at, format_source,
+    lower_workspace,
 };
 use abap_cloud_vm::{
     HARD_MAX_PREVIEW_ROWS, HARD_MAX_TRACE_STEPS, SqlDialect, Vm, VmConfig,
@@ -245,6 +246,38 @@ pub fn list_tools(include_edit_file: bool) -> Vec<ToolDefinition> {
                 }
             }),
         },
+        ToolDefinition {
+            name: "abap_object_find_definition",
+            description: "Resolve workspace-wide Go-to-Definition (F3) for an ABAP Cloud or CDS symbol at a 1-based (line, column) position (local variables, parameters, methods, attributes, classes, interfaces, types, CDS views, BDEFs, and DDIC tables).",
+            input_schema: json!({
+                "type": "object",
+                "required": ["line", "column"],
+                "properties": {
+                    "uri": { "type": "string", "description": "Optional file URI returned by abap_object_get_file_uri." },
+                    "fileName": { "type": "string", "description": "Target AFF filename (defaults to first file if omitted)." },
+                    "line": { "type": "integer", "minimum": 1, "description": "1-based line number." },
+                    "column": { "type": "integer", "minimum": 1, "description": "1-based UTF-16 column number." },
+                    "code": { "type": "string", "description": "Optional single-snippet shorthand." },
+                    "files": files_schema_prop()
+                }
+            }),
+        },
+        ToolDefinition {
+            name: "abap_object_find_references",
+            description: "Find all Where-Used / references (Ctrl+Shift+G) for an ABAP Cloud or CDS symbol at a 1-based (line, column) position across workspace files (method-scoped for local variables/parameters, ignoring comments and string literals).",
+            input_schema: json!({
+                "type": "object",
+                "required": ["line", "column"],
+                "properties": {
+                    "uri": { "type": "string", "description": "Optional file URI returned by abap_object_get_file_uri." },
+                    "fileName": { "type": "string", "description": "Target AFF filename (defaults to first file if omitted)." },
+                    "line": { "type": "integer", "minimum": 1, "description": "1-based line number." },
+                    "column": { "type": "integer", "minimum": 1, "description": "1-based UTF-16 column number." },
+                    "code": { "type": "string", "description": "Optional single-snippet shorthand." },
+                    "files": files_schema_prop()
+                }
+            }),
+        },
         // ── 4. Check, Activate & ABAP Unit ───────────────────────────────────
         ToolDefinition {
             name: "abap_object_check",
@@ -469,6 +502,8 @@ pub async fn dispatch_tool(name: &str, args: &Value, rt: &ToolRuntime) -> Value 
         "abap_object_edit_file" => handle_edit_file(args, rt),
         "abap_object_get_aff_specification" => handle_aff_specification(args),
         "abap_object_get_document_symbols" => handle_document_symbols(args, rt).await,
+        "abap_object_find_definition" => handle_find_definition(args, rt).await,
+        "abap_object_find_references" => handle_find_references(args, rt).await,
         "abap_object_check" => handle_object_check(args, rt).await,
         "abap_object_activate" => handle_object_activate(args, rt).await,
         "abap_unit_run_tests" => handle_unit_run_tests(args, rt).await,
@@ -1123,6 +1158,63 @@ async fn handle_document_symbols(args: &Value, rt: &ToolRuntime) -> Result<Value
         "fileName": file_name,
         "count": syms.len(),
         "symbols": syms
+    }))
+}
+
+fn resolve_target_file_and_position(
+    args: &Value,
+    files: &[SourceFileInput],
+    rt: &ToolRuntime,
+) -> Result<(String, u32, u32), String> {
+    let line = u64_arg(args, "line")
+        .and_then(|v| u32::try_from(v).ok())
+        .filter(|&v| v >= 1)
+        .ok_or_else(|| "`line` (>= 1) is required.".to_owned())?;
+    let column = u64_arg(args, "column")
+        .and_then(|v| u32::try_from(v).ok())
+        .filter(|&v| v >= 1)
+        .ok_or_else(|| "`column` (>= 1) is required.".to_owned())?;
+
+    let target = if let Some(ref_str) = str_arg(args, "fileName").or_else(|| str_arg(args, "uri")) {
+        let norm = rt.workspace.normalize_file_ref(&ref_str).unwrap_or(ref_str);
+        files
+            .iter()
+            .find(|f| f.name.eq_ignore_ascii_case(&norm))
+            .map(|f| f.name.clone())
+            .unwrap_or(norm)
+    } else {
+        files
+            .first()
+            .map(|f| f.name.clone())
+            .ok_or_else(|| "No source files supplied.".to_owned())?
+    };
+
+    Ok((target, line, column))
+}
+
+async fn handle_find_definition(args: &Value, rt: &ToolRuntime) -> Result<Value, String> {
+    let files = resolve_workspace_files(args, rt)?;
+    let (target_file, line, column) = resolve_target_file_and_position(args, &files, rt)?;
+    let def = run_sandboxed(rt, move || {
+        Ok(find_definition_at(&files, &target_file, line, column))
+    })
+    .await?;
+    Ok(json!({
+        "found": def.is_some(),
+        "definition": def
+    }))
+}
+
+async fn handle_find_references(args: &Value, rt: &ToolRuntime) -> Result<Value, String> {
+    let files = resolve_workspace_files(args, rt)?;
+    let (target_file, line, column) = resolve_target_file_and_position(args, &files, rt)?;
+    let references = run_sandboxed(rt, move || {
+        Ok(find_references_at(&files, &target_file, line, column))
+    })
+    .await?;
+    Ok(json!({
+        "count": references.len(),
+        "references": references
     }))
 }
 

@@ -214,6 +214,24 @@ pub fn discovery_xml() -> String {
         <adtcomp:templateLink rel="http://www.sap.com/adt/relations/informationsystem/search/quicksearch" template="/sap/bc/adt/repository/informationsystem/search{?operation,query,useWorklist,noDescription,maxResults,objectType,packageName,userName}" type="application/xml"/>
       </adtcomp:templateLinks>
     </app:collection>
+    <app:collection href="/sap/bc/adt/repository/informationsystem/usageReferences">
+      <atom:title>Where-Used List</atom:title>
+      <atom:category term="usageReferences" scheme="http://www.sap.com/adt/categories/respository"/>
+      <app:accept>application/vnd.sap.adt.repository.usagereferences.request.v1+xml</app:accept>
+      <app:accept>application/xml</app:accept>
+      <adtcomp:templateLinks>
+        <adtcomp:templateLink rel="http://www.sap.com/adt/relations/informationsystem/usageReferences" template="/sap/bc/adt/repository/informationsystem/usageReferences{?uri}" type="application/vnd.sap.adt.repository.usagereferences.result.v1+xml"/>
+      </adtcomp:templateLinks>
+    </app:collection>
+    <app:collection href="/sap/bc/adt/navigation/target">
+      <atom:title>Navigation Target</atom:title>
+      <atom:category term="target" scheme="http://www.sap.com/adt/categories/navigation"/>
+      <app:accept>text/plain</app:accept>
+      <app:accept>application/xml</app:accept>
+      <adtcomp:templateLinks>
+        <adtcomp:templateLink rel="http://www.sap.com/adt/relations/navigation/target" template="/sap/bc/adt/navigation/target{?uri,filter}" type="application/vnd.sap.adt.navigation.target.v1+xml"/>
+      </adtcomp:templateLinks>
+    </app:collection>
     <app:collection href="/sap/bc/adt/activation">
       <atom:title>Activation</atom:title>
       <atom:category term="activationruns" scheme="http://www.sap.com/adt/categories/activation"/>
@@ -396,7 +414,7 @@ pub fn compatibility_graph_xml() -> String {
         ),
         ("COM.SAP.ADT.DDIC", &["ddic"]),
         ("COM.SAP.ADT.DDIC.DDLSOURCES", &["ddlSources"]),
-        ("COM.SAP.ADT.RIS", &["ris", "search"]),
+        ("COM.SAP.ADT.RIS", &["ris", "search", "usageReferences"]),
         (
             "COM.SAP.ADT.PROJECTEXPLORER",
             &[
@@ -406,7 +424,10 @@ pub fn compatibility_graph_xml() -> String {
                 "treePath",
             ],
         ),
-        ("COM.SAP.ADT.SOURCESERVICES", &["outline", "codecompletion"]),
+        (
+            "COM.SAP.ADT.SOURCESERVICES",
+            &["outline", "codecompletion", "navigation"],
+        ),
         ("COM.SAP.ADT.ATC", &["atc"]),
         ("COM.SAP.ADT.SAPGUI", &["reentranceTickets"]),
         ("COM.SAP.ADT.WBTYPEREGISTRY", &["fullTypeMetaData"]),
@@ -1724,5 +1745,81 @@ pub fn quickfix_mutation_xml(source_uri: &str, patched_source: &str) -> String {
 </qf:mutationResult>"#,
         xml_escape(source_uri),
         xml_escape(patched_source),
+    )
+}
+
+/// `POST /sap/bc/adt/navigation/target` response XML
+/// (`application/vnd.sap.adt.navigation.target.v1+xml` / `adtcore:objectReference`).
+#[must_use]
+pub fn navigation_target_xml(
+    uri_with_fragment: &str,
+    adt_type: &str,
+    symbol_name: &str,
+    package_name: &str,
+    description: &str,
+) -> String {
+    format!(
+        r#"<?xml version="1.0" encoding="utf-8"?>
+<adtcore:objectReference xmlns:adtcore="http://www.sap.com/adt/core" adtcore:uri="{}" adtcore:type="{}" adtcore:name="{}" adtcore:packageName="{}" adtcore:description="{}"/>"#,
+        xml_escape(uri_with_fragment),
+        xml_escape(adt_type),
+        xml_escape(symbol_name),
+        xml_escape(package_name),
+        xml_escape(description),
+    )
+}
+
+/// Resolved Where-Used entry ready for ADT `usageReferences:usageReferenceResult` serialization.
+#[derive(Debug, Clone)]
+pub struct UsageReferenceEntry {
+    pub source_uri: String,
+    pub object_uri: String,
+    pub adt_type: String,
+    pub object_name: String,
+    pub package: String,
+    pub symbol: String,
+    pub line_preview: String,
+    pub is_definition: bool,
+}
+
+/// `POST /sap/bc/adt/repository/informationsystem/usageReferences` response XML
+/// (`application/vnd.sap.adt.repository.usagereferences.result.v1+xml`).
+#[must_use]
+pub fn usage_references_xml(entries: &[UsageReferenceEntry]) -> String {
+    let mut objects_xml = String::new();
+    for e in entries {
+        let usage_info = if e.is_definition {
+            "definition"
+        } else {
+            "reference"
+        };
+        objects_xml.push_str(&format!(
+            r#"    <usageReferences:referencedObject uri="{}" isResult="true" usageInformation="{usage_info}">
+      <usageReferences:adtObject adtcore:uri="{}" adtcore:type="{}" adtcore:name="{}" adtcore:packageName="{}"/>
+      <usageReferences:snippets>
+        <usageReferences:snippet uri="{}" matches="{}">
+          <usageReferences:content>{}</usageReferences:content>
+        </usageReferences:snippet>
+      </usageReferences:snippets>
+    </usageReferences:referencedObject>
+"#,
+            xml_escape(&e.source_uri),
+            xml_escape(&e.object_uri),
+            xml_escape(&e.adt_type),
+            xml_escape(&e.object_name),
+            xml_escape(&e.package),
+            xml_escape(&e.source_uri),
+            xml_escape(&e.symbol),
+            xml_escape(&e.line_preview),
+        ));
+    }
+
+    let count = entries.len();
+    format!(
+        r#"<?xml version="1.0" encoding="utf-8"?>
+<usageReferences:usageReferenceResult xmlns:usageReferences="http://www.sap.com/adt/ris/usageReferences" xmlns:adtcore="http://www.sap.com/adt/core" numberOfResults="{count}" resultDescription="Where-Used List ({count} references)">
+  <usageReferences:referencedObjects>
+{objects_xml}  </usageReferences:referencedObjects>
+</usageReferences:usageReferenceResult>"#
     )
 }
