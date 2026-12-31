@@ -94,6 +94,9 @@ impl DecFloat {
 
     #[must_use]
     pub const fn neg(self) -> Self {
+        if self.coeff == 0 {
+            return Self::zero(self.kind);
+        }
         Self {
             coeff: -self.coeff,
             exp: self.exp,
@@ -103,6 +106,9 @@ impl DecFloat {
 
     #[must_use]
     pub const fn abs(self) -> Self {
+        if self.coeff == 0 {
+            return Self::zero(self.kind);
+        }
         Self {
             coeff: self.coeff.abs(),
             exp: self.exp,
@@ -191,7 +197,12 @@ impl DecFloat {
 
     pub fn from_f64(val: f64, kind: DecFloatKind) -> Result<Self, ValueError> {
         if !val.is_finite() {
+            // ABAP forbids NaN and +/-Infinity in DECFLOAT16/DECFLOAT34 and raises overflow.
             return Err(ValueError::ArithmeticOverflow);
+        }
+        if val == 0.0 {
+            // Normalize both +0.0 and -0.0 to canonical zero.
+            return Ok(Self::zero(kind));
         }
         // Shortest round-trip decimal representation of the IEEE binary float
         Self::parse_str(&format!("{val}"), kind)
@@ -230,6 +241,14 @@ impl DecFloat {
         } else {
             (false, trimmed)
         };
+
+        // Reject IEEE-754 special values (NaN / Inf / Infinity) with overflow per ABAP decfloat rules
+        if body.eq_ignore_ascii_case("NAN")
+            || body.eq_ignore_ascii_case("INF")
+            || body.eq_ignore_ascii_case("INFINITY")
+        {
+            return Err(ValueError::ArithmeticOverflow);
+        }
 
         // Optional exponent part (`E+10`, `e-5`, `E20`)
         let (mantissa, explicit_exp) = match body.find(['e', 'E']) {
@@ -492,7 +511,7 @@ impl DecFloat {
     /// When `half_even` is `false`, uses commercial half-away-from-zero rounding.
     pub fn round_dec(self, dec: i32, half_even: bool) -> Result<Self, ValueError> {
         if self.coeff == 0 {
-            return Ok(self);
+            return Ok(Self::zero(self.kind));
         }
         let target_exp = -dec;
         if self.exp >= target_exp {
@@ -564,7 +583,19 @@ impl DecFloat {
 
     #[must_use]
     pub fn to_f64(self) -> f64 {
-        self.to_string().parse::<f64>().unwrap_or(0.0)
+        let f = self.to_string().parse::<f64>().unwrap_or(0.0);
+        if f == 0.0 { 0.0 } else { f }
+    }
+
+    pub fn checked_to_f64(self) -> Result<f64, ValueError> {
+        let f = self
+            .to_string()
+            .parse::<f64>()
+            .map_err(|_| ValueError::ArithmeticOverflow)?;
+        if !f.is_finite() {
+            return Err(ValueError::ArithmeticOverflow);
+        }
+        Ok(if f == 0.0 { 0.0 } else { f })
     }
 }
 
@@ -1013,5 +1044,44 @@ mod tests {
         assert!(DecFloat::parse_str("1E+384", DecFloatKind::DecFloat16).is_ok());
         assert!(DecFloat::parse_str("1E+6145", DecFloatKind::DecFloat34).is_err());
         assert!(DecFloat::parse_str("1E+6144", DecFloatKind::DecFloat34).is_ok());
+    }
+
+    #[test]
+    fn decfloat_normalizes_negative_zero_and_rejects_nan_infinity() {
+        let neg_zero_f = DecFloat::from_f64(-0.0, DecFloatKind::DecFloat34).unwrap();
+        assert_eq!(neg_zero_f.coeff, 0);
+        assert_eq!(neg_zero_f.exp, 0);
+        assert_eq!(neg_zero_f.to_string(), "0");
+
+        let neg_zero_s = DecFloat::parse_str("-0.000", DecFloatKind::DecFloat16).unwrap();
+        assert_eq!(neg_zero_s.coeff, 0);
+        assert_eq!(neg_zero_s.exp, 0);
+        assert_eq!(neg_zero_s.neg().to_string(), "0");
+
+        // IEEE NaN & Infinity raise ArithmeticOverflow per ABAP decfloat semantics
+        assert_eq!(
+            DecFloat::from_f64(f64::NAN, DecFloatKind::DecFloat34),
+            Err(ValueError::ArithmeticOverflow)
+        );
+        assert_eq!(
+            DecFloat::from_f64(f64::INFINITY, DecFloatKind::DecFloat16),
+            Err(ValueError::ArithmeticOverflow)
+        );
+        assert_eq!(
+            DecFloat::from_f64(f64::NEG_INFINITY, DecFloatKind::DecFloat34),
+            Err(ValueError::ArithmeticOverflow)
+        );
+        assert_eq!(
+            DecFloat::parse_str("NaN", DecFloatKind::DecFloat34),
+            Err(ValueError::ArithmeticOverflow)
+        );
+        assert_eq!(
+            DecFloat::parse_str("-Infinity", DecFloatKind::DecFloat16),
+            Err(ValueError::ArithmeticOverflow)
+        );
+        assert_eq!(
+            DecFloat::parse_str("+Inf", DecFloatKind::DecFloat34),
+            Err(ValueError::ArithmeticOverflow)
+        );
     }
 }

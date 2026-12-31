@@ -1181,7 +1181,11 @@ impl Vm<'_> {
                 self.write_place(&place, AssignOp::Assign, populated, loc)?;
                 Ok(AbapValue::Int4(0))
             }
-            _ => Ok(AbapValue::Str(Rc::from(""))),
+            other => Err(self.raise_system_exception(
+                "CX_SY_DYN_CALL_ILLEGAL_METHOD",
+                format!("Unknown method `{other}` on `/UI2/CL_JSON`"),
+                loc,
+            )),
         }
     }
 
@@ -1793,6 +1797,29 @@ impl Vm<'_> {
             ),
             AbapType::NamedDataType(n) => {
                 ("CL_ABAP_STRUCTDESCR", "S", "u", 0, 0, format!("\\TYPE={n}"))
+            }
+            AbapType::Generic(gk) => {
+                use abap_cloud_value::types::GenericKind;
+                let (descr_cls, kind, tk) = match gk {
+                    GenericKind::AnyTable
+                    | GenericKind::IndexTable
+                    | GenericKind::StandardTable
+                    | GenericKind::SortedTable
+                    | GenericKind::HashedTable => ("CL_ABAP_TABLEDESCR", "T", "h"),
+                    GenericKind::Numeric => ("CL_ABAP_ELEMDESCR", "E", "N"),
+                    GenericKind::Clike | GenericKind::CSequence => ("CL_ABAP_ELEMDESCR", "E", "C"),
+                    GenericKind::XSequence => ("CL_ABAP_ELEMDESCR", "E", "X"),
+                    GenericKind::Simple => ("CL_ABAP_ELEMDESCR", "E", "g"),
+                    GenericKind::Any | GenericKind::Data => ("CL_ABAP_DATADESCR", "E", "g"),
+                };
+                (
+                    descr_cls,
+                    kind,
+                    tk,
+                    0,
+                    0,
+                    format!("\\TYPE={}", gk.label().to_ascii_uppercase()),
+                )
             }
         };
 
@@ -5620,6 +5647,19 @@ fn elem_type_kind_len_dec(ty: &AbapType) -> (&'static str, i32, i32) {
         AbapType::Table(_) => ("h", 0, 0),
         AbapType::ObjRef(_) => ("r", 8, 0),
         AbapType::DataRef(_) => ("l", 8, 0),
+        AbapType::Generic(gk) => {
+            use abap_cloud_value::types::GenericKind;
+            match gk {
+                GenericKind::AnyTable
+                | GenericKind::IndexTable
+                | GenericKind::StandardTable
+                | GenericKind::SortedTable
+                | GenericKind::HashedTable => ("h", 0, 0),
+                GenericKind::Numeric => ("N", 0, 0),
+                GenericKind::XSequence => ("y", 0, 0),
+                _ => ("g", 0, 0),
+            }
+        }
         AbapType::String | AbapType::Any => ("g", 0, 0),
     }
 }

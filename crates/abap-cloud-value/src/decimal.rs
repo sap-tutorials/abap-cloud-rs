@@ -49,13 +49,18 @@ impl PackedDecimal {
         if !val.is_finite() {
             return Err(ValueError::ArithmeticOverflow);
         }
-        let scale = pow10(u32::from(decimals)) as f64;
-        // Commercial half-away-from-zero rounding via f64::round()
-        let scaled = (val * scale).round();
-        if scaled.abs() >= (i128::MAX as f64) {
+        if val == 0.0 {
+            return Ok(Self::zero(len, decimals));
+        }
+        // Maximum 16-byte packed decimal holds at most 31 digits (< 10^31).
+        if val.abs() >= 1e32 {
             return Err(ValueError::ArithmeticOverflow);
         }
-        Self::from_scaled(scaled as i128, len, decimals)
+        // Use Rust's shortest exact decimal representation of the IEEE-754 f64
+        // (Display never uses scientific notation) and parse with exact integer
+        // half-away-from-zero rounding to eliminate binary float scaling drift
+        // (e.g. `1.005_f64 * 100.0 = 100.49999999999999` rounding to `1.00` instead of `1.01`).
+        Self::parse_str(&format!("{val}"), len, decimals)
     }
 
     pub fn parse_str(s: &str, len: u8, decimals: u8) -> Result<Self, ValueError> {
@@ -285,4 +290,39 @@ pub const fn pow10(exp: u32) -> i128 {
         i += 1;
     }
     v
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn from_f64_avoids_binary_scaling_drift_and_rounds_half_away() {
+        // 1.005_f64 * 100.0 = 100.49999999999999 in IEEE-754 binary float,
+        // but exact decimal formatting yields "1.005" -> commercial rounding "1.01".
+        assert_eq!(
+            PackedDecimal::from_f64(1.005, 8, 2).unwrap().to_string(),
+            "1.01"
+        );
+        assert_eq!(
+            PackedDecimal::from_f64(-1.005, 8, 2).unwrap().to_string(),
+            "-1.01"
+        );
+        assert_eq!(
+            PackedDecimal::from_f64(2.675, 8, 2).unwrap().to_string(),
+            "2.68"
+        );
+        assert_eq!(
+            PackedDecimal::from_f64(-0.0, 8, 2).unwrap().to_string(),
+            "0.00"
+        );
+        assert_eq!(
+            PackedDecimal::from_f64(f64::NAN, 8, 2),
+            Err(ValueError::ArithmeticOverflow)
+        );
+        assert_eq!(
+            PackedDecimal::from_f64(f64::INFINITY, 8, 2),
+            Err(ValueError::ArithmeticOverflow)
+        );
+    }
 }

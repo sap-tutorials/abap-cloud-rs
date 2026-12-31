@@ -8,6 +8,7 @@ use abap_cloud_syntax::abap::SyntaxToken;
 use abap_cloud_syntax::abap::ast::Statement;
 use abap_cloud_value::{
     AbapType, AbapValue, SecondaryTableKey, StructField, StructType, TableKind, TableType,
+    types::GenericKind,
 };
 
 pub struct TypeScope<'a> {
@@ -67,7 +68,10 @@ pub fn builtin_type_by_name(up: &str) -> Option<AbapType> {
             len: 8,
             decimals: 0,
         }),
-        "STRING" | "CLIKE" | "CSEQUENCE" => Some(AbapType::String),
+        "STRING" => Some(AbapType::String),
+        "CLIKE" => Some(AbapType::Generic(GenericKind::Clike)),
+        "CSEQUENCE" => Some(AbapType::Generic(GenericKind::CSequence)),
+        "XSEQUENCE" => Some(AbapType::Generic(GenericKind::XSequence)),
         "C" => Some(AbapType::Char(1)),
         "N" => Some(AbapType::Numc(1)),
         "D" | "DATS" | "SYDATUM" | "SYST_DATUM" => Some(AbapType::Date),
@@ -299,9 +303,15 @@ pub fn builtin_type_by_name(up: &str) -> Option<AbapType> {
             unique: true,
             secondary_keys: Vec::new(),
         }))),
-        "ANY" | "DATA" | "NUMERIC" | "SIMPLE" | "INDEX TABLE" | "ANY TABLE" | "STANDARD TABLE" => {
-            Some(AbapType::Any)
-        }
+        "ANY" => Some(AbapType::Any),
+        "DATA" => Some(AbapType::Generic(GenericKind::Data)),
+        "NUMERIC" => Some(AbapType::Generic(GenericKind::Numeric)),
+        "SIMPLE" => Some(AbapType::Generic(GenericKind::Simple)),
+        "ANY TABLE" => Some(AbapType::Generic(GenericKind::AnyTable)),
+        "INDEX TABLE" => Some(AbapType::Generic(GenericKind::IndexTable)),
+        "STANDARD TABLE" => Some(AbapType::Generic(GenericKind::StandardTable)),
+        "SORTED TABLE" => Some(AbapType::Generic(GenericKind::SortedTable)),
+        "HASHED TABLE" => Some(AbapType::Generic(GenericKind::HashedTable)),
         _ => None,
     }
 }
@@ -629,7 +639,15 @@ pub fn parse_type_spec_tokens(
         );
     }
 
-    // `[STANDARD | SORTED | HASHED] TABLE OF <row_type> [WITH [UNIQUE|NON-UNIQUE] ... KEY ...]`
+    // Generic table types without `OF`: `ANY TABLE`, `INDEX TABLE`
+    if kw_at(toks, idx, "ANY") && kw_at(toks, idx + 1, "TABLE") {
+        return (AbapType::Generic(GenericKind::AnyTable), idx + 2);
+    }
+    if kw_at(toks, idx, "INDEX") && kw_at(toks, idx + 1, "TABLE") {
+        return (AbapType::Generic(GenericKind::IndexTable), idx + 2);
+    }
+
+    // `[STANDARD | SORTED | HASHED] TABLE [OF <row_type> [WITH ...]]`
     let table_kind = if kw_at(toks, idx, "STANDARD") && kw_at(toks, idx + 1, "TABLE") {
         idx += 2;
         Some(TableKind::Standard)
@@ -647,9 +665,15 @@ pub fn parse_type_spec_tokens(
     };
 
     if let Some(kind) = table_kind {
-        if kw_at(toks, idx, "OF") {
-            idx += 1;
+        if !kw_at(toks, idx, "OF") {
+            let gk = match kind {
+                TableKind::Standard => GenericKind::StandardTable,
+                TableKind::Sorted => GenericKind::SortedTable,
+                TableKind::Hashed => GenericKind::HashedTable,
+            };
+            return (AbapType::Generic(gk), idx);
         }
+        idx += 1;
         let (row_type, mut cur) = parse_type_spec_tokens(toks, idx, scope);
         let mut unique = matches!(kind, TableKind::Hashed);
         let mut key_fields = Vec::new();

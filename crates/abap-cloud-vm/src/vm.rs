@@ -10,12 +10,12 @@ use abap_cloud_hir::{
     HirForClause, HirPlace, HirStmtKind, HirTemplatePart, HirValueRow, IndicatorMode, InsertSource,
     LoopTarget, MethodDefault, ParamKind, QueryPlan, RaiseMessageSpec, ReadTarget,
     SelectIntoTarget, SelectItem, SourceLoc, SqlIndicatorsSpec, SqlSource, SqlSourceKind,
-    TableLookup, TemplateAlign, TemplateCase, TemplateDateFormat, TemplateNumberFormat,
-    TemplateTimeFormat, TemplateTimestampFormat, UnaryOp,
+    TableLookup, TemplateAlign, TemplateAlpha, TemplateCase, TemplateDateFormat,
+    TemplateNumberFormat, TemplateSign, TemplateTimeFormat, TemplateTimestampFormat, UnaryOp,
 };
 use abap_cloud_value::{
     AbapType, AbapValue, HeapId, ItabData, PackedDecimal, SortSpec, StructField, StructType,
-    StructValue, TableKind, TableType, ValueError,
+    StructValue, TableKind, TableType, ValueError, value::ItabAppendError,
 };
 use serde::{Deserialize, Serialize};
 
@@ -429,6 +429,8 @@ pub struct Vm<'p> {
     pub(crate) outbound_transport: Option<Box<dyn crate::http_client::OutboundHttpTransport>>,
     pub(crate) pending_http_request: Option<crate::http_client::OutboundHttpRequest>,
     pub(crate) db: InMemoryDb,
+    /// Snapshot of `self.db` at the last `COMMIT WORK` (or lazily captured before the first DML).
+    pub(crate) db_committed_snapshot: Option<InMemoryDb>,
     pub(crate) sql_cursors: HashMap<i32, SqlCursorState>,
     next_sql_cursor_id: i32,
     pub(crate) rap_buffer: RapTransactionalBuffer,
@@ -525,6 +527,7 @@ impl<'p> Vm<'p> {
             outbound_transport: None,
             pending_http_request: None,
             db,
+            db_committed_snapshot: None,
             sql_cursors: HashMap::new(),
             next_sql_cursor_id: 1,
             rap_buffer: RapTransactionalBuffer::default(),
@@ -1094,6 +1097,31 @@ impl<'p> Vm<'p> {
 
     pub(crate) fn raise_value_error(&mut self, err: ValueError, loc: &SourceLoc) -> VmSignal {
         self.raise_system_exception(err.abap_exception_class(), err.to_string(), loc)
+    }
+
+    pub(crate) fn raise_itab_append_error(
+        &mut self,
+        err: ItabAppendError,
+        loc: &SourceLoc,
+    ) -> VmSignal {
+        match err {
+            ItabAppendError::Value(ve) => self.raise_value_error(ve, loc),
+            ItabAppendError::HashedTableNotAllowed => self.raise_system_exception(
+                "CX_SY_ITAB_DYN_LOOP",
+                "APPEND is not allowed on a HASHED TABLE; use INSERT INTO TABLE instead",
+                loc,
+            ),
+            ItabAppendError::SortOrderViolation => self.raise_system_exception(
+                "CX_SY_ITAB_DYN_LOOP",
+                "APPEND failed: new row key violates SORTED TABLE primary key order",
+                loc,
+            ),
+            ItabAppendError::DuplicateKey => self.raise_system_exception(
+                "CX_SY_ITAB_DUPLICATE_KEY",
+                "APPEND failed: duplicate unique key in internal table",
+                loc,
+            ),
+        }
     }
 
     pub(crate) fn raise_unit_assert_failed(
@@ -2479,7 +2507,11 @@ impl<'p> Vm<'p> {
                 None,
                 loc,
             ),
-            _ => Ok(AbapValue::Bool(false)),
+            other => Err(self.raise_system_exception(
+                "CX_SY_DYN_CALL_ILLEGAL_METHOD",
+                format!("Unknown method `{other}` on `CL_ABAP_UNIT_ASSERT`"),
+                loc,
+            )),
         }
     }
 
@@ -3029,7 +3061,8 @@ impl<'p> Vm<'p> {
                 Op::TableAppendSlot { tab_slot, set_sy } => {
                     let new_row = stack.pop().unwrap_or(AbapValue::Int4(0));
                     let sidx = *tab_slot as usize;
-                    let tabix_res: Result<usize, Result<ValueError, ()>> = {
+                    let strict_append = *set_sy;
+                    let tabix_res: Result<usize, Result<ItabAppendError, ()>> = {
                         let frame = self.frames.last_mut().unwrap();
                         if let Some(AbapValue::Table(rc_tab)) = frame.slots[sidx].as_mut() {
                             let tab_mut = Rc::make_mut(rc_tab);
@@ -3039,7 +3072,12 @@ impl<'p> Vm<'p> {
                                 let mut last_idx = tab_mut.len();
                                 let mut err = None;
                                 for r in &src_lines.rows {
-                                    match tab_mut.append(r.clone()) {
+                                    let step = if strict_append {
+                                        tab_mut.append_checked(r.clone())
+                                    } else {
+                                        tab_mut.append(r.clone()).map_err(ItabAppendError::Value)
+                                    };
+                                    match step {
                                         Ok(ti) => last_idx = ti,
                                         Err(e) => {
                                             err = Some(e);
@@ -3051,8 +3089,12 @@ impl<'p> Vm<'p> {
                                     Some(e) => Err(Ok(e)),
                                     None => Ok(last_idx),
                                 }
+                            } else if strict_append {
+                                tab_mut.append_checked(new_row).map_err(Ok)
                             } else {
-                                tab_mut.append(new_row).map_err(Ok)
+                                tab_mut
+                                    .append(new_row)
+                                    .map_err(|e| Ok(ItabAppendError::Value(e)))
                             }
                         } else {
                             Err(Err(()))
@@ -3065,7 +3107,7 @@ impl<'p> Vm<'p> {
                                 self.sy.subrc = 0;
                             }
                         }
-                        Err(Ok(e)) => return Err(self.raise_value_error(e, loc)),
+                        Err(Ok(e)) => return Err(self.raise_itab_append_error(e, loc)),
                         Err(Err(())) => {
                             return Err(self.raise_system_exception(
                                 "CX_SY_MOVE_CAST_ERROR",
@@ -4187,9 +4229,10 @@ impl<'p> Vm<'p> {
                     if let Ok(updated_row) = self.read_var(&tmp, loc) {
                         let row_place = HirPlace::TableRow {
                             table: Box::new(tp.clone()),
-                            lookup: TableLookup::Index(Box::new(HirExpr::Literal(
-                                AbapValue::Int4(idx_1 as i32),
-                            ))),
+                            lookup: TableLookup::Index {
+                                index: Box::new(HirExpr::Literal(AbapValue::Int4(idx_1 as i32))),
+                                using_key: None,
+                            },
                         };
                         self.write_place(&row_place, AssignOp::Assign, updated_row, loc)?;
                     }
@@ -4578,23 +4621,42 @@ impl<'p> Vm<'p> {
                     drop(rc);
                     s
                 });
-                let tab_mut = Rc::make_mut(&mut rc_tab);
-                let tabix = if let AbapValue::Table(src_lines) = &new_row
-                    && !matches!(row_ty, AbapType::Table(_))
-                {
-                    let mut last_idx = tab_mut.len();
-                    for r in &src_lines.rows {
-                        last_idx = tab_mut
-                            .append(r.clone())
-                            .map_err(|e| self.raise_value_error(e, loc))?;
+                let tabix_res: Result<usize, ItabAppendError> = {
+                    let tab_mut = Rc::make_mut(&mut rc_tab);
+                    if let AbapValue::Table(src_lines) = &new_row
+                        && !matches!(row_ty, AbapType::Table(_))
+                    {
+                        let mut last_idx = tab_mut.len();
+                        let mut err = None;
+                        for r in &src_lines.rows {
+                            match tab_mut.append_checked(r.clone()) {
+                                Ok(ti) => last_idx = ti,
+                                Err(e) => {
+                                    err = Some(e);
+                                    break;
+                                }
+                            }
+                        }
+                        match err {
+                            Some(e) => Err(e),
+                            None => Ok(last_idx),
+                        }
+                    } else {
+                        tab_mut.append_checked(new_row)
                     }
-                    last_idx
-                } else {
-                    tab_mut
-                        .append(new_row)
-                        .map_err(|e| self.raise_value_error(e, loc))?
                 };
-                let appended_row_snapshot = tab_mut.get_1based(tabix as i64).cloned();
+                let tabix = match tabix_res {
+                    Ok(t) => t,
+                    Err(e) => {
+                        // Restore taken local table slot before propagating the exception!
+                        if let Some(s) = slot_id {
+                            self.frames.last_mut().unwrap().slots[s as usize] =
+                                Some(AbapValue::Table(rc_tab));
+                        }
+                        return Err(self.raise_itab_append_error(e, loc));
+                    }
+                };
+                let appended_row_snapshot = rc_tab.get_1based(tabix as i64).cloned();
                 self.sy.tabix = tabix as i32;
                 self.sy.subrc = 0;
                 if let Some(s) = slot_id {
@@ -4836,10 +4898,10 @@ impl<'p> Vm<'p> {
                     ));
                 };
 
-                let found = self.lookup_in_table(&rc_tab, lookup, loc)?;
-                if let Some((tabix, row)) = found {
+                let found = self.lookup_in_table_with_tabix(&rc_tab, lookup, loc)?;
+                if let Some((phys_tabix, key_tabix, row)) = found {
                     self.sy.subrc = 0;
-                    self.sy.tabix = tabix as i32;
+                    self.sy.tabix = key_tabix as i32;
                     match target {
                         ReadTarget::Into { place, .. } => {
                             self.write_place(place, AssignOp::Assign, row, loc)?;
@@ -4850,14 +4912,14 @@ impl<'p> Vm<'p> {
                                     fs_name.clone(),
                                     FsBinding::TableRow {
                                         base_var: tvar,
-                                        row_1based: tabix,
+                                        row_1based: phys_tabix,
                                     },
                                 );
                             }
                         }
                         ReadTarget::ReferenceInto { place, .. } => {
                             let live_target =
-                                self.resolve_table_row_target_from_expr(table, tabix, loc);
+                                self.resolve_table_row_target_from_expr(table, phys_tabix, loc);
                             let dref = self.alloc_data_ref_with_target(
                                 rc_tab.ty.row_type.clone(),
                                 row,
@@ -5076,16 +5138,24 @@ impl<'p> Vm<'p> {
                 let tab_mut = Rc::make_mut(&mut rc_tab);
                 let before = tab_mut.len();
                 match selector {
-                    DeleteSelector::Index(ie) => {
+                    DeleteSelector::Index {
+                        index: ie,
+                        using_key,
+                    } => {
                         let idx = self
                             .eval_expr(ie, None, loc)?
                             .to_i64()
                             .map_err(|e| self.raise_value_error(e, loc))?;
-                        if idx >= 1 && (idx as usize) <= tab_mut.len() {
-                            tab_mut.rows.remove((idx - 1) as usize);
+                        if let Some(hit) = tab_mut.get_1based_using_key(idx, using_key.as_deref()) {
+                            let phys0 = hit.physical_1based - 1;
+                            tab_mut.rows.remove(phys0);
                         }
                     }
-                    DeleteSelector::Range { from, to } => {
+                    DeleteSelector::Range {
+                        from,
+                        to,
+                        using_key,
+                    } => {
                         let len = tab_mut.len() as i64;
                         let from_1 = if let Some(fe) = from {
                             self.eval_expr(fe, None, loc)?
@@ -5106,10 +5176,39 @@ impl<'p> Vm<'p> {
                         if len > 0 && from_1 <= to_1 && from_1 <= len && to_1 >= 1 {
                             let start_0 = (from_1 - 1) as usize;
                             let end_0 = (to_1 - 1) as usize;
-                            tab_mut.rows.drain(start_0..=end_0);
+                            if using_key
+                                .as_deref()
+                                .is_some_and(|k| !k.eq_ignore_ascii_case("PRIMARY_KEY"))
+                            {
+                                let order = tab_mut.row_indices_for_key(using_key.as_deref());
+                                let to_remove: HashSet<usize> =
+                                    order[start_0..=end_0].iter().copied().collect();
+                                let mut kept = Vec::with_capacity(tab_mut.len());
+                                for (i, r) in tab_mut.rows.iter().enumerate() {
+                                    if !to_remove.contains(&i) {
+                                        kept.push(r.clone());
+                                    }
+                                }
+                                tab_mut.rows = kept;
+                            } else {
+                                tab_mut.rows.drain(start_0..=end_0);
+                            }
                         }
                     }
-                    DeleteSelector::Where(wcond) => {
+                    DeleteSelector::TableKey { keys, using_key } => {
+                        let mut preds = Vec::with_capacity(keys.len());
+                        for (k, ke) in keys {
+                            let kv = self.eval_expr(ke, None, loc)?;
+                            preds.push((k.clone(), kv));
+                        }
+                        if let Some(hit) =
+                            tab_mut.find_by_predicates_using_key(&preds, using_key.as_deref())
+                        {
+                            let phys0 = hit.physical_1based - 1;
+                            tab_mut.rows.remove(phys0);
+                        }
+                    }
+                    DeleteSelector::Where { cond: wcond, .. } => {
                         let mut kept = Vec::with_capacity(tab_mut.len());
                         for r in &tab_mut.rows {
                             if !self.eval_row_where_cond(r, wcond, loc)? {
@@ -5118,32 +5217,78 @@ impl<'p> Vm<'p> {
                         }
                         tab_mut.rows = kept;
                     }
-                    DeleteSelector::AdjacentDuplicates(fields) => {
-                        let mut kept: Vec<AbapValue> = Vec::with_capacity(tab_mut.len());
-                        for r in &tab_mut.rows {
-                            let is_dup = kept.last().is_some_and(|prev| {
-                                if fields.is_empty() {
+                    DeleteSelector::AdjacentDuplicates {
+                        fields,
+                        all_fields,
+                        using_key,
+                    } => {
+                        let cmp_fields: Vec<String> = if *all_fields {
+                            Vec::new()
+                        } else if !fields.is_empty() {
+                            fields.clone()
+                        } else if let Some(kname) = using_key.as_deref()
+                            && !kname.eq_ignore_ascii_case("PRIMARY_KEY")
+                            && let Some(sk) = tab_mut.ty.secondary_key(kname)
+                        {
+                            sk.key_fields.clone()
+                        } else {
+                            Vec::new()
+                        };
+                        let order = tab_mut.row_indices_for_key(using_key.as_deref());
+                        let mut to_remove: HashSet<usize> = HashSet::new();
+                        let mut prev_phys: Option<usize> = None;
+                        for phys in order {
+                            let r = &tab_mut.rows[phys];
+                            let is_dup = prev_phys.is_some_and(|pp| {
+                                let prev = &tab_mut.rows[pp];
+                                if cmp_fields.is_empty() {
                                     prev.abap_eq(r)
                                 } else {
-                                    fields.iter().all(|f| match (prev.field(f), r.field(f)) {
-                                        (Some(a), Some(b)) => a.abap_eq(b),
-                                        _ => false,
+                                    cmp_fields.iter().all(|f| {
+                                        if f.eq_ignore_ascii_case("TABLE_LINE") {
+                                            prev.abap_eq(r)
+                                        } else {
+                                            match (prev.field(f), r.field(f)) {
+                                                (Some(a), Some(b)) => a.abap_eq(b),
+                                                _ => false,
+                                            }
+                                        }
                                     })
                                 }
                             });
-                            if !is_dup {
-                                kept.push(r.clone());
+                            if is_dup {
+                                to_remove.insert(phys);
+                            } else {
+                                prev_phys = Some(phys);
                             }
                         }
-                        tab_mut.rows = kept;
+                        if !to_remove.is_empty() {
+                            let mut kept =
+                                Vec::with_capacity(tab_mut.len().saturating_sub(to_remove.len()));
+                            for (i, r) in tab_mut.rows.iter().enumerate() {
+                                if !to_remove.contains(&i) {
+                                    kept.push(r.clone());
+                                }
+                            }
+                            tab_mut.rows = kept;
+                        }
                     }
-                    DeleteSelector::Duplicates { fields, all_fields } => {
+                    DeleteSelector::Duplicates {
+                        fields,
+                        all_fields,
+                        using_key,
+                    } => {
                         // ABAP 2611 / 2027 `DELETE DUPLICATES FROM itab`: deduplicates across the ENTIRE
                         // internal table WITHOUT requiring prior sorting, preserving original encounter order!
                         let cmp_fields: Vec<String> = if *all_fields {
                             Vec::new()
                         } else if !fields.is_empty() {
                             fields.clone()
+                        } else if let Some(kname) = using_key.as_deref()
+                            && !kname.eq_ignore_ascii_case("PRIMARY_KEY")
+                            && let Some(sk) = tab_mut.ty.secondary_key(kname)
+                        {
+                            sk.key_fields.clone()
                         } else {
                             tab_mut.ty.key_fields.clone()
                         };
@@ -5153,12 +5298,16 @@ impl<'p> Vm<'p> {
                                 if cmp_fields.is_empty() {
                                     prev.abap_eq(r)
                                 } else {
-                                    cmp_fields
-                                        .iter()
-                                        .all(|f| match (prev.field(f), r.field(f)) {
-                                            (Some(a), Some(b)) => a.abap_eq(b),
-                                            _ => false,
-                                        })
+                                    cmp_fields.iter().all(|f| {
+                                        if f.eq_ignore_ascii_case("TABLE_LINE") {
+                                            prev.abap_eq(r)
+                                        } else {
+                                            match (prev.field(f), r.field(f)) {
+                                                (Some(a), Some(b)) => a.abap_eq(b),
+                                                _ => false,
+                                            }
+                                        }
+                                    })
                                 }
                             });
                             if !seen {
@@ -6464,6 +6613,18 @@ impl<'p> Vm<'p> {
                 }
                 Ok(FlowOutcome::Normal)
             }
+            HirStmtKind::CommitWork => {
+                self.db_committed_snapshot = Some(self.db.clone());
+                self.sy.subrc = 0;
+                Ok(FlowOutcome::Normal)
+            }
+            HirStmtKind::RollbackWork => {
+                if let Some(snap) = &self.db_committed_snapshot {
+                    self.db = snap.clone();
+                }
+                self.sy.subrc = 0;
+                Ok(FlowOutcome::Normal)
+            }
             _ => Ok(FlowOutcome::Normal),
         }
     }
@@ -7062,6 +7223,9 @@ impl<'p> Vm<'p> {
     }
 
     fn exec_db_dml(&mut self, dml: &DbDmlKind, loc: &SourceLoc) -> Result<(), VmSignal> {
+        if self.db_committed_snapshot.is_none() {
+            self.db_committed_snapshot = Some(self.db.clone());
+        }
         match dml {
             DbDmlKind::InsertSubquery { table, query } => {
                 let rel = self.eval_query_plan(query, &HashMap::new(), loc, 0)?;
@@ -7339,6 +7503,7 @@ impl<'p> Vm<'p> {
                             number,
                             xsd,
                             country,
+                            extra,
                         } => {
                             let val = self.eval_expr(inner, None, loc)?;
                             let country_val = if let Some(c_expr) = country {
@@ -7351,16 +7516,108 @@ impl<'p> Vm<'p> {
                             } else {
                                 None
                             };
-                            let mut s = format_template_value(
-                                &val,
-                                *date,
-                                *time,
-                                *timestamp,
-                                *number,
-                                *xsd,
-                                country_val.as_deref(),
-                                &self.sy.langu,
-                            );
+                            let decimals = extra.as_ref().and_then(|ex| ex.decimals);
+                            let sign = extra.as_ref().and_then(|ex| ex.sign);
+                            let zero = extra.as_ref().and_then(|ex| ex.zero);
+                            let alpha = extra.as_ref().and_then(|ex| ex.alpha);
+                            if let Some(ex) = extra {
+                                if let Some(cur_expr) = &ex.currency {
+                                    let _ = self.eval_expr(cur_expr, None, loc)?;
+                                }
+                                if let Some(tz_expr) = &ex.timezone {
+                                    let _ = self.eval_expr(tz_expr, None, loc)?;
+                                }
+                            }
+                            let mut s = if zero == Some(false)
+                                && val.abap_type().is_numeric()
+                                && val.is_initial()
+                            {
+                                String::new()
+                            } else if let Some(dec) = decimals
+                                && val.abap_type().is_numeric()
+                                && let Ok(p) = val.to_packed(16, dec.min(14) as u8)
+                            {
+                                format_template_value(
+                                    &AbapValue::Packed(p),
+                                    *date,
+                                    *time,
+                                    *timestamp,
+                                    *number,
+                                    *xsd,
+                                    country_val.as_deref(),
+                                    &self.sy.langu,
+                                )
+                            } else {
+                                format_template_value(
+                                    &val,
+                                    *date,
+                                    *time,
+                                    *timestamp,
+                                    *number,
+                                    *xsd,
+                                    country_val.as_deref(),
+                                    &self.sy.langu,
+                                )
+                            };
+                            if let Some(sign_opt) = sign
+                                && val.abap_type().is_numeric()
+                                && !s.is_empty()
+                            {
+                                let is_neg = s.starts_with('-');
+                                let body = s.strip_prefix('-').unwrap_or(s.as_str()).to_string();
+                                s = match sign_opt {
+                                    TemplateSign::Left => {
+                                        if is_neg { format!("-{body}") } else { body }
+                                    }
+                                    TemplateSign::LeftPlus => {
+                                        if is_neg { format!("-{body}") } else { format!("+{body}") }
+                                    }
+                                    TemplateSign::LeftSpace => {
+                                        if is_neg { format!("-{body}") } else { format!(" {body}") }
+                                    }
+                                    TemplateSign::Right => {
+                                        if is_neg { format!("{body}-") } else { body }
+                                    }
+                                    TemplateSign::RightPlus => {
+                                        if is_neg { format!("{body}-") } else { format!("{body}+") }
+                                    }
+                                    TemplateSign::RightSpace => {
+                                        if is_neg { format!("{body}-") } else { format!("{body} ") }
+                                    }
+                                };
+                            }
+                            if let Some(alpha_opt) = alpha {
+                                match alpha_opt {
+                                    TemplateAlpha::Out => {
+                                        let trimmed = s.trim();
+                                        if !trimmed.is_empty()
+                                            && trimmed.bytes().all(|b| b.is_ascii_digit())
+                                        {
+                                            let stripped = trimmed.trim_start_matches('0');
+                                            s = if stripped.is_empty() {
+                                                "0".into()
+                                            } else {
+                                                stripped.into()
+                                            };
+                                        }
+                                    }
+                                    TemplateAlpha::In => {
+                                        let trimmed = s.trim();
+                                        let target_len = width.unwrap_or(match &val {
+                                            AbapValue::Char { len, .. }
+                                            | AbapValue::Numc { len, .. } => *len,
+                                            _ => trimmed.len(),
+                                        });
+                                        if !trimmed.is_empty()
+                                            && trimmed.bytes().all(|b| b.is_ascii_digit())
+                                            && trimmed.len() < target_len
+                                        {
+                                            s = format!("{trimmed:0>target_len$}");
+                                        }
+                                    }
+                                    TemplateAlpha::Raw => {}
+                                }
+                            }
                             let ignore_case =
                                 *xsd == Some(true) && matches!(val, AbapValue::XString(_));
                             if !ignore_case {
@@ -7899,6 +8156,7 @@ impl<'p> Vm<'p> {
             }
             HirExpr::Cast {
                 type_name,
+                type_spec,
                 expr: inner,
             } => {
                 let v = self.eval_expr(inner, None, loc)?;
@@ -7906,23 +8164,98 @@ impl<'p> Vm<'p> {
                     AbapValue::ObjRef {
                         target: Some(id), ..
                     } => {
+                        let target_cls = if type_name == "#" || type_name.is_empty() {
+                            match expected_ty {
+                                Some(AbapType::ObjRef(cls)) => cls.clone(),
+                                _ => "OBJECT".into(),
+                            }
+                        } else if let Some(AbapType::ObjRef(cls)) = type_spec {
+                            cls.clone()
+                        } else {
+                            type_name.clone()
+                        };
                         let actual = self.heap[id].class_name.clone();
-                        if type_name != "OBJECT" && !self.is_subtype_of(&actual, type_name) {
+                        if target_cls != "OBJECT" && !self.is_subtype_of(&actual, &target_cls) {
                             return Err(self.raise_system_exception(
                                 "CX_SY_MOVE_CAST_ERROR",
-                                format!("Dynamic CAST failed: `{actual}` is not compatible with `{type_name}`"),
+                                format!("Dynamic CAST failed: `{actual}` is not compatible with `{target_cls}`"),
                                 loc,
                             ));
                         }
                         Ok(AbapValue::ObjRef {
-                            class_name: type_name.clone(),
+                            class_name: target_cls,
                             target: Some(id),
                         })
                     }
-                    AbapValue::ObjRef { target: None, .. } => Ok(AbapValue::ObjRef {
-                        class_name: type_name.clone(),
-                        target: None,
-                    }),
+                    AbapValue::ObjRef { target: None, .. } => {
+                        let target_cls = if type_name == "#" || type_name.is_empty() {
+                            match expected_ty {
+                                Some(AbapType::ObjRef(cls)) => cls.clone(),
+                                _ => "OBJECT".into(),
+                            }
+                        } else if let Some(AbapType::ObjRef(cls)) = type_spec {
+                            cls.clone()
+                        } else {
+                            type_name.clone()
+                        };
+                        Ok(AbapValue::ObjRef {
+                            class_name: target_cls,
+                            target: None,
+                        })
+                    }
+                    AbapValue::DataRef { target, .. } => {
+                        // Resolve target referenced data type (unwrapping `REF TO <t>` if specified)
+                        let raw_target_ty = if type_name == "#" || type_name.is_empty() {
+                            match expected_ty {
+                                Some(AbapType::DataRef(inner_ty)) => (**inner_ty).clone(),
+                                Some(other) => other.clone(),
+                                None => AbapType::Any,
+                            }
+                        } else if let Some(ts) = type_spec {
+                            match ts {
+                                AbapType::DataRef(inner_ty) => (**inner_ty).clone(),
+                                other => other.clone(),
+                            }
+                        } else if let Some(resolved) =
+                            self.resolve_ctor_type(None, Some(type_name.as_str()), expected_ty)
+                        {
+                            match resolved {
+                                AbapType::DataRef(inner_ty) => *inner_ty,
+                                other => other,
+                            }
+                        } else {
+                            abap_cloud_hir::types_lower::builtin_type_by_name(
+                                &type_name.to_ascii_uppercase(),
+                            )
+                            .unwrap_or_else(|| AbapType::NamedDataType(type_name.clone()))
+                        };
+                        let target_inner_ty = self.resolve_runtime_type(&raw_target_ty);
+
+                        let Some(id) = target else {
+                            return Ok(AbapValue::DataRef {
+                                target_type: target_inner_ty,
+                                target: None,
+                            });
+                        };
+
+                        let actual_val = self.read_data_ref(id);
+                        let actual_ty = self.resolve_runtime_type(&actual_val.abap_type());
+                        if !actual_ty.is_compatible_with(&target_inner_ty) {
+                            return Err(self.raise_system_exception(
+                                "CX_SY_MOVE_CAST_ERROR",
+                                format!(
+                                    "Dynamic data-ref CAST failed: `{}` is not compatible with `{}`",
+                                    actual_ty.label(),
+                                    target_inner_ty.label()
+                                ),
+                                loc,
+                            ));
+                        }
+                        Ok(AbapValue::DataRef {
+                            target_type: target_inner_ty,
+                            target: Some(id),
+                        })
+                    }
                     other => Ok(other),
                 }
             }
@@ -8003,7 +8336,7 @@ impl<'p> Vm<'p> {
                 except_all,
                 except_fields,
                 discarding_duplicates,
-                is_deep: _,
+                is_deep,
             } => {
                 let src_v = self.eval_expr(source, None, loc)?;
                 let ty = self
@@ -8030,7 +8363,7 @@ impl<'p> Vm<'p> {
                     for a_row in &src_rc.rows {
                         self.consume_fuel(loc)?;
                         let mut drow = AbapValue::initial_for(&out_tt.row_type);
-                        drow.move_corresponding_from(a_row, &[])
+                        drow.move_corresponding_impl(a_row, &[], false, &[], false, *is_deep)
                             .map_err(|e| self.raise_value_error(e, loc))?;
                         let matched_b = lkp_rc.rows.iter().find(|b_row| {
                             using_keys.iter().all(|(k1, k2)| {
@@ -8053,11 +8386,12 @@ impl<'p> Vm<'p> {
                                 *except_all,
                                 except_fields,
                                 false,
+                                *is_deep,
                                 loc,
                             )?;
                         }
                         let _ = out
-                            .append(drow)
+                            .insert_by_key(drow)
                             .map_err(|e| self.raise_value_error(e, loc))?;
                     }
                     return Ok(AbapValue::Table(Rc::new(out)));
@@ -8077,6 +8411,7 @@ impl<'p> Vm<'p> {
                     *except_all,
                     except_fields,
                     *discarding_duplicates,
+                    *is_deep,
                     loc,
                 )?;
                 Ok(dst_v)
@@ -8973,12 +9308,13 @@ impl<'p> Vm<'p> {
             if let HirExpr::TableExpr { table, lookup, .. } = &first.expr {
                 let tval = self.eval_expr(table, None, loc)?;
                 if let AbapValue::Table(rc_tab) = tval
-                    && let Some((idx, _)) = self.lookup_in_table(&rc_tab, lookup, loc)?
+                    && let Some((_, key_tabix, _)) =
+                        self.lookup_in_table_with_tabix(&rc_tab, lookup, loc)?
                 {
                     return Ok(if name == "LINE_EXISTS" {
                         AbapValue::Bool(true)
                     } else {
-                        AbapValue::Int4(idx as i32)
+                        AbapValue::Int4(key_tabix as i32)
                     });
                 }
                 return Ok(if name == "LINE_EXISTS" {
@@ -9004,23 +9340,42 @@ impl<'p> Vm<'p> {
         lookup: &TableLookup,
         loc: &SourceLoc,
     ) -> Result<Option<(usize, AbapValue)>, VmSignal> {
+        Ok(self
+            .lookup_in_table_with_tabix(tab, lookup, loc)?
+            .map(|(phys, _, row)| (phys, row)))
+    }
+
+    fn lookup_in_table_with_tabix(
+        &mut self,
+        tab: &ItabData,
+        lookup: &TableLookup,
+        loc: &SourceLoc,
+    ) -> Result<Option<(usize, usize, AbapValue)>, VmSignal> {
         match lookup {
-            TableLookup::Index(ie) => {
+            TableLookup::Index {
+                index: ie,
+                using_key,
+            } => {
                 let idx = self
                     .eval_expr(ie, None, loc)?
                     .to_i64()
                     .map_err(|e| self.raise_value_error(e, loc))?;
-                Ok(tab.get_1based(idx).map(|r| (idx as usize, r.clone())))
+                Ok(tab
+                    .get_1based_using_key(idx, using_key.as_deref())
+                    .map(|hit| (hit.physical_1based, hit.key_tabix, hit.row.clone())))
             }
-            TableLookup::Keys(kexprs) => {
+            TableLookup::Keys {
+                keys: kexprs,
+                using_key,
+            } => {
                 let mut preds = Vec::with_capacity(kexprs.len());
                 for (k, ke) in kexprs {
                     let kv = self.eval_expr(ke, None, loc)?;
                     preds.push((k.clone(), kv));
                 }
                 Ok(tab
-                    .find_by_predicates(&preds)
-                    .map(|(idx, r)| (idx, r.clone())))
+                    .find_by_predicates_using_key(&preds, using_key.as_deref())
+                    .map(|hit| (hit.physical_1based, hit.key_tabix, hit.row.clone())))
             }
         }
     }
@@ -10640,6 +10995,15 @@ impl<'p> Vm<'p> {
                     }
                 }
             }
+        } else if let AbapValue::Table(rc_tab) = &mut dval {
+            let tab_mut = Rc::make_mut(rc_tab);
+            let row_ty = tab_mut.ty.row_type.clone();
+            for arg in args {
+                let rv = self.eval_expr(&arg.expr, Some(&row_ty), loc)?;
+                let _ = tab_mut
+                    .insert_by_key(rv)
+                    .map_err(|e| self.raise_value_error(e, loc))?;
+            }
         }
 
         Ok(self.alloc_data_ref(resolved, dval))
@@ -11550,6 +11914,7 @@ impl<'p> Vm<'p> {
         except_all: bool,
         except_fields: &[String],
         discarding_duplicates: bool,
+        is_deep: bool,
         loc: &SourceLoc,
     ) -> Result<(), VmSignal> {
         match (dst, src) {
@@ -11566,6 +11931,7 @@ impl<'p> Vm<'p> {
                         except_all,
                         except_fields,
                         false,
+                        is_deep,
                         loc,
                     )?;
                     if discarding_duplicates {
@@ -11586,7 +11952,7 @@ impl<'p> Vm<'p> {
                         }
                     }
                     let _ = dtab
-                        .append(drow)
+                        .insert_by_key(drow)
                         .map_err(|e| self.raise_value_error(e, loc))?;
                 }
                 Ok(())
@@ -11609,24 +11975,43 @@ impl<'p> Vm<'p> {
                             continue;
                         }
                         if let Some(sv) = src_sv.get(&fname) {
-                            match (&mut dst_sv.fields[idx], sv) {
-                                (AbapValue::Struct(_), AbapValue::Struct(_))
-                                | (AbapValue::Table(_), AbapValue::Table(_)) => {
-                                    self.apply_corresponding_value(
-                                        &mut dst_sv.fields[idx],
-                                        sv,
-                                        &[],
-                                        false,
-                                        &[],
-                                        false,
-                                        loc,
-                                    )?;
+                            if is_deep {
+                                match (&mut dst_sv.fields[idx], sv) {
+                                    (AbapValue::Struct(_), AbapValue::Struct(_)) => {
+                                        self.apply_corresponding_value(
+                                            &mut dst_sv.fields[idx],
+                                            sv,
+                                            &[],
+                                            false,
+                                            &[],
+                                            false,
+                                            true,
+                                            loc,
+                                        )?;
+                                    }
+                                    (AbapValue::Table(nested_dst), AbapValue::Table(_)) => {
+                                        Rc::make_mut(nested_dst).clear();
+                                        self.apply_corresponding_value(
+                                            &mut dst_sv.fields[idx],
+                                            sv,
+                                            &[],
+                                            false,
+                                            &[],
+                                            false,
+                                            true,
+                                            loc,
+                                        )?;
+                                    }
+                                    _ => {
+                                        dst_sv.fields[idx] = sv
+                                            .convert_to(&fty)
+                                            .map_err(|e| self.raise_value_error(e, loc))?;
+                                    }
                                 }
-                                _ => {
-                                    dst_sv.fields[idx] = sv
-                                        .convert_to(&fty)
-                                        .map_err(|e| self.raise_value_error(e, loc))?;
-                                }
+                            } else {
+                                dst_sv.fields[idx] = sv
+                                    .convert_to(&fty)
+                                    .map_err(|e| self.raise_value_error(e, loc))?;
                             }
                         }
                     }
@@ -11641,6 +12026,9 @@ impl<'p> Vm<'p> {
                         let src_sub_name =
                             m.source_field.as_deref().unwrap_or(m.target_field.as_str());
                         if let Some(src_sub) = src_sv.get(src_sub_name) {
+                            if let AbapValue::Table(nested_dst) = &mut dst_sv.fields[dst_idx] {
+                                Rc::make_mut(nested_dst).clear();
+                            }
                             self.apply_corresponding_value(
                                 &mut dst_sv.fields[dst_idx],
                                 src_sub,
@@ -11648,6 +12036,7 @@ impl<'p> Vm<'p> {
                                 m.nested_except_all,
                                 &m.nested_except_fields,
                                 false,
+                                is_deep,
                                 loc,
                             )?;
                         }
@@ -11656,9 +12045,30 @@ impl<'p> Vm<'p> {
                         if let Some(sv) = src_val_opt
                             && !sv.is_initial()
                         {
-                            dst_sv.fields[dst_idx] = sv
-                                .convert_to(&dst_fty)
-                                .map_err(|e| self.raise_value_error(e, loc))?;
+                            if is_deep
+                                && ((matches!(dst_sv.fields[dst_idx], AbapValue::Struct(_))
+                                    && matches!(sv, AbapValue::Struct(_)))
+                                    || (matches!(dst_sv.fields[dst_idx], AbapValue::Table(_))
+                                        && matches!(sv, AbapValue::Table(_))))
+                            {
+                                if let AbapValue::Table(nested_dst) = &mut dst_sv.fields[dst_idx] {
+                                    Rc::make_mut(nested_dst).clear();
+                                }
+                                self.apply_corresponding_value(
+                                    &mut dst_sv.fields[dst_idx],
+                                    sv,
+                                    &[],
+                                    false,
+                                    &[],
+                                    false,
+                                    true,
+                                    loc,
+                                )?;
+                            } else {
+                                dst_sv.fields[dst_idx] = sv
+                                    .convert_to(&dst_fty)
+                                    .map_err(|e| self.raise_value_error(e, loc))?;
+                            }
                         } else if let Some(def_e) = &m.default_expr {
                             let dv = self.eval_expr(def_e, Some(&dst_fty), loc)?;
                             dst_sv.fields[dst_idx] = dv
@@ -11674,7 +12084,7 @@ impl<'p> Vm<'p> {
                 Ok(())
             }
             (d, s) => d
-                .move_corresponding_from(s, &[])
+                .move_corresponding_impl(s, &[], false, &[], false, is_deep)
                 .map_err(|e| self.raise_value_error(e, loc)),
         }
     }
@@ -13441,4 +13851,574 @@ fn encode_base64(bytes: &[u8]) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod gap_abap_core_tests {
+    use abap_cloud_hir::{SourceFileInput, lower_workspace};
+
+    use crate::{ExecutionResult, VmConfig, run_sources};
+
+    fn run_adt(file_name: &str, code: &str) -> (abap_cloud_hir::HirWorkspace, ExecutionResult) {
+        let (ws, res) = run_sources(
+            &[SourceFileInput {
+                name: file_name.into(),
+                content: code.into(),
+            }],
+            VmConfig::default(),
+            false,
+        );
+        (ws, res.expect("expected execution result"))
+    }
+
+    #[test]
+    fn task01_corresponding_deep_nested_structs_tables_base_and_mapping() {
+        let code = r#"
+CLASS zcl_deep_corr DEFINITION PUBLIC FINAL CREATE PUBLIC.
+  PUBLIC SECTION.
+    INTERFACES if_oo_adt_classrun.
+ENDCLASS.
+CLASS zcl_deep_corr IMPLEMENTATION.
+  METHOD if_oo_adt_classrun~main.
+    TYPES: BEGIN OF ty_addr_src,
+             zip  TYPE string,
+             city TYPE string,
+           END OF ty_addr_src.
+    TYPES: BEGIN OF ty_item_src,
+             qty  TYPE i,
+             sku  TYPE string,
+             note TYPE string,
+           END OF ty_item_src.
+    TYPES tt_items_src TYPE STANDARD TABLE OF ty_item_src WITH EMPTY KEY.
+    TYPES: BEGIN OF ty_ord_src,
+             id    TYPE i,
+             addr  TYPE ty_addr_src,
+             items TYPE tt_items_src,
+           END OF ty_ord_src.
+
+    " Target types intentionally have different field orders + extra fields!
+    TYPES: BEGIN OF ty_addr_dst,
+             city    TYPE string,
+             country TYPE string,
+             zip     TYPE string,
+           END OF ty_addr_dst.
+    TYPES: BEGIN OF ty_item_dst,
+             sku TYPE string,
+             qty TYPE i,
+           END OF ty_item_dst.
+    TYPES tt_items_dst TYPE STANDARD TABLE OF ty_item_dst WITH EMPTY KEY.
+    TYPES: BEGIN OF ty_ord_dst,
+             id    TYPE i,
+             addr  TYPE ty_addr_dst,
+             items TYPE tt_items_dst,
+           END OF ty_ord_dst.
+
+    DATA(ls_src) = VALUE ty_ord_src(
+      id   = 7
+      addr = VALUE #( zip = '69190' city = 'Walldorf' )
+      items = VALUE #(
+        ( qty = 2 sku = 'A1' note = 'drop' )
+        ( qty = 5 sku = 'B2' note = 'drop' )
+      )
+    ).
+    DATA(ls_base) = VALUE ty_ord_dst(
+      id   = 99
+      addr = VALUE #( city = 'Old' country = 'DE' zip = '00000' )
+      items = VALUE #( ( sku = 'OLD' qty = 1 ) )
+    ).
+
+    " Deep corresponding with BASE preserves nested unmapped BASE fields (country='DE'),
+    " maps nested struct fields by name regardless of order, and maps nested table rows recursively!
+    DATA(ls_deep) = CORRESPONDING ty_ord_dst( DEEP BASE ( ls_base ) ls_src ).
+    " Non-deep corresponding uses positional assignment on nested structs (does NOT deep-merge by name)
+    DATA(ls_shallow) = CORRESPONDING ty_ord_dst( ls_src EXCEPT items ).
+
+    out->write( |deep={ ls_deep-id }:{ ls_deep-addr-city }/{ ls_deep-addr-country }/{ ls_deep-addr-zip }:{ lines( ls_deep-items ) }:{ ls_deep-items[ 1 ]-sku }x{ ls_deep-items[ 1 ]-qty },{ ls_deep-items[ 2 ]-sku }x{ ls_deep-items[ 2 ]-qty }| ).
+    out->write( |shallow_city={ ls_shallow-addr-city }| ).
+  ENDMETHOD.
+ENDCLASS.
+"#;
+        let (ws, res) = run_adt("zcl_deep_corr.clas.abap", code);
+        assert!(!ws.has_errors(), "unexpected HIR errors: {:?}", ws.diagnostics);
+        assert!(res.runtime_error.is_none(), "runtime error: {:?}", res.runtime_error);
+        let plain = res.console.plain_text();
+        let lines: Vec<&str> = plain.lines().collect();
+        assert_eq!(lines[0], "deep=7:Walldorf/DE/69190:2:A1x2,B2x5");
+        // Non-deep positional copy placed src.addr.zip ('69190') into dst.addr.city (field 0)
+        assert_eq!(lines[1], "shallow_city=69190");
+    }
+
+    #[test]
+    fn task02_secondary_table_keys_read_table_expr_and_delete_using_key() {
+        let code = r#"
+CLASS zcl_sec_keys DEFINITION PUBLIC FINAL CREATE PUBLIC.
+  PUBLIC SECTION.
+    INTERFACES if_oo_adt_classrun.
+ENDCLASS.
+CLASS zcl_sec_keys IMPLEMENTATION.
+  METHOD if_oo_adt_classrun~main.
+    TYPES: BEGIN OF ty_prod,
+             code  TYPE string,
+             cat   TYPE string,
+             price TYPE i,
+           END OF ty_prod.
+    TYPES tt_prod TYPE STANDARD TABLE OF ty_prod WITH EMPTY KEY
+      WITH NON-UNIQUE SORTED KEY by_price COMPONENTS price
+      WITH NON-UNIQUE SORTED KEY by_cat COMPONENTS cat
+      WITH UNIQUE HASHED KEY by_code COMPONENTS code.
+
+    DATA lt_p TYPE tt_prod.
+    APPEND VALUE #( code = 'P1' cat = 'B' price = 300 ) TO lt_p.
+    APPEND VALUE #( code = 'P2' cat = 'A' price = 100 ) TO lt_p.
+    APPEND VALUE #( code = 'P3' cat = 'B' price = 200 ) TO lt_p.
+    APPEND VALUE #( code = 'P4' cat = 'A' price = 400 ) TO lt_p.
+
+    " 1. READ TABLE ... INDEX 1 USING KEY by_price
+    READ TABLE lt_p INDEX 1 USING KEY by_price INTO DATA(ls_min).
+    DATA(lv_tabix1) = sy-tabix.
+
+    " 2. READ TABLE ... WITH TABLE KEY by_code COMPONENTS code = 'P3' (HASHED secondary key!)
+    READ TABLE lt_p WITH TABLE KEY by_code COMPONENTS code = 'P3' INTO DATA(ls_p3).
+
+    " 3. READ TABLE ... USING KEY by_price ASSIGNING <fs> mutates exact physical row
+    READ TABLE lt_p WITH KEY price = 200 USING KEY by_price ASSIGNING FIELD-SYMBOL(<fs>).
+    <fs>-price = 250.
+
+    " 4. Table expression & line_index with KEY
+    DATA(lv_idx_250) = line_index( lt_p[ KEY by_price price = 250 ] ).
+    DATA(lv_code_expr) = lt_p[ KEY by_code COMPONENTS code = 'P4' ]-price.
+
+    " 5. DELETE ADJACENT DUPLICATES ... USING KEY by_cat (keeps first of each cat in primary order!)
+    DATA(lt_dedup) = lt_p.
+    DELETE ADJACENT DUPLICATES FROM lt_dedup USING KEY by_cat.
+
+    " 6. DELETE lt INDEX 1 USING KEY by_price (removes P2 with price=100)
+    DATA(lt_del_idx) = lt_p.
+    DELETE lt_del_idx INDEX 1 USING KEY by_price.
+
+    " 7. DELETE TABLE lt WITH TABLE KEY by_code COMPONENTS code = 'P4'
+    DELETE TABLE lt_del_idx WITH TABLE KEY by_code COMPONENTS code = 'P4'.
+
+    out->write( |min={ ls_min-code }:{ lv_tabix1 } p3={ ls_p3-price } mut={ lt_p[ 3 ]-price }| ).
+    out->write( |expr={ lv_idx_250 }/{ lv_code_expr } dedup={ lines( lt_dedup ) }:{ lt_dedup[ 1 ]-code },{ lt_dedup[ 2 ]-code }| ).
+    out->write( |after_del={ lines( lt_del_idx ) }:{ lt_del_idx[ 1 ]-code },{ lt_del_idx[ 2 ]-code }| ).
+  ENDMETHOD.
+ENDCLASS.
+"#;
+        let (ws, res) = run_adt("zcl_sec_keys.clas.abap", code);
+        assert!(!ws.has_errors(), "unexpected HIR errors: {:?}", ws.diagnostics);
+        assert!(res.runtime_error.is_none(), "runtime error: {:?}", res.runtime_error);
+        let plain = res.console.plain_text();
+        let lines: Vec<&str> = plain.lines().collect();
+        assert_eq!(lines[0], "min=P2:1 p3=200 mut=250");
+        assert_eq!(lines[1], "expr=2/400 dedup=2:P1,P2");
+        assert_eq!(lines[2], "after_del=2:P1,P3");
+    }
+
+    #[test]
+    fn task03_append_constraints_on_sorted_and_hashed_tables() {
+        let code = r#"
+CLASS zcl_append_chk DEFINITION PUBLIC FINAL CREATE PUBLIC.
+  PUBLIC SECTION.
+    INTERFACES if_oo_adt_classrun.
+ENDCLASS.
+CLASS zcl_append_chk IMPLEMENTATION.
+  METHOD if_oo_adt_classrun~main.
+    DATA lt_hash TYPE HASHED TABLE OF i WITH UNIQUE KEY table_line.
+    DATA lt_sort TYPE SORTED TABLE OF i WITH UNIQUE KEY table_line.
+    DATA lt_snu  TYPE SORTED TABLE OF i WITH NON-UNIQUE KEY table_line.
+
+    DATA(lv_hash_err) = abap_false.
+    TRY.
+        APPEND 1 TO lt_hash.
+      CATCH cx_sy_itab_dyn_loop.
+        lv_hash_err = abap_true.
+    ENDTRY.
+
+    " Ascending APPEND on SORTED UNIQUE succeeds
+    APPEND 10 TO lt_sort.
+    APPEND 20 TO lt_sort.
+
+    " Duplicate key on SORTED UNIQUE raises CX_SY_ITAB_DUPLICATE_KEY
+    DATA(lv_dup_err) = abap_false.
+    TRY.
+        APPEND 20 TO lt_sort.
+      CATCH cx_sy_itab_duplicate_key.
+        lv_dup_err = abap_true.
+    ENDTRY.
+
+    " Out-of-order key on SORTED raises CX_SY_ITAB_DYN_LOOP (via statement path too!)
+    DATA(lv_order_err) = abap_false.
+    TRY.
+        APPEND 5 TO lt_sort ASSIGNING FIELD-SYMBOL(<fs>).
+      CATCH cx_sy_itab_dyn_loop.
+        lv_order_err = abap_true.
+    ENDTRY.
+
+    " Equal key on SORTED NON-UNIQUE succeeds
+    APPEND 10 TO lt_snu.
+    APPEND 10 TO lt_snu.
+
+    out->write( |hash={ lv_hash_err } dup={ lv_dup_err } ord={ lv_order_err } sort_len={ lines( lt_sort ) } snu_len={ lines( lt_snu ) }| ).
+  ENDMETHOD.
+ENDCLASS.
+"#;
+        let (ws, res) = run_adt("zcl_append_chk.clas.abap", code);
+        assert!(!ws.has_errors(), "unexpected HIR errors: {:?}", ws.diagnostics);
+        assert!(res.runtime_error.is_none(), "runtime error: {:?}", res.runtime_error);
+        assert_eq!(
+            res.console.plain_text(),
+            "hash=X dup=X ord=X sort_len=2 snu_len=2"
+        );
+    }
+
+    #[test]
+    fn task04_data_reference_cast_valid_and_incompatible() {
+        let code = r#"
+CLASS zcl_dref_cast DEFINITION PUBLIC FINAL CREATE PUBLIC.
+  PUBLIC SECTION.
+    INTERFACES if_oo_adt_classrun.
+ENDCLASS.
+CLASS zcl_dref_cast IMPLEMENTATION.
+  METHOD if_oo_adt_classrun~main.
+    TYPES: BEGIN OF ty_pair,
+             a TYPE i,
+             b TYPE string,
+           END OF ty_pair.
+    TYPES ty_ref_i TYPE REF TO i.
+    TYPES tt_nums TYPE STANDARD TABLE OF i WITH EMPTY KEY.
+
+    DATA lr_data TYPE REF TO data.
+    lr_data = NEW i( 42 ).
+
+    " Valid downcast to primitive i & via REF TO typedef
+    DATA(lr_i) = CAST i( lr_data ).
+    DATA(lr_i2) = CAST ty_ref_i( lr_data ).
+    " Upcast back to data
+    DATA(lr_up) = CAST data( lr_i ).
+
+    " Invalid downcast i -> string raises CX_SY_MOVE_CAST_ERROR
+    DATA(lv_bad_str) = abap_false.
+    TRY.
+        DATA(lr_s) = CAST string( lr_data ).
+      CATCH cx_sy_move_cast_error.
+        lv_bad_str = abap_true.
+    ENDTRY.
+
+    " Invalid ?= downcast raises CX_SY_MOVE_CAST_ERROR
+    DATA lr_str_var TYPE REF TO string.
+    DATA(lv_bad_qeq) = abap_false.
+    TRY.
+        lr_str_var ?= lr_data.
+      CATCH cx_sy_move_cast_error.
+        lv_bad_qeq = abap_true.
+    ENDTRY.
+
+    " Struct & table DataRef CAST
+    DATA lr_st_data TYPE REF TO data.
+    lr_st_data = NEW ty_pair( a = 9 b = 'ok' ).
+    DATA(lr_st) = CAST ty_pair( lr_st_data ).
+
+    DATA lr_tab_data TYPE REF TO data.
+    lr_tab_data = NEW tt_nums( ( 1 ) ( 2 ) ( 3 ) ).
+    DATA(lr_tab) = CAST tt_nums( lr_tab_data ).
+
+    " Unbound DataRef cast succeeds and stays unbound
+    DATA lr_null TYPE REF TO data.
+    DATA(lr_null_i) = CAST i( lr_null ).
+    DATA(lv_null_unbound) = xsdbool( lr_null_i IS NOT BOUND ).
+
+    out->write( |i={ lr_i->* }/{ lr_i2->* } up={ xsdbool( lr_up IS BOUND ) } bad={ lv_bad_str }/{ lv_bad_qeq } st={ lr_st->a }:{ lr_st->b } tab={ lines( lr_tab->* ) } null={ lv_null_unbound }| ).
+  ENDMETHOD.
+ENDCLASS.
+"#;
+        let (ws, res) = run_adt("zcl_dref_cast.clas.abap", code);
+        assert!(!ws.has_errors(), "unexpected HIR errors: {:?}", ws.diagnostics);
+        assert!(res.runtime_error.is_none(), "runtime error: {:?}", res.runtime_error);
+        assert_eq!(
+            res.console.plain_text(),
+            "i=42/42 up=X bad=X/X st=9:ok tab=3 null=X"
+        );
+    }
+
+    #[test]
+    fn task05_multi_token_default_exprs_in_methods_and_events() {
+        let code = r#"
+CLASS zcl_def_expr DEFINITION PUBLIC FINAL CREATE PUBLIC.
+  PUBLIC SECTION.
+    INTERFACES if_oo_adt_classrun.
+    CONSTANTS c_tag TYPE string VALUE 'CONST_OK'.
+    EVENTS ev_notify EXPORTING VALUE(iv_code) TYPE i DEFAULT -99
+                               VALUE(iv_tag)  TYPE string DEFAULT zcl_def_expr=>c_tag.
+    METHODS calc
+      IMPORTING
+        iv_neg   TYPE i DEFAULT -1
+        iv_const TYPE string DEFAULT zcl_def_expr=>c_tag
+        iv_flag  TYPE abap_bool DEFAULT abap_true
+        iv_typed TYPE string DEFAULT string`abc`
+        iv_lit   TYPE string DEFAULT 'hello'
+        VALUE(iv_sum) TYPE i DEFAULT 10 + 5
+      RETURNING VALUE(rv_res) TYPE string.
+ENDCLASS.
+CLASS zcl_def_expr IMPLEMENTATION.
+  METHOD calc.
+    rv_res = |{ iv_neg }/{ iv_const }/{ iv_flag }/{ iv_typed }/{ iv_lit }/{ iv_sum }|.
+  ENDMETHOD.
+  METHOD if_oo_adt_classrun~main.
+    out->write( calc( ) ).
+  ENDMETHOD.
+ENDCLASS.
+"#;
+        let (ws, res) = run_adt("zcl_def_expr.clas.abap", code);
+        assert!(!ws.has_errors(), "unexpected HIR errors: {:?}", ws.diagnostics);
+        assert!(res.runtime_error.is_none(), "runtime error: {:?}", res.runtime_error);
+        assert_eq!(res.console.plain_text(), "-1/CONST_OK/X/abc/hello/15");
+    }
+
+    #[test]
+    fn task06_string_template_formatting_options_and_unknown_option_diagnostic() {
+        let valid_code = r#"
+CLASS zcl_tpl_opts DEFINITION PUBLIC FINAL CREATE PUBLIC.
+  PUBLIC SECTION.
+    INTERFACES if_oo_adt_classrun.
+ENDCLASS.
+CLASS zcl_tpl_opts IMPLEMENTATION.
+  METHOD if_oo_adt_classrun~main.
+    DATA lv_n TYPE p LENGTH 8 DECIMALS 3 VALUE '12.345'.
+    DATA lv_z TYPE i VALUE 0.
+    DATA lv_id TYPE n LENGTH 6 VALUE '000042'.
+    DATA lv_s TYPE string VALUE '7'.
+    DATA(lv_out) = |{ lv_n DECIMALS = 2 SIGN = LEFTPLUS }/{ lv_z ZERO = NO }/{ lv_id ALPHA = OUT }/{ lv_s WIDTH = 4 ALPHA = IN }|.
+    out->write( lv_out ).
+  ENDMETHOD.
+ENDCLASS.
+"#;
+        let (ws_ok, res_ok) = run_adt("zcl_tpl_opts.clas.abap", valid_code);
+        assert!(
+            ws_ok
+                .diagnostics
+                .iter()
+                .all(|d| d.code != "TEMPLATE_UNKNOWN_FORMAT_OPTION"),
+            "valid options should not trigger unknown diagnostic: {:?}",
+            ws_ok.diagnostics
+        );
+        assert!(res_ok.runtime_error.is_none(), "runtime error: {:?}", res_ok.runtime_error);
+        assert_eq!(res_ok.console.plain_text(), "+12.35//42/0007");
+
+        let bad_code = r#"
+CLASS zcl_tpl_bad DEFINITION PUBLIC FINAL CREATE PUBLIC.
+  PUBLIC SECTION.
+    INTERFACES if_oo_adt_classrun.
+ENDCLASS.
+CLASS zcl_tpl_bad IMPLEMENTATION.
+  METHOD if_oo_adt_classrun~main.
+    DATA lv_x TYPE i VALUE 5.
+    out->write( |{ lv_x FOOBAR = 123 }| ).
+  ENDMETHOD.
+ENDCLASS.
+"#;
+        let (ws_bad, _) = run_adt("zcl_tpl_bad.clas.abap", bad_code);
+        let unknown_diags: Vec<_> = ws_bad
+            .diagnostics
+            .iter()
+            .filter(|d| d.code == "TEMPLATE_UNKNOWN_FORMAT_OPTION")
+            .collect();
+        assert_eq!(
+            unknown_diags.len(),
+            1,
+            "expected 1 unknown template option diagnostic, got: {:?}",
+            ws_bad.diagnostics
+        );
+        assert!(unknown_diags[0].message.contains("FOOBAR"));
+    }
+
+    #[test]
+    fn task07_generic_types_fidelity_static_check_and_runtime_compat() {
+        // 1. Runtime `IS COMPATIBLE WITH` distinguishes NUMERIC vs CLIKE vs CSEQUENCE vs XSEQUENCE vs table kinds
+        let ok_code = r#"
+CLASS zcl_gen_ok DEFINITION PUBLIC FINAL CREATE PUBLIC.
+  PUBLIC SECTION.
+    INTERFACES if_oo_adt_classrun.
+    METHODS take_num IMPORTING iv_n TYPE numeric RETURNING VALUE(rv) TYPE i.
+    METHODS take_str IMPORTING iv_s TYPE clike RETURNING VALUE(rv) TYPE string.
+    METHODS take_idx IMPORTING it_t TYPE index table RETURNING VALUE(rv) TYPE i.
+ENDCLASS.
+CLASS zcl_gen_ok IMPLEMENTATION.
+  METHOD take_num.
+    rv = iv_n + 1.
+  ENDMETHOD.
+  METHOD take_str.
+    rv = iv_s.
+  ENDMETHOD.
+  METHOD take_idx.
+    rv = lines( it_t ).
+  ENDMETHOD.
+  METHOD if_oo_adt_classrun~main.
+    DATA lv_i TYPE i VALUE 10.
+    DATA lv_s TYPE string VALUE 'abc'.
+    DATA lv_d TYPE d VALUE '20260501'.
+    DATA lv_x TYPE xstring VALUE '0A0B'.
+    DATA lt_std TYPE STANDARD TABLE OF i WITH EMPTY KEY.
+    DATA lt_hash TYPE HASHED TABLE OF i WITH UNIQUE KEY table_line.
+    APPEND 1 TO lt_std.
+
+    DATA(b1) = xsdbool( lv_i IS COMPATIBLE WITH numeric ).
+    DATA(b2) = xsdbool( lv_i IS COMPATIBLE WITH clike ).
+    DATA(b3) = xsdbool( lv_d IS COMPATIBLE WITH clike ).
+    DATA(b4) = xsdbool( lv_d IS COMPATIBLE WITH csequence ).
+    DATA(b5) = xsdbool( lv_x IS COMPATIBLE WITH xsequence ).
+    DATA(b6) = xsdbool( lt_std IS COMPATIBLE WITH index table ).
+    DATA(b7) = xsdbool( lt_hash IS COMPATIBLE WITH index table ).
+    DATA(b8) = xsdbool( lt_hash IS COMPATIBLE WITH any table ).
+
+    out->write( |{ b1 },{ b2 },{ b3 },{ b4 },{ b5 },{ b6 },{ b7 },{ b8 }:{ take_num( lv_i ) }:{ take_str( lv_s ) }:{ take_idx( lt_std ) }| ).
+  ENDMETHOD.
+ENDCLASS.
+"#;
+        let (ws_ok, res_ok) = run_adt("zcl_gen_ok.clas.abap", ok_code);
+        assert!(!ws_ok.has_errors(), "unexpected HIR errors: {:?}", ws_ok.diagnostics);
+        assert!(res_ok.runtime_error.is_none(), "runtime error: {:?}", res_ok.runtime_error);
+        assert_eq!(res_ok.console.plain_text(), "X,,X,,X,X,,X:11:abc:1");
+
+        // 2. Static visibility checker catches passing string to `TYPE numeric` and int to `TYPE clike`
+        let bad_code = r#"
+CLASS zcl_gen_bad DEFINITION PUBLIC FINAL CREATE PUBLIC.
+  PUBLIC SECTION.
+    INTERFACES if_oo_adt_classrun.
+    METHODS take_num IMPORTING iv_n TYPE numeric.
+    METHODS take_str IMPORTING iv_s TYPE clike.
+ENDCLASS.
+CLASS zcl_gen_bad IMPLEMENTATION.
+  METHOD take_num.
+  ENDMETHOD.
+  METHOD take_str.
+  ENDMETHOD.
+  METHOD if_oo_adt_classrun~main.
+    take_num( 'not_a_number' ).
+    take_str( 42 ).
+  ENDMETHOD.
+ENDCLASS.
+"#;
+        let ws_bad = lower_workspace(&[SourceFileInput {
+            name: "zcl_gen_bad.clas.abap".into(),
+            content: bad_code.into(),
+        }]);
+        let mismatches: Vec<_> = ws_bad
+            .diagnostics
+            .iter()
+            .filter(|d| d.code == "SEMANTIC_TYPE_MISMATCH")
+            .collect();
+        assert_eq!(
+            mismatches.len(),
+            2,
+            "expected 2 SEMANTIC_TYPE_MISMATCH diagnostics, got: {:?}",
+            ws_bad.diagnostics
+        );
+    }
+
+    #[test]
+    fn task08_commit_work_and_rollback_work_dml_transactions() {
+        let code = r#"
+CLASS zcl_tx_dml DEFINITION PUBLIC FINAL CREATE PUBLIC.
+  PUBLIC SECTION.
+    INTERFACES if_oo_adt_classrun.
+ENDCLASS.
+CLASS zcl_tx_dml IMPLEMENTATION.
+  METHOD if_oo_adt_classrun~main.
+    " 1. Insert + Rollback reverts DB to initial seeded state
+    DATA(ls_c1) = VALUE /dmo/carrier( carrier_id = 'Z1' name = 'Temp Air' currency_code = 'USD' ).
+    INSERT /dmo/carrier FROM @ls_c1.
+    SELECT SINGLE name FROM /dmo/carrier WHERE carrier_id = 'Z1' INTO @DATA(lv_before_rb).
+    ROLLBACK WORK.
+    DATA(lv_rb_subrc) = sy-subrc.
+    SELECT SINGLE name FROM /dmo/carrier WHERE carrier_id = 'Z1' INTO @DATA(lv_after_rb).
+    DATA(lv_gone_subrc) = sy-subrc.
+
+    " 2. Insert + Commit persists snapshot; subsequent Delete + Rollback restores committed row!
+    DATA(ls_c2) = VALUE /dmo/carrier( carrier_id = 'Z2' name = 'Committed Air' currency_code = 'EUR' ).
+    INSERT /dmo/carrier FROM @ls_c2.
+    COMMIT WORK.
+    DATA(lv_cm_subrc) = sy-subrc.
+    DELETE FROM /dmo/carrier WHERE carrier_id = 'Z2'.
+    ROLLBACK WORK.
+    SELECT SINGLE name FROM /dmo/carrier WHERE carrier_id = 'Z2' INTO @DATA(lv_restored).
+
+    out->write( |before={ lv_before_rb } rb={ lv_rb_subrc } gone={ lv_gone_subrc } cm={ lv_cm_subrc } restored={ lv_restored }| ).
+  ENDMETHOD.
+ENDCLASS.
+"#;
+        let (ws, res) = run_adt("zcl_tx_dml.clas.abap", code);
+        assert!(!ws.has_errors(), "unexpected HIR errors: {:?}", ws.diagnostics);
+        assert!(res.runtime_error.is_none(), "runtime error: {:?}", res.runtime_error);
+        assert_eq!(
+            res.console.plain_text(),
+            "before=Temp Air rb=0 gone=4 cm=0 restored=Committed Air"
+        );
+    }
+
+    #[test]
+    fn task10_pcre_enhancements_end_to_end_in_abap() {
+        let code = r#"
+CLASS zcl_pcre_ext DEFINITION PUBLIC FINAL CREATE PUBLIC.
+  PUBLIC SECTION.
+    INTERFACES if_oo_adt_classrun.
+ENDCLASS.
+CLASS zcl_pcre_ext IMPLEMENTATION.
+  METHOD if_oo_adt_classrun~main.
+    " Positive & negative lookahead
+    DATA(lv_la_pos) = match( val = 'xxfoobar' pcre = 'foo(?=bar)' ).
+    DATA(lv_la_neg) = match( val = 'foobar foobaz' pcre = 'foo(?!bar)' ).
+    " Backreference \1
+    DATA(lv_br) = match( val = 'a-b c-c d-e' pcre = '(\w+)-\1' ).
+    " Named capture group + replacement
+    DATA(lv_rep) = replace( val = 'key=123' pcre = '(?<k>[a-z]+)=(?<v>\d+)' with = '${v}:${k}' occ = 0 ).
+    " Scoped inline flag (?i:...)
+    DATA(lv_i1) = xsdbool( matches( val = 'ABAPCloud' pcre = '(?i:abap)Cloud' ) ).
+    DATA(lv_i2) = xsdbool( matches( val = 'ABAPCLOUD' pcre = '(?i:abap)Cloud' ) ).
+
+    out->write( |{ lv_la_pos }/{ lv_la_neg }/{ lv_br }/{ lv_rep }/{ lv_i1 }/{ lv_i2 }| ).
+  ENDMETHOD.
+ENDCLASS.
+"#;
+        let (ws, res) = run_adt("zcl_pcre_ext.clas.abap", code);
+        assert!(!ws.has_errors(), "unexpected HIR errors: {:?}", ws.diagnostics);
+        assert!(res.runtime_error.is_none(), "runtime error: {:?}", res.runtime_error);
+        assert_eq!(res.console.plain_text(), "foo/foo/c-c/123:key/X/");
+    }
+
+    #[test]
+    fn task11_unknown_unit_assert_and_ui2_json_methods_raise_illegal_method() {
+        let code = r#"
+CLASS zcl_bad_stdlib DEFINITION PUBLIC FINAL CREATE PUBLIC.
+  PUBLIC SECTION.
+    INTERFACES if_oo_adt_classrun.
+ENDCLASS.
+CLASS zcl_bad_stdlib IMPLEMENTATION.
+  METHOD if_oo_adt_classrun~main.
+    DATA(lv_u_err) = ``.
+    TRY.
+        cl_abap_unit_assert=>assert_nonexistent( act = 1 ).
+      CATCH cx_sy_dyn_call_illegal_method INTO DATA(lx1).
+        lv_u_err = lx1->get_text( ).
+    ENDTRY.
+
+    DATA(lv_j_err) = ``.
+    TRY.
+        /ui2/cl_json=>bogus_method( data = 1 ).
+      CATCH cx_sy_dyn_call_illegal_method INTO DATA(lx2).
+        lv_j_err = lx2->get_text( ).
+    ENDTRY.
+
+    out->write( |u={ lv_u_err }| ).
+    out->write( |j={ lv_j_err }| ).
+  ENDMETHOD.
+ENDCLASS.
+"#;
+        let (ws, res) = run_adt("zcl_bad_stdlib.clas.abap", code);
+        assert!(!ws.has_errors(), "unexpected HIR errors: {:?}", ws.diagnostics);
+        assert!(res.runtime_error.is_none(), "runtime error: {:?}", res.runtime_error);
+        let text = res.console.plain_text();
+        assert!(text.contains("ASSERT_NONEXISTENT"), "got: {text}");
+        assert!(text.contains("BOGUS_METHOD"), "got: {text}");
+    }
 }
