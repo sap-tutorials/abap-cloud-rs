@@ -14,8 +14,8 @@ use crate::ddlx_lower::{collect_projection_bases, lower_ui_metadata};
 use crate::diagnostics::{CloudDiagnostic, Severity, SourceLoc, Utf16Map};
 use crate::dmo_schema::{DdicTableSchema, register_dmo_types, register_table_schemas};
 use crate::eml_lower::{
-    lower_commit_entities, lower_get_permissions, lower_modify_entities, lower_read_entities,
-    lower_set_locks,
+    lower_commit_entities, lower_commit_entities_multi, lower_get_permissions,
+    lower_modify_entities, lower_read_entities, lower_set_locks,
 };
 use crate::expr_lower::ExprParser;
 use crate::gatekeeper::check_abap_cloud_rules;
@@ -2194,6 +2194,7 @@ fn parse_method_sig_stmt(
                     | "DETERMINE"
                     | "VALIDATE"
                     | "READ"
+                    | "FUNCTION"
                     | "LOCK"
                     | "PRECHECK"
                     | "AUGMENT"
@@ -2453,6 +2454,7 @@ fn parse_rap_handler_method_sig(
         if kw_at(toks, i, "FOR") {
             i += 1;
             if kw_at(toks, i, "ACTION")
+                || kw_at(toks, i, "FUNCTION")
                 || kw_at(toks, i, "CREATE")
                 || kw_at(toks, i, "UPDATE")
                 || kw_at(toks, i, "DELETE")
@@ -2516,6 +2518,16 @@ fn parse_rap_handler_method_sig(
         ("MODIFY", _) if target_op == "DELETE" => Some(RapHandlerKind::Delete {
             entity: target_entity.clone(),
         }),
+        ("READ", _) if target_op == "FUNCTION" || !target_item.is_empty() => {
+            Some(RapHandlerKind::Function {
+                entity: target_entity.clone(),
+                function: target_item.clone(),
+            })
+        }
+        ("FUNCTION", _) => Some(RapHandlerKind::Function {
+            entity: target_entity.clone(),
+            function: target_item.clone(),
+        }),
         ("READ", _) if !target_assoc.is_empty() => Some(RapHandlerKind::ReadByAssoc {
             entity: target_entity.clone(),
             assoc: target_assoc.clone(),
@@ -2562,6 +2574,9 @@ fn parse_rap_handler_method_sig(
             name: target_item.clone(),
         }),
         ("NUMBERING", _) => Some(RapHandlerKind::Numbering {
+            entity: target_entity.clone(),
+        }),
+        ("GLOBAL", "FEATURES") => Some(RapHandlerKind::GlobalFeatures {
             entity: target_entity.clone(),
         }),
         ("INSTANCE", "FEATURES") => Some(RapHandlerKind::InstanceFeatures {
@@ -2643,6 +2658,12 @@ fn parse_rap_handler_method_sig(
             ))
             .or_else(|| scope.resolve_named(&format!("RAP::TABLE_FOR_KEY::{target_entity}")))
             .unwrap_or(AbapType::Any),
+        Some(RapHandlerKind::Function { function, .. }) => scope
+            .resolve_named(&format!(
+                "RAP::TABLE_FOR_FUNCTION_IMPORT::{target_entity}~{function}"
+            ))
+            .or_else(|| scope.resolve_named(&format!("RAP::TABLE_FOR_KEY::{target_entity}")))
+            .unwrap_or(AbapType::Any),
         _ => scope
             .resolve_named(&format!("RAP::TABLE_FOR_KEY::{target_entity}"))
             .unwrap_or(AbapType::Any),
@@ -2661,7 +2682,7 @@ fn parse_rap_handler_method_sig(
     if let Some(kp) = keys_param_name.or_else(|| {
         (!matches!(
             rap_handler,
-            Some(RapHandlerKind::GlobalAuthorization { .. })
+            Some(RapHandlerKind::GlobalAuthorization { .. } | RapHandlerKind::GlobalFeatures { .. })
         ))
         .then(|| "KEYS".to_string())
     }) {
@@ -2709,10 +2730,28 @@ fn parse_rap_handler_method_sig(
                     "RAP::TABLE_FOR_INSTANCE_FEATURES::{target_entity}"
                 ))
                 .unwrap_or(AbapType::Any),
-            Some(RapHandlerKind::GlobalAuthorization { .. }) => scope
+            Some(
+                RapHandlerKind::GlobalAuthorization { .. } | RapHandlerKind::GlobalFeatures { .. },
+            ) => scope
                 .resolve_named(&format!(
                     "RAP::STRUCT_FOR_REQUESTED_FEATURES::{target_entity}"
                 ))
+                .unwrap_or(AbapType::Any),
+            Some(RapHandlerKind::Action { action, .. }) => scope
+                .resolve_named(&format!(
+                    "RAP::TABLE_FOR_ACTION_RESULT::{target_entity}~{action}"
+                ))
+                .or_else(|| {
+                    scope.resolve_named(&format!("RAP::TABLE_FOR_ACTION_RESULT::{target_entity}"))
+                })
+                .unwrap_or(AbapType::Any),
+            Some(RapHandlerKind::Function { function, .. }) => scope
+                .resolve_named(&format!(
+                    "RAP::TABLE_FOR_FUNCTION_RESULT::{target_entity}~{function}"
+                ))
+                .or_else(|| {
+                    scope.resolve_named(&format!("RAP::TABLE_FOR_ACTION_RESULT::{target_entity}"))
+                })
                 .unwrap_or(AbapType::Any),
             Some(RapHandlerKind::Read { .. }) => scope
                 .resolve_named(&format!("RAP::TABLE_FOR_READ_RESULT::{target_entity}"))
@@ -2966,6 +3005,82 @@ fn lower_body_items(items: &[BodyItem], ctx: &mut MethodLowerCtx<'_>) -> Vec<Hir
                     continue;
                 }
             }
+        }
+
+        // Handle `COMMIT ENTITIES` (including multi-response and multi-statement `COMMIT ENTITIES BEGIN ... . ... COMMIT ENTITIES END [OF ...].`)
+        if let BodyItem::Stmt(stmt) = &items[i]
+            && stmt.kind() == K::CommitEntitiesStmt
+        {
+            let loc = ctx.loc_of(stmt);
+            let toks = stmt.tokens();
+            let scope = TypeScope {
+                local_types: ctx.local_types,
+                class_types: ctx.class_types,
+                global_types: ctx.global_types,
+                known_classes_and_intfs: ctx.known_nominals,
+            };
+            let has_begin = toks.iter().any(|t| t.text().eq_ignore_ascii_case("BEGIN"));
+            let has_end = toks.iter().any(|t| t.text().eq_ignore_ascii_case("END"));
+
+            if has_begin && !has_end {
+                let mut combined_toks = toks;
+                let mut body_items: Vec<BodyItem> = Vec::new();
+                let mut j = i + 1;
+                while j < items.len() {
+                    if let BodyItem::Stmt(next_s) = &items[j] {
+                        let ntoks = next_s.tokens();
+                        if next_s.kind() == K::CommitEntitiesStmt
+                            && ntoks.iter().any(|t| t.text().eq_ignore_ascii_case("END"))
+                        {
+                            j += 1;
+                            break;
+                        }
+                        if ntoks
+                            .first()
+                            .is_some_and(|t| t.text().eq_ignore_ascii_case("RESPONSE"))
+                            && ntoks
+                                .get(1)
+                                .is_some_and(|t| t.text().eq_ignore_ascii_case("OF"))
+                        {
+                            combined_toks.extend(ntoks);
+                            j += 1;
+                            continue;
+                        }
+                    }
+                    body_items.push(items[j].clone());
+                    j += 1;
+                }
+                match lower_commit_entities_multi(&combined_toks, &scope) {
+                    Ok(commits) => {
+                        for eml in commits {
+                            out.push(HirStmt {
+                                kind: HirStmtKind::EmlCommit(Box::new(eml)),
+                                loc: loc.clone(),
+                            });
+                        }
+                    }
+                    Err(err) => ctx.report_err(loc, err),
+                }
+                if !body_items.is_empty() {
+                    out.extend(lower_body_items(&body_items, ctx));
+                }
+                i = j;
+                continue;
+            }
+
+            match lower_commit_entities_multi(&toks, &scope) {
+                Ok(commits) => {
+                    for eml in commits {
+                        out.push(HirStmt {
+                            kind: HirStmtKind::EmlCommit(Box::new(eml)),
+                            loc: loc.clone(),
+                        });
+                    }
+                }
+                Err(err) => ctx.report_err(loc, err),
+            }
+            i += 1;
+            continue;
         }
 
         match &items[i] {

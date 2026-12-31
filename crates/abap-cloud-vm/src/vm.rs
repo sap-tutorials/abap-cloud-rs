@@ -413,6 +413,8 @@ impl CallFrame {
     }
 }
 
+pub type RapEventListener = Box<dyn FnMut(&RapRaisedEvent)>;
+
 pub struct Vm<'p> {
     pub(crate) program: &'p CompiledProgram,
     pub(crate) config: VmConfig,
@@ -434,6 +436,8 @@ pub struct Vm<'p> {
     pub rap_events: Vec<RapRaisedEvent>,
     /// Uncommitted RAP business events raised in the current LUW (flushed on `COMMIT`, cleared on `ROLLBACK`).
     pub(crate) rap_pending_events: Vec<RapRaisedEvent>,
+    /// Optional host callbacks invoked deterministically whenever RAP business events commit.
+    pub(crate) rap_event_listeners: Vec<RapEventListener>,
     pub(crate) test_double_backups: HashMap<HeapId, HashMap<String, Vec<StructValue>>>,
     pub(crate) test_doubles: HashMap<HeapId, crate::stdlib_classes::TestDoubleState>,
     pub(crate) active_test_injections: HashMap<String, Chunk>,
@@ -526,6 +530,7 @@ impl<'p> Vm<'p> {
             rap_buffer: RapTransactionalBuffer::default(),
             rap_events: Vec::new(),
             rap_pending_events: Vec::new(),
+            rap_event_listeners: Vec::new(),
             test_double_backups: HashMap::new(),
             test_doubles: HashMap::new(),
             active_test_injections: HashMap::new(),
@@ -568,6 +573,71 @@ impl<'p> Vm<'p> {
     #[must_use]
     pub fn pending_rap_events(&self) -> &[RapRaisedEvent] {
         &self.rap_pending_events
+    }
+
+    /// Subscribe a deterministic listener callback invoked for each committed RAP business event.
+    pub fn add_rap_event_listener(&mut self, listener: impl FnMut(&RapRaisedEvent) + 'static) {
+        self.rap_event_listeners.push(Box::new(listener));
+    }
+
+    /// Remove all registered RAP business event listeners.
+    pub fn clear_rap_event_listeners(&mut self) {
+        self.rap_event_listeners.clear();
+    }
+
+    /// Alias returning all committed RAP business events flushed during this VM session.
+    #[must_use]
+    pub fn committed_rap_events(&self) -> &[RapRaisedEvent] {
+        &self.rap_events
+    }
+
+    /// Drain and return all committed RAP business events buffered on the VM.
+    pub fn take_committed_rap_events(&mut self) -> Vec<RapRaisedEvent> {
+        self.rap_buffer.committed_events.clear();
+        std::mem::take(&mut self.rap_events)
+    }
+
+    /// Register an external lock conflict on `(entity, key_pairs)` so `SET LOCKS` / `MODIFY ENTITIES`
+    /// fails with `if_abap_behv=>cause-locked` (`"LOCKED"`).
+    pub fn register_rap_lock_conflict(
+        &mut self,
+        entity: &str,
+        key_pairs: Vec<(String, AbapValue)>,
+    ) {
+        let up = entity.to_ascii_uppercase();
+        let normalized: Vec<(String, AbapValue)> = key_pairs
+            .into_iter()
+            .map(|(k, v)| (k.to_ascii_uppercase(), v))
+            .collect();
+        self.rap_buffer
+            .external_locked_keys
+            .entry(up)
+            .or_default()
+            .push(normalized);
+    }
+
+    /// Clear all externally registered RAP lock conflicts.
+    pub fn clear_rap_lock_conflicts(&mut self) {
+        self.rap_buffer.external_locked_keys.clear();
+    }
+
+    /// Inspect whether `(entity, key_pairs)` is currently locked in the active RAP LUW.
+    #[must_use]
+    pub fn is_rap_key_locked(&self, entity: &str, key_pairs: &[(String, AbapValue)]) -> bool {
+        let up = entity.to_ascii_uppercase();
+        let normalized: Vec<(String, AbapValue)> = key_pairs
+            .iter()
+            .map(|(k, v)| (k.to_ascii_uppercase(), v.clone()))
+            .collect();
+        self.rap_buffer.locked_keys.get(&up).is_some_and(|list| {
+            list.iter().any(|existing| {
+                existing.len() == normalized.len()
+                    && existing
+                        .iter()
+                        .zip(&normalized)
+                        .all(|((ka, va), (kb, vb))| ka == kb && va.abap_eq(vb))
+            })
+        })
     }
 
     pub(crate) fn push_host_frame(
@@ -10275,7 +10345,7 @@ impl<'p> Vm<'p> {
         }
     }
 
-    fn read_data_ref(&self, id: HeapId) -> AbapValue {
+    pub(crate) fn read_data_ref(&self, id: HeapId) -> AbapValue {
         if let Some(target) = self.data_ref_targets.get(&id) {
             match target {
                 DataRefTarget::LocalVar {
@@ -10330,7 +10400,7 @@ impl<'p> Vm<'p> {
             .unwrap_or(AbapValue::Int4(0))
     }
 
-    fn write_data_ref(
+    pub(crate) fn write_data_ref(
         &mut self,
         id: HeapId,
         val: AbapValue,

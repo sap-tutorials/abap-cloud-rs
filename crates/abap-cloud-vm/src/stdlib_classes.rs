@@ -507,6 +507,59 @@ impl Vm<'_> {
                     ],
                 })))
             }
+            ("IF_ABAP_BEHV", "OP") => {
+                let m_names = ["CREATE", "CREATE_BA", "UPDATE", "DELETE", "ACTION"];
+                let m_vals = ["C", "CBA", "U", "D", "A"];
+                let m_st = Rc::new(StructType {
+                    name: Some("IF_ABAP_BEHV_OP_M".into()),
+                    fields: m_names
+                        .iter()
+                        .map(|n| StructField {
+                            name: (*n).into(),
+                            ty: AbapType::String,
+                        })
+                        .collect(),
+                });
+                let m_val = AbapValue::Struct(Box::new(StructValue {
+                    ty: Rc::clone(&m_st),
+                    fields: m_vals.iter().map(|v| AbapValue::Str(Rc::from(*v))).collect(),
+                }));
+
+                let r_names = ["READ", "READ_BA", "EVALUATE"];
+                let r_vals = ["R", "RBA", "EVALUATE"];
+                let r_st = Rc::new(StructType {
+                    name: Some("IF_ABAP_BEHV_OP_R".into()),
+                    fields: r_names
+                        .iter()
+                        .map(|n| StructField {
+                            name: (*n).into(),
+                            ty: AbapType::String,
+                        })
+                        .collect(),
+                });
+                let r_val = AbapValue::Struct(Box::new(StructValue {
+                    ty: Rc::clone(&r_st),
+                    fields: r_vals.iter().map(|v| AbapValue::Str(Rc::from(*v))).collect(),
+                }));
+
+                let op_st = Rc::new(StructType {
+                    name: Some("IF_ABAP_BEHV_OP".into()),
+                    fields: vec![
+                        StructField {
+                            name: "M".into(),
+                            ty: AbapType::Struct(m_st),
+                        },
+                        StructField {
+                            name: "R".into(),
+                            ty: AbapType::Struct(r_st),
+                        },
+                    ],
+                });
+                Some(AbapValue::Struct(Box::new(StructValue {
+                    ty: op_st,
+                    fields: vec![m_val, r_val],
+                })))
+            }
             ("IF_ABAP_BEHV", "CAUSE") => {
                 let names = [
                     "UNSPECIFIC",
@@ -5271,7 +5324,9 @@ impl Vm<'_> {
                     | RapHandlerKind::ReadByAssoc { entity, .. }
                     | RapHandlerKind::Lock { entity }
                     | RapHandlerKind::Action { entity, .. }
+                    | RapHandlerKind::Function { entity, .. }
                     | RapHandlerKind::Numbering { entity }
+                    | RapHandlerKind::GlobalFeatures { entity }
                     | RapHandlerKind::InstanceFeatures { entity }
                     | RapHandlerKind::GlobalAuthorization { entity }
                     | RapHandlerKind::InstanceAuthorization { entity }
