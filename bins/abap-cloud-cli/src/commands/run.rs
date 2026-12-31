@@ -3,13 +3,19 @@
 use std::path::PathBuf;
 
 use abap_cloud_hir::lower_workspace;
-use abap_cloud_vm::{HARD_MAX_FUEL, Vm, VmConfig, compile_workspace};
+use abap_cloud_vm::{HARD_MAX_FUEL, VmConfig, compile_workspace};
 
-use crate::cli::{EXIT_ERR, EXIT_FAIL, EXIT_OK};
+use crate::cli::{EXIT_ERR, EXIT_FAIL, EXIT_OK, RuntimeContextArgs};
 use crate::discovery::{load_inputs, to_source_inputs};
 use crate::output::text::print_diagnostics;
 
-pub fn run(paths: Vec<PathBuf>, max_fuel: u64, json: bool, quiet: bool) -> u8 {
+pub fn run(
+    paths: Vec<PathBuf>,
+    max_fuel: u64,
+    json: bool,
+    ctx: RuntimeContextArgs,
+    quiet: bool,
+) -> u8 {
     let files = match load_inputs(&paths, true) {
         Ok(f) => f,
         Err(e) => {
@@ -43,7 +49,7 @@ pub fn run(paths: Vec<PathBuf>, max_fuel: u64, json: bool, quiet: bool) -> u8 {
     }
 
     let prog = compile_workspace(&ws);
-    let mut vm = Vm::new(
+    let mut vm = ctx.build_vm(
         &prog,
         VmConfig {
             max_fuel,

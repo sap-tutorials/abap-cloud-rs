@@ -10,17 +10,23 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use abap_cloud_hir::{
-    CloudDiagnostic, DefinitionLocation, DocumentSymbol, ReferenceLocation, Severity,
+    CloudDiagnostic, DefinitionLocation, DocumentSymbol, HoverInfo, MAX_WORKSPACE_FILES,
+    ReferenceLocation, Severity, SignatureHelp,
 };
 use abap_cloud_vm::{DataPreviewResult, DebugSessionTrace, RuntimeError, UnitMethodResult};
 use serde_json::{Value, json};
 
 use crate::cli::{
-    CheckFormat, Command, EXIT_ERR, EXIT_FAIL, EXIT_OK, PreviewFormat, SqlDialectArg, TestFormat,
+    CheckFormat, Command, EXIT_ERR, EXIT_FAIL, EXIT_OK, PreviewFormat, RuntimeContextArgs,
+    SqlDialectArg, TestFormat, TextJsonFormat,
 };
 use crate::commands::{
     debug::print_debug_trace,
-    inspect::{print_definition_result, print_references_result, resolve_nav_request},
+    inspect::{
+        load_file_with_workspace, print_definition_result, print_hover_result,
+        print_references_result, print_sig_result, resolve_nav_request,
+    },
+    odata::{parse_headers, parse_key_mode, print_odata_response},
     preview::print_preview_result,
 };
 use crate::discovery::{DiscoveredFile, load_inputs, parse_kv_params, read_single_file};
@@ -265,14 +271,22 @@ pub fn dispatch(client: &RemoteClient, command: Command, quiet: bool) -> u8 {
             fix,
             dry_run,
             codes,
-            static_only: _,
+            static_only,
             format,
             json,
             strict,
         } => {
             let eff_format = if json { CheckFormat::Json } else { format };
             remote_check(
-                client, paths, fix, dry_run, codes, eff_format, strict, quiet,
+                client,
+                paths,
+                fix,
+                dry_run,
+                codes,
+                static_only,
+                eff_format,
+                strict,
+                quiet,
             )
         }
         Command::Fmt {
@@ -284,23 +298,30 @@ pub fn dispatch(client: &RemoteClient, command: Command, quiet: bool) -> u8 {
             paths,
             max_fuel,
             json,
-        } => remote_run(client, paths, max_fuel, json),
+            ctx,
+        } => remote_run(client, paths, max_fuel, json, ctx),
         Command::Test {
             paths,
             max_fuel,
+            test_method,
             format,
             json,
+            ctx,
         } => {
             let eff_format = if json { TestFormat::Json } else { format };
-            remote_test(client, paths, max_fuel, eff_format)
+            remote_test(client, paths, max_fuel, test_method, eff_format, ctx)
         }
         Command::Preview {
             entity,
             paths,
             max_rows,
             params,
+            privileged,
             format,
-        } => remote_preview(client, entity, paths, max_rows, params, format),
+            ctx,
+        } => remote_preview(
+            client, entity, paths, max_rows, params, privileged, format, ctx,
+        ),
         Command::Debug {
             paths,
             max_fuel,
@@ -308,6 +329,7 @@ pub fn dispatch(client: &RemoteClient, command: Command, quiet: bool) -> u8 {
             breakpoints_only,
             unit_tests,
             json,
+            ctx,
         } => remote_debug(
             client,
             paths,
@@ -316,6 +338,7 @@ pub fn dispatch(client: &RemoteClient, command: Command, quiet: bool) -> u8 {
             breakpoints_only,
             unit_tests,
             json,
+            ctx,
             quiet,
         ),
         Command::Sql {
@@ -325,6 +348,25 @@ pub fn dispatch(client: &RemoteClient, command: Command, quiet: bool) -> u8 {
             params,
             json,
         } => remote_sql(client, entity, paths, dialect, params, json),
+        Command::Odata {
+            workspace,
+            odata_path,
+            method,
+            body,
+            headers,
+            service,
+            key_mode,
+            max_fuel,
+            format,
+            json,
+            ctx,
+        } => {
+            let eff_format = if json { TextJsonFormat::Json } else { format };
+            remote_odata(
+                client, workspace, odata_path, method, body, headers, service, key_mode, max_fuel,
+                eff_format, ctx,
+            )
+        }
         Command::Symbols { paths, json } => remote_symbols(client, paths, json),
         Command::Def {
             paths,
@@ -340,6 +382,28 @@ pub fn dispatch(client: &RemoteClient, command: Command, quiet: bool) -> u8 {
             column,
             json,
         } => remote_refs(client, paths, file, line, column, json),
+        Command::Hover {
+            file,
+            line,
+            col,
+            workspace,
+            format,
+            json,
+        } => {
+            let eff_format = if json { TextJsonFormat::Json } else { format };
+            remote_hover(client, file, line, col, workspace, eff_format)
+        }
+        Command::Sig {
+            file,
+            line,
+            col,
+            workspace,
+            format,
+            json,
+        } => {
+            let eff_format = if json { TextJsonFormat::Json } else { format };
+            remote_sig(client, file, line, col, workspace, eff_format)
+        }
         Command::Search {
             query,
             paths,
@@ -361,6 +425,12 @@ pub fn dispatch(client: &RemoteClient, command: Command, quiet: bool) -> u8 {
             );
             EXIT_ERR
         }
+        Command::Completions { .. } => {
+            eprintln!(
+                "error: `completions` is a local shell generator command and cannot be combined with `--remote`"
+            );
+            EXIT_ERR
+        }
         Command::Mcp(_) => {
             eprintln!("error: `mcp` starts a local server and cannot be combined with `--remote`");
             EXIT_ERR
@@ -375,6 +445,7 @@ fn remote_check(
     fix: bool,
     dry_run: bool,
     codes: Vec<String>,
+    static_only: bool,
     format: CheckFormat,
     strict: bool,
     quiet: bool,
@@ -479,21 +550,45 @@ fn remote_check(
         }
     }
 
-    let check_resp = match client.call_tool(
-        "abap_object_check",
-        json!({ "files": files_to_json(&files) }),
-    ) {
-        Ok(v) => v,
-        Err(e) => {
-            eprintln!("error: {e}");
-            return EXIT_ERR;
+    let mut diagnostics = if static_only && files.len() > MAX_WORKSPACE_FILES {
+        let mut all = Vec::new();
+        for chunk in files.chunks(MAX_WORKSPACE_FILES) {
+            let resp = match client.call_tool(
+                "abap_object_check",
+                json!({ "files": files_to_json(chunk), "staticOnly": true }),
+            ) {
+                Ok(v) => v,
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    return EXIT_ERR;
+                }
+            };
+            all.extend(parse_diagnostics(&resp));
         }
+        all
+    } else {
+        let mut check_args = json!({ "files": files_to_json(&files) });
+        if static_only {
+            check_args["staticOnly"] = json!(true);
+        }
+        let check_resp = match client.call_tool("abap_object_check", check_args) {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("error: {e}");
+                return EXIT_ERR;
+            }
+        };
+        parse_diagnostics(&check_resp)
     };
-
-    let mut diagnostics = parse_diagnostics(&check_resp);
     if !fix && !codes.is_empty() {
         diagnostics.retain(|d| codes.iter().any(|c| c.eq_ignore_ascii_case(&d.code)));
     }
+
+    let remote_mode_note = if static_only {
+        "remote MCP, static per-file mode"
+    } else {
+        "remote MCP"
+    };
 
     match format {
         CheckFormat::Json => {
@@ -521,7 +616,7 @@ fn remote_check(
             if errors == 0 && (!strict || warnings == 0) {
                 if !quiet {
                     println!(
-                        "OK (remote MCP, {} file(s), 0 errors, {warnings} warning(s))",
+                        "OK ({remote_mode_note}, {} file(s), 0 errors, {warnings} warning(s))",
                         files.len()
                     );
                 }
@@ -638,7 +733,13 @@ fn remote_fmt(
     EXIT_OK
 }
 
-fn remote_run(client: &RemoteClient, paths: Vec<PathBuf>, max_fuel: u64, json_out: bool) -> u8 {
+fn remote_run(
+    client: &RemoteClient,
+    paths: Vec<PathBuf>,
+    max_fuel: u64,
+    json_out: bool,
+    ctx: RuntimeContextArgs,
+) -> u8 {
     let files = match load_inputs(&paths, true) {
         Ok(f) => f,
         Err(e) => {
@@ -651,14 +752,14 @@ fn remote_run(client: &RemoteClient, paths: Vec<PathBuf>, max_fuel: u64, json_ou
         return EXIT_ERR;
     }
 
-    let resp = match client.call_tool(
-        "abap_playground_run",
-        json!({
-            "files": files_to_json(&files),
-            "maxFuel": max_fuel,
-            "runUnitTests": false
-        }),
-    ) {
+    let mut args = json!({
+        "files": files_to_json(&files),
+        "maxFuel": max_fuel,
+        "runUnitTests": false
+    });
+    ctx.insert_into_json(&mut args);
+
+    let resp = match client.call_tool("abap_playground_run", args) {
         Ok(v) => v,
         Err(e) => {
             eprintln!("error: {e}");
@@ -706,7 +807,9 @@ fn remote_test(
     client: &RemoteClient,
     paths: Vec<PathBuf>,
     max_fuel: u64,
+    test_method: Option<String>,
     format: TestFormat,
+    ctx: RuntimeContextArgs,
 ) -> u8 {
     let files = match load_inputs(&paths, true) {
         Ok(f) => f,
@@ -720,13 +823,20 @@ fn remote_test(
         return EXIT_ERR;
     }
 
-    let resp = match client.call_tool(
-        "abap_unit_run_tests",
-        json!({
-            "files": files_to_json(&files),
-            "maxFuel": max_fuel
-        }),
-    ) {
+    let mut args = json!({
+        "files": files_to_json(&files),
+        "maxFuel": max_fuel
+    });
+    if let Some(m) = test_method
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        args["testMethod"] = json!(m);
+    }
+    ctx.insert_into_json(&mut args);
+
+    let resp = match client.call_tool("abap_unit_run_tests", args) {
         Ok(v) => v,
         Err(e) => {
             eprintln!("error: {e}");
@@ -822,13 +932,16 @@ fn remote_test(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn remote_preview(
     client: &RemoteClient,
     entity: String,
     paths: Vec<PathBuf>,
     max_rows: usize,
     raw_params: Vec<String>,
+    privileged: bool,
     format: PreviewFormat,
+    ctx: RuntimeContextArgs,
 ) -> u8 {
     let params = match parse_kv_params(&raw_params) {
         Ok(p) => p,
@@ -848,11 +961,13 @@ fn remote_preview(
     let mut args = json!({
         "entityName": entity,
         "maxRows": max_rows,
-        "params": params
+        "params": params,
+        "privilegedAccess": privileged
     });
     if !files.is_empty() {
         args["files"] = files_to_json(&files);
     }
+    ctx.insert_into_json(&mut args);
 
     let resp = match client.call_tool("abap_playground_preview_entity", args) {
         Ok(v) => v,
@@ -899,6 +1014,7 @@ fn remote_debug(
     breakpoints_only: bool,
     unit_tests: bool,
     json_out: bool,
+    ctx: RuntimeContextArgs,
     quiet: bool,
 ) -> u8 {
     let files = match load_inputs(&paths, true) {
@@ -913,15 +1029,15 @@ fn remote_debug(
         return EXIT_ERR;
     }
 
-    let resp = match client.call_tool(
-        "abap_playground_debug_trace",
-        json!({
-            "files": files_to_json(&files),
-            "maxFuel": max_fuel,
-            "maxTraceSteps": max_steps,
-            "runUnitTests": unit_tests
-        }),
-    ) {
+    let mut args = json!({
+        "files": files_to_json(&files),
+        "maxFuel": max_fuel,
+        "maxTraceSteps": max_steps,
+        "runUnitTests": unit_tests
+    });
+    ctx.insert_into_json(&mut args);
+
+    let resp = match client.call_tool("abap_playground_debug_trace", args) {
         Ok(v) => v,
         Err(e) => {
             eprintln!("error: {e}");
@@ -1344,4 +1460,151 @@ fn remote_refs(
         .and_then(|v| serde_json::from_value(v).ok())
         .unwrap_or_default();
     print_references_result(&refs, &req.target_file, req.line, req.column, json_out)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn remote_odata(
+    client: &RemoteClient,
+    workspace: PathBuf,
+    odata_path: String,
+    method: String,
+    body: Option<String>,
+    raw_headers: Vec<String>,
+    service: Option<String>,
+    key_mode: String,
+    max_fuel: u64,
+    format: TextJsonFormat,
+    ctx: RuntimeContextArgs,
+) -> u8 {
+    let headers = match parse_headers(&raw_headers) {
+        Ok(h) => h,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return EXIT_ERR;
+        }
+    };
+    if let Err(e) = parse_key_mode(&key_mode) {
+        eprintln!("error: {e}");
+        return EXIT_ERR;
+    }
+    let files = match load_inputs(&[workspace], false) {
+        Ok(f) => f,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return EXIT_ERR;
+        }
+    };
+    if files.is_empty() {
+        eprintln!("error: no ABAP/CDS/SRVD files found in workspace");
+        return EXIT_ERR;
+    }
+
+    let mut args = json!({
+        "method": method.trim().to_ascii_uppercase(),
+        "path": odata_path,
+        "headers": headers,
+        "keyMode": key_mode,
+        "maxFuel": max_fuel,
+        "files": files_to_json(&files)
+    });
+    if let Some(svc) = service {
+        args["serviceName"] = json!(svc);
+    }
+    if let Some(b) = body {
+        args["body"] = json!(b);
+    }
+    ctx.insert_into_json(&mut args);
+
+    let resp = match client.call_tool("abap_playground_odata", args) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return EXIT_ERR;
+        }
+    };
+    print_odata_response(&resp, format)
+}
+
+fn remote_hover(
+    client: &RemoteClient,
+    file: PathBuf,
+    line: u32,
+    col: u32,
+    workspace: Option<PathBuf>,
+    format: TextJsonFormat,
+) -> u8 {
+    if line == 0 || col == 0 {
+        eprintln!("error: `line` and `col` must be >= 1");
+        return EXIT_ERR;
+    }
+    let (files, target_file) = match load_file_with_workspace(file, workspace) {
+        Ok(pair) => pair,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return EXIT_ERR;
+        }
+    };
+    let resp = match client.call_tool(
+        "abap_object_hover",
+        json!({
+            "files": files_to_json(&files),
+            "fileName": target_file,
+            "line": line,
+            "column": col
+        }),
+    ) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return EXIT_ERR;
+        }
+    };
+    let hov: Option<HoverInfo> = resp
+        .get("hover")
+        .cloned()
+        .filter(|v| !v.is_null())
+        .and_then(|v| serde_json::from_value(v).ok());
+    print_hover_result(hov.as_ref(), &target_file, line, col, format)
+}
+
+fn remote_sig(
+    client: &RemoteClient,
+    file: PathBuf,
+    line: u32,
+    col: u32,
+    workspace: Option<PathBuf>,
+    format: TextJsonFormat,
+) -> u8 {
+    if line == 0 || col == 0 {
+        eprintln!("error: `line` and `col` must be >= 1");
+        return EXIT_ERR;
+    }
+    let (files, target_file) = match load_file_with_workspace(file, workspace) {
+        Ok(pair) => pair,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return EXIT_ERR;
+        }
+    };
+    let resp = match client.call_tool(
+        "abap_object_signature_help",
+        json!({
+            "files": files_to_json(&files),
+            "fileName": target_file,
+            "line": line,
+            "column": col
+        }),
+    ) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return EXIT_ERR;
+        }
+    };
+    let sig: Option<SignatureHelp> = resp
+        .get("signatureHelp")
+        .cloned()
+        .filter(|v| !v.is_null())
+        .and_then(|v| serde_json::from_value(v).ok());
+    print_sig_result(sig.as_ref(), &target_file, line, col, format)
 }

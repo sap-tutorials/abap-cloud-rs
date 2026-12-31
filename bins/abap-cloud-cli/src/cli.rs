@@ -4,8 +4,9 @@ use std::ffi::OsString;
 use std::path::PathBuf;
 
 use abap_cloud_mcp::McpServerArgs;
-use abap_cloud_vm::SqlDialect;
-use clap::{Parser, Subcommand, ValueEnum};
+use abap_cloud_vm::{CompiledProgram, RuntimeContext, SqlDialect, Vm, VmConfig};
+use clap::{Args, Parser, Subcommand, ValueEnum};
+use serde_json::{Value, json};
 
 pub const DEFAULT_REMOTE_MCP_URL: &str = "https://developers.sap.com/mcp/abap";
 pub const CLI_VERSION: &str = match option_env!("ABAP_CLOUD_CLI_VERSION") {
@@ -57,6 +58,128 @@ pub struct Cli {
     pub command: Command,
 }
 
+/// Shared runtime environment context flags (`--user`, `--roles`, `--date`, `--timezone`)
+/// for `run`, `test`, `preview`, `debug`, and `odata`.
+#[derive(Debug, Clone, Default, Args)]
+pub struct RuntimeContextArgs {
+    /// Optional ABAP user name (`sy-uname` / `$session.user`).
+    #[arg(long, value_name = "NAME")]
+    pub user: Option<String>,
+    /// Optional comma-separated (or repeatable) caller authorization roles/scopes evaluated by CDS DCL `pfcg_auth(...)`
+    /// (preserves `OBJ:K1=V1,K2=V2` PFCG attribute lists).
+    #[arg(long, value_name = "ROLES")]
+    pub roles: Vec<String>,
+    /// Optional system/user date in `YYYYMMDD` format (`sy-datum` / `cl_abap_context_info=>get_user_date`).
+    #[arg(long, value_name = "YYYYMMDD")]
+    pub date: Option<String>,
+    /// Optional user timezone (e.g., `UTC`, `CET`, `EST`) for `cl_abap_context_info=>get_user_time_zone`.
+    #[arg(long, value_name = "TZ")]
+    pub timezone: Option<String>,
+}
+
+/// Split `--roles` flag values cleanly while preserving `AUTH_OBJ:FIELD1=VAL1,FIELD2=VAL2` constraints.
+#[must_use]
+pub fn parse_roles_list(raw: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for entry in raw {
+        for semi_part in entry.split(';') {
+            let mut local: Vec<String> = Vec::new();
+            for seg in semi_part.split(',') {
+                let s = seg.trim();
+                if s.is_empty() {
+                    continue;
+                }
+                if s.contains('=')
+                    && !s.contains(':')
+                    && let Some(prev) = local.last_mut()
+                    && prev.contains(':')
+                {
+                    prev.push(',');
+                    prev.push_str(s);
+                } else {
+                    local.push(s.to_owned());
+                }
+            }
+            out.extend(local);
+        }
+    }
+    out
+}
+
+impl RuntimeContextArgs {
+    /// Build a VM configured with these runtime context overrides.
+    #[must_use]
+    pub fn build_vm<'p>(&self, prog: &'p CompiledProgram, cfg: VmConfig) -> Vm<'p> {
+        let user = self
+            .user
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        let date = self
+            .date
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        let roles = parse_roles_list(&self.roles);
+        let ctx = RuntimeContext {
+            uname: user,
+            datum: date.clone(),
+            roles,
+            ..RuntimeContext::default()
+        };
+        let mut vm = Vm::with_context(prog, cfg, &ctx);
+        if let Some(d) = date {
+            vm.set_user_date(d);
+        }
+        if let Some(tz) = self
+            .timezone
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            vm.set_user_timezone(tz);
+        }
+        vm
+    }
+
+    /// Populate optional MCP tool JSON arguments (`user`, `roles`, `date`, `timezone`).
+    pub fn insert_into_json(&self, args: &mut Value) {
+        let Some(map) = args.as_object_mut() else {
+            return;
+        };
+        if let Some(u) = self
+            .user
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            map.insert("user".into(), json!(u));
+        }
+        let roles = parse_roles_list(&self.roles);
+        if !roles.is_empty() {
+            map.insert("roles".into(), json!(roles));
+        }
+        if let Some(d) = self
+            .date
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            map.insert("date".into(), json!(d));
+        }
+        if let Some(tz) = self
+            .timezone
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            map.insert("timezone".into(), json!(tz));
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum CheckFormat {
     Text,
@@ -76,6 +199,20 @@ pub enum PreviewFormat {
     Table,
     Json,
     Csv,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum TextJsonFormat {
+    Text,
+    Json,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum CompletionShell {
+    Bash,
+    Zsh,
+    Fish,
+    Powershell,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -120,7 +257,7 @@ pub enum Command {
         /// Restrict `--fix` (or check reporting) to comma-separated diagnostic codes.
         #[arg(long, value_delimiter = ',')]
         codes: Vec<String>,
-        /// Force per-file static Gatekeeper mode (skip cross-file HIR lowering).
+        /// Force per-file static Gatekeeper mode (skip cross-file HIR lowering; also honored with `--remote`).
         #[arg(long = "static")]
         static_only: bool,
         /// Output format (`text`, `json`, or `sarif`).
@@ -152,6 +289,8 @@ pub enum Command {
         max_fuel: u64,
         #[arg(long)]
         json: bool,
+        #[command(flatten)]
+        ctx: RuntimeContextArgs,
     },
     /// Execute `FOR TESTING` ABAP Unit test classes.
     Test {
@@ -159,12 +298,17 @@ pub enum Command {
         paths: Vec<PathBuf>,
         #[arg(long, default_value_t = 250_000)]
         max_fuel: u64,
+        /// Filter executed/reported unit tests by method name (case-insensitive substring match).
+        #[arg(long = "method", value_name = "NAME")]
+        test_method: Option<String>,
         /// Output format (`text`, `json`, or `junit`).
         #[arg(long, value_enum, default_value_t = TestFormat::Text)]
         format: TestFormat,
         /// Shorthand for `--format json`.
         #[arg(long)]
         json: bool,
+        #[command(flatten)]
+        ctx: RuntimeContextArgs,
     },
     /// Run ADT-style Data Preview (`F8`) on a `/DMO/*` table or CDS View Entity.
     Preview {
@@ -177,9 +321,14 @@ pub enum Command {
         /// CDS view parameter in `KEY=VALUE` format (repeatable).
         #[arg(long = "param")]
         params: Vec<String>,
+        /// Bypass CDS DCL row authorization (`true` matches ADT F8; pass `--privileged false` to enforce DCL with `--user`/`--roles`).
+        #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+        privileged: bool,
         /// Output format (`table`, `json`, or `csv`).
         #[arg(long, value_enum, default_value_t = PreviewFormat::Table)]
         format: PreviewFormat,
+        #[command(flatten)]
+        ctx: RuntimeContextArgs,
     },
     /// Record a deterministic `/h` statement-level execution trace & RAP buffer snapshot.
     Debug {
@@ -197,6 +346,8 @@ pub enum Command {
         unit_tests: bool,
         #[arg(long)]
         json: bool,
+        #[command(flatten)]
+        ctx: RuntimeContextArgs,
     },
     /// Compile an ABAP CDS View Entity to parameterized SQL (`hana`, `postgres`, or `sqlite`).
     Sql {
@@ -213,16 +364,48 @@ pub enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// Scaffold a new ABAP Cloud AFF object (`clas`, `intf`, `ddls`, `bdef`, `ddlx`, `dcls`, `srvd`).
+    /// Invoke an OData V4 endpoint against a workspace CDS Service Definition (`SRVD`/`DDLS`/`BDEF`).
+    Odata {
+        /// Workspace file or directory containing `SRVD`, `DDLS`, `BDEF`, and optional `CLAS`/`DCLS`.
+        workspace: PathBuf,
+        /// OData V4 path (e.g., `/odata/v4/ZUI_TRAVEL/$metadata` or `/odata/v4/ZUI_TRAVEL/Travel?$search=LH`).
+        odata_path: String,
+        /// HTTP method (`GET`, `POST`, `PATCH`, `PUT`, `DELETE`).
+        #[arg(long, default_value = "GET")]
+        method: String,
+        /// Optional HTTP request body (UTF-8 / JSON).
+        #[arg(long)]
+        body: Option<String>,
+        /// Optional HTTP request header in `KEY:VALUE` format (repeatable).
+        #[arg(long = "header", value_name = "K:V")]
+        headers: Vec<String>,
+        /// Optional explicit SRVD service name (auto-detected from path or single workspace SRVD when omitted).
+        #[arg(long)]
+        service: Option<String>,
+        /// JSON key casing for OData payloads (`camelCase`, `lower`, or `upper`).
+        #[arg(long, default_value = "camelCase")]
+        key_mode: String,
+        #[arg(long, default_value_t = 250_000)]
+        max_fuel: u64,
+        /// Output format (`text` or `json`).
+        #[arg(long, value_enum, default_value_t = TextJsonFormat::Text)]
+        format: TextJsonFormat,
+        /// Shorthand for `--format json`.
+        #[arg(long)]
+        json: bool,
+        #[command(flatten)]
+        ctx: RuntimeContextArgs,
+    },
+    /// Scaffold a new ABAP Cloud AFF object (all 13 AFF types: `clas`, `intf`, `ddls`, `bdef`, `ddlx`, `dcls`, `srvd`, `tabl`, `dtel`, `doma`, `stru`, `msag`, `srvb`).
     New {
-        /// AFF object type (`clas`, `intf`, `ddls`, `bdef`, `ddlx`, `dcls`, `srvd`).
+        /// AFF object type (`clas`, `intf`, `ddls`, `bdef`, `ddlx`, `dcls`, `srvd`, `tabl`, `dtel`, `doma`, `stru`, `msag`, `srvb`).
         object_type: String,
         /// Object name in customer (`Z*`/`Y*`) or local (`LCL_*`, `LTCL_*`) namespace.
         name: String,
         /// Target directory (defaults to `.`).
         #[arg(long, default_value = ".")]
         dir: PathBuf,
-        /// Use `.acds` extension for CDS files (matching `SAPSE.adt-vscode`).
+        /// Use `.acds` extension for CDS/DDIC files (matching `SAPSE.adt-vscode`).
         #[arg(long)]
         acds: bool,
         /// For `clas`, also scaffold `<name>.clas.testclasses.abap`.
@@ -274,13 +457,49 @@ pub enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Display Hover type signature, category, documentation, and structure fields at a 1-based `(line, col)` position.
+    Hover {
+        /// Target ABAP/CDS source file.
+        file: PathBuf,
+        /// 1-based line number.
+        line: u32,
+        /// 1-based UTF-16 column number.
+        col: u32,
+        /// Optional workspace directory/file for cross-file symbol resolution.
+        #[arg(long)]
+        workspace: Option<PathBuf>,
+        /// Output format (`text` or `json`).
+        #[arg(long, value_enum, default_value_t = TextJsonFormat::Text)]
+        format: TextJsonFormat,
+        /// Shorthand for `--format json`.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Display Signature Help (callable signature, parameters, and active parameter) at a 1-based `(line, col)` position.
+    Sig {
+        /// Target ABAP source file.
+        file: PathBuf,
+        /// 1-based line number.
+        line: u32,
+        /// 1-based UTF-16 column number.
+        col: u32,
+        /// Optional workspace directory/file for cross-file callable resolution.
+        #[arg(long)]
+        workspace: Option<PathBuf>,
+        /// Output format (`text` or `json`).
+        #[arg(long, value_enum, default_value_t = TextJsonFormat::Text)]
+        format: TextJsonFormat,
+        /// Shorthand for `--format json`.
+        #[arg(long)]
+        json: bool,
+    },
     /// Search workspace AFF objects, built-in `/DMO/*` schemas, and released stdlib classes.
     Search {
         /// Name or wildcard pattern (`*` and `?` supported; plain text does substring match).
         query: String,
         /// Optional workspace files/directories to include in search.
         paths: Vec<PathBuf>,
-        /// Optional object type filter (`CLAS`, `INTF`, `DDLS`, `BDEF`, `DDLX`, `DCLS`, `SRVD`, `TABL`).
+        /// Optional object type filter (`CLAS`, `INTF`, `DDLS`, `BDEF`, `DDLX`, `DCLS`, `SRVD`, `TABL`, `DTEL`, `DOMA`, `STRU`, `MSAG`, `SRVB`).
         #[arg(long = "type")]
         object_type: Option<String>,
         #[arg(long, default_value_t = 50)]
@@ -306,6 +525,12 @@ pub enum Command {
     Disasm {
         /// Files or directories to disassemble (defaults to `.`; pass `-` for stdin).
         paths: Vec<PathBuf>,
+    },
+    /// Generate shell completion scripts for `bash`, `zsh`, `fish`, or `powershell`.
+    Completions {
+        /// Target shell (`bash`, `zsh`, `fish`, or `powershell`).
+        #[arg(value_enum)]
+        shell: CompletionShell,
     },
     /// Start the ADT-compatible ABAP Cloud Playground MCP server (`--stdio` or Streamable HTTP).
     Mcp(McpServerArgs),
@@ -482,6 +707,25 @@ mod tests {
                 OsString::from("--token"),
                 OsString::from("--remote"),
                 OsString::from("schemas"),
+            ]
+        );
+    }
+
+    #[test]
+    fn parse_roles_list_supports_simple_csv_and_pfcg_kv_roles() {
+        assert_eq!(
+            parse_roles_list(&["ADMIN,ZVIEWER".into()]),
+            vec!["ADMIN".to_owned(), "ZVIEWER".to_owned()]
+        );
+        assert_eq!(
+            parse_roles_list(&["ZAGENCY:AGENCY=070001,ACTVT=03".into()]),
+            vec!["ZAGENCY:AGENCY=070001,ACTVT=03".to_owned()]
+        );
+        assert_eq!(
+            parse_roles_list(&["ZAGENCY:AGENCY=070001,ACTVT=03,ZBOOK:ACTVT=02".into()]),
+            vec![
+                "ZAGENCY:AGENCY=070001,ACTVT=03".to_owned(),
+                "ZBOOK:ACTVT=02".to_owned()
             ]
         );
     }

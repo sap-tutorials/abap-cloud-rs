@@ -3,9 +3,10 @@
 use std::path::PathBuf;
 
 use abap_cloud_hir::lower_workspace;
-use abap_cloud_vm::{HARD_MAX_PREVIEW_ROWS, Vm, VmConfig, compile_workspace};
+use abap_cloud_mcp::tools::filter_preview_by_dcl;
+use abap_cloud_vm::{HARD_MAX_PREVIEW_ROWS, VmConfig, compile_workspace};
 
-use crate::cli::{EXIT_ERR, EXIT_FAIL, EXIT_OK, PreviewFormat};
+use crate::cli::{EXIT_ERR, EXIT_FAIL, EXIT_OK, PreviewFormat, RuntimeContextArgs};
 use crate::discovery::{load_inputs, parse_kv_params, to_source_inputs};
 use crate::output::text::print_diagnostics;
 
@@ -17,12 +18,15 @@ fn csv_escape(field: &str) -> String {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn run(
     entity: String,
     paths: Vec<PathBuf>,
     max_rows: usize,
     raw_params: Vec<String>,
+    privileged: bool,
     format: PreviewFormat,
+    ctx: RuntimeContextArgs,
     quiet: bool,
 ) -> u8 {
     let params = match parse_kv_params(&raw_params) {
@@ -52,10 +56,20 @@ pub fn run(
         );
     }
 
+    let eff_max_rows = max_rows.clamp(1, HARD_MAX_PREVIEW_ROWS);
+    let fetch_limit = if privileged {
+        eff_max_rows
+    } else {
+        HARD_MAX_PREVIEW_ROWS
+    };
+
     let prog = compile_workspace(&ws);
-    let mut vm = Vm::new(&prog, VmConfig::default());
-    match vm.preview_entity(&entity, &params, max_rows.clamp(1, HARD_MAX_PREVIEW_ROWS)) {
-        Ok(prev) => {
+    let mut vm = ctx.build_vm(&prog, VmConfig::default());
+    match vm.preview_entity(&entity, &params, fetch_limit) {
+        Ok(mut prev) => {
+            if !privileged {
+                filter_preview_by_dcl(&mut vm, &mut prev, eff_max_rows);
+            }
             print_preview_result(&prev, format);
             EXIT_OK
         }
