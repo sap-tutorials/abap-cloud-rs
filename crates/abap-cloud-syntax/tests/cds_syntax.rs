@@ -475,3 +475,168 @@ define view entity ZI_TYPED_LITS
     assert_eq!(def_tl.elements().count(), 11);
     assert_truncated_prefix_sweep(typed_lits, Dialect::Ddls);
 }
+
+#[test]
+fn ddls_table_entity_define_type_wildcards_windows_localized_default_filter_and_extensions() {
+    let table_entity = "\
+@EndUserText.label: 'Travel Table Entity'
+define root table entity ZTE_TRAVEL
+{
+  key travel_id     : abap.numc( 8 ) not null;
+      agency_id     : /dmo/agency_id;
+      total_price   : abap.curr( 16, 2 );
+      currency_code : abap.cuky;
+      _Booking      : composition of exact one to many ZTE_BOOKING;
+      _Agency       : association to exact one /DMO/I_Agency
+                        on $projection.agency_id = _Agency.AgencyID
+                        with default filter _Agency.CountryCode = 'DE';
+}
+";
+    let sf_te = assert_clean_round_trip(table_entity, Dialect::Ddls);
+    let def_te = sf_te.definitions().next().expect("TableEntityDef");
+    assert_eq!(def_te.kind(), K::TableEntityDef);
+    assert!(def_te.is_root());
+    assert_eq!(def_te.name().as_deref(), Some("ZTE_TRAVEL"));
+    assert_eq!(def_te.elements().count(), 6);
+    assert_eq!(def_te.associations().count(), 2);
+    assert_truncated_prefix_sweep(table_entity, Dialect::Ddls);
+
+    let cds_types = "\
+@EndUserText.label: 'Simple Name'
+define type ZTY_NAME : abap.char( 40 );
+
+@EndUserText.label: 'Travel Status'
+define type ZTY_STATUS : abap.char( 1 ) enum {
+  @EndUserText.label: 'Open'
+  Open     = initial;
+  Accepted = 'A';
+  Rejected = 'X';
+}
+
+@EndUserText.label: 'Address'
+define type ZTY_ADDR {
+  street : abap.char( 60 );
+  city   : abap.char( 40 );
+  status : ZTY_STATUS;
+}
+";
+    let sf_ty = assert_clean_round_trip(cds_types, Dialect::Ddls);
+    let ty_defs: Vec<_> = sf_ty.definitions().collect();
+    assert_eq!(ty_defs.len(), 3);
+    assert!(ty_defs.iter().all(|d| d.kind() == K::TypeDef));
+    assert_eq!(ty_defs[0].name().as_deref(), Some("ZTY_NAME"));
+    assert_eq!(ty_defs[1].name().as_deref(), Some("ZTY_STATUS"));
+    assert_eq!(ty_defs[1].elements().count(), 3);
+    assert_eq!(ty_defs[2].name().as_deref(), Some("ZTY_ADDR"));
+    assert_eq!(ty_defs[2].elements().count(), 3);
+    assert_truncated_prefix_sweep(cds_types, Dialect::Ddls);
+
+    let advanced_view = "\
+@AccessControl.authorizationCheck: #PRIVILEGED_ONLY
+define view entity ZI_ADVANCED
+  as select from /dmo/travel as Travel
+    left outer join to exact one /dmo/customer as Customer
+      on Travel.customer_id = Customer.customer_id
+  association of many to exact one /dmo/agency as _Agency
+    on $projection.AgencyId = _Agency.agency_id
+    with default filter _Agency.country_code = 'DE'
+{
+  *,
+  Travel.*,
+  key Travel.travel_id as TravelId,
+      Travel.agency_id as AgencyId,
+      localized Customer.last_name as LastName,
+      _Agency[ right outer: city = 'Berlin' ].name as AgencyName,
+      row_number( ) over( partition by Travel.agency_id order by Travel.total_price descending ) as PriceRank,
+      sum( Travel.total_price ) over( partition by Travel.agency_id order by Travel.travel_id rows between unbounded preceding and current row ) as RunningTotal
+}
+group by Travel.travel_id, Travel.agency_id, Customer.last_name, _Agency.name, Travel.total_price
+having sum( Travel.total_price ) > 0
+union all
+select from /dmo/travel as Travel2
+{
+  key Travel2.travel_id as TravelId,
+      Travel2.agency_id as AgencyId
+}
+group by Travel2.travel_id, Travel2.agency_id
+having count( * ) > 0
+";
+    let sf_adv = assert_clean_round_trip(advanced_view, Dialect::Ddls);
+    let def_adv = sf_adv.definitions().next().expect("ViewEntityDef");
+    assert_eq!(def_adv.kind(), K::ViewEntityDef);
+    assert!(
+        def_adv
+            .syntax()
+            .descendants()
+            .any(|n| n.kind() == K::WildcardExpr)
+    );
+    assert!(
+        def_adv
+            .syntax()
+            .descendants()
+            .any(|n| n.kind() == K::WindowSpec)
+    );
+    assert!(
+        def_adv
+            .syntax()
+            .descendants()
+            .any(|n| n.kind() == K::DefaultFilterClause)
+    );
+    assert_truncated_prefix_sweep(advanced_view, Dialect::Ddls);
+
+    let ext_entities = "\
+extend abstract entity ZA_PARAM with {
+  extra_note : abap.char( 40 );
+}
+extend custom entity ZCE_EXT_FLIGHT with {
+  extra_flag : abap.char( 1 );
+}
+";
+    let sf_ee = assert_clean_round_trip(ext_entities, Dialect::Ddls);
+    let ee_defs: Vec<_> = sf_ee.definitions().collect();
+    assert_eq!(ee_defs.len(), 2);
+    assert_eq!(ee_defs[0].kind(), K::ExtendViewDef);
+    assert_eq!(ee_defs[0].elements().count(), 1);
+    assert_eq!(ee_defs[1].kind(), K::ExtendViewDef);
+    assert_eq!(ee_defs[1].elements().count(), 1);
+    assert_truncated_prefix_sweep(ext_entities, Dialect::Ddls);
+
+    let iface_bdef = "\
+interface;
+use draft;
+define behavior for ZI_TRAVEL alias Travel
+{
+  use create;
+  use update;
+  use delete;
+}
+";
+    let sf_ib = assert_clean_round_trip(iface_bdef, Dialect::Bdef);
+    let first_stmt = sf_ib.statements().next().expect("interface header stmt");
+    assert_eq!(first_stmt.words(), "interface");
+    assert_truncated_prefix_sweep(iface_bdef, Dialect::Bdef);
+
+    let srvd_leading = "\
+@EndUserText.label: 'Travel Service'
+define service ZUI_TRAVEL_LEAD {
+  leading entity ZC_TRAVEL;
+  expose ZC_TRAVEL as Travel;
+  expose ZC_BOOKING as Booking;
+}
+";
+    let _ = assert_clean_round_trip(srvd_leading, Dialect::Srvd);
+    assert_truncated_prefix_sweep(srvd_leading, Dialect::Srvd);
+
+    let dcl_replacing = "\
+@MappingRole: true
+define role ZR_BOOKING {
+  grant select on ZI_BOOKING
+    where _Customer.CountryCode = 'DE'
+      and inheriting conditions from entity ZI_TRAVEL
+          default true
+          replacing { ROOT WITH _Travel, AgencyId WITH _Travel.AgencyId };
+}
+";
+    let _ = assert_clean_round_trip(dcl_replacing, Dialect::Dcl);
+    assert_truncated_prefix_sweep(dcl_replacing, Dialect::Dcl);
+}

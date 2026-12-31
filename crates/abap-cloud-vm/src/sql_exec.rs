@@ -972,7 +972,25 @@ impl Vm<'_> {
                     }
 
                     // 1a. `DEFINE CUSTOM ENTITY` with `@ObjectModel.query.implementedBy: 'ABAP:ZCL_...'`
-                    let mut rel = if cds_view.is_custom_entity {
+                    let mut rel = if cds_view.is_table_entity {
+                        if let Some(store) = self.db.get_table(name) {
+                            let ncols = store.schema.row_type.fields.len();
+                            let null_flags = vec![vec![false; ncols]; store.rows.len()];
+                            RelationResult {
+                                row_type: Rc::clone(&store.schema.row_type),
+                                rows: store.rows.clone(),
+                                null_flags,
+                                associations: cds_view.query.associations.clone(),
+                            }
+                        } else {
+                            RelationResult {
+                                row_type: Rc::clone(&cds_view.row_type),
+                                rows: Vec::new(),
+                                null_flags: Vec::new(),
+                                associations: cds_view.query.associations.clone(),
+                            }
+                        }
+                    } else if cds_view.is_custom_entity {
                         if let Some(provider_cls) = &cds_view.custom_query_provider {
                             self.exec_custom_entity_provider(
                                 &cds_view,
@@ -1019,7 +1037,7 @@ impl Vm<'_> {
                     // 1d. Enforce CDS DCL row-level authorization unless bypassed via
                     //     `SELECT ... WITH PRIVILEGED ACCESS` or `@AccessControl.authorizationCheck: #NOT_REQUIRED`!
                     if !privileged_access
-                        && !cds_view.authorization_check_not_required
+                        && !cds_view.is_auth_not_required()
                         && self
                             .program
                             .dcl_roles
@@ -2863,6 +2881,7 @@ impl Vm<'_> {
                 let seg = [PathSegment {
                     name: f.clone(),
                     filter: None,
+                    join_kind: None,
                 }];
                 Ok(tuple
                     .resolve_column(&seg)
@@ -4215,6 +4234,7 @@ fn rewrite_projection_refs_in_expr(expr: &SqlExpr, proj_map: &HashMap<String, Sq
                     segments: vec![PathSegment {
                         name: fname.clone(),
                         filter: None,
+                        join_kind: None,
                     }],
                 })
         }
@@ -4248,6 +4268,7 @@ fn qualify_expr(expr: &SqlExpr, assoc_alias: &str) -> SqlExpr {
                 PathSegment {
                     name: assoc_alias.to_string(),
                     filter: None,
+                    join_kind: None,
                 },
                 segments[0].clone(),
             ],

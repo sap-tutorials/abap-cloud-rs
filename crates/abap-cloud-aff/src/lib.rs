@@ -23,6 +23,12 @@ pub enum AffObjectType {
     Ddlx,
     Dcls,
     Srvd,
+    Tabl,
+    Dtel,
+    Doma,
+    Stru,
+    Msag,
+    Srvb,
 }
 
 impl AffObjectType {
@@ -36,6 +42,12 @@ impl AffObjectType {
             "DDLX" | "DDLX/EX" => Some(Self::Ddlx),
             "DCLS" | "DCL" | "DCLS/DL" => Some(Self::Dcls),
             "SRVD" | "SRVD/SRV" => Some(Self::Srvd),
+            "TABL" | "TABL/DT" | "TABLE" => Some(Self::Tabl),
+            "DTEL" | "DTEL/DE" | "DATA_ELEMENT" => Some(Self::Dtel),
+            "DOMA" | "DOMA/DO" | "DOMAIN" => Some(Self::Doma),
+            "STRU" | "TABL/DS" | "STRUCTURE" => Some(Self::Stru),
+            "MSAG" | "MSAG/N" | "MESSAGE_CLASS" => Some(Self::Msag),
+            "SRVB" | "SRVB/SVB" | "SERVICE_BINDING" => Some(Self::Srvb),
             _ => None,
         }
     }
@@ -50,6 +62,12 @@ impl AffObjectType {
             Self::Ddlx => "DDLX",
             Self::Dcls => "DCLS",
             Self::Srvd => "SRVD",
+            Self::Tabl => "TABL",
+            Self::Dtel => "DTEL",
+            Self::Doma => "DOMA",
+            Self::Stru => "STRU",
+            Self::Msag => "MSAG",
+            Self::Srvb => "SRVB",
         }
     }
 
@@ -63,6 +81,12 @@ impl AffObjectType {
             Self::Ddlx => "ABAP CDS Metadata Extension",
             Self::Dcls => "ABAP CDS Access Control",
             Self::Srvd => "ABAP CDS Service Definition",
+            Self::Tabl => "ABAP DDIC Database Table",
+            Self::Dtel => "ABAP DDIC Data Element",
+            Self::Doma => "ABAP DDIC Domain",
+            Self::Stru => "ABAP DDIC Structure",
+            Self::Msag => "ABAP Message Class",
+            Self::Srvb => "ABAP RAP Service Binding (OData V4)",
         }
     }
 
@@ -107,6 +131,24 @@ impl AffObjectType {
                     format!("{low}.srvd.assrvd")
                 }
             }
+            Self::Tabl => {
+                if use_acds {
+                    format!("{low}.tabl.acds")
+                } else {
+                    format!("{low}.tabl.abap")
+                }
+            }
+            Self::Dtel => format!("{low}.dtel.json"),
+            Self::Doma => format!("{low}.doma.json"),
+            Self::Stru => {
+                if use_acds {
+                    format!("{low}.stru.acds")
+                } else {
+                    format!("{low}.stru.abap")
+                }
+            }
+            Self::Msag => format!("{low}.msag.json"),
+            Self::Srvb => format!("{low}.srvb.json"),
         }
     }
 
@@ -120,6 +162,12 @@ impl AffObjectType {
             Self::Ddlx,
             Self::Dcls,
             Self::Srvd,
+            Self::Tabl,
+            Self::Dtel,
+            Self::Doma,
+            Self::Stru,
+            Self::Msag,
+            Self::Srvb,
         ]
     }
 }
@@ -158,10 +206,44 @@ pub fn parse_aff_file_name(file_name: &str) -> Option<AffFileInfo> {
         } else if let Some(s) = low
             .strip_suffix(".tabl.abap")
             .or_else(|| low.strip_suffix(".tabl.acds"))
+            .or_else(|| low.strip_suffix(".tabl.json"))
             .or_else(|| low.strip_suffix(".astabl"))
             .or_else(|| low.strip_suffix(".tabl"))
         {
             (s, "TABL", "main", true)
+        } else if let Some(s) = low
+            .strip_suffix(".stru.abap")
+            .or_else(|| low.strip_suffix(".stru.acds"))
+            .or_else(|| low.strip_suffix(".stru.asstru"))
+            .or_else(|| low.strip_suffix(".stru.json"))
+            .or_else(|| low.strip_suffix(".asstru"))
+            .or_else(|| low.strip_suffix(".stru"))
+        {
+            (s, "STRU", "main", true)
+        } else if let Some(s) = low
+            .strip_suffix(".dtel.json")
+            .or_else(|| low.strip_suffix(".dtel.xml"))
+            .or_else(|| low.strip_suffix(".dtel"))
+        {
+            (s, "DTEL", "main", true)
+        } else if let Some(s) = low
+            .strip_suffix(".doma.json")
+            .or_else(|| low.strip_suffix(".doma.xml"))
+            .or_else(|| low.strip_suffix(".doma"))
+        {
+            (s, "DOMA", "main", true)
+        } else if let Some(s) = low
+            .strip_suffix(".msag.json")
+            .or_else(|| low.strip_suffix(".msag.xml"))
+            .or_else(|| low.strip_suffix(".msag"))
+        {
+            (s, "MSAG", "main", true)
+        } else if let Some(s) = low
+            .strip_suffix(".srvb.json")
+            .or_else(|| low.strip_suffix(".srvb.xml"))
+            .or_else(|| low.strip_suffix(".srvb"))
+        {
+            (s, "SRVB", "main", true)
         } else if let Some(s) = low
             .strip_suffix(".ddls.asddls")
             .or_else(|| low.strip_suffix(".ddls.acds"))
@@ -376,6 +458,42 @@ pub fn scaffold_object(
                 "@EndUserText.label: '{label}'\ndefine service {name_upper} {{\n  expose /DMO/I_Travel as Travel;\n}}\n"
             ),
         }],
+        AffObjectType::Tabl => vec![SourceFileInput {
+            name: obj_type.main_file_name(name_upper, use_acds),
+            content: format!(
+                "@EndUserText.label : '{label}'\n@AbapCatalog.enhancement.category : #NOT_EXTENSIBLE\n@AbapCatalog.tableCategory : #TRANSPARENT\n@AbapCatalog.deliveryClass : #A\n@AbapCatalog.dataMaintenance : #RESTRICTED\ndefine table {low} {{\n  key client  : abap.clnt not null;\n  key id      : abap.numc(8) not null;\n  description : abap.char(80);\n}}\n"
+            ),
+        }],
+        AffObjectType::Stru => vec![SourceFileInput {
+            name: obj_type.main_file_name(name_upper, use_acds),
+            content: format!(
+                "@EndUserText.label : '{label}'\n@AbapCatalog.enhancement.category : #NOT_EXTENSIBLE\ndefine structure {low} {{\n  id          : abap.numc(8);\n  description : abap.char(80);\n}}\n"
+            ),
+        }],
+        AffObjectType::Dtel => vec![SourceFileInput {
+            name: obj_type.main_file_name(name_upper, use_acds),
+            content: format!(
+                "{{\n  \"formatVersion\": \"1\",\n  \"header\": {{\n    \"description\": \"{label}\",\n    \"originalLanguage\": \"en\",\n    \"abapLanguageVersion\": \"cloudDevelopment\"\n  }},\n  \"dataType\": {{\n    \"typeKind\": \"predefinedAbapType\",\n    \"dataType\": \"CHAR\",\n    \"length\": 40\n  }},\n  \"fieldLabels\": {{\n    \"short\": \"{label}\",\n    \"medium\": \"{label}\",\n    \"long\": \"{label}\",\n    \"heading\": \"{label}\"\n  }}\n}}\n"
+            ),
+        }],
+        AffObjectType::Doma => vec![SourceFileInput {
+            name: obj_type.main_file_name(name_upper, use_acds),
+            content: format!(
+                "{{\n  \"formatVersion\": \"1\",\n  \"header\": {{\n    \"description\": \"{label}\",\n    \"originalLanguage\": \"en\",\n    \"abapLanguageVersion\": \"cloudDevelopment\"\n  }},\n  \"format\": {{\n    \"dataType\": \"CHAR\",\n    \"length\": 10\n  }},\n  \"outputInformation\": {{\n    \"length\": 10\n  }}\n}}\n"
+            ),
+        }],
+        AffObjectType::Msag => vec![SourceFileInput {
+            name: obj_type.main_file_name(name_upper, use_acds),
+            content: format!(
+                "{{\n  \"formatVersion\": \"1\",\n  \"header\": {{\n    \"description\": \"{label}\",\n    \"originalLanguage\": \"en\",\n    \"abapLanguageVersion\": \"cloudDevelopment\"\n  }},\n  \"messages\": [\n    {{\n      \"number\": \"001\",\n      \"text\": \"Sample message &1\",\n      \"selfexplanatory\": true\n    }}\n  ]\n}}\n"
+            ),
+        }],
+        AffObjectType::Srvb => vec![SourceFileInput {
+            name: obj_type.main_file_name(name_upper, use_acds),
+            content: format!(
+                "{{\n  \"formatVersion\": \"1\",\n  \"header\": {{\n    \"description\": \"{label}\",\n    \"originalLanguage\": \"en\",\n    \"abapLanguageVersion\": \"cloudDevelopment\"\n  }},\n  \"bindingType\": \"odataV4Ui\",\n  \"services\": [\n    {{\n      \"serviceDefinition\": \"{name_upper}\",\n      \"version\": \"0001\"\n    }}\n  ]\n}}\n"
+            ),
+        }],
     }
 }
 
@@ -578,5 +696,41 @@ mod tests {
         assert!(wildcard_match("ZCL_?", "ZCL_A"));
         assert!(!wildcard_match("ZCL_?", "ZCL_AB"));
         assert!(wildcard_match("travel", "/DMO/I_TRAVEL"));
+    }
+
+    #[test]
+    fn supports_extended_aff_object_types_tabl_dtel_doma_stru_msag_srvb() {
+        let cases = [
+            (AffObjectType::Tabl, "TABL", "zorders.tabl.abap"),
+            (AffObjectType::Stru, "STRU", "zst_addr.stru.abap"),
+            (AffObjectType::Dtel, "DTEL", "zde_status.dtel.json"),
+            (AffObjectType::Doma, "DOMA", "zdo_status.doma.json"),
+            (AffObjectType::Msag, "MSAG", "zcm_travel.msag.json"),
+            (AffObjectType::Srvb, "SRVB", "zui_travel_o4.srvb.json"),
+        ];
+        for (ty, code, expected_file) in cases {
+            assert_eq!(AffObjectType::parse(code), Some(ty));
+            assert_eq!(ty.code(), code);
+            assert!(AffObjectType::all().contains(&ty));
+
+            let info = parse_aff_file_name(expected_file).expect("parse aff filename");
+            assert_eq!(info.object_type, code);
+            assert!(info.is_main);
+
+            let obj_name = info.object_name.clone();
+            assert!(validate_object_creation(ty, &obj_name, Some("$TMP")).is_ok());
+
+            let files = scaffold_object(ty, &obj_name, Some("Test Obj"), &[], false, false);
+            assert_eq!(files.len(), 1);
+            assert_eq!(files[0].name, expected_file);
+
+            // Every scaffolded object must lower cleanly in HirWorkspace with zero errors!
+            let ws = abap_cloud_hir::lower_workspace(&files);
+            assert!(
+                !ws.has_errors(),
+                "scaffolded {code} had errors: {:?}",
+                ws.diagnostics
+            );
+        }
     }
 }

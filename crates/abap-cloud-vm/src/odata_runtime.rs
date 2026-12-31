@@ -371,7 +371,9 @@ impl Vm<'_> {
         match rule {
             DclRule::AllowAll => true,
             DclRule::DenyAll => false,
-            DclRule::Compare { field, op, value } => {
+            DclRule::Compare {
+                field, op, value, ..
+            } => {
                 let Some(row_val) = lookup_row_field_fuzzy(row, field) else {
                     return false;
                 };
@@ -384,7 +386,7 @@ impl Vm<'_> {
                 };
                 compare_dcl_values(row_val, *op, &rhs)
             }
-            DclRule::IsNull { field, negated } => {
+            DclRule::IsNull { field, negated, .. } => {
                 let is_init = lookup_row_field_fuzzy(row, field).is_none_or(AbapValue::is_initial);
                 if *negated { !is_init } else { is_init }
             }
@@ -398,7 +400,7 @@ impl Vm<'_> {
                 fields,
                 aspect_name,
             } => self.eval_custom_aspect(row, fields, aspect_name, visited),
-            DclRule::InheritFromEntity { entity_name } => {
+            DclRule::InheritFromEntity { entity_name, .. } => {
                 self.eval_dcl_entity(entity_name, row, visited)
             }
             DclRule::And { lhs, rhs } => {

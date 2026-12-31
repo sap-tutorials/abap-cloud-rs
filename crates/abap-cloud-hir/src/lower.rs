@@ -9,7 +9,7 @@ use abap_cloud_syntax::{LineIndex, SourceText, Span};
 use abap_cloud_value::AbapType;
 
 use crate::bdef_lower::lower_bdef_files;
-use crate::cds_lower::lower_cds_files;
+use crate::cds_lower::{check_classic_cds_view_diagnostics, lower_cds_files_with_tables};
 use crate::ddlx_lower::{collect_projection_bases, lower_ui_metadata};
 use crate::diagnostics::{CloudDiagnostic, Severity, SourceLoc, Utf16Map};
 use crate::dmo_schema::{DdicTableSchema, register_dmo_types, register_table_schemas};
@@ -102,6 +102,10 @@ pub fn lint_file(file_name: &str, content: &str) -> Vec<CloudDiagnostic> {
         return diagnostics;
     }
 
+    if is_aff_metadata_file(file_name, src.text()) {
+        return diagnostics;
+    }
+
     if let Some(dialect) = detect_cds_dialect_with_content(file_name, src.text()) {
         let cds_parse = abap_cloud_syntax::cds::parse(&src, dialect);
         let li = LineIndex::new(src.text());
@@ -120,10 +124,20 @@ pub fn lint_file(file_name: &str, content: &str) -> Vec<CloudDiagnostic> {
                 use abap_cloud_syntax::cds::ast::AstNode as CdsAstNode;
                 if let Some(sf) = abap_cloud_syntax::cds::ast::SourceFile::cast(cds_parse.syntax())
                 {
+                    check_classic_cds_view_diagnostics(
+                        file_name,
+                        src.text(),
+                        &li,
+                        &u16_map,
+                        &sf,
+                        &mut diagnostics,
+                    );
                     for def in sf.definitions() {
                         let kind_label = match def.kind() {
                             CK::AbstractEntityDef => Some("CDS abstract entity"),
                             CK::CustomEntityDef => Some("CDS custom entity"),
+                            CK::TableEntityDef => Some("CDS table entity"),
+                            CK::TypeDef => Some("CDS type"),
                             CK::HierarchyDef => Some("CDS hierarchy"),
                             CK::TableFunctionDef => Some("CDS table function"),
                             CK::ScalarFunctionDef => Some("CDS scalar function"),
@@ -236,6 +250,11 @@ pub fn lower_workspace_with_tables(
         // ADT DDL Database Tables (`define table z... { ... }`, `.tabl.abap`, `.astabl`, `.tabl`)
         if is_ddic_table_file(&f.name, src.text()) {
             table_sources.push((f.name.clone(), src));
+            continue;
+        }
+
+        // Skip AFF JSON/XML metadata-only files (`.dtel.json`, `.doma.json`, `.msag.json`, `.srvb.json`, etc.)
+        if is_aff_metadata_file(&f.name, src.text()) {
             continue;
         }
 
@@ -424,7 +443,14 @@ pub fn lower_workspace_with_tables(
     let mut global_types: HashMap<String, AbapType> = HashMap::new();
     register_dmo_types(&mut global_types);
     register_table_schemas(&mut global_types, &all_extra_tables);
-    let cds_views = lower_cds_files(&cds_sources, &mut global_types, &mut diagnostics);
+    let (cds_views, table_entity_schemas) =
+        lower_cds_files_with_tables(&cds_sources, &mut global_types, &mut diagnostics);
+    for tes in table_entity_schemas {
+        register_table_schemas(&mut global_types, std::slice::from_ref(&tes));
+        if !all_extra_tables.iter().any(|t| t.name == tes.name) {
+            all_extra_tables.push(tes);
+        }
+    }
     let bdefs = lower_bdef_files(
         &bdef_sources,
         &cds_views,
@@ -779,6 +805,25 @@ pub fn lower_workspace_with_tables(
     }
 }
 
+fn is_aff_metadata_file(file_name: &str, content: &str) -> bool {
+    let low = file_name.to_ascii_lowercase();
+    let is_meta_ext = low.ends_with(".dtel.json")
+        || low.ends_with(".dtel.xml")
+        || low.ends_with(".doma.json")
+        || low.ends_with(".doma.xml")
+        || low.ends_with(".msag.json")
+        || low.ends_with(".msag.xml")
+        || low.ends_with(".srvb.json")
+        || low.ends_with(".srvb.xml")
+        || low.ends_with(".tabl.json")
+        || low.ends_with(".stru.json");
+    if !is_meta_ext {
+        return false;
+    }
+    let trimmed = content.trim_start();
+    trimmed.is_empty() || trimmed.starts_with('{') || trimmed.starts_with('<')
+}
+
 #[must_use]
 pub fn detect_cds_dialect(file_name: &str) -> Option<abap_cloud_syntax::cds::Dialect> {
     use abap_cloud_syntax::cds::Dialect;
@@ -871,6 +916,8 @@ fn sniff_acds_dialect(content: &str) -> abap_cloud_syntax::cds::Dialect {
             || low.starts_with("unmanaged")
             || low.starts_with("projection")
             || low.starts_with("abstract")
+            || low.starts_with("interface;")
+            || low.starts_with("interface ")
             || low.starts_with("extension")
             || low.starts_with("extend behavior")
             || low.starts_with("interface;")

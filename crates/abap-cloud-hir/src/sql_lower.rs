@@ -785,6 +785,7 @@ fn parse_update_set_list(
                     segments: vec![PathSegment {
                         name: col.clone(),
                         filter: None,
+                        join_kind: None,
                     }],
                 }),
                 rhs: Box::new(rhs),
@@ -2405,6 +2406,7 @@ impl<'a, 's> SqlParser<'a, 's> {
                 segments.push(PathSegment {
                     name: raw.to_ascii_uppercase(),
                     filter: None,
+                    join_kind: None,
                 });
             }
             if self.eat_kind(K::LBracket) {

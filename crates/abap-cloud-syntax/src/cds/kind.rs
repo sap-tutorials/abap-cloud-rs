@@ -84,6 +84,14 @@ pub enum SyntaxKind {
     LogicalExpr,
     ComparisonExpr,
     AspectDef,
+    TableEntityDef,
+    TypeDef,
+    WildcardExpr,
+    WindowSpec,
+    PartitionByClause,
+    OrderByClause,
+    WindowFrameClause,
+    DefaultFilterClause,
 
     #[doc(hidden)]
     __Last,
@@ -115,6 +123,8 @@ impl SyntaxKind {
                 | Self::ServiceDef
                 | Self::RoleDef
                 | Self::AspectDef
+                | Self::TableEntityDef
+                | Self::TypeDef
         )
     }
 }
@@ -207,6 +217,14 @@ const fn kind_from_u16(v: u16) -> SyntaxKind {
         66 => SyntaxKind::LogicalExpr,
         67 => SyntaxKind::ComparisonExpr,
         68 => SyntaxKind::AspectDef,
+        69 => SyntaxKind::TableEntityDef,
+        70 => SyntaxKind::TypeDef,
+        71 => SyntaxKind::WildcardExpr,
+        72 => SyntaxKind::WindowSpec,
+        73 => SyntaxKind::PartitionByClause,
+        74 => SyntaxKind::OrderByClause,
+        75 => SyntaxKind::WindowFrameClause,
+        76 => SyntaxKind::DefaultFilterClause,
         _ => SyntaxKind::UnknownToken,
     }
 }

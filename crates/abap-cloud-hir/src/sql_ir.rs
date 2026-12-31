@@ -50,7 +50,11 @@ pub struct CdsAssociation {
     /// Target entity name (`ZI_BOOKING`, `/DMO/CARRIER`), uppercase.
     pub target: String,
     pub is_to_one: bool,
+    pub is_composition: bool,
+    pub is_to_parent: bool,
     pub on: SqlCond,
+    /// Optional `[WITH] DEFAULT FILTER <cond>` predicate declared on the association.
+    pub default_filter: Option<SqlCond>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -167,6 +171,8 @@ pub struct PathSegment {
     pub name: String,
     /// Optional inline association filter `_Booking[ booking_status = 'B' ]`.
     pub filter: Option<Box<SqlCond>>,
+    /// Optional explicit join-kind attribute (`[inner: ...]`, `[left outer: ...]`, `[right outer: ...]`).
+    pub join_kind: Option<JoinKind>,
 }
 
 #[derive(Debug, Clone)]
@@ -293,8 +299,29 @@ pub struct VirtualElementDef {
     pub calculator_class: String,
 }
 
-/// Compiled ABAP CDS View Entity (`DEFINE [ROOT] VIEW ENTITY ...`, `DEFINE CUSTOM ENTITY ...`,
-/// or `DEFINE HIERARCHY ...`).
+/// `@AccessControl.authorizationCheck` annotation value on a CDS entity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AccessControlCheck {
+    /// `#CHECK` (default when omitted or explicitly `#CHECK`).
+    #[default]
+    Check,
+    /// `#NOT_REQUIRED` — DCL authorization check is bypassed.
+    NotRequired,
+    /// `#NOT_ALLOWED` — DCL roles are not allowed for this entity.
+    NotAllowed,
+    /// `#PRIVILEGED_ONLY` — access requires `WITH PRIVILEGED ACCESS`.
+    PrivilegedOnly,
+}
+
+impl AccessControlCheck {
+    #[must_use]
+    pub const fn is_auth_not_required(self) -> bool {
+        matches!(self, Self::NotRequired | Self::NotAllowed)
+    }
+}
+
+/// Compiled ABAP CDS View Entity (`DEFINE [ROOT] VIEW ENTITY ...`, `DEFINE [ROOT] TABLE ENTITY ...`,
+/// `DEFINE CUSTOM ENTITY ...`, or `DEFINE HIERARCHY ...`).
 #[derive(Debug, Clone)]
 pub struct CdsViewDef {
     /// Uppercase canonical entity name (`ZI_TRAVEL_ANALYTICS`).
@@ -302,14 +329,17 @@ pub struct CdsViewDef {
     pub label: Option<String>,
     pub is_root: bool,
     pub is_custom_entity: bool,
-    /// `true` when `@AccessControl.authorizationCheck: #NOT_REQUIRED` is declared on the view.
-    pub authorization_check_not_required: bool,
+    pub is_table_entity: bool,
+    /// `@AccessControl.authorizationCheck` setting (`#CHECK`, `#NOT_REQUIRED`, `#NOT_ALLOWED`, `#PRIVILEGED_ONLY`).
+    pub access_control_check: AccessControlCheck,
     /// Optional `@ObjectModel.query.implementedBy: 'ABAP:ZCL_...'` class name (uppercase).
     pub custom_query_provider: Option<String>,
     /// Optional `DEFINE HIERARCHY ... AS PARENT CHILD HIERARCHY (...)` specification.
     pub hierarchy: Option<CdsHierarchySpec>,
     /// Virtual elements annotated with `@ObjectModel.virtualElementCalculatedBy: 'ABAP:ZCL_...'`.
     pub virtual_elements: Vec<VirtualElementDef>,
+    /// Uppercase field names marked `localized` (`localized name as Name` or `: localized`).
+    pub localized_fields: Vec<String>,
     pub params: Vec<CdsParamDef>,
     pub query: QueryPlan,
     /// Resolved output structure type (registered in `HirWorkspace::global_types`!).
@@ -317,6 +347,14 @@ pub struct CdsViewDef {
     /// Original-case CDS element aliases (`"TRAVELID"` -> `"TravelId"`), for OData V4 CSDL/JSON.
     pub field_display_names: std::collections::HashMap<String, String>,
     pub loc: SourceLoc,
+}
+
+impl CdsViewDef {
+    /// Backward-compatible check for `#NOT_REQUIRED` / `#NOT_ALLOWED`.
+    #[must_use]
+    pub const fn is_auth_not_required(&self) -> bool {
+        self.access_control_check.is_auth_not_required()
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
