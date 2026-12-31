@@ -1960,6 +1960,7 @@ mod gap_sql_compiler_tests {
                 .map(|p| PathSegment {
                     name: (*p).into(),
                     filter: None,
+                    join_kind: None,
                 })
                 .collect(),
         }

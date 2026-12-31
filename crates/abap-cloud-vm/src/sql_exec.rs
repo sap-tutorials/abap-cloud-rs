@@ -4992,6 +4992,7 @@ impl<'a> AssocExpander<'a> {
             new_segs.push(PathSegment {
                 name: parent_alias,
                 filter: None,
+                join_kind: None,
             });
             new_segs.extend(segments[tail_start..].iter().cloned());
             *segments = new_segs;
@@ -5194,10 +5195,12 @@ fn rewrite_chained_assoc_on_expr(
                 PathSegment {
                     name: parent_alias.to_string(),
                     filter: None,
+                    join_kind: None,
                 },
                 PathSegment {
                     name: fname.clone(),
                     filter: None,
+                    join_kind: None,
                 },
             ],
         },
@@ -5209,10 +5212,12 @@ fn rewrite_chained_assoc_on_expr(
                         PathSegment {
                             name: parent_alias.to_string(),
                             filter: None,
+                            join_kind: None,
                         },
                         PathSegment {
                             name: mapped,
                             filter: None,
+                            join_kind: None,
                         },
                     ],
                 }
@@ -5227,10 +5232,12 @@ fn rewrite_chained_assoc_on_expr(
                         PathSegment {
                             name: parent_alias.to_string(),
                             filter: None,
+                            join_kind: None,
                         },
                         PathSegment {
                             name: mapped,
                             filter: None,
+                            join_kind: None,
                         },
                     ],
                 }
