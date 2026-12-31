@@ -64,6 +64,11 @@ pub struct McpServerArgs {
     #[arg(long, env = "ABAP_MCP_RATE_LIMIT_RPM")]
     pub rate_limit_rpm: Option<u32>,
 
+    /// Trust `X-Forwarded-For` (rightmost proxy hop) when keying per-IP rate limits
+    /// behind a reverse proxy or Cloud Foundry gorouter.
+    #[arg(long, env = "ABAP_MCP_TRUST_PROXY")]
+    pub trust_proxy: bool,
+
     /// Enable the SAP ADT HTTP/XML emulator (`/sap/bc/adt/*`) for `SAPSE.adt-vscode`.
     #[arg(long, env = "ABAP_ADT_ENABLED", default_value_t = true, action = clap::ArgAction::Set)]
     pub enable_adt: bool,
@@ -136,6 +141,7 @@ pub async fn run_mcp_server(cli: McpServerArgs) -> ExitCode {
         )),
         bearer_token: bearer_token.clone(),
         rate_limiter: Arc::new(RateLimiter::new(rpm)),
+        trust_proxy: cli.trust_proxy,
     };
 
     if cli.stdio {
@@ -250,9 +256,12 @@ pub async fn run_mcp_server(cli: McpServerArgs) -> ExitCode {
     }
 
     let app = build_router_with_adt(state, adt_state);
-    if let Err(e) = axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal())
-        .await
+    if let Err(e) = axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .with_graceful_shutdown(shutdown_signal())
+    .await
     {
         eprintln!("error: HTTP server failed: {e}");
         return ExitCode::FAILURE;

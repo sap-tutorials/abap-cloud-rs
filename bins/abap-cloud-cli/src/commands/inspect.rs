@@ -1,4 +1,4 @@
-//! Introspection and utility subcommands: `symbols`, `def`, `refs`, `search`, `schemas`, `expand`, `disasm`.
+//! Introspection and utility subcommands: `symbols`, `def`, `refs`, `hover`, `sig`, `search`, `schemas`, `expand`, `disasm`.
 
 use std::path::{Path, PathBuf};
 
@@ -6,13 +6,15 @@ use abap_cloud_aff::{
     builtin_stdlib_catalog, format_builtin_dmo_ddl, parse_aff_file_name, wildcard_match,
 };
 use abap_cloud_hir::{
-    DefinitionLocation, ReferenceLocation, builtin_dmo_schemas, document_symbols,
-    expand_scratchpad_to_adt_class, find_definition_at, find_references_at, lower_workspace,
+    DefinitionLocation, HoverInfo, ReferenceLocation, SignatureHelp, builtin_dmo_schemas,
+    document_symbols, expand_scratchpad_to_adt_class, find_definition_at, find_references_at,
+    hover_at, lower_workspace, signature_help_at,
 };
+use abap_cloud_mcp::tools::line_col_to_utf16_offset;
 use abap_cloud_vm::{compile_workspace, disassemble_program};
 use serde_json::{Value, json};
 
-use crate::cli::{EXIT_ERR, EXIT_FAIL, EXIT_OK};
+use crate::cli::{EXIT_ERR, EXIT_FAIL, EXIT_OK, TextJsonFormat};
 use crate::discovery::{DiscoveredFile, load_inputs, read_single_file, to_source_inputs};
 use crate::output::text::print_diagnostics;
 
@@ -545,4 +547,153 @@ pub fn run_refs(
     let inputs = to_source_inputs(&req.files);
     let refs = find_references_at(&inputs, &req.target_file, req.line, req.column);
     print_references_result(&refs, &req.target_file, req.line, req.column, json_out)
+}
+
+pub(crate) fn load_file_with_workspace(
+    file: PathBuf,
+    workspace: Option<PathBuf>,
+) -> Result<(Vec<DiscoveredFile>, String), String> {
+    let raw_target = file.to_string_lossy().into_owned();
+    let mut files = if let Some(ws_path) = workspace {
+        load_inputs(&[ws_path], false)?
+    } else {
+        load_inputs(std::slice::from_ref(&file), false)?
+    };
+
+    if let Some(matched) = match_target_file(&files, &raw_target) {
+        return Ok((files, matched));
+    }
+
+    // If `--workspace` did not contain `file`, also load `file` directly.
+    let mut extra = load_inputs(&[file], false)?;
+    let target_name = extra
+        .first()
+        .map(|f| f.display_name.clone())
+        .ok_or_else(|| format!("target file `{raw_target}` could not be loaded"))?;
+    files.append(&mut extra);
+    Ok((files, target_name))
+}
+
+pub(crate) fn print_hover_result(
+    hover: Option<&HoverInfo>,
+    target_file: &str,
+    line: u32,
+    col: u32,
+    format: TextJsonFormat,
+) -> u8 {
+    if format == TextJsonFormat::Json {
+        let payload = json!({
+            "found": hover.is_some(),
+            "hover": hover
+        });
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&payload).unwrap_or_default()
+        );
+    } else if let Some(h) = hover {
+        println!("[{}] {}", h.category, h.signature);
+        if let Some(doc) = &h.documentation
+            && !doc.trim().is_empty()
+        {
+            println!("\n{doc}");
+        }
+        if !h.fields.is_empty() {
+            println!("\nFields:");
+            for (fname, fty) in &h.fields {
+                println!("  {fname:<24} : {fty}");
+            }
+        }
+    } else {
+        eprintln!("No hover information found at {target_file}:{line}:{col}.");
+    }
+    if hover.is_some() { EXIT_OK } else { EXIT_FAIL }
+}
+
+pub(crate) fn print_sig_result(
+    sig: Option<&SignatureHelp>,
+    target_file: &str,
+    line: u32,
+    col: u32,
+    format: TextJsonFormat,
+) -> u8 {
+    if format == TextJsonFormat::Json {
+        let payload = json!({
+            "found": sig.is_some(),
+            "signatureHelp": sig
+        });
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&payload).unwrap_or_default()
+        );
+    } else if let Some(s) = sig {
+        println!("{}", s.label);
+        if let Some(doc) = &s.documentation
+            && !doc.trim().is_empty()
+        {
+            println!("  {doc}");
+        }
+        if !s.parameters.is_empty() {
+            println!("Parameters (active: {}):", s.active_parameter);
+            for (idx, p) in s.parameters.iter().enumerate() {
+                let marker = if idx == s.active_parameter { ">" } else { " " };
+                let opt = if p.optional { " (optional)" } else { "" };
+                println!("  {marker} {} {} : {}{opt}", p.kind, p.name, p.type_name);
+            }
+        }
+    } else {
+        eprintln!("No signature help found at {target_file}:{line}:{col}.");
+    }
+    if sig.is_some() { EXIT_OK } else { EXIT_FAIL }
+}
+
+pub fn run_hover(
+    file: PathBuf,
+    line: u32,
+    col: u32,
+    workspace: Option<PathBuf>,
+    format: TextJsonFormat,
+) -> u8 {
+    if line == 0 || col == 0 {
+        eprintln!("error: `line` and `col` must be >= 1");
+        return EXIT_ERR;
+    }
+    let (files, target_file) = match load_file_with_workspace(file, workspace) {
+        Ok(pair) => pair,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return EXIT_ERR;
+        }
+    };
+    let inputs = to_source_inputs(&files);
+    let content = inputs
+        .iter()
+        .find(|f| f.name.eq_ignore_ascii_case(&target_file))
+        .map(|f| f.content.as_str())
+        .unwrap_or("");
+    let offset = line_col_to_utf16_offset(content, line, col);
+    let hov = hover_at(&inputs, &target_file, offset);
+    print_hover_result(hov.as_ref(), &target_file, line, col, format)
+}
+
+pub fn run_sig(
+    file: PathBuf,
+    line: u32,
+    col: u32,
+    workspace: Option<PathBuf>,
+    format: TextJsonFormat,
+) -> u8 {
+    if line == 0 || col == 0 {
+        eprintln!("error: `line` and `col` must be >= 1");
+        return EXIT_ERR;
+    }
+    let (files, target_file) = match load_file_with_workspace(file, workspace) {
+        Ok(pair) => pair,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return EXIT_ERR;
+        }
+    };
+    let inputs = to_source_inputs(&files);
+    let sig = signature_help_at(&inputs, &target_file, line, col);
+    print_sig_result(sig.as_ref(), &target_file, line, col, format)
 }

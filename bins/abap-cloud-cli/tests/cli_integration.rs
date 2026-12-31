@@ -482,3 +482,292 @@ fn s3_wt3_def_and_refs_text_json_and_shorthand() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn cli_odata_hover_sig_completions_runtime_context_and_13_aff_types() {
+    let dir = temp_dir("cli-new-cmds");
+
+    // 1. Scaffold extended AFF types (TABL, DTEL, DOMA, STRU, MSAG, SRVB)
+    for (ty, name, expected_file) in [
+        ("tabl", "zcli_ord", "zcli_ord.tabl.abap"),
+        ("dtel", "zde_cli", "zde_cli.dtel.json"),
+        ("doma", "zdo_cli", "zdo_cli.doma.json"),
+        ("stru", "zst_cli", "zst_cli.stru.abap"),
+        ("msag", "zcm_cli", "zcm_cli.msag.json"),
+        ("srvb", "zui_cli_o4", "zui_cli_o4.srvb.json"),
+    ] {
+        let aff_dir = dir.join("aff");
+        let mk = bin()
+            .args(["new", ty, name, "--dir", aff_dir.to_str().unwrap()])
+            .output()
+            .unwrap();
+        assert_eq!(
+            mk.status.code(),
+            Some(0),
+            "new {ty} failed: {}",
+            String::from_utf8_lossy(&mk.stderr)
+        );
+        assert!(aff_dir.join(expected_file).exists());
+    }
+
+    // 2. OData V4 workspace with DCL role
+    let odata_dir = dir.join("odata");
+    fs::create_dir_all(&odata_dir).unwrap();
+    fs::write(
+        odata_dir.join("zi_cli_trv.ddls.asddls"),
+        "@AccessControl.authorizationCheck: #CHECK\ndefine root view entity ZI_CLI_Trv as select from /dmo/travel {\n  key travel_id as TravelId,\n      agency_id as AgencyId,\n      description as Description,\n      currency_code as CurrencyCode\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        odata_dir.join("zi_cli_trv.dcls.asdcls"),
+        "@MappingRole: true\ndefine role ZI_CLI_Trv_Role {\n  grant select on ZI_CLI_Trv\n    where ( AgencyId ) = aspect pfcg_auth( ZAGENCY, AGENCY, ACTVT = '03' );\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        odata_dir.join("zui_cli_trv.srvd.assrvd"),
+        "define service ZUI_CLI_Trv {\n  expose ZI_CLI_Trv as Travel;\n}\n",
+    )
+    .unwrap();
+
+    let meta = bin()
+        .args([
+            "odata",
+            odata_dir.to_str().unwrap(),
+            "/odata/v4/ZUI_CLI_TRV/$metadata",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        meta.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&meta.stderr)
+    );
+    let meta_out = String::from_utf8_lossy(&meta.stdout);
+    assert!(meta_out.contains("HTTP 200"));
+    assert!(meta_out.contains("EntitySet Name=\"Travel\""));
+
+    let odata_json = bin()
+        .args([
+            "odata",
+            odata_dir.to_str().unwrap(),
+            "/odata/v4/ZUI_CLI_TRV/Travel?$search=TechEd",
+            "--roles",
+            "ZAGENCY:AGENCY=070001,ACTVT=03",
+            "--format",
+            "json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(odata_json.status.code(), Some(0));
+    let oj: Value = serde_json::from_slice(&odata_json.stdout).expect("valid odata JSON");
+    assert_eq!(oj["status"], 200);
+    assert!(!oj["json"]["value"].as_array().unwrap().is_empty());
+
+    // 3. `preview --privileged false --roles ...`
+    let prev_denied = bin()
+        .args([
+            "preview",
+            "ZI_CLI_TRV",
+            odata_dir.to_str().unwrap(),
+            "--privileged",
+            "false",
+            "--format",
+            "json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(prev_denied.status.code(), Some(0));
+    let pd_val: Value = serde_json::from_slice(&prev_denied.stdout).unwrap();
+    assert_eq!(pd_val["rowCount"], 0);
+
+    let prev_ok = bin()
+        .args([
+            "preview",
+            "ZI_CLI_TRV",
+            odata_dir.to_str().unwrap(),
+            "--privileged",
+            "false",
+            "--roles",
+            "ZAGENCY:AGENCY=070001,ACTVT=03",
+            "--format",
+            "json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(prev_ok.status.code(), Some(0));
+    let po_val: Value = serde_json::from_slice(&prev_ok.stdout).unwrap();
+    assert!(po_val["rowCount"].as_u64().unwrap() > 0);
+
+    // 4. `hover` and `sig` commands (text + json)
+    let intel_file = dir.join("zcl_intel_cli.clas.abap");
+    fs::write(
+        &intel_file,
+        concat!(
+            "CLASS zcl_intel_cli DEFINITION PUBLIC FINAL CREATE PUBLIC.\n",
+            "  PUBLIC SECTION.\n",
+            "    METHODS add IMPORTING iv_a TYPE i iv_b TYPE i RETURNING VALUE(rv_s) TYPE i.\n",
+            "    METHODS go.\n",
+            "ENDCLASS.\n",
+            "CLASS zcl_intel_cli IMPLEMENTATION.\n",
+            "  METHOD add.\n",
+            "    rv_s = iv_a + iv_b.\n",
+            "  ENDMETHOD.\n",
+            "  METHOD go.\n",
+            "    TYPES: BEGIN OF ty_pair, x TYPE i, y TYPE i, END OF ty_pair.\n",
+            "    FINAL(ls_pair) = VALUE ty_pair( x = 1 y = 2 ).\n",
+            "    FINAL(lv_r) = me->add( iv_a = 10, \n",
+            "  ENDMETHOD.\n",
+            "ENDCLASS.\n",
+        ),
+    )
+    .unwrap();
+
+    let hov_txt = bin()
+        .args(["hover", intel_file.to_str().unwrap(), "12", "13"])
+        .output()
+        .unwrap();
+    assert_eq!(hov_txt.status.code(), Some(0));
+    let hov_str = String::from_utf8_lossy(&hov_txt.stdout);
+    assert!(hov_str.contains("ls_pair"), "hover output: {hov_str}");
+    assert!(hov_str.contains("Fields:"), "hover fields: {hov_str}");
+
+    let hov_json = bin()
+        .args([
+            "hover",
+            intel_file.to_str().unwrap(),
+            "12",
+            "13",
+            "--format",
+            "json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(hov_json.status.code(), Some(0));
+    let hj: Value = serde_json::from_slice(&hov_json.stdout).unwrap();
+    assert_eq!(hj["found"], true);
+
+    let sig_json = bin()
+        .args([
+            "sig",
+            intel_file.to_str().unwrap(),
+            "13",
+            "37",
+            "--format",
+            "json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(sig_json.status.code(), Some(0));
+    let sj: Value = serde_json::from_slice(&sig_json.stdout).unwrap();
+    assert_eq!(sj["found"], true);
+    assert_eq!(sj["signatureHelp"]["callableName"], "add");
+
+    let sig_txt = bin()
+        .args(["sig", intel_file.to_str().unwrap(), "13", "37"])
+        .output()
+        .unwrap();
+    assert_eq!(sig_txt.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&sig_txt.stdout).contains("Parameters (active:"));
+
+    // 5. `run` (with CDS $session.user_date / $session.user_timezone), `debug`, and `test --method` with RuntimeContext flags
+    let ctx_dir = dir.join("ctx-run");
+    fs::create_dir_all(&ctx_dir).unwrap();
+    fs::write(
+        ctx_dir.join("zi_cli_sess.ddls.asddls"),
+        "@AccessControl.authorizationCheck: #NOT_REQUIRED\ndefine view entity ZI_Cli_Sess as select from /dmo/carrier {\n  key carrier_id as CarrierId,\n      $session.user as SessUser,\n      $session.user_date as SessDate,\n      $session.user_timezone as SessTz\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        ctx_dir.join("zcl_cli_sess.abap"),
+        "SELECT SINGLE SessUser, SessDate, SessTz FROM ZI_Cli_Sess INTO @FINAL(ls_s).\nout->write( |{ sy-uname }/{ sy-datum }/{ ls_s-sessuser }/{ ls_s-sessdate }/{ ls_s-sesstz }| ).\n",
+    )
+    .unwrap();
+
+    let ctx_run = bin()
+        .args([
+            "run",
+            ctx_dir.to_str().unwrap(),
+            "--user",
+            "CLI_USER",
+            "--date",
+            "20270809",
+            "--timezone",
+            "CET",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        ctx_run.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&ctx_run.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&ctx_run.stdout).trim(),
+        "CLI_USER/20270809/CLI_USER/20270809/CET"
+    );
+
+    let ctx_dbg = run_with_stdin(
+        &["debug", "-", "--user", "DBG_USR", "--json"],
+        "FINAL(lv_u) = sy-uname.",
+    );
+    assert_eq!(ctx_dbg.status.code(), Some(0));
+    let dbg_val: Value = serde_json::from_slice(&ctx_dbg.stdout).unwrap();
+    assert_eq!(dbg_val["execution"]["sy"]["uname"], "DBG_USR");
+
+    let unit_file = dir.join("ltcl_cli_m.clas.testclasses.abap");
+    fs::write(
+        &unit_file,
+        concat!(
+            "CLASS ltcl_cli_m DEFINITION FOR TESTING RISK LEVEL HARMLESS DURATION SHORT.\n",
+            "  PRIVATE SECTION.\n",
+            "    METHODS test_one FOR TESTING.\n",
+            "    METHODS test_two FOR TESTING.\n",
+            "ENDCLASS.\n",
+            "CLASS ltcl_cli_m IMPLEMENTATION.\n",
+            "  METHOD test_one.\n",
+            "    cl_abap_unit_assert=>assert_equals( act = sy-uname exp = 'TUSER' ).\n",
+            "  ENDMETHOD.\n",
+            "  METHOD test_two.\n",
+            "    cl_abap_unit_assert=>assert_equals( act = 1 exp = 2 ).\n",
+            "  ENDMETHOD.\n",
+            "ENDCLASS.\n",
+        ),
+    )
+    .unwrap();
+    let unit_out = bin()
+        .args([
+            "test",
+            unit_file.to_str().unwrap(),
+            "--method",
+            "one",
+            "--user",
+            "TUSER",
+            "--format",
+            "json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(unit_out.status.code(), Some(0));
+    let uval: Value = serde_json::from_slice(&unit_out.stdout).unwrap();
+    assert_eq!(uval["total"], 1);
+    assert_eq!(uval["passed"], 1);
+
+    // 6. `completions` for all 4 shells
+    for (shell, marker) in [
+        ("bash", "_abap_cloud_completions"),
+        ("zsh", "#compdef abap-cloud"),
+        ("fish", "complete -c abap-cloud"),
+        ("powershell", "Register-ArgumentCompleter"),
+    ] {
+        let comp = bin().args(["completions", shell]).output().unwrap();
+        assert_eq!(comp.status.code(), Some(0));
+        let script = String::from_utf8_lossy(&comp.stdout);
+        assert!(script.contains(marker), "shell {shell} missing {marker}");
+        assert!(script.contains("odata"), "shell {shell} missing odata");
+        assert!(script.contains("srvb"), "shell {shell} missing srvb");
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}

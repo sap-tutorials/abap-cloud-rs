@@ -10,20 +10,22 @@ pub mod workspace;
 
 pub use runner::{McpServerArgs, run_mcp_server};
 
+use std::net::SocketAddr;
 use std::sync::Arc;
 
 use axum::Json;
 use axum::Router;
 use axum::body::Bytes;
-use axum::extract::{DefaultBodyLimit, State};
+use axum::extract::{ConnectInfo, DefaultBodyLimit, Request, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
+use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use serde_json::{Value, json};
 
 use crate::hardening::{MAX_MCP_BODY_BYTES, RateLimiter, extract_client_key, verify_bearer_token};
 use crate::protocol::{
-    JsonRpcRequest, JsonRpcResponse, SERVER_NAME, SERVER_VERSION, initialize_result,
+    JsonRpcRequest, JsonRpcResponse, SERVER_NAME, SERVER_VERSION, initialize_result_for_version,
     render_rpc_response,
 };
 use crate::resources::{list_resources_json, read_resource};
@@ -34,6 +36,9 @@ pub struct McpState {
     pub runtime: Arc<ToolRuntime>,
     pub bearer_token: Option<String>,
     pub rate_limiter: Arc<RateLimiter>,
+    /// When `true`, consult the rightmost `X-Forwarded-For` hop for per-IP rate limiting
+    /// (for deployments behind a trusted reverse proxy / Cloud Foundry gorouter).
+    pub trust_proxy: bool,
 }
 
 impl McpState {
@@ -47,6 +52,12 @@ impl McpState {
     }
 }
 
+#[derive(Clone)]
+struct RateLimitState {
+    rate_limiter: Arc<RateLimiter>,
+    trust_proxy: bool,
+}
+
 /// Build the Axum router serving:
 /// - `GET /health/ready` (Cloud Foundry readiness probe)
 /// - `POST /mcp` (local `SAPSE.adt-vscode`-compatible path: `http://localhost:<port>/mcp`)
@@ -57,7 +68,15 @@ pub fn build_router(state: McpState) -> Router {
 
 /// Build the Axum router with optional SAP ADT HTTP/XML emulator endpoints
 /// (`/sap/bc/adt/*` and `/sap/public/bc/icf/logoff`) for `SAPSE.adt-vscode`.
+///
+/// Per-IP rate limiting is enforced uniformly across both MCP and merged ADT routes
+/// (exempting `/health/ready` for readiness probes).
 pub fn build_router_with_adt(state: McpState, adt: Option<abap_cloud_adt::AdtState>) -> Router {
+    let rl_state = RateLimitState {
+        rate_limiter: Arc::clone(&state.rate_limiter),
+        trust_proxy: state.trust_proxy,
+    };
+
     let base = Router::new()
         .route("/health/ready", get(health_ready))
         .route("/mcp", post(mcp_http_handler))
@@ -65,11 +84,48 @@ pub fn build_router_with_adt(state: McpState, adt: Option<abap_cloud_adt::AdtSta
         .layer(DefaultBodyLimit::max(MAX_MCP_BODY_BYTES))
         .with_state(state);
 
-    if let Some(adt_state) = adt {
+    let merged = if let Some(adt_state) = adt {
         base.merge(abap_cloud_adt::build_adt_router(adt_state))
     } else {
         base
+    };
+
+    merged.layer(middleware::from_fn_with_state(
+        rl_state,
+        rate_limit_middleware,
+    ))
+}
+
+async fn rate_limit_middleware(
+    State(rl): State<RateLimitState>,
+    req: Request,
+    next: Next,
+) -> Response {
+    if req.uri().path() == "/health/ready" {
+        return next.run(req).await;
     }
+
+    let peer_ip = req
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|ConnectInfo(addr)| addr.ip().to_string());
+    let client_key = extract_client_key(req.headers(), peer_ip.as_deref(), rl.trust_proxy);
+    if let Err(retry_after) = rl.rate_limiter.check(&client_key) {
+        let mut resp = (
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(json!({
+                "error": "Rate limit exceeded for ABAP Cloud Playground MCP. Please retry shortly."
+            })),
+        )
+            .into_response();
+        if let Ok(val) = HeaderValue::from_str(&retry_after.to_string()) {
+            resp.headers_mut()
+                .insert(axum::http::header::RETRY_AFTER, val);
+        }
+        return resp;
+    }
+
+    next.run(req).await
 }
 
 async fn health_ready(State(state): State<McpState>) -> Response {
@@ -108,24 +164,7 @@ async fn mcp_http_handler(
         return resp;
     }
 
-    // 2. Per-IP rate limiting (for public stateless exposure on developers.sap.com)
-    let client_key = extract_client_key(&headers, None);
-    if let Err(retry_after) = state.rate_limiter.check(&client_key) {
-        let mut resp = (
-            StatusCode::TOO_MANY_REQUESTS,
-            Json(json!({
-                "error": "Rate limit exceeded for ABAP Cloud Playground MCP. Please retry shortly."
-            })),
-        )
-            .into_response();
-        if let Ok(val) = HeaderValue::from_str(&retry_after.to_string()) {
-            resp.headers_mut()
-                .insert(axum::http::header::RETRY_AFTER, val);
-        }
-        return resp;
-    }
-
-    // 3. Parse JSON-RPC 2.0 request
+    // 2. Parse JSON-RPC 2.0 request
     let req: JsonRpcRequest = match serde_json::from_slice(&body) {
         Ok(r) => r,
         Err(err) => {
@@ -150,8 +189,16 @@ pub async fn handle_rpc_request(state: &McpState, req: JsonRpcRequest) -> JsonRp
     let include_edit_file = state.runtime.workspace.is_local() && state.runtime.enable_edit_file;
 
     match req.method.as_str() {
-        "initialize" => JsonRpcResponse::ok(id, initialize_result(state.mode_label())),
-        "ping" => JsonRpcResponse::ok(id, json!({})),
+        "initialize" => {
+            let requested = req.params.get("protocolVersion").and_then(Value::as_str);
+            JsonRpcResponse::ok(
+                id,
+                initialize_result_for_version(state.mode_label(), requested),
+            )
+        }
+        "ping" | "notifications/initialized" | "notifications/cancelled" => {
+            JsonRpcResponse::ok(id, json!({}))
+        }
         "tools/list" => {
             let tools = list_tools(include_edit_file);
             JsonRpcResponse::ok(id, json!({ "tools": tools }))

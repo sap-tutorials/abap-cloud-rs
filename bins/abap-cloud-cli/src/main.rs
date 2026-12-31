@@ -10,7 +10,7 @@ use std::process::ExitCode;
 
 use clap::Parser;
 
-use crate::cli::{CheckFormat, Cli, Command, EXIT_ERR, TestFormat};
+use crate::cli::{CheckFormat, Cli, Command, EXIT_ERR, TestFormat, TextJsonFormat};
 use crate::remote::RemoteClient;
 
 fn main() -> ExitCode {
@@ -69,23 +69,30 @@ fn main() -> ExitCode {
             paths,
             max_fuel,
             json,
-        } => commands::run::run(paths, max_fuel, json, quiet),
+            ctx,
+        } => commands::run::run(paths, max_fuel, json, ctx, quiet),
         Command::Test {
             paths,
             max_fuel,
+            test_method,
             format,
             json,
+            ctx,
         } => {
             let eff_format = if json { TestFormat::Json } else { format };
-            commands::test::run(paths, max_fuel, eff_format, quiet)
+            commands::test::run(paths, max_fuel, test_method, eff_format, ctx, quiet)
         }
         Command::Preview {
             entity,
             paths,
             max_rows,
             params,
+            privileged,
             format,
-        } => commands::preview::run(entity, paths, max_rows, params, format, quiet),
+            ctx,
+        } => commands::preview::run(
+            entity, paths, max_rows, params, privileged, format, ctx, quiet,
+        ),
         Command::Debug {
             paths,
             max_fuel,
@@ -93,6 +100,7 @@ fn main() -> ExitCode {
             breakpoints_only,
             unit_tests,
             json,
+            ctx,
         } => commands::debug::run(
             paths,
             max_fuel,
@@ -100,6 +108,7 @@ fn main() -> ExitCode {
             breakpoints_only,
             unit_tests,
             json,
+            ctx,
             quiet,
         ),
         Command::Sql {
@@ -109,6 +118,25 @@ fn main() -> ExitCode {
             params,
             json,
         } => commands::sql::run(entity, paths, dialect, params, json),
+        Command::Odata {
+            workspace,
+            odata_path,
+            method,
+            body,
+            headers,
+            service,
+            key_mode,
+            max_fuel,
+            format,
+            json,
+            ctx,
+        } => {
+            let eff_format = if json { TextJsonFormat::Json } else { format };
+            commands::odata::run(
+                workspace, odata_path, method, body, headers, service, key_mode, max_fuel,
+                eff_format, ctx, quiet,
+            )
+        }
         Command::New {
             object_type,
             name,
@@ -133,6 +161,28 @@ fn main() -> ExitCode {
             column,
             json,
         } => commands::inspect::run_refs(paths, file, line, column, json),
+        Command::Hover {
+            file,
+            line,
+            col,
+            workspace,
+            format,
+            json,
+        } => {
+            let eff_format = if json { TextJsonFormat::Json } else { format };
+            commands::inspect::run_hover(file, line, col, workspace, eff_format)
+        }
+        Command::Sig {
+            file,
+            line,
+            col,
+            workspace,
+            format,
+            json,
+        } => {
+            let eff_format = if json { TextJsonFormat::Json } else { format };
+            commands::inspect::run_sig(file, line, col, workspace, eff_format)
+        }
         Command::Search {
             query,
             paths,
@@ -143,6 +193,7 @@ fn main() -> ExitCode {
         Command::Schemas { entity, json } => commands::inspect::run_schemas(entity, json),
         Command::Expand { file, class_name } => commands::inspect::run_expand(file, class_name),
         Command::Disasm { paths } => commands::inspect::run_disasm(paths),
+        Command::Completions { shell } => commands::completions::run(shell),
         Command::Mcp(_) => unreachable!("handled above"),
     };
 

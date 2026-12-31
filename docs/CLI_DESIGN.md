@@ -13,7 +13,7 @@
 
 - **Clean Core Linting & Formatting:** Enforce `abap_for_cloud_development` (Language Version 5) rules (`CLOUD_NO_WRITE`, `CLOUD_NO_SUBROUTINES`, `CLOUD_OBSOLETE_MOVE`, `CLOUD_SAP_NAMESPACE`, etc.), auto-apply deterministic Quick Fixes (`--fix`), emit GitHub Code Scanning **SARIF 2.1.0** annotations, and format ABAP + CDS sources (`Shift+F1` Pretty Printer).
 - **Local Educational Execution & Unit Testing:** Run Scratchpad or strict `if_oo_adt_classrun` classes, execute `FOR TESTING` ABAP Unit suites (with JUnit XML / JSON CI output), preview CDS View Entities / `/DMO/*` tables (`F8`), inspect deterministic `/h` execution traces + uncommitted RAP buffers, and compile CDS View Entities to parameterized HANA / PostgreSQL / SQLite SQL.
-- **AFF Scaffolding & Introspection:** Scaffold ABAP File Format (`CLAS`, `INTF`, `DDLS`, `BDEF`, `DDLX`, `DCLS`, `SRVD`), list document symbols, search workspace + `/DMO/*` + released stdlib APIs, and inspect `/DMO/*` schemas.
+- **AFF Scaffolding & Introspection:** Scaffold all 13 ABAP File Format types (`CLAS`, `INTF`, `DDLS`, `BDEF`, `DDLX`, `DCLS`, `SRVD`, `TABL`, `DTEL`, `DOMA`, `STRU`, `MSAG`, `SRVB`), invoke OData V4 endpoints (`odata`), inspect Go-to-Definition (`def`), Where-Used (`refs`), Hover cards (`hover`), Signature Help (`sig`), document symbols (`symbols`), search workspace + `/DMO/*` + released stdlib APIs, inspect `/DMO/*` schemas, and generate shell completions (`completions`).
 - **Optional Remote MCP Mode & Unified MCP Server:** Target `https://developers.sap.com/mcp/abap` or a local `SAPSE.adt-vscode`-compatible MCP endpoint via `--remote [url]`, and optionally launch the embedded MCP server directly via `abap-cloud mcp`.
 
 ### Explicit Non-Goals & Governance Guardrails
@@ -126,27 +126,49 @@ bins/
   - `--check`: Exit `1` if any file would change (CI mode, prints list of unformatted files).
   - `--write` / `-w`: Rewrite files in place (default for directories; for a single file or `-`, prints formatted source to stdout unless `--write` is passed).
 
-#### Execution, Unit Testing & Data Preview
+#### Execution, Unit Testing, Data Preview & OData V4
+
+Shared `RuntimeContext` flags on `run`, `test`, `preview`, `debug`, and `odata`:
+- `--user <NAME>`: ABAP user name (`sy-uname` / `$session.user`).
+- `--roles <ROLE,...>`: Comma-separated caller authorization roles/scopes evaluated by CDS DCL `pfcg_auth(...)`.
+- `--date <YYYYMMDD>`: System/user date (`sy-datum` / `cl_abap_context_info=>get_user_date`).
+- `--timezone <TZ>`: User timezone (e.g., `UTC`, `CET`, `EST`) for `cl_abap_context_info=>get_user_time_zone`.
 
 - **`abap-cloud run [paths...]`** (supports `-` for stdin)
   - `--max-fuel <N>` (default `250000`, hard-clamped to `1_000_000`)
-  - `--json`: Emit full `ExecutionResult` JSON.
+  - `--user`, `--roles`, `--date`, `--timezone`
+  - `--json`: Emit full `ExecutionResult` JSON (including `rapEvents`).
 
 - **`abap-cloud test [paths...]`** (defaults to `.`)
   - `--max-fuel <N>` (default `250000`, hard-clamped to `1_000_000`)
+  - `--method <NAME>`: Filter test methods by case-insensitive substring match.
+  - `--user`, `--roles`, `--date`, `--timezone`
   - `--format <text|json|junit>`: Human summary, structured JSON, or JUnit XML (`<testsuites>` / `<testsuite>` / `<testcase>`) for CI pipelines.
 
 - **`abap-cloud preview <entity> [paths...]`**
   - `--max-rows <N>` (default `50`, hard-clamped to `500`)
   - `--param <KEY=VALUE>` (repeatable, for parameterized CDS View Entities)
+  - `--privileged <true|false>` (default `true`; pass `--privileged false` to enforce CDS DCL row authorization using `--user`/`--roles`)
+  - `--user`, `--roles`, `--date`, `--timezone`
   - `--format <table|json|csv>` (default: `table`).
 
 - **`abap-cloud debug [paths...]`**
   - `--max-steps <N>` (default `500`, hard-clamped to `5_000`)
   - `--breakpoints-only`: Show only explicit `BREAK-POINT.` stops.
+  - `--unit-tests`: Trace `FOR TESTING` ABAP Unit methods instead of `if_oo_adt_classrun~main`.
+  - `--user`, `--roles`, `--date`, `--timezone`
   - `--json`: Emit full `DebugSessionTrace` JSON (steps, stack, `sy`, variables, uncommitted RAP buffer).
 
-#### CDS, Introspection & Scaffolding
+- **`abap-cloud odata <path_or_workspace> <odata_path>`**
+  - `--method <GET|POST|PATCH|PUT|DELETE>` (default: `GET`)
+  - `--body <STRING>`: Request body payload.
+  - `--header <K:V>` (repeatable): HTTP request headers (e.g., `If-Match:*`).
+  - `--service <NAME>`: Optional explicit `SRVD` service name override.
+  - `--key-mode <camelCase|lower|upper>` (default: `camelCase`).
+  - `--user`, `--roles`, `--date`, `--timezone`
+  - `--format <text|json>` (or `--json`): Human-readable HTTP response or full structured JSON (`status`, `headers`, `body`, `json?`, `tableDeltas`, `rapEvents`).
+
+#### CDS, Navigation, Introspection, Scaffolding & Completions
 
 - **`abap-cloud sql <entity> [paths...]`**
   - `--dialect <hana|postgres|sqlite>` (default: `hana`)
@@ -154,9 +176,9 @@ bins/
   - Compiles a CDS View Entity into parameterized SQL via `compile_query_plan_with_string_params`.
 
 - **`abap-cloud new <type> <name>`**
-  - `<type>`: `clas`, `intf`, `ddls`, `bdef`, `ddlx`, `dcls`, `srvd`
+  - `<type>`: All 13 AFF object types — `clas`, `intf`, `ddls`, `bdef`, `ddlx`, `dcls`, `srvd`, `tabl`, `dtel`, `doma`, `stru`, `msag`, `srvb`
   - `--dir <PATH>` (default: `.`)
-  - `--acds`: Use `.acds` extension for CDS files (matching `SAPSE.adt-vscode`)
+  - `--acds`: Use `.acds` extension for CDS/DDIC files (matching `SAPSE.adt-vscode`)
   - `--with-tests`: Also scaffold `<name>.clas.testclasses.abap` for `clas`
   - `--description <TEXT>`
   - `--force`: Overwrite existing file(s)
@@ -165,8 +187,20 @@ bins/
 - **`abap-cloud symbols [paths...]`**
   - `--json`: Outline classes, interfaces, methods, attributes, CDS views, and BDEF actions/determinations/validations via `document_symbols`.
 
+- **`abap-cloud def [paths...]`** / **`abap-cloud refs [paths...]`**
+  - Supports `<FILE>:<LINE>:<COL>` shorthand or `--file <FILE> --line <N> --column <N>` and `--json`.
+  - Resolves workspace-wide Go-to-Definition (`F3`) and Where-Used references (`Ctrl+Shift+G`).
+
+- **`abap-cloud hover <file> <line> <col>`**
+  - `--workspace <PATH>`: Optional workspace directory for cross-file symbol resolution.
+  - `--format <text|json>` (or `--json`): Displays hover signature, category, documentation, and structure / RAP derived-type fields.
+
+- **`abap-cloud sig <file> <line> <col>`**
+  - `--workspace <PATH>`: Optional workspace directory for cross-file callable resolution.
+  - `--format <text|json>` (or `--json`): Displays Signature Help (label, parameter list, active parameter index).
+
 - **`abap-cloud search <query> [paths...]`**
-  - `--type <CLAS|INTF|DDLS|BDEF|DDLX|DCLS|SRVD|TABL>`
+  - `--type <CLAS|INTF|DDLS|BDEF|DDLX|DCLS|SRVD|TABL|DTEL|DOMA|STRU|MSAG|SRVB>`
   - `--json`: Wildcard (`*`, `?`) search across workspace AFF files, `/DMO/*` schemas, and released stdlib classes.
 
 - **`abap-cloud schemas [entity]`**
@@ -178,6 +212,9 @@ bins/
 
 - **`abap-cloud disasm [paths...]`**
   - Prints compiled VM bytecode disassembly.
+
+- **`abap-cloud completions <bash|zsh|fish|powershell>`**
+  - Emits a self-contained shell completion script for Bash, Zsh, Fish, or PowerShell.
 
 #### Embedded MCP Server
 
@@ -233,19 +270,22 @@ Implemented with `ureq` v3 (already in `bins/abap-cloud-serve/Cargo.toml`, pure-
 
 | CLI Command | MCP Method / Tool | Notes |
 |---|---|---|
-| `check` | `tools/call` → `abap_object_check` | Sends inline `files` array; parses returned diagnostics into `text`/`json`/`sarif`. |
+| `check` | `tools/call` → `abap_object_check` | Sends inline `files` array (with `staticOnly: true` & batching when `--static` is passed); parses returned diagnostics into `text`/`json`/`sarif`. |
 | `check --fix` | `tools/call` → `abap_atc_quickfixes_apply` | `writeToDisk: false`; CLI writes returned patched file contents locally (respecting `--dry-run`). |
 | `fmt` | `tools/call` → `abap_object_run_action` (`action: "format"`) | Returns formatted source; CLI handles `--check` / `--write`. |
-| `run` | `tools/call` → `abap_playground_run` | Returns console output, fuel, runtime error. |
-| `test` | `tools/call` → `abap_unit_run_tests` | Maps unit test results to `text`/`json`/`junit`. |
-| `preview` | `tools/call` → `abap_playground_preview_entity` | Maps columns/rows to `table`/`json`/`csv`. |
-| `debug` | `tools/call` → `abap_playground_debug_trace` | Returns trace steps & RAP buffer snapshots. |
+| `run` | `tools/call` → `abap_playground_run` | Passes `user`/`roles`/`date`/`timezone`; returns console output, fuel, `rapEvents`, runtime error. |
+| `test` | `tools/call` → `abap_unit_run_tests` | Passes `testMethod` + `RuntimeContext`; maps unit test results to `text`/`json`/`junit`. |
+| `preview` | `tools/call` → `abap_playground_preview_entity` | Passes `privilegedAccess` + `RuntimeContext`; maps columns/rows to `table`/`json`/`csv`. |
+| `debug` | `tools/call` → `abap_playground_debug_trace` | Passes `RuntimeContext`; returns trace steps & RAP buffer snapshots. |
 | `sql` | `tools/call` → `abap_playground_compile_cds_sql` | Returns dialect SQL & bound parameters. |
+| `odata` | `tools/call` → `abap_playground_odata` | Invokes OData V4 endpoint with method/headers/body/`RuntimeContext`; returns status, JSON, table deltas & RAP events. |
+| `def` / `refs` | `tools/call` → `abap_object_find_definition` / `abap_object_find_references` | Resolves Go-to-Definition and Where-Used across uploaded files. |
+| `hover` / `sig` | `tools/call` → `abap_object_hover` / `abap_object_signature_help` | Displays Hover card and Signature Help at `(line, col)`. |
 | `expand` | `tools/call` → `abap_playground_expand_to_class` | Returns expanded ADT class source. |
 | `symbols` | `tools/call` → `abap_object_get_document_symbols` | Returns flat symbol outline. |
 | `search` | `tools/call` → `abap_repository_search_object` | Searches remote workspace + `/DMO/*` + stdlib. |
 | `schemas` | `resources/read` (`abap://dmo/schemas`) | Reads built-in `/DMO/*` schema catalog. |
-| `new`, `disasm`, `mcp` | *(local only)* | Returns clear exit-code `2` message if combined with `--remote`. |
+| `new`, `disasm`, `completions`, `mcp` | *(local only)* | Returns clear exit-code `2` message if combined with `--remote`. |
 
 ### Protocol Details
 

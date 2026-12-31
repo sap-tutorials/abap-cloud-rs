@@ -4,10 +4,10 @@ use std::path::PathBuf;
 
 use abap_cloud_hir::lower_workspace;
 use abap_cloud_vm::{
-    DebugValueView, HARD_MAX_FUEL, HARD_MAX_TRACE_STEPS, Vm, VmConfig, compile_workspace,
+    DebugValueView, HARD_MAX_FUEL, HARD_MAX_TRACE_STEPS, VmConfig, compile_workspace,
 };
 
-use crate::cli::{EXIT_ERR, EXIT_FAIL, EXIT_OK};
+use crate::cli::{EXIT_ERR, EXIT_FAIL, EXIT_OK, RuntimeContextArgs};
 use crate::discovery::{load_inputs, to_source_inputs};
 use crate::output::text::print_diagnostics;
 
@@ -34,6 +34,7 @@ fn format_debug_val(v: &DebugValueView) -> String {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn run(
     paths: Vec<PathBuf>,
     max_fuel: u64,
@@ -41,6 +42,7 @@ pub fn run(
     breakpoints_only: bool,
     unit_tests: bool,
     json: bool,
+    ctx: RuntimeContextArgs,
     quiet: bool,
 ) -> u8 {
     let files = match load_inputs(&paths, true) {
@@ -74,7 +76,7 @@ pub fn run(
     }
 
     let prog = compile_workspace(&ws);
-    let mut vm = Vm::new(
+    let mut vm = ctx.build_vm(
         &prog,
         VmConfig {
             max_fuel,
