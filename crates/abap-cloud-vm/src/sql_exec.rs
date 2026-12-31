@@ -181,6 +181,7 @@ struct TraversedHierarchyNode {
     parent_rank: i32,
     tree_size: i32,
     is_orphan: i32,
+    is_cycle: i32,
 }
 
 #[derive(Debug, Clone)]
@@ -347,15 +348,20 @@ impl Vm<'_> {
             );
         }
 
-        // 1. Evaluate primary `FROM` source
-        let base_rel = self.load_sql_source(
+        // 1. Evaluate primary `FROM` source (pushing outer filter/sort/paging into custom entity providers)
+        let prev_offset_consumed = self.rap_query_offset_consumed;
+        self.rap_query_offset_consumed = false;
+        let base_rel = self.load_sql_source_with_pushdown(
             &plan.from,
+            Some(plan),
             params,
             &active_ctes,
             loc,
             recursion_depth,
             privileged,
         )?;
+        let provider_consumed_offset = self.rap_query_offset_consumed;
+        self.rap_query_offset_consumed = prev_offset_consumed;
         let primary_alias = plan.from.alias.clone();
 
         let mut associations = plan.associations.clone();
@@ -711,8 +717,17 @@ impl Vm<'_> {
         }
 
         // 8. `ORDER BY` + `OFFSET` + `UP TO n ROWS`
+        let limit_plan_owned;
+        let limit_plan = if provider_consumed_offset && active_plan.offset.is_some() {
+            let mut cloned = active_plan.clone();
+            cloned.offset = None;
+            limit_plan_owned = cloned;
+            &limit_plan_owned
+        } else {
+            active_plan
+        };
         let (out_rows, out_nulls) = self.apply_order_and_limit(
-            active_plan,
+            limit_plan,
             &out_struct_ty,
             out_rows,
             out_nulls,
@@ -980,6 +995,28 @@ impl Vm<'_> {
         recursion_depth: usize,
         privileged_access: bool,
     ) -> Result<RelationResult, VmSignal> {
+        self.load_sql_source_with_pushdown(
+            src,
+            None,
+            outer_params,
+            active_ctes,
+            loc,
+            recursion_depth,
+            privileged_access,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn load_sql_source_with_pushdown(
+        &mut self,
+        src: &SqlSource,
+        outer_plan: Option<&QueryPlan>,
+        outer_params: &HashMap<String, AbapValue>,
+        active_ctes: &HashMap<String, RelationResult>,
+        loc: &SourceLoc,
+        recursion_depth: usize,
+        privileged_access: bool,
+    ) -> Result<RelationResult, VmSignal> {
         match &src.kind {
             SqlSourceKind::HostTable(hir_expr) => {
                 let val = self.eval_expr(hir_expr, None, loc)?;
@@ -1084,6 +1121,9 @@ impl Vm<'_> {
                                 &cds_view,
                                 provider_cls,
                                 &bound_params,
+                                outer_plan,
+                                outer_params,
+                                active_ctes,
                                 loc,
                             )?
                         } else {
@@ -1176,11 +1216,15 @@ impl Vm<'_> {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn exec_custom_entity_provider(
         &mut self,
         cds_view: &CdsViewDef,
         provider_cls: &str,
         bound_params: &HashMap<String, AbapValue>,
+        outer_plan: Option<&QueryPlan>,
+        outer_params: &HashMap<String, AbapValue>,
+        active_ctes: &HashMap<String, RelationResult>,
         loc: &SourceLoc,
     ) -> Result<RelationResult, VmSignal> {
         let cls_up = provider_cls.to_ascii_uppercase();
@@ -1229,16 +1273,120 @@ impl Vm<'_> {
                 })));
             }
 
+            // Extract pushdown paging, filter ranges + SQL string, sort elements, requested elements, and search
+            let empty_tuple = JoinedTuple::empty();
+            let mut page_size: i64 = 1000;
+            let mut offset: i64 = 0;
+            let mut filter_ranges_map: Vec<(String, Vec<RapRangeOption>)> = Vec::new();
+            let mut filter_sql = String::new();
+            let mut sort_elems: Vec<(String, bool)> = Vec::new();
+            let mut req_elems: Vec<String> = Vec::new();
+
+            if let Some(op) = outer_plan {
+                if let Some(lim_expr) = &op.up_to_rows {
+                    let (lv, _) = self.eval_sql_expr(
+                        lim_expr,
+                        &empty_tuple,
+                        outer_params,
+                        active_ctes,
+                        None,
+                        loc,
+                    )?;
+                    if let Ok(n) = lv.to_i64()
+                        && n > 0
+                    {
+                        page_size = n;
+                    }
+                }
+                if let Some(off_expr) = &op.offset {
+                    let (ov, _) = self.eval_sql_expr(
+                        off_expr,
+                        &empty_tuple,
+                        outer_params,
+                        active_ctes,
+                        None,
+                        loc,
+                    )?;
+                    if let Ok(n) = ov.to_i64()
+                        && n >= 0
+                    {
+                        offset = n;
+                    }
+                }
+                if let Some(wc) = &op.where_clause {
+                    let mut grouped: HashMap<String, Vec<(String, String, String, String)>> =
+                        HashMap::new();
+                    let mut order: Vec<String> = Vec::new();
+                    let mut sql_parts = Vec::new();
+                    self.extract_rap_filter_pushdown(
+                        wc,
+                        false,
+                        outer_params,
+                        active_ctes,
+                        &mut grouped,
+                        &mut order,
+                        &mut sql_parts,
+                        loc,
+                    )?;
+                    for col in order {
+                        if let Some(rngs) = grouped.remove(&col) {
+                            filter_ranges_map.push((col, rngs));
+                        }
+                    }
+                    filter_sql = sql_parts.join(" AND ");
+                }
+                for ob in &op.order_by {
+                    if let Some(col_name) = sql_expr_column_name(&ob.expr) {
+                        sort_elems.push((col_name, ob.descending));
+                    }
+                }
+                for item in &op.projections {
+                    match item {
+                        SelectItem::AllColumns | SelectItem::AllFromAlias(_) => {
+                            for f in &cds_view.row_type.fields {
+                                if !req_elems.contains(&f.name) {
+                                    req_elems.push(f.name.clone());
+                                }
+                            }
+                        }
+                        SelectItem::Expr { expr, alias, .. } => {
+                            if let Some(c) = alias.clone().or_else(|| sql_expr_column_name(expr))
+                                && !req_elems.contains(&c)
+                            {
+                                req_elems.push(c);
+                            }
+                        }
+                        SelectItem::ExposeAssociation(_) => {}
+                    }
+                }
+            }
+
+            let filter_ranges_val = build_rap_filter_ranges_value(&filter_ranges_map);
+            let sort_elems_val = build_rap_sort_elements_value(&sort_elems);
+            let req_elems_val = build_rap_string_table_value(&req_elems);
+            let search_expr = self.active_rap_search.clone().unwrap_or_default();
+
             let mut req_attrs = HashMap::new();
             req_attrs.insert(
                 "__ENTITY".into(),
                 AbapValue::Str(Rc::from(cds_view.name.as_str())),
             );
-            req_attrs.insert("__PAGE_SIZE".into(), AbapValue::Int8(1000));
-            req_attrs.insert("__OFFSET".into(), AbapValue::Int8(0));
+            req_attrs.insert("__PAGE_SIZE".into(), AbapValue::Int8(page_size));
+            req_attrs.insert("__OFFSET".into(), AbapValue::Int8(offset));
             req_attrs.insert(
                 "__PARAMS".into(),
                 AbapValue::Table(Rc::new(ItabData::from_rows(param_tt, param_rows))),
+            );
+            req_attrs.insert("__FILTER_RANGES".into(), filter_ranges_val);
+            req_attrs.insert(
+                "__FILTER_SQL".into(),
+                AbapValue::Str(Rc::from(filter_sql.as_str())),
+            );
+            req_attrs.insert("__SORT_ELEMENTS".into(), sort_elems_val);
+            req_attrs.insert("__REQUESTED_ELEMENTS".into(), req_elems_val);
+            req_attrs.insert(
+                "__SEARCH_EXPR".into(),
+                AbapValue::Str(Rc::from(search_expr.as_str())),
             );
             let req_id = self.alloc_stdlib_object("IF_RAP_QUERY_REQUEST", req_attrs);
 
@@ -1313,6 +1461,319 @@ impl Vm<'_> {
             self.frames.pop();
         }
         exec_res
+    }
+
+    pub(crate) fn try_invoke_rap_query_pushdown(
+        &mut self,
+        me_id: Option<abap_cloud_value::HeapId>,
+        dyn_up: &str,
+        m_up: &str,
+    ) -> Option<Result<AbapValue, VmSignal>> {
+        let method = m_up.rsplit_once('~').map_or(m_up, |(_, tail)| tail);
+        match dyn_up {
+            "IF_RAP_QUERY_REQUEST" => match method {
+                "GET_FILTER" => {
+                    let mut attrs = HashMap::new();
+                    if let Some(id) = me_id {
+                        if let Some(r) = self.get_stdlib_attr(id, "__FILTER_RANGES") {
+                            attrs.insert("__FILTER_RANGES".into(), r);
+                        }
+                        if let Some(s) = self.get_stdlib_attr(id, "__FILTER_SQL") {
+                            attrs.insert("__FILTER_SQL".into(), s);
+                        }
+                    }
+                    let fid = self.alloc_stdlib_object("IF_RAP_QUERY_FILTER", attrs);
+                    Some(Ok(AbapValue::ObjRef {
+                        class_name: "IF_RAP_QUERY_FILTER".into(),
+                        target: Some(fid),
+                    }))
+                }
+                "GET_SORT_ELEMENTS" => {
+                    let val = me_id
+                        .and_then(|id| self.get_stdlib_attr(id, "__SORT_ELEMENTS"))
+                        .unwrap_or_else(|| build_rap_sort_elements_value(&[]));
+                    Some(Ok(val))
+                }
+                "GET_REQUESTED_ELEMENTS" => {
+                    let val = me_id
+                        .and_then(|id| self.get_stdlib_attr(id, "__REQUESTED_ELEMENTS"))
+                        .unwrap_or_else(|| build_rap_string_table_value(&[]));
+                    Some(Ok(val))
+                }
+                "GET_SEARCH_EXPRESSION" => {
+                    let val = me_id
+                        .and_then(|id| self.get_stdlib_attr(id, "__SEARCH_EXPR"))
+                        .unwrap_or_else(|| AbapValue::Str(Rc::from("")));
+                    Some(Ok(val))
+                }
+                _ => None,
+            },
+            "IF_RAP_QUERY_FILTER" => match method {
+                "GET_AS_RANGES" => {
+                    let val = me_id
+                        .and_then(|id| self.get_stdlib_attr(id, "__FILTER_RANGES"))
+                        .unwrap_or_else(|| build_rap_filter_ranges_value(&[]));
+                    Some(Ok(val))
+                }
+                "GET_AS_SQL_STRING" => {
+                    let val = me_id
+                        .and_then(|id| self.get_stdlib_attr(id, "__FILTER_SQL"))
+                        .unwrap_or_else(|| AbapValue::Str(Rc::from("")));
+                    Some(Ok(val))
+                }
+                _ => None,
+            },
+            "IF_RAP_QUERY_PAGING" => match method {
+                "GET_OFFSET" => {
+                    self.rap_query_offset_consumed = true;
+                    let val = me_id
+                        .and_then(|id| self.get_stdlib_attr(id, "__OFFSET"))
+                        .unwrap_or(AbapValue::Int8(0));
+                    Some(Ok(val))
+                }
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn extract_rap_filter_pushdown(
+        &mut self,
+        cond: &SqlCond,
+        negated: bool,
+        params: &HashMap<String, AbapValue>,
+        active_ctes: &HashMap<String, RelationResult>,
+        grouped: &mut HashMap<String, Vec<(String, String, String, String)>>,
+        order: &mut Vec<String>,
+        sql_parts: &mut Vec<String>,
+        loc: &SourceLoc,
+    ) -> Result<(), VmSignal> {
+        let empty = JoinedTuple::empty();
+        let mut push_range = |col: String, sign: &str, opt: &str, low: String, high: String| {
+            if !grouped.contains_key(&col) {
+                order.push(col.clone());
+            }
+            grouped
+                .entry(col)
+                .or_default()
+                .push((sign.into(), opt.into(), low, high));
+        };
+
+        match cond {
+            SqlCond::And(a, b) if !negated => {
+                self.extract_rap_filter_pushdown(
+                    a,
+                    false,
+                    params,
+                    active_ctes,
+                    grouped,
+                    order,
+                    sql_parts,
+                    loc,
+                )?;
+                self.extract_rap_filter_pushdown(
+                    b,
+                    false,
+                    params,
+                    active_ctes,
+                    grouped,
+                    order,
+                    sql_parts,
+                    loc,
+                )?;
+            }
+            SqlCond::Or(a, b) => {
+                let mut lp = Vec::new();
+                let mut rp = Vec::new();
+                self.extract_rap_filter_pushdown(
+                    a,
+                    negated,
+                    params,
+                    active_ctes,
+                    grouped,
+                    order,
+                    &mut lp,
+                    loc,
+                )?;
+                self.extract_rap_filter_pushdown(
+                    b,
+                    negated,
+                    params,
+                    active_ctes,
+                    grouped,
+                    order,
+                    &mut rp,
+                    loc,
+                )?;
+                if !lp.is_empty() && !rp.is_empty() {
+                    sql_parts.push(format!("( {} OR {} )", lp.join(" AND "), rp.join(" AND ")));
+                } else {
+                    sql_parts.extend(lp);
+                    sql_parts.extend(rp);
+                }
+            }
+            SqlCond::Not(inner) => {
+                self.extract_rap_filter_pushdown(
+                    inner,
+                    !negated,
+                    params,
+                    active_ctes,
+                    grouped,
+                    order,
+                    sql_parts,
+                    loc,
+                )?;
+            }
+            SqlCond::Compare { op, lhs, rhs } => {
+                let (col, val_expr, flipped) = if let Some(c) = sql_expr_column_name(lhs) {
+                    (c, rhs, false)
+                } else if let Some(c) = sql_expr_column_name(rhs) {
+                    (c, lhs, true)
+                } else {
+                    return Ok(());
+                };
+                let (v, _) =
+                    self.eval_sql_expr(val_expr, &empty, params, active_ctes, None, loc)?;
+                let val_s = v.to_abap_string();
+                let eff_op = if flipped {
+                    match op {
+                        BinOp::Lt => BinOp::Gt,
+                        BinOp::Le => BinOp::Ge,
+                        BinOp::Gt => BinOp::Lt,
+                        BinOp::Ge => BinOp::Le,
+                        other => *other,
+                    }
+                } else {
+                    *op
+                };
+                let (opt, sql_op) = match (eff_op, negated) {
+                    (BinOp::Eq, false) | (BinOp::Ne, true) => ("EQ", "="),
+                    (BinOp::Ne, false) | (BinOp::Eq, true) => ("NE", "<>"),
+                    (BinOp::Lt, false) | (BinOp::Ge, true) => ("LT", "<"),
+                    (BinOp::Le, false) | (BinOp::Gt, true) => ("LE", "<="),
+                    (BinOp::Gt, false) | (BinOp::Le, true) => ("GT", ">"),
+                    (BinOp::Ge, false) | (BinOp::Lt, true) => ("GE", ">="),
+                    _ => return Ok(()),
+                };
+                let esc = val_s.replace('\'', "''");
+                sql_parts.push(format!("{col} {sql_op} '{esc}'"));
+                push_range(col, "I", opt, val_s, String::new());
+            }
+            SqlCond::Between {
+                expr,
+                low,
+                high,
+                negated: b_neg,
+            } => {
+                if let Some(col) = sql_expr_column_name(expr) {
+                    let (lv, _) =
+                        self.eval_sql_expr(low, &empty, params, active_ctes, None, loc)?;
+                    let (hv, _) =
+                        self.eval_sql_expr(high, &empty, params, active_ctes, None, loc)?;
+                    let ls = lv.to_abap_string();
+                    let hs = hv.to_abap_string();
+                    let is_not = *b_neg ^ negated;
+                    let opt = if is_not { "NB" } else { "BT" };
+                    sql_parts.push(format!(
+                        "{col} {} '{}' AND '{}'",
+                        if is_not { "NOT BETWEEN" } else { "BETWEEN" },
+                        ls.replace('\'', "''"),
+                        hs.replace('\'', "''")
+                    ));
+                    push_range(col, "I", opt, ls, hs);
+                }
+            }
+            SqlCond::Like {
+                expr,
+                pattern,
+                negated: l_neg,
+            } => {
+                if let Some(col) = sql_expr_column_name(expr) {
+                    let (pv, _) =
+                        self.eval_sql_expr(pattern, &empty, params, active_ctes, None, loc)?;
+                    let ps = pv.to_abap_string();
+                    let is_not = *l_neg ^ negated;
+                    let opt = if is_not { "NP" } else { "CP" };
+                    let abap_pat = ps.replace('%', "*").replace('_', "+");
+                    sql_parts.push(format!(
+                        "{col} {} '{}'",
+                        if is_not { "NOT LIKE" } else { "LIKE" },
+                        ps.replace('\'', "''")
+                    ));
+                    push_range(col, "I", opt, abap_pat, String::new());
+                }
+            }
+            SqlCond::InList {
+                expr,
+                values,
+                negated: i_neg,
+            } => {
+                if let Some(col) = sql_expr_column_name(expr) {
+                    let is_not = *i_neg ^ negated;
+                    let sign = if is_not { "E" } else { "I" };
+                    let mut lits = Vec::new();
+                    for ve in values {
+                        let (vv, _) =
+                            self.eval_sql_expr(ve, &empty, params, active_ctes, None, loc)?;
+                        let vs = vv.to_abap_string();
+                        lits.push(format!("'{}'", vs.replace('\'', "''")));
+                        push_range(col.clone(), sign, "EQ", vs, String::new());
+                    }
+                    if !lits.is_empty() {
+                        sql_parts.push(format!(
+                            "{col} {} ( {} )",
+                            if is_not { "NOT IN" } else { "IN" },
+                            lits.join(", ")
+                        ));
+                    }
+                }
+            }
+            SqlCond::InRangeTable {
+                expr,
+                host_table,
+                negated: r_neg,
+            } => {
+                if let Some(col) = sql_expr_column_name(expr)
+                    && let AbapValue::Table(rtab) = self.eval_expr(host_table, None, loc)?
+                {
+                    let is_not = *r_neg ^ negated;
+                    for row in &rtab.rows {
+                        let raw_sign = row.field("SIGN").map_or_else(
+                            || "I".to_string(),
+                            |v| v.to_abap_string().trim().to_ascii_uppercase(),
+                        );
+                        let sign = if is_not {
+                            if raw_sign == "E" { "I" } else { "E" }
+                        } else if raw_sign == "E" {
+                            "E"
+                        } else {
+                            "I"
+                        };
+                        let opt = row.field("OPTION").map_or_else(
+                            || "EQ".to_string(),
+                            |v| v.to_abap_string().trim().to_ascii_uppercase(),
+                        );
+                        let low = row
+                            .field("LOW")
+                            .map_or_else(String::new, AbapValue::to_abap_string);
+                        let high = row
+                            .field("HIGH")
+                            .map_or_else(String::new, AbapValue::to_abap_string);
+                        push_range(col.clone(), sign, &opt, low.clone(), high.clone());
+                        if opt == "EQ" {
+                            sql_parts.push(format!(
+                                "{col} {} '{}'",
+                                if sign == "E" { "<>" } else { "=" },
+                                low.replace('\'', "''")
+                            ));
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        Ok(())
     }
 
     fn apply_virtual_elements(
@@ -1493,14 +1954,14 @@ impl Vm<'_> {
             });
 
         let n = src_rel.rows.len();
-        let mut parent_of: Vec<Option<usize>> = vec![None; n];
+        let mut parents_of: Vec<Vec<usize>> = vec![Vec::new(); n];
         let mut children_of: Vec<Vec<usize>> = vec![Vec::new(); n];
 
         if let Some(assoc) = &assoc_def {
             let assoc_name = assoc.name.clone();
             for i in 0..n {
                 for j in 0..n {
-                    if i == j {
+                    if i == j && !hspec.cycles_breakup {
                         continue;
                     }
                     self.consume_fuel(loc)?;
@@ -1523,9 +1984,11 @@ impl Vm<'_> {
                         .eval_sql_cond(&assoc.on, &pair, bound_params, active_ctes, loc)?
                         .is_true()
                     {
-                        parent_of[i] = Some(j);
+                        parents_of[i].push(j);
                         children_of[j].push(i);
-                        break;
+                        if !hspec.multiple_parents {
+                            break;
+                        }
                     }
                 }
             }
@@ -1555,8 +2018,8 @@ impl Vm<'_> {
                 }
             }
         } else {
-            for (i, p) in parent_of.iter().enumerate() {
-                if p.is_none() {
+            for (i, ps) in parents_of.iter().enumerate() {
+                if ps.is_empty() {
                     roots.push(i);
                 }
             }
@@ -1591,20 +2054,41 @@ impl Vm<'_> {
         }
 
         // DFS preorder traversal computing SAP HANA hierarchy attributes:
-        // `hierarchy_rank`, `hierarchy_level`, `hierarchy_parent_rank`, `hierarchy_tree_size`, `hierarchy_is_orphan`
+        // `hierarchy_rank`, `hierarchy_level`, `hierarchy_parent_rank`, `hierarchy_tree_size`,
+        // `hierarchy_is_orphan`, `hierarchy_is_cycle`
+        #[allow(clippy::too_many_arguments)]
         fn dfs(
             node: usize,
             level: i32,
             parent_rank: i32,
             is_orphan: i32,
+            spantree: bool,
+            cycles_breakup: bool,
             children_of: &[Vec<usize>],
             path_visited: &mut HashSet<usize>,
             globally_visited: &mut HashSet<usize>,
             out: &mut Vec<TraversedHierarchyNode>,
         ) -> i32 {
-            if !path_visited.insert(node) {
+            if path_visited.contains(&node) {
+                if cycles_breakup {
+                    let my_rank = (out.len() + 1) as i32;
+                    out.push(TraversedHierarchyNode {
+                        src_idx: node,
+                        rank: my_rank,
+                        level,
+                        parent_rank,
+                        tree_size: 1,
+                        is_orphan: 0,
+                        is_cycle: 1,
+                    });
+                    return 1;
+                }
                 return 0;
             }
+            if spantree && globally_visited.contains(&node) {
+                return 0;
+            }
+            path_visited.insert(node);
             globally_visited.insert(node);
             let my_pos = out.len();
             let my_rank = (my_pos + 1) as i32;
@@ -1615,6 +2099,7 @@ impl Vm<'_> {
                 parent_rank,
                 tree_size: 1,
                 is_orphan,
+                is_cycle: 0,
             });
             let mut subtree = 1i32;
             for &child in &children_of[node] {
@@ -1623,6 +2108,8 @@ impl Vm<'_> {
                     level + 1,
                     my_rank,
                     0,
+                    spantree,
+                    cycles_breakup,
                     children_of,
                     path_visited,
                     globally_visited,
@@ -1643,6 +2130,8 @@ impl Vm<'_> {
                 1,
                 0,
                 0,
+                hspec.spantree,
+                hspec.cycles_breakup,
                 &children_of,
                 &mut path_visited,
                 &mut globally_visited,
@@ -1657,6 +2146,8 @@ impl Vm<'_> {
                         1,
                         0,
                         1,
+                        hspec.spantree,
+                        hspec.cycles_breakup,
                         &children_of,
                         &mut path_visited,
                         &mut globally_visited,
@@ -1695,6 +2186,7 @@ impl Vm<'_> {
             "HIERARCHY_PARENT_RANK",
             "HIERARCHY_TREE_SIZE",
             "HIERARCHY_IS_ORPHAN",
+            "HIERARCHY_IS_CYCLE",
         ];
         let mut added_extras = Vec::new();
         for ename in extra_names {
@@ -1728,6 +2220,7 @@ impl Vm<'_> {
                     "HIERARCHY_PARENT_RANK" => tn.parent_rank,
                     "HIERARCHY_TREE_SIZE" => tn.tree_size,
                     "HIERARCHY_IS_ORPHAN" => tn.is_orphan,
+                    "HIERARCHY_IS_CYCLE" => tn.is_cycle,
                     _ => 0,
                 };
                 row_vals.push(AbapValue::Int4(v));
@@ -1792,6 +2285,10 @@ impl Vm<'_> {
                     name: "HIERARCHY_IS_ORPHAN".into(),
                     ty: AbapType::Int4,
                 },
+                StructField {
+                    name: "HIERARCHY_IS_CYCLE".into(),
+                    ty: AbapType::Int4,
+                },
             ],
         });
 
@@ -1829,6 +2326,7 @@ impl Vm<'_> {
                     AbapValue::Int4(tn.parent_rank),
                     AbapValue::Int4(tn.tree_size),
                     AbapValue::Int4(tn.is_orphan),
+                    AbapValue::Int4(tn.is_cycle),
                 ],
             };
             let mut sources = HashMap::new();
@@ -5534,6 +6032,147 @@ fn qualify_expr_for_alias(expr: &SqlExpr, orig_assoc_name: &str, target_alias: &
     }
 }
 
+fn sql_expr_column_name(expr: &SqlExpr) -> Option<String> {
+    match expr {
+        SqlExpr::ColumnPath { segments } => segments.last().map(|s| s.name.to_ascii_uppercase()),
+        SqlExpr::ProjectionRef(c) => Some(c.to_ascii_uppercase()),
+        _ => None,
+    }
+}
+
+type RapRangeOption = (String, String, String, String);
+
+fn build_rap_filter_ranges_value(entries: &[(String, Vec<RapRangeOption>)]) -> AbapValue {
+    let rng_st = Rc::new(StructType {
+        name: Some("IF_RAP_QUERY_FILTER~TY_RANGE_OPTION".into()),
+        fields: vec![
+            StructField {
+                name: "SIGN".into(),
+                ty: AbapType::Char(1),
+            },
+            StructField {
+                name: "OPTION".into(),
+                ty: AbapType::Char(2),
+            },
+            StructField {
+                name: "LOW".into(),
+                ty: AbapType::String,
+            },
+            StructField {
+                name: "HIGH".into(),
+                ty: AbapType::String,
+            },
+        ],
+    });
+    let rng_tt = Rc::new(TableType {
+        kind: TableKind::Standard,
+        row_type: AbapType::Struct(Rc::clone(&rng_st)),
+        key_fields: Vec::new(),
+        unique: false,
+        secondary_keys: Vec::new(),
+    });
+    let pair_st = Rc::new(StructType {
+        name: Some("IF_RAP_QUERY_FILTER~TY_NAME_RANGE_PAIRS".into()),
+        fields: vec![
+            StructField {
+                name: "NAME".into(),
+                ty: AbapType::String,
+            },
+            StructField {
+                name: "RANGE".into(),
+                ty: AbapType::Table(Rc::clone(&rng_tt)),
+            },
+        ],
+    });
+    let pair_tt = Rc::new(TableType {
+        kind: TableKind::Standard,
+        row_type: AbapType::Struct(Rc::clone(&pair_st)),
+        key_fields: Vec::new(),
+        unique: false,
+        secondary_keys: Vec::new(),
+    });
+    let mut rows = Vec::with_capacity(entries.len());
+    for (col, rngs) in entries {
+        let mut r_rows = Vec::with_capacity(rngs.len());
+        for (sign, opt, low, high) in rngs {
+            r_rows.push(AbapValue::Struct(Box::new(StructValue {
+                ty: Rc::clone(&rng_st),
+                fields: vec![
+                    AbapValue::Char {
+                        len: 1,
+                        value: sign.clone(),
+                    },
+                    AbapValue::Char {
+                        len: 2,
+                        value: opt.clone(),
+                    },
+                    AbapValue::Str(Rc::from(low.as_str())),
+                    AbapValue::Str(Rc::from(high.as_str())),
+                ],
+            })));
+        }
+        rows.push(AbapValue::Struct(Box::new(StructValue {
+            ty: Rc::clone(&pair_st),
+            fields: vec![
+                AbapValue::Str(Rc::from(col.as_str())),
+                AbapValue::Table(Rc::new(ItabData::from_rows(Rc::clone(&rng_tt), r_rows))),
+            ],
+        })));
+    }
+    AbapValue::Table(Rc::new(ItabData::from_rows(pair_tt, rows)))
+}
+
+fn build_rap_sort_elements_value(entries: &[(String, bool)]) -> AbapValue {
+    let sort_st = Rc::new(StructType {
+        name: Some("IF_RAP_QUERY_REQUEST~TY_SORT_ELEMENT".into()),
+        fields: vec![
+            StructField {
+                name: "ELEMENT_NAME".into(),
+                ty: AbapType::String,
+            },
+            StructField {
+                name: "DESCENDING".into(),
+                ty: AbapType::Bool,
+            },
+        ],
+    });
+    let sort_tt = Rc::new(TableType {
+        kind: TableKind::Standard,
+        row_type: AbapType::Struct(Rc::clone(&sort_st)),
+        key_fields: Vec::new(),
+        unique: false,
+        secondary_keys: Vec::new(),
+    });
+    let rows = entries
+        .iter()
+        .map(|(el, desc)| {
+            AbapValue::Struct(Box::new(StructValue {
+                ty: Rc::clone(&sort_st),
+                fields: vec![
+                    AbapValue::Str(Rc::from(el.as_str())),
+                    AbapValue::Bool(*desc),
+                ],
+            }))
+        })
+        .collect();
+    AbapValue::Table(Rc::new(ItabData::from_rows(sort_tt, rows)))
+}
+
+fn build_rap_string_table_value(entries: &[String]) -> AbapValue {
+    let tt = Rc::new(TableType {
+        kind: TableKind::Standard,
+        row_type: AbapType::String,
+        key_fields: Vec::new(),
+        unique: false,
+        secondary_keys: Vec::new(),
+    });
+    let rows = entries
+        .iter()
+        .map(|s| AbapValue::Str(Rc::from(s.as_str())))
+        .collect();
+    AbapValue::Table(Rc::new(ItabData::from_rows(tt, rows)))
+}
+
 const _: Option<&CdsViewDef> = None;
 
 #[cfg(test)]
@@ -6183,6 +6822,337 @@ ENDCLASS.
         assert!(
             text.contains("LO_CNT=2 IN_CNT=1 HOP3=American Airlines RO_CNT=1 RO_TID=ORPHAN"),
             "got: {text}"
+        );
+    }
+
+    #[test]
+    fn runtime_context_timezone_filtered_aunit_and_msag_resolution() {
+        let files = vec![
+            SourceFileInput {
+                name: "zmsg_unit.msag.json".into(),
+                content: r#"{
+                    "formatVersion": "1",
+                    "messages": [
+                        { "number": "001", "text": "Order &1 rejected for &2" }
+                    ]
+                }"#
+                .into(),
+            },
+            SourceFileInput {
+                name: "zi_tz_chk.ddls.asddls".into(),
+                content: r#"
+@AccessControl.authorizationCheck: #NOT_REQUIRED
+define view entity ZI_TZ_CHK as select from /dmo/carrier {
+  key carrier_id as CarrierId,
+      $session.user_timezone as UserTz
+}
+"#
+                .into(),
+            },
+            SourceFileInput {
+                name: "zcl_tz_aunit.clas.abap".into(),
+                content: r#"
+CLASS zcl_tz_aunit DEFINITION PUBLIC FINAL CREATE PUBLIC.
+  PUBLIC SECTION.
+    INTERFACES if_oo_adt_classrun.
+ENDCLASS.
+CLASS zcl_tz_aunit IMPLEMENTATION.
+  METHOD if_oo_adt_classrun~main.
+    SELECT SINGLE FROM zi_tz_chk FIELDS UserTz INTO @DATA(lv_tz).
+    DATA lv_msg TYPE string.
+    MESSAGE ID 'ZMSG_UNIT' TYPE 'E' NUMBER '001' WITH 'O-99' 'BUDGET' INTO lv_msg.
+    DATA(lv_behv) = cl_abap_behv=>new_message(
+      id     = 'ZMSG_UNIT'
+      number = '001'
+      v1     = 'O-77'
+      v2     = 'LIMIT'
+    ).
+    out->write( |TZ={ lv_tz } MSG={ lv_msg } BEHV={ lv_behv }| ).
+  ENDMETHOD.
+ENDCLASS.
+
+CLASS ltcl_one DEFINITION FOR TESTING RISK LEVEL HARMLESS DURATION SHORT.
+  PRIVATE SECTION.
+    METHODS m_a FOR TESTING.
+    METHODS m_b FOR TESTING.
+ENDCLASS.
+CLASS ltcl_one IMPLEMENTATION.
+  METHOD m_a.
+    cl_abap_unit_assert=>assert_equals( act = 1 exp = 1 ).
+  ENDMETHOD.
+  METHOD m_b.
+    cl_abap_unit_assert=>assert_equals( act = 2 exp = 2 ).
+  ENDMETHOD.
+ENDCLASS.
+
+CLASS ltcl_two DEFINITION FOR TESTING RISK LEVEL HARMLESS DURATION SHORT.
+  PRIVATE SECTION.
+    METHODS m_x FOR TESTING.
+    METHODS m_y FOR TESTING.
+ENDCLASS.
+CLASS ltcl_two IMPLEMENTATION.
+  METHOD m_x.
+    cl_abap_unit_assert=>assert_equals( act = 3 exp = 3 ).
+  ENDMETHOD.
+  METHOD m_y.
+    cl_abap_unit_assert=>assert_equals( act = 4 exp = 4 ).
+  ENDMETHOD.
+ENDCLASS.
+"#
+                .into(),
+            },
+        ];
+
+        let ws = lower_workspace(&files);
+        assert!(!ws.has_errors(), "{:?}", ws.diagnostics);
+        let prog = compile_workspace(&ws);
+
+        let ctx = RuntimeContext {
+            timezone: Some("CET".into()),
+            ..RuntimeContext::default()
+        };
+        let mut vm = Vm::with_context(&prog, VmConfig::default(), &ctx);
+        let res = vm.execute_filtered(true, Some("ltcl_two"), Some("m_y"));
+        assert!(res.runtime_error.is_none(), "{:?}", res.runtime_error);
+        let out = res.console.plain_text();
+        assert!(out.contains("TZ=CET"), "out={out}");
+        assert!(
+            out.contains("MSG=Order O-99 rejected for BUDGET"),
+            "out={out}"
+        );
+        assert!(
+            out.contains("BEHV=Order O-77 rejected for LIMIT"),
+            "out={out}"
+        );
+        assert_eq!(res.unit_tests.len(), 1, "expected only 1 filtered method");
+        assert_eq!(res.unit_tests[0].class_name, "LTCL_TWO");
+        assert_eq!(res.unit_tests[0].method_name, "M_Y");
+        assert!(res.unit_tests[0].passed);
+
+        // Class-only filter runs both methods of ltcl_one
+        let mut vm2 = Vm::with_context(&prog, VmConfig::default(), &ctx);
+        let res2 = vm2.execute_filtered(true, Some("LTCL_ONE"), None);
+        assert_eq!(res2.unit_tests.len(), 2);
+        assert!(
+            res2.unit_tests
+                .iter()
+                .all(|t| t.class_name == "LTCL_ONE" && t.passed)
+        );
+    }
+
+    #[test]
+    fn custom_entity_query_provider_receives_filter_sort_paging_and_search_pushdown() {
+        let res = run_files(&[
+            (
+                "zce_push.ddls.asddls",
+                r#"
+@EndUserText.label: 'Pushdown Custom Entity'
+@ObjectModel.query.implementedBy: 'ABAP:ZCL_PUSH_PROV'
+define custom entity ZCE_PUSH {
+  key id      : abap.char(10);
+      carrier : abap.char(3);
+      amount  : abap.int4;
+      info    : abap.string;
+}
+"#,
+            ),
+            (
+                "zcl_push_prov.clas.abap",
+                r#"
+CLASS zcl_push_prov DEFINITION PUBLIC FINAL CREATE PUBLIC.
+  PUBLIC SECTION.
+    INTERFACES if_rap_query_provider.
+ENDCLASS.
+CLASS zcl_push_prov IMPLEMENTATION.
+  METHOD if_rap_query_provider~select.
+    DATA(lt_ranges) = io_request->get_filter( )->get_as_ranges( ).
+    DATA(lv_sql) = io_request->get_filter( )->get_as_sql_string( ).
+    DATA(lt_sort) = io_request->get_sort_elements( ).
+    DATA(lv_page) = io_request->get_paging( )->get_page_size( ).
+    DATA(lv_off) = io_request->get_paging( )->get_offset( ).
+    DATA(lv_search) = io_request->get_search_expression( ).
+
+    DATA lv_info TYPE string.
+    lv_info = |R={ lines( lt_ranges ) } S={ lines( lt_sort ) } P={ lv_page } O={ lv_off } Q={ lv_search } SQL={ lv_sql }|.
+
+    DATA lt_all TYPE STANDARD TABLE OF zce_push WITH EMPTY KEY.
+    APPEND VALUE #( id = 'I1' carrier = 'LH' amount = 300 info = lv_info ) TO lt_all.
+    APPEND VALUE #( id = 'I2' carrier = 'LH' amount = 200 info = lv_info ) TO lt_all.
+    APPEND VALUE #( id = 'I3' carrier = 'LH' amount = 100 info = lv_info ) TO lt_all.
+
+    DATA lt_out TYPE STANDARD TABLE OF zce_push WITH EMPTY KEY.
+    DATA lv_idx TYPE i VALUE 0.
+    LOOP AT lt_all INTO DATA(ls_row).
+      lv_idx += 1.
+      IF lv_idx > lv_off AND lines( lt_out ) < lv_page.
+        APPEND ls_row TO lt_out.
+      ENDIF.
+    ENDLOOP.
+    io_response->set_total_number_of_records( lines( lt_all ) ).
+    io_response->set_data( lt_out ).
+  ENDMETHOD.
+ENDCLASS.
+"#,
+            ),
+            (
+                "zcl_push_run.clas.abap",
+                r#"
+CLASS zcl_push_run DEFINITION PUBLIC FINAL CREATE PUBLIC.
+  PUBLIC SECTION.
+    INTERFACES if_oo_adt_classrun.
+ENDCLASS.
+CLASS zcl_push_run IMPLEMENTATION.
+  METHOD if_oo_adt_classrun~main.
+    SELECT FROM zce_push
+      FIELDS id, carrier, amount, info
+      WHERE carrier = 'LH' AND amount >= 100
+      ORDER BY amount DESCENDING
+      INTO TABLE @DATA(lt_res)
+      UP TO 2 ROWS
+      OFFSET 1.
+    out->write( |CNT={ lines( lt_res ) } FIRST={ lt_res[ 1 ]-id } SECOND={ lt_res[ 2 ]-id } INFO={ lt_res[ 1 ]-info }| ).
+  ENDMETHOD.
+ENDCLASS.
+"#,
+            ),
+        ]);
+        let out = res.console.plain_text();
+        assert!(out.contains("CNT=2 FIRST=I2 SECOND=I3"), "out={out}");
+        assert!(out.contains("R=2 S=1 P=2 O=1"), "out={out}");
+        assert!(out.contains("CARRIER = 'LH'"), "out={out}");
+    }
+
+    #[test]
+    fn cds_hierarchy_multiple_parents_spantree_and_cycles_breakup() {
+        let res = run_files(&[
+            (
+                "zh_edge.tabl.abap",
+                r#"
+define table zh_edge {
+  key edge_id   : abap.char(10) not null;
+      node_id   : abap.char(10);
+      parent_id : abap.char(10);
+}
+"#,
+            ),
+            (
+                "zi_h_src.ddls.asddls",
+                r#"
+@AccessControl.authorizationCheck: #NOT_REQUIRED
+define view entity ZI_H_SRC
+  as select from zh_edge
+  association [0..*] to ZI_H_SRC as _Parent on $projection.ParentId = _Parent.NodeId
+{
+  key edge_id   as EdgeId,
+      node_id   as NodeId,
+      parent_id as ParentId,
+      _Parent
+}
+"#,
+            ),
+            (
+                "zi_h_multi.ddls.asddls",
+                r#"
+@AccessControl.authorizationCheck: #NOT_REQUIRED
+define hierarchy ZI_H_MULTI
+  as parent child hierarchy (
+    source ZI_H_SRC
+    child to parent association _Parent
+    start where ParentId = ''
+    multiple parents allowed
+  )
+{
+  NodeId,
+  $node.hierarchy_rank as HRank,
+  $node.hierarchy_level as HLevel
+}
+"#,
+            ),
+            (
+                "zi_h_span.ddls.asddls",
+                r#"
+@AccessControl.authorizationCheck: #NOT_REQUIRED
+define hierarchy ZI_H_SPAN
+  as parent child hierarchy (
+    source ZI_H_SRC
+    child to parent association _Parent
+    start where ParentId = ''
+    multiple parents allowed
+    spantree
+  )
+{
+  NodeId,
+  $node.hierarchy_rank as HRank
+}
+"#,
+            ),
+            (
+                "zi_h_cyc.ddls.asddls",
+                r#"
+@AccessControl.authorizationCheck: #NOT_REQUIRED
+define hierarchy ZI_H_CYC
+  as parent child hierarchy (
+    source ZI_H_SRC
+    child to parent association _Parent
+    start where NodeId = 'C1'
+    cycles breakup
+  )
+{
+  NodeId,
+  $node.hierarchy_level as HLevel,
+  $node.hierarchy_is_cycle as IsCycle
+}
+"#,
+            ),
+            (
+                "zcl_h_pol_run.clas.abap",
+                r#"
+CLASS zcl_h_pol_run DEFINITION PUBLIC FINAL CREATE PUBLIC.
+  PUBLIC SECTION.
+    INTERFACES if_oo_adt_classrun.
+ENDCLASS.
+CLASS zcl_h_pol_run IMPLEMENTATION.
+  METHOD if_oo_adt_classrun~main.
+    " Diamond DAG: R -> P1, R -> P2, P1 -> LEAF, P2 -> LEAF (two edges with NodeId='P1'/'P2' or same node matching both parents)
+    DATA lt_rows TYPE STANDARD TABLE OF zh_edge WITH EMPTY KEY.
+    " Use two rows sharing ParentId='P' with two parents matching NodeId='P'
+    lt_rows = VALUE #(
+      ( edge_id = 'E1' node_id = 'R'  parent_id = '' )
+      ( edge_id = 'E2' node_id = 'P'  parent_id = 'R' )
+      ( edge_id = 'E3' node_id = 'P'  parent_id = 'R' )
+      ( edge_id = 'E4' node_id = 'L'  parent_id = 'P' )
+      ( edge_id = 'C1' node_id = 'C1' parent_id = 'C2' )
+      ( edge_id = 'C2' node_id = 'C2' parent_id = 'C1' )
+    ).
+    INSERT zh_edge FROM TABLE @lt_rows.
+
+    SELECT FROM zi_h_multi FIELDS NodeId INTO TABLE @DATA(lt_multi).
+    SELECT FROM zi_h_span  FIELDS NodeId INTO TABLE @DATA(lt_span).
+    SELECT FROM zi_h_cyc   FIELDS NodeId, HLevel, IsCycle INTO TABLE @DATA(lt_cyc).
+
+    DATA lv_multi_l TYPE i VALUE 0.
+    LOOP AT lt_multi INTO DATA(lm) WHERE NodeId = 'L'.
+      lv_multi_l += 1.
+    ENDLOOP.
+    DATA lv_span_l TYPE i VALUE 0.
+    LOOP AT lt_span INTO DATA(ls) WHERE NodeId = 'L'.
+      lv_span_l += 1.
+    ENDLOOP.
+    DATA lv_cyc_flag TYPE i VALUE 0.
+    LOOP AT lt_cyc INTO DATA(lc) WHERE IsCycle = 1.
+      lv_cyc_flag += 1.
+    ENDLOOP.
+
+    out->write( |MULTI_L={ lv_multi_l } SPAN_L={ lv_span_l } CYC_ROWS={ lines( lt_cyc ) } CYC_FLAGS={ lv_cyc_flag }| ).
+  ENDMETHOD.
+ENDCLASS.
+"#,
+            ),
+        ]);
+        let out = res.console.plain_text();
+        assert!(
+            out.contains("MULTI_L=2 SPAN_L=1 CYC_ROWS=3 CYC_FLAGS=1"),
+            "out={out}"
         );
     }
 }

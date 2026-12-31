@@ -43,9 +43,46 @@ pub struct HirWorkspace {
     pub ui_metadata: HashMap<String, EntityUiMetadata>,
     pub extra_tables: Vec<DdicTableSchema>,
     pub global_types: HashMap<String, AbapType>,
+    pub data_elements: HashMap<String, DataElementDef>,
+    pub domains: HashMap<String, DomainDef>,
+    pub message_classes: HashMap<(String, String), String>,
+    pub service_bindings: Vec<ServiceBindingDef>,
     pub mesh_associations: HashMap<String, Vec<MeshAssociation>>,
     pub struct_groups: HashMap<String, Vec<StructGroup>>,
     pub diagnostics: Vec<CloudDiagnostic>,
+}
+
+/// Metadata lowered from an AFF Data Element (`.dtel.json`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DataElementDef {
+    pub name: String,
+    pub description: Option<String>,
+    pub short_label: Option<String>,
+    pub medium_label: Option<String>,
+    pub long_label: Option<String>,
+    pub heading_label: Option<String>,
+    pub domain: Option<String>,
+}
+
+/// Metadata lowered from an AFF Domain (`.doma.json`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DomainDef {
+    pub name: String,
+    pub description: Option<String>,
+    /// `(fixed_value, description)` pairs from `fixedValues`.
+    pub fixed_values: Vec<(String, String)>,
+}
+
+/// Metadata lowered from an AFF Service Binding (`.srvb.json`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServiceBindingDef {
+    pub name: String,
+    pub service_definition: String,
+    pub binding_type: String,
+    pub version: String,
 }
 
 /// Named group alias declared via `INCLUDE TYPE <struct> AS <group> [RENAMING WITH SUFFIX <suf>]`.
@@ -260,6 +297,8 @@ pub struct HirMethodSig {
     pub preferred_param: Option<String>,
     pub raising: Vec<String>,
     pub rap_handler: Option<RapHandlerKind>,
+    /// `(entity_name_or_alias, event_name)` for RAP `METHODS m FOR ENTITY EVENT ... OF/FOR <entity>~<event>`.
+    pub rap_event_handler: Option<(String, String)>,
     /// `(event_name, source_class_or_interface)` for `METHODS m FOR EVENT <evt> OF <cls>`.
     pub event_handler: Option<(String, String)>,
     /// Interface method default behavior (`DEFAULT IGNORE` / `DEFAULT FAIL`).

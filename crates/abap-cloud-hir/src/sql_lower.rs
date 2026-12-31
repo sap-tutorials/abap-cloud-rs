@@ -1582,6 +1582,9 @@ impl<'a, 's> SqlParser<'a, 's> {
         let mut start_where: Option<SqlCond> = None;
         let mut siblings_order_by: Vec<OrderByItem> = Vec::new();
         let mut orphans_as_root = false;
+        let mut multiple_parents = false;
+        let mut spantree = false;
+        let mut cycles_breakup = false;
 
         let mut i = 0;
         while i < inner.len() {
@@ -1667,6 +1670,24 @@ impl<'a, 's> SqlParser<'a, 's> {
                 }
                 continue;
             }
+            if kw_at(inner, i, "MULTIPLE")
+                && kw_at(inner, i + 1, "PARENTS")
+                && kw_at(inner, i + 2, "ALLOWED")
+            {
+                multiple_parents = true;
+                i += 3;
+                continue;
+            }
+            if kw_at(inner, i, "SPANTREE") {
+                spantree = true;
+                i += 1;
+                continue;
+            }
+            if kw_at(inner, i, "CYCLES") && kw_at(inner, i + 1, "BREAKUP") {
+                cycles_breakup = true;
+                i += 2;
+                continue;
+            }
             i += 1;
         }
 
@@ -1689,6 +1710,9 @@ impl<'a, 's> SqlParser<'a, 's> {
                 start_where,
                 siblings_order_by,
                 orphans_as_root,
+                multiple_parents,
+                spantree,
+                cycles_breakup,
             })),
             alias,
         })

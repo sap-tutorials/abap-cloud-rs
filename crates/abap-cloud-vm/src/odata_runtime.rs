@@ -1049,7 +1049,7 @@ impl Vm<'_> {
                 let entity_upper = exposure.entity_name.clone();
                 let alias = exposure.alias.clone();
 
-                match (method, parsed.keys.is_empty(), parsed.action.as_deref()) {
+                let mut resp = match (method, parsed.keys.is_empty(), parsed.action.as_deref()) {
                     ("GET", true, None) => {
                         self.odata_get_collection(&entity_upper, &alias, &req.query, key_mode)
                     }
@@ -1116,7 +1116,21 @@ impl Vm<'_> {
                         "METHOD_NOT_ALLOWED",
                         &format!("Unsupported OData V4 operation `{method} /{trimmed}`"),
                     ),
+                };
+
+                if matches!(method, "POST" | "PATCH" | "PUT")
+                    && (200..300).contains(&resp.status)
+                    && has_prefer_token(&req.headers, "return=minimal")
+                {
+                    resp.status = 204;
+                    resp.reason = "No Content".into();
+                    resp.body.clear();
+                    resp.headers.remove("Content-Type");
+                    resp.headers
+                        .insert("Preference-Applied".into(), "return=minimal".into());
                 }
+
+                resp
             }
         }
     }
@@ -1142,6 +1156,7 @@ impl Vm<'_> {
             plain_console,
             sy: self.sy.clone(),
             fuel_used: self.config.max_fuel.saturating_sub(self.fuel_left),
+            rap_events: self.rap_events.clone(),
             pending_http_request: self.pending_http_request.clone(),
             runtime_error: None,
         }
@@ -1693,10 +1708,36 @@ impl Vm<'_> {
             .program
             .find_bdef_entity(entity_upper)
             .is_some_and(|(b, _)| b.with_draft);
-        let mut entries = match self.load_odata_rows_with_drafts(entity_upper) {
+        let prev_search = self.active_rap_search.take();
+        if let Some(s) = get_query_ci(query, "$search")
+            && !s.trim().is_empty()
+        {
+            self.active_rap_search = Some(s.trim().to_string());
+        }
+        let rows_res = self.load_odata_rows_with_drafts(entity_upper);
+        self.active_rap_search = prev_search;
+        let mut entries = match rows_res {
             Ok(r) => r,
             Err(resp) => return resp,
         };
+
+        // 0. `$apply` pipeline (`filter(...)`, `compute(...)`, `groupby((...),aggregate(...))`, `aggregate(...)`)
+        if let Some(apply_str) = get_query_ci(query, "$apply")
+            && !apply_str.trim().is_empty()
+        {
+            match self.exec_odata_apply(
+                entity_upper,
+                alias,
+                apply_str,
+                &mut entries,
+                query,
+                key_mode,
+            ) {
+                Ok(Some(resp)) => return resp,
+                Ok(None) => {}
+                Err(msg) => return odata_error_response(400, "ODATA_INVALID_APPLY", &msg),
+            }
+        }
 
         // 1. `$filter` (supports rich expressions, `in`, string/date functions, arithmetic,
         //    collection lambdas `any`/`all`, navigation paths, and `IsActiveEntity eq true|false`)
@@ -1788,40 +1829,73 @@ impl Vm<'_> {
                 .collect()
         });
 
+        // 4b. `$compute=<expr> as <Alias>[, ...]`
+        let compute_specs = match get_query_ci(query, "$compute") {
+            Some(cstr) if !cstr.trim().is_empty() => match parse_odata_compute(cstr) {
+                Ok(specs) => specs,
+                Err(msg) => return odata_error_response(400, "ODATA_INVALID_COMPUTE", &msg),
+            },
+            _ => Vec::new(),
+        };
+
         let disp = self.program.resolve_field_display_names(entity_upper);
         let ui2 = key_mode.as_ui2_mode();
         let expand_specs = get_query_ci(query, "$expand")
             .map(|s| parse_odata_expand(s))
             .unwrap_or_default();
+        let wants_draft_admin_expand = expand_specs
+            .iter()
+            .any(|es| es.prop_name.eq_ignore_ascii_case("DraftAdministrativeData"));
         let expanded_data = self.preload_expand_targets(entity_upper, &expand_specs);
         let feat_flags = self.compute_odata_row_features(entity_upper, &paged);
 
         let pref_etag = self.preferred_etag_fields(entity_upper);
-        let value: Vec<serde_json::Value> = paged
-            .iter()
-            .zip(feat_flags)
-            .map(|((r, is_active, has_active, has_draft), fopt)| {
-                let mut jv = serialize_odata_row(r, select_fields.as_deref(), &disp, ui2);
-                if let serde_json::Value::Object(map) = &mut jv {
-                    map.insert(
-                        "@odata.etag".into(),
-                        serde_json::Value::String(compute_entity_etag_with_preferred(
-                            r, &pref_etag,
-                        )),
-                    );
-                }
-                attach_expanded_fields(&mut jv, r, &expanded_data, ui2);
-                attach_draft_and_feature_fields(
-                    &mut jv,
-                    with_draft,
-                    *is_active,
-                    *has_active,
-                    *has_draft,
-                    fopt.as_ref(),
+        let mut compute_assoc_cache: HashMap<String, Vec<StructValue>> = HashMap::new();
+        let mut value: Vec<serde_json::Value> = Vec::with_capacity(paged.len());
+        for ((r, is_active, has_active, has_draft), fopt) in paged.iter().zip(feat_flags) {
+            let mut jv = serialize_odata_row(r, select_fields.as_deref(), &disp, ui2);
+            if let serde_json::Value::Object(map) = &mut jv {
+                map.insert(
+                    "@odata.etag".into(),
+                    serde_json::Value::String(compute_entity_etag_with_preferred(r, &pref_etag)),
                 );
-                jv
-            })
-            .collect();
+                for (cexpr, calias) in &compute_specs {
+                    let computed = self
+                        .eval_odata_value_expr(
+                            cexpr,
+                            entity_upper,
+                            r,
+                            *is_active,
+                            &HashMap::new(),
+                            &mut compute_assoc_cache,
+                        )
+                        .map_or(serde_json::Value::Null, |v| {
+                            abap_to_json_value(&v, ui2, false)
+                        });
+                    map.insert(calias.clone(), computed);
+                }
+            }
+            attach_expanded_fields(&mut jv, r, &expanded_data, ui2);
+            attach_draft_and_feature_fields(
+                &mut jv,
+                with_draft,
+                *is_active,
+                *has_active,
+                *has_draft,
+                fopt.as_ref(),
+            );
+            if with_draft && (!*is_active || *has_draft || wants_draft_admin_expand) {
+                let admin = if !*is_active || *has_draft {
+                    self.build_draft_admin_data_json(r)
+                } else {
+                    serde_json::Value::Null
+                };
+                if let serde_json::Value::Object(map) = &mut jv {
+                    map.insert("DraftAdministrativeData".into(), admin);
+                }
+            }
+            value.push(jv);
+        }
 
         let mut payload = serde_json::Map::new();
         payload.insert(
@@ -1889,17 +1963,47 @@ impl Vm<'_> {
                 .filter(|f| !f.is_empty())
                 .collect()
         });
+        let compute_specs = match get_query_ci(query, "$compute") {
+            Some(cstr) if !cstr.trim().is_empty() => match parse_odata_compute(cstr) {
+                Ok(specs) => specs,
+                Err(msg) => return odata_error_response(400, "ODATA_INVALID_COMPUTE", &msg),
+            },
+            _ => Vec::new(),
+        };
         let disp = self.program.resolve_field_display_names(entity_upper);
         let ui2 = key_mode.as_ui2_mode();
         let expand_specs = get_query_ci(query, "$expand")
             .map(|s| parse_odata_expand(s))
             .unwrap_or_default();
+        let wants_draft_admin_expand = expand_specs
+            .iter()
+            .any(|es| es.prop_name.eq_ignore_ascii_case("DraftAdministrativeData"));
         let expanded_data = self.preload_expand_targets(entity_upper, &expand_specs);
         let feat_flags =
             self.compute_odata_row_features(entity_upper, std::slice::from_ref(&found_entry));
         let (found, is_active, has_active, has_draft) = found_entry;
 
         let mut row_json = serialize_odata_row(&found, select_fields.as_deref(), &disp, ui2);
+        if !compute_specs.is_empty()
+            && let serde_json::Value::Object(map) = &mut row_json
+        {
+            let mut cache = HashMap::new();
+            for (cexpr, calias) in &compute_specs {
+                let computed = self
+                    .eval_odata_value_expr(
+                        cexpr,
+                        entity_upper,
+                        &found,
+                        is_active,
+                        &HashMap::new(),
+                        &mut cache,
+                    )
+                    .map_or(serde_json::Value::Null, |v| {
+                        abap_to_json_value(&v, ui2, false)
+                    });
+                map.insert(calias.clone(), computed);
+            }
+        }
         attach_expanded_fields(&mut row_json, &found, &expanded_data, ui2);
         attach_draft_and_feature_fields(
             &mut row_json,
@@ -1909,6 +2013,16 @@ impl Vm<'_> {
             has_draft,
             feat_flags.first().and_then(|f| f.as_ref()),
         );
+        if with_draft && (!is_active || has_draft || wants_draft_admin_expand) {
+            let admin = if !is_active || has_draft {
+                self.build_draft_admin_data_json(&found)
+            } else {
+                serde_json::Value::Null
+            };
+            if let serde_json::Value::Object(map) = &mut row_json {
+                map.insert("DraftAdministrativeData".into(), admin);
+            }
+        }
         let mut obj = match row_json {
             serde_json::Value::Object(m) => m,
             _ => serde_json::Map::new(),
@@ -2090,8 +2204,13 @@ impl Vm<'_> {
             "@odata.etag".into(),
             serde_json::Value::String(etag.clone()),
         );
+        let location = self.build_odata_entity_key_url(entity_upper, alias, &obj);
         let mut resp = odata_json_response(201, serde_json::Value::Object(obj));
         resp.headers.insert("ETag".into(), etag);
+        if let Some(loc_url) = location {
+            resp.headers.insert("Location".into(), loc_url.clone());
+            resp.headers.insert("OData-EntityId".into(), loc_url);
+        }
         resp
     }
 
@@ -3468,6 +3587,12 @@ impl Vm<'_> {
                 has_draft,
                 feats.first().and_then(|f| f.as_ref()),
             );
+            if with_draft && (!is_active || has_draft) {
+                let admin = self.build_draft_admin_data_json(&row);
+                if let serde_json::Value::Object(map) = &mut row_jv {
+                    map.insert("DraftAdministrativeData".into(), admin);
+                }
+            }
             if !deep_children.is_empty() {
                 self.attach_deep_insert_children(
                     &mut row_jv,
@@ -3489,8 +3614,17 @@ impl Vm<'_> {
                 "@odata.etag".into(),
                 serde_json::Value::String(etag.clone()),
             );
+            let location = if success_status == 201 {
+                self.build_odata_entity_key_url(entity_upper, alias, &obj)
+            } else {
+                None
+            };
             let mut resp = odata_json_response(success_status, serde_json::Value::Object(obj));
             resp.headers.insert("ETag".into(), etag);
+            if let Some(loc_url) = location {
+                resp.headers.insert("Location".into(), loc_url.clone());
+                resp.headers.insert("OData-EntityId".into(), loc_url);
+            }
             attach_sap_messages_header(&mut resp, &sap_messages);
             return resp;
         }
@@ -6139,22 +6273,39 @@ impl Vm<'_> {
             .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
             .map(|(_, v)| v.as_str())
             .unwrap_or("");
+        let continue_on_error = has_prefer_token(&req.headers, "odata.continue-on-error")
+            || has_prefer_token(&req.headers, "continue-on-error");
         let trimmed_body = req.body.trim();
 
-        if content_type
+        let mut resp = if content_type
             .to_ascii_lowercase()
             .contains("application/json")
             || trimmed_body.starts_with('{')
         {
-            return self.odata_handle_json_batch(srv, trimmed_body, key_mode);
+            self.odata_handle_json_batch(srv, trimmed_body, continue_on_error, key_mode)
+        } else {
+            self.odata_handle_multipart_batch(
+                srv,
+                content_type,
+                &req.body,
+                continue_on_error,
+                key_mode,
+            )
+        };
+        if continue_on_error {
+            resp.headers.insert(
+                "Preference-Applied".into(),
+                "odata.continue-on-error".into(),
+            );
         }
-        self.odata_handle_multipart_batch(srv, content_type, &req.body, key_mode)
+        resp
     }
 
     fn odata_handle_json_batch(
         &mut self,
         srv: &ServiceDefinition,
         body: &str,
+        continue_on_error: bool,
         key_mode: JsonKeyMode,
     ) -> HttpResponseData {
         let parsed: serde_json::Value = match serde_json::from_str(body) {
@@ -6176,11 +6327,43 @@ impl Vm<'_> {
         };
 
         let mut responses = Vec::with_capacity(reqs.len());
+        let mut content_id_urls: HashMap<String, String> = HashMap::new();
+        let mut failed_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+
         for (idx, item) in reqs.iter().enumerate() {
             let id = item
                 .get("id")
                 .and_then(serde_json::Value::as_str)
                 .map_or_else(|| (idx + 1).to_string(), str::to_string);
+            let depends_on: Vec<String> = item
+                .get("dependsOn")
+                .and_then(serde_json::Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(serde_json::Value::as_str)
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default();
+
+            if depends_on.iter().any(|dep| failed_ids.contains(dep)) {
+                failed_ids.insert(id.clone());
+                let dep_err = odata_error_response(
+                    424,
+                    "ODATA_FAILED_DEPENDENCY",
+                    "Skipped because a depended-on $batch request failed",
+                );
+                let body_val = serde_json::from_str::<serde_json::Value>(&dep_err.body)
+                    .unwrap_or(serde_json::Value::String(dep_err.body));
+                responses.push(serde_json::json!({
+                    "id": id,
+                    "status": dep_err.status,
+                    "headers": dep_err.headers,
+                    "body": body_val,
+                }));
+                continue;
+            }
+
             let method = item
                 .get("method")
                 .and_then(serde_json::Value::as_str)
@@ -6190,6 +6373,7 @@ impl Vm<'_> {
                 .get("url")
                 .and_then(serde_json::Value::as_str)
                 .unwrap_or("");
+            let resolved_url = rewrite_batch_content_id_url(raw_url, &content_id_urls);
             let sub_headers: HashMap<String, String> = item
                 .get("headers")
                 .and_then(serde_json::Value::as_object)
@@ -6208,19 +6392,36 @@ impl Vm<'_> {
             let sub_resp = self.exec_odata_batch_subrequest(
                 srv,
                 &method,
-                raw_url,
+                &resolved_url,
                 sub_headers,
                 sub_body,
                 key_mode,
             );
-            let body_val = serde_json::from_str::<serde_json::Value>(&sub_resp.body)
-                .unwrap_or(serde_json::Value::String(sub_resp.body));
+            if sub_resp.status < 400
+                && let Some(created_url) =
+                    self.extract_created_entity_url(srv, &method, &resolved_url, &sub_resp)
+            {
+                content_id_urls.insert(id.clone(), created_url);
+            }
+            let failed = sub_resp.status >= 400;
+            if failed {
+                failed_ids.insert(id.clone());
+            }
+            let body_val = if sub_resp.body.is_empty() {
+                serde_json::Value::Null
+            } else {
+                serde_json::from_str::<serde_json::Value>(&sub_resp.body)
+                    .unwrap_or(serde_json::Value::String(sub_resp.body))
+            };
             responses.push(serde_json::json!({
                 "id": id,
                 "status": sub_resp.status,
                 "headers": sub_resp.headers,
                 "body": body_val,
             }));
+            if failed && !continue_on_error {
+                break;
+            }
         }
 
         odata_json_response(200, serde_json::json!({ "responses": responses }))
@@ -6231,6 +6432,7 @@ impl Vm<'_> {
         srv: &ServiceDefinition,
         content_type: &str,
         body: &str,
+        continue_on_error: bool,
         key_mode: JsonKeyMode,
     ) -> HttpResponseData {
         let Some(boundary) = extract_multipart_boundary(content_type, body) else {
@@ -6265,27 +6467,70 @@ impl Vm<'_> {
                     out,
                     "--{resp_boundary}\r\nContent-Type: multipart/mixed; boundary={cs_resp_boundary}\r\n\r\n"
                 );
+                let mut cs_id_map: HashMap<String, String> = HashMap::new();
+                let mut cs_failed = false;
                 for cs_part in split_multipart_parts(part_body, &cs_boundary) {
                     let cs_trim = cs_part.trim();
                     if cs_trim.is_empty() {
                         continue;
                     }
-                    let (_, inner_http) = split_http_headers_and_body(cs_trim);
+                    let (outer_cs_hdrs, inner_http) = split_http_headers_and_body(cs_trim);
                     if let Some((method, url, hdrs, req_body)) = parse_embedded_http(inner_http) {
+                        let cid = outer_cs_hdrs
+                            .iter()
+                            .chain(hdrs.iter())
+                            .find(|(k, _)| k.eq_ignore_ascii_case("content-id"))
+                            .map(|(_, v)| v.trim().to_string());
+                        let resolved_url = rewrite_batch_content_id_url(&url, &cs_id_map);
                         let sub = self.exec_odata_batch_subrequest(
-                            srv, &method, &url, hdrs, req_body, key_mode,
+                            srv,
+                            &method,
+                            &resolved_url,
+                            hdrs,
+                            req_body,
+                            key_mode,
                         );
-                        write_multipart_http_part(&mut out, cs_resp_boundary, &sub);
+                        if sub.status < 400
+                            && let Some(ref cid_val) = cid
+                            && let Some(created_url) =
+                                self.extract_created_entity_url(srv, &method, &resolved_url, &sub)
+                        {
+                            cs_id_map.insert(cid_val.clone(), created_url);
+                        }
+                        if sub.status >= 400 {
+                            cs_failed = true;
+                        }
+                        write_multipart_http_part_with_cid(
+                            &mut out,
+                            cs_resp_boundary,
+                            cid.as_deref(),
+                            &sub,
+                        );
+                        if cs_failed && !continue_on_error {
+                            break;
+                        }
                     }
                 }
                 let _ = write!(out, "--{cs_resp_boundary}--\r\n");
+                if cs_failed && !continue_on_error {
+                    break;
+                }
                 continue;
             }
 
             if let Some((method, url, hdrs, req_body)) = parse_embedded_http(part_body) {
+                let cid = part_hdrs
+                    .iter()
+                    .chain(hdrs.iter())
+                    .find(|(k, _)| k.eq_ignore_ascii_case("content-id"))
+                    .map(|(_, v)| v.trim().to_string());
                 let sub =
                     self.exec_odata_batch_subrequest(srv, &method, &url, hdrs, req_body, key_mode);
-                write_multipart_http_part(&mut out, resp_boundary, &sub);
+                let failed = sub.status >= 400;
+                write_multipart_http_part_with_cid(&mut out, resp_boundary, cid.as_deref(), &sub);
+                if failed && !continue_on_error {
+                    break;
+                }
             }
         }
         let _ = write!(out, "--{resp_boundary}--\r\n");
@@ -6342,14 +6587,697 @@ impl Vm<'_> {
             self.dispatch_odata_entity_request(srv, method, trimmed, &sub_req, key_mode)
         }
     }
+
+    fn build_draft_admin_data_json(&self, row: &StructValue) -> serde_json::Value {
+        let format_iso = |raw: &str| -> String {
+            let digits: String = raw.chars().filter(char::is_ascii_digit).collect();
+            if digits.len() >= 14 {
+                format!(
+                    "{}-{}-{}T{}:{}:{}Z",
+                    &digits[0..4],
+                    &digits[4..6],
+                    &digits[6..8],
+                    &digits[8..10],
+                    &digits[10..12],
+                    &digits[12..14]
+                )
+            } else if digits.len() >= 8 {
+                format!(
+                    "{}-{}-{}T00:00:00Z",
+                    &digits[0..4],
+                    &digits[4..6],
+                    &digits[6..8]
+                )
+            } else {
+                let d = if self.sy.datum.len() >= 8 {
+                    &self.sy.datum[0..8]
+                } else {
+                    "20261227"
+                };
+                let t = if self.sy.uzeit.len() >= 6 {
+                    &self.sy.uzeit[0..6]
+                } else {
+                    "000000"
+                };
+                format!(
+                    "{}-{}-{}T{}:{}:{}Z",
+                    &d[0..4],
+                    &d[4..6],
+                    &d[6..8],
+                    &t[0..2],
+                    &t[2..4],
+                    &t[4..6]
+                )
+            }
+        };
+
+        let created_raw = lookup_row_field_fuzzy(row, "CREATEDAT")
+            .or_else(|| lookup_row_field_fuzzy(row, "LOCALCREATEDAT"))
+            .or_else(|| lookup_row_field_fuzzy(row, "LASTCHANGEDAT"))
+            .map(AbapValue::to_abap_string)
+            .unwrap_or_default();
+        let changed_raw = lookup_row_field_fuzzy(row, "LASTCHANGEDAT")
+            .or_else(|| lookup_row_field_fuzzy(row, "LOCALLASTCHANGEDAT"))
+            .or_else(|| lookup_row_field_fuzzy(row, "LOCALINSTANCELASTCHANGEDAT"))
+            .map(AbapValue::to_abap_string)
+            .unwrap_or_else(|| created_raw.clone());
+        let created_by = lookup_row_field_fuzzy(row, "CREATEDBY")
+            .or_else(|| lookup_row_field_fuzzy(row, "LOCALCREATEDBY"))
+            .map(|v| v.to_abap_string().trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| self.sy.uname.clone());
+        let changed_by = lookup_row_field_fuzzy(row, "LASTCHANGEDBY")
+            .or_else(|| lookup_row_field_fuzzy(row, "LOCALLASTCHANGEDBY"))
+            .map(|v| v.to_abap_string().trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| self.sy.uname.clone());
+        let in_process_by = self.sy.uname.clone();
+        let processed_by_me = in_process_by.eq_ignore_ascii_case(&self.sy.uname);
+
+        serde_json::json!({
+            "CreationDateTime": format_iso(&created_raw),
+            "LastChangeDateTime": format_iso(&changed_raw),
+            "CreatedByUser": created_by,
+            "LastChangedByUser": changed_by,
+            "InProcessByUser": in_process_by,
+            "DraftIsProcessedByMe": processed_by_me,
+        })
+    }
+
+    fn build_odata_entity_key_url(
+        &self,
+        entity_upper: &str,
+        alias: &str,
+        obj: &serde_json::Map<String, serde_json::Value>,
+    ) -> Option<String> {
+        let keys = self.program.resolve_entity_keys(entity_upper);
+        let disp = self.program.resolve_field_display_names(entity_upper);
+        let mut parts = Vec::new();
+        for k in &keys {
+            let disp_name = disp.get(k).cloned().unwrap_or_else(|| k.clone());
+            let jv = obj.get(&disp_name).or_else(|| {
+                obj.iter()
+                    .find(|(ok, _)| normalize_ident(ok) == normalize_ident(k))
+                    .map(|(_, v)| v)
+            })?;
+            let formatted = match jv {
+                serde_json::Value::String(s) => format!("'{}'", s.replace('\'', "''")),
+                serde_json::Value::Number(n) => n.to_string(),
+                serde_json::Value::Bool(b) => b.to_string(),
+                _ => format!("'{}'", jv),
+            };
+            parts.push(format!("{disp_name}={formatted}"));
+        }
+        if let Some(serde_json::Value::Bool(is_act)) = obj.get("IsActiveEntity") {
+            parts.push(format!("IsActiveEntity={is_act}"));
+        }
+        if parts.is_empty() {
+            return None;
+        }
+        Some(format!("{alias}({})", parts.join(",")))
+    }
+
+    fn extract_created_entity_url(
+        &self,
+        srv: &ServiceDefinition,
+        method: &str,
+        resolved_url: &str,
+        resp: &HttpResponseData,
+    ) -> Option<String> {
+        if method != "POST" {
+            return None;
+        }
+        if let Some((_, loc)) = resp.headers.iter().find(|(k, _)| {
+            k.eq_ignore_ascii_case("location") || k.eq_ignore_ascii_case("odata-entityid")
+        }) && !loc.trim().is_empty()
+        {
+            return Some(loc.trim().trim_start_matches('/').to_string());
+        }
+        let path_part = resolved_url
+            .split('?')
+            .next()
+            .unwrap_or(resolved_url)
+            .trim_matches('/');
+        let entity_seg = path_part.rsplit('/').next().unwrap_or(path_part);
+        let exposure = srv.exposures.iter().find(|e| {
+            e.alias.eq_ignore_ascii_case(entity_seg)
+                || e.entity_name.eq_ignore_ascii_case(entity_seg)
+        })?;
+        let parsed: serde_json::Value = serde_json::from_str(&resp.body).ok()?;
+        let obj = parsed.as_object()?;
+        self.build_odata_entity_key_url(&exposure.entity_name, &exposure.alias, obj)
+    }
+
+    fn exec_odata_apply(
+        &mut self,
+        entity_upper: &str,
+        alias: &str,
+        apply_str: &str,
+        entries: &mut Vec<(StructValue, bool, bool, bool)>,
+        query: &HashMap<String, String>,
+        key_mode: JsonKeyMode,
+    ) -> Result<Option<HttpResponseData>, String> {
+        let stages = split_top_level(apply_str, '/');
+        let mut assoc_cache: HashMap<String, Vec<StructValue>> = HashMap::new();
+        let mut aggregated_rows: Option<Vec<serde_json::Map<String, serde_json::Value>>> = None;
+        let disp = self.program.resolve_field_display_names(entity_upper);
+        let ui2 = key_mode.as_ui2_mode();
+
+        for raw_stage in stages {
+            let stage = raw_stage.trim();
+            if stage.is_empty() {
+                continue;
+            }
+            let open = stage
+                .find('(')
+                .ok_or_else(|| format!("Invalid $apply transformation `{stage}`"))?;
+            if !stage.ends_with(')') {
+                return Err(format!("Missing closing `)` in $apply `{stage}`"));
+            }
+            let kw = stage[..open].trim().to_ascii_lowercase();
+            let inner = stage[open + 1..stage.len() - 1].trim();
+
+            match kw.as_str() {
+                "filter" => {
+                    let fexpr = parse_odata_filter(inner)?;
+                    if let Some(agg_rows) = &mut aggregated_rows {
+                        agg_rows.retain(|m| eval_json_map_filter(&fexpr, m));
+                    } else {
+                        let mut kept = Vec::with_capacity(entries.len());
+                        for e in std::mem::take(entries) {
+                            if self.eval_odata_filter(
+                                &fexpr,
+                                entity_upper,
+                                &e.0,
+                                e.1,
+                                &HashMap::new(),
+                                &mut assoc_cache,
+                            ) {
+                                kept.push(e);
+                            }
+                        }
+                        *entries = kept;
+                    }
+                }
+                "aggregate" => {
+                    let aggs = parse_odata_aggregate_items(inner)?;
+                    let mut row_map = serde_json::Map::new();
+                    compute_odata_aggregates(entries, &aggs, &mut row_map)?;
+                    aggregated_rows = Some(vec![row_map]);
+                }
+                "groupby" => {
+                    let args = split_top_level(inner, ',');
+                    if args.is_empty() {
+                        return Err("groupby(...) requires grouping properties".into());
+                    }
+                    let grp_arg = args[0].trim();
+                    let grp_inner = grp_arg
+                        .strip_prefix('(')
+                        .and_then(|s| s.strip_suffix(')'))
+                        .unwrap_or(grp_arg);
+                    let group_fields: Vec<String> = split_top_level(grp_inner, ',')
+                        .into_iter()
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                        .collect();
+                    let mut aggs: Vec<ODataAggItem> = Vec::new();
+                    if args.len() > 1 {
+                        let rest = args[1..].join(",");
+                        let rt = rest.trim();
+                        if let Some(agg_open) = rt.find('(')
+                            && rt[..agg_open].trim().eq_ignore_ascii_case("aggregate")
+                            && rt.ends_with(')')
+                        {
+                            aggs = parse_odata_aggregate_items(&rt[agg_open + 1..rt.len() - 1])?;
+                        } else {
+                            return Err(format!("Unsupported groupby transformation `{rt}`"));
+                        }
+                    }
+
+                    // Group entries preserving deterministic first-seen key order
+                    type ODataRowEntry = (StructValue, bool, bool, bool);
+                    let mut group_order: Vec<Vec<String>> = Vec::new();
+                    let mut groups: HashMap<Vec<String>, Vec<ODataRowEntry>> = HashMap::new();
+                    for entry in entries.iter() {
+                        let key_vec: Vec<String> = group_fields
+                            .iter()
+                            .map(|gf| {
+                                lookup_row_field_fuzzy(&entry.0, gf)
+                                    .map(|v| v.to_abap_string().trim().to_string())
+                                    .unwrap_or_default()
+                            })
+                            .collect();
+                        if !groups.contains_key(&key_vec) {
+                            group_order.push(key_vec.clone());
+                        }
+                        groups.entry(key_vec).or_default().push(entry.clone());
+                    }
+
+                    let mut out_rows = Vec::with_capacity(group_order.len());
+                    for gkey in group_order {
+                        let g_entries = &groups[&gkey];
+                        let mut map = serde_json::Map::new();
+                        if let Some((sample_row, _, _, _)) = g_entries.first() {
+                            for gf in &group_fields {
+                                let out_key = disp
+                                    .get(&gf.to_ascii_uppercase())
+                                    .cloned()
+                                    .unwrap_or_else(|| gf.clone());
+                                let jv = lookup_row_field_fuzzy(sample_row, gf)
+                                    .map_or(serde_json::Value::Null, |v| {
+                                        abap_to_json_value(v, ui2, false)
+                                    });
+                                map.insert(out_key, jv);
+                            }
+                        }
+                        if !aggs.is_empty() {
+                            compute_odata_aggregates(g_entries, &aggs, &mut map)?;
+                        }
+                        out_rows.push(map);
+                    }
+                    aggregated_rows = Some(out_rows);
+                }
+                "compute" => {
+                    let cspecs = parse_odata_compute(inner)?;
+                    if let Some(agg_rows) = &mut aggregated_rows {
+                        for m in agg_rows.iter_mut() {
+                            for (cexpr, calias) in &cspecs {
+                                let val = eval_json_map_value_expr(cexpr, m);
+                                m.insert(calias.clone(), val);
+                            }
+                        }
+                    } else {
+                        let mut out_rows = Vec::with_capacity(entries.len());
+                        for (r, is_act, _, _) in entries.iter() {
+                            let jv = serialize_odata_row(r, None, &disp, ui2);
+                            if let serde_json::Value::Object(mut map) = jv {
+                                for (cexpr, calias) in &cspecs {
+                                    let computed = self
+                                        .eval_odata_value_expr(
+                                            cexpr,
+                                            entity_upper,
+                                            r,
+                                            *is_act,
+                                            &HashMap::new(),
+                                            &mut assoc_cache,
+                                        )
+                                        .map_or(serde_json::Value::Null, |v| {
+                                            abap_to_json_value(&v, ui2, false)
+                                        });
+                                    map.insert(calias.clone(), computed);
+                                }
+                                out_rows.push(map);
+                            }
+                        }
+                        aggregated_rows = Some(out_rows);
+                    }
+                }
+                other => {
+                    return Err(format!("Unsupported $apply transformation `{other}`"));
+                }
+            }
+        }
+
+        let Some(mut rows) = aggregated_rows else {
+            return Ok(None);
+        };
+
+        // Apply optional `$orderby`, `$skip`, `$top`, `$count` on aggregated rows
+        if let Some(ob_str) = get_query_ci(query, "$orderby") {
+            let specs: Vec<(String, bool)> = ob_str
+                .split(',')
+                .filter_map(|part| {
+                    let mut it = part.split_whitespace();
+                    let field = it.next()?.to_string();
+                    let desc = it.next().is_some_and(|d| d.eq_ignore_ascii_case("desc"));
+                    Some((field, desc))
+                })
+                .collect();
+            if !specs.is_empty() {
+                rows.sort_by(|a, b| {
+                    for (field, desc) in &specs {
+                        let va = json_map_get_ci(a, field);
+                        let vb = json_map_get_ci(b, field);
+                        let ord = cmp_json_values(va, vb);
+                        if ord != Ordering::Equal {
+                            return if *desc { ord.reverse() } else { ord };
+                        }
+                    }
+                    Ordering::Equal
+                });
+            }
+        }
+
+        let total_count = rows.len();
+        let skip = get_query_ci(query, "$skip")
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(0);
+        let top = get_query_ci(query, "$top").and_then(|s| s.parse::<usize>().ok());
+        let paged: Vec<serde_json::Value> = rows
+            .into_iter()
+            .skip(skip)
+            .take(top.unwrap_or(usize::MAX))
+            .map(serde_json::Value::Object)
+            .collect();
+
+        let mut payload = serde_json::Map::new();
+        payload.insert(
+            "@odata.context".into(),
+            serde_json::Value::String(format!("$metadata#{alias}")),
+        );
+        if get_query_ci(query, "$count").is_some_and(|v| v.eq_ignore_ascii_case("true")) {
+            payload.insert("@odata.count".into(), serde_json::json!(total_count));
+        }
+        payload.insert("value".into(), serde_json::Value::Array(paged));
+        Ok(Some(odata_json_response(
+            200,
+            serde_json::Value::Object(payload),
+        )))
+    }
 }
 
-fn write_multipart_http_part(out: &mut String, boundary: &str, resp: &HttpResponseData) {
+#[derive(Debug, Clone)]
+enum ODataAggMethod {
+    Sum,
+    Average,
+    Min,
+    Max,
+    CountDistinct,
+    CountAll,
+}
+
+#[derive(Debug, Clone)]
+struct ODataAggItem {
+    field: String,
+    method: ODataAggMethod,
+    alias: String,
+}
+
+fn has_prefer_token(headers: &HashMap<String, String>, target: &str) -> bool {
+    headers
+        .iter()
+        .filter(|(k, _)| k.eq_ignore_ascii_case("prefer"))
+        .any(|(_, v)| {
+            v.split([',', ';'])
+                .any(|tok| tok.trim().eq_ignore_ascii_case(target))
+        })
+}
+
+fn rewrite_batch_content_id_url(url: &str, id_map: &HashMap<String, String>) -> String {
+    let trimmed = url.trim();
+    let without_slash = trimmed.strip_prefix('/').unwrap_or(trimmed);
+    let Some(after_dollar) = without_slash.strip_prefix('$') else {
+        return url.to_string();
+    };
+    let split_idx = after_dollar.find(['/', '?']).unwrap_or(after_dollar.len());
+    let cid = &after_dollar[..split_idx];
+    let rest = &after_dollar[split_idx..];
+    if let Some(target_url) = id_map.get(cid) {
+        format!("{target_url}{rest}")
+    } else {
+        url.to_string()
+    }
+}
+
+fn split_top_level(input: &str, sep: char) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut depth = 0i32;
+    let mut in_quote = false;
+    for ch in input.chars() {
+        if ch == '\'' {
+            in_quote = !in_quote;
+            cur.push(ch);
+            continue;
+        }
+        if !in_quote {
+            match ch {
+                '(' | '[' => depth += 1,
+                ')' | ']' => depth = (depth - 1).max(0),
+                c if c == sep && depth == 0 => {
+                    out.push(cur.trim().to_string());
+                    cur.clear();
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        cur.push(ch);
+    }
+    if !cur.trim().is_empty() {
+        out.push(cur.trim().to_string());
+    }
+    out
+}
+
+fn parse_odata_compute(input: &str) -> Result<Vec<(ODataValueExpr, String)>, String> {
+    let mut specs = Vec::new();
+    for item in split_top_level(input, ',') {
+        let toks = tokenize_odata_filter(&item);
+        let as_pos = toks
+            .iter()
+            .rposition(|t| t.eq_ignore_ascii_case("as"))
+            .ok_or_else(|| format!("Expected `<expr> as <Alias>` in $compute: `{item}`"))?;
+        if as_pos == 0 || as_pos + 1 >= toks.len() {
+            return Err(format!("Invalid $compute expression `{item}`"));
+        }
+        let alias = toks[as_pos + 1].clone();
+        let mut pos = 0usize;
+        let expr = parse_value_expr(&toks[..as_pos], &mut pos)?;
+        specs.push((expr, alias));
+    }
+    Ok(specs)
+}
+
+fn parse_odata_aggregate_items(input: &str) -> Result<Vec<ODataAggItem>, String> {
+    let mut out = Vec::new();
+    for item in split_top_level(input, ',') {
+        let words: Vec<&str> = item.split_whitespace().collect();
+        if words.len() == 3
+            && words[0].eq_ignore_ascii_case("$count")
+            && words[1].eq_ignore_ascii_case("as")
+        {
+            out.push(ODataAggItem {
+                field: String::new(),
+                method: ODataAggMethod::CountAll,
+                alias: words[2].to_string(),
+            });
+            continue;
+        }
+        if words.len() == 5
+            && words[1].eq_ignore_ascii_case("with")
+            && words[3].eq_ignore_ascii_case("as")
+        {
+            let method = match words[2].to_ascii_lowercase().as_str() {
+                "sum" => ODataAggMethod::Sum,
+                "average" | "avg" => ODataAggMethod::Average,
+                "min" => ODataAggMethod::Min,
+                "max" => ODataAggMethod::Max,
+                "countdistinct" => ODataAggMethod::CountDistinct,
+                other => return Err(format!("Unsupported $apply aggregate method `{other}`")),
+            };
+            out.push(ODataAggItem {
+                field: words[0].to_string(),
+                method,
+                alias: words[4].to_string(),
+            });
+            continue;
+        }
+        return Err(format!("Invalid $apply aggregate item `{item}`"));
+    }
+    Ok(out)
+}
+
+fn compute_odata_aggregates(
+    entries: &[(StructValue, bool, bool, bool)],
+    aggs: &[ODataAggItem],
+    out: &mut serde_json::Map<String, serde_json::Value>,
+) -> Result<(), String> {
+    for agg in aggs {
+        let val = match agg.method {
+            ODataAggMethod::CountAll => serde_json::json!(entries.len()),
+            ODataAggMethod::CountDistinct => {
+                let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+                for (r, _, _, _) in entries {
+                    if let Some(fv) = lookup_row_field_fuzzy(r, &agg.field) {
+                        seen.insert(fv.to_abap_string().trim().to_string());
+                    }
+                }
+                serde_json::json!(seen.len())
+            }
+            ODataAggMethod::Sum => {
+                let mut acc = 0.0f64;
+                for (r, _, _, _) in entries {
+                    if let Some(fv) = lookup_row_field_fuzzy(r, &agg.field)
+                        && let Ok(n) = fv.to_f64()
+                    {
+                        acc += n;
+                    }
+                }
+                json_number_clean(acc)
+            }
+            ODataAggMethod::Average => {
+                let mut acc = 0.0f64;
+                let mut cnt = 0usize;
+                for (r, _, _, _) in entries {
+                    if let Some(fv) = lookup_row_field_fuzzy(r, &agg.field)
+                        && let Ok(n) = fv.to_f64()
+                    {
+                        acc += n;
+                        cnt += 1;
+                    }
+                }
+                if cnt == 0 {
+                    serde_json::Value::Null
+                } else {
+                    json_number_clean(acc / (cnt as f64))
+                }
+            }
+            ODataAggMethod::Min => {
+                let mut best: Option<&AbapValue> = None;
+                for (r, _, _, _) in entries {
+                    if let Some(fv) = lookup_row_field_fuzzy(r, &agg.field)
+                        && best.is_none_or(|b| fv.abap_cmp(b) == Ordering::Less)
+                    {
+                        best = Some(fv);
+                    }
+                }
+                best.map_or(serde_json::Value::Null, |v| {
+                    abap_to_json_value(v, "", false)
+                })
+            }
+            ODataAggMethod::Max => {
+                let mut best: Option<&AbapValue> = None;
+                for (r, _, _, _) in entries {
+                    if let Some(fv) = lookup_row_field_fuzzy(r, &agg.field)
+                        && best.is_none_or(|b| fv.abap_cmp(b) == Ordering::Greater)
+                    {
+                        best = Some(fv);
+                    }
+                }
+                best.map_or(serde_json::Value::Null, |v| {
+                    abap_to_json_value(v, "", false)
+                })
+            }
+        };
+        out.insert(agg.alias.clone(), val);
+    }
+    Ok(())
+}
+
+fn json_number_clean(n: f64) -> serde_json::Value {
+    let rounded = (n * 1_000_000.0).round() / 1_000_000.0;
+    if (rounded.fract()).abs() < 1e-9 && rounded.abs() < (i64::MAX as f64) {
+        serde_json::json!(rounded as i64)
+    } else {
+        serde_json::json!(rounded)
+    }
+}
+
+fn json_map_get_ci<'a>(
+    m: &'a serde_json::Map<String, serde_json::Value>,
+    key: &str,
+) -> Option<&'a serde_json::Value> {
+    m.get(key).or_else(|| {
+        let norm = normalize_ident(key);
+        m.iter()
+            .find(|(k, _)| normalize_ident(k) == norm)
+            .map(|(_, v)| v)
+    })
+}
+
+fn cmp_json_values(a: Option<&serde_json::Value>, b: Option<&serde_json::Value>) -> Ordering {
+    match (a, b) {
+        (Some(serde_json::Value::Number(x)), Some(serde_json::Value::Number(y))) => x
+            .as_f64()
+            .unwrap_or(0.0)
+            .partial_cmp(&y.as_f64().unwrap_or(0.0))
+            .unwrap_or(Ordering::Equal),
+        (Some(serde_json::Value::String(x)), Some(serde_json::Value::String(y))) => x.cmp(y),
+        (Some(serde_json::Value::Bool(x)), Some(serde_json::Value::Bool(y))) => x.cmp(y),
+        (Some(_), None) => Ordering::Greater,
+        (None, Some(_)) => Ordering::Less,
+        _ => Ordering::Equal,
+    }
+}
+
+fn eval_json_map_value_expr(
+    expr: &ODataValueExpr,
+    m: &serde_json::Map<String, serde_json::Value>,
+) -> serde_json::Value {
+    match expr {
+        ODataValueExpr::Literal(v) => abap_to_json_value(v, "", false),
+        ODataValueExpr::Field(p) => json_map_get_ci(m, p)
+            .cloned()
+            .unwrap_or(serde_json::Value::Null),
+        ODataValueExpr::Arith { op, lhs, rhs } => {
+            let lv = eval_json_map_value_expr(lhs, m).as_f64().unwrap_or(0.0);
+            let rv = eval_json_map_value_expr(rhs, m).as_f64().unwrap_or(0.0);
+            let res = match op {
+                ODataArithOp::Add => lv + rv,
+                ODataArithOp::Sub => lv - rv,
+                ODataArithOp::Mul => lv * rv,
+                ODataArithOp::Div => {
+                    if rv == 0.0 {
+                        0.0
+                    } else {
+                        lv / rv
+                    }
+                }
+                ODataArithOp::Mod => {
+                    if rv == 0.0 {
+                        0.0
+                    } else {
+                        lv % rv
+                    }
+                }
+            };
+            json_number_clean(res)
+        }
+        _ => serde_json::Value::Null,
+    }
+}
+
+fn eval_json_map_filter(
+    filter: &ODataFilter,
+    m: &serde_json::Map<String, serde_json::Value>,
+) -> bool {
+    match filter {
+        ODataFilter::And(a, b) => eval_json_map_filter(a, m) && eval_json_map_filter(b, m),
+        ODataFilter::Or(a, b) => eval_json_map_filter(a, m) || eval_json_map_filter(b, m),
+        ODataFilter::Not(inner) => !eval_json_map_filter(inner, m),
+        ODataFilter::Compare { lhs, op, rhs } => {
+            let lv = eval_json_map_value_expr(lhs, m);
+            let rv = eval_json_map_value_expr(rhs, m);
+            let ord = cmp_json_values(Some(&lv), Some(&rv));
+            match op {
+                DclCompareOp::Eq => ord == Ordering::Equal,
+                DclCompareOp::Ne => ord != Ordering::Equal,
+                DclCompareOp::Lt => ord == Ordering::Less,
+                DclCompareOp::Le => matches!(ord, Ordering::Less | Ordering::Equal),
+                DclCompareOp::Gt => ord == Ordering::Greater,
+                DclCompareOp::Ge => matches!(ord, Ordering::Greater | Ordering::Equal),
+                DclCompareOp::Like => false,
+            }
+        }
+        _ => true,
+    }
+}
+
+fn write_multipart_http_part_with_cid(
+    out: &mut String,
+    boundary: &str,
+    content_id: Option<&str>,
+    resp: &HttpResponseData,
+) {
     let _ = write!(
         out,
-        "--{boundary}\r\nContent-Type: application/http\r\nContent-Transfer-Encoding: binary\r\n\r\nHTTP/1.1 {} {}\r\n",
-        resp.status, resp.reason
+        "--{boundary}\r\nContent-Type: application/http\r\nContent-Transfer-Encoding: binary\r\n"
     );
+    if let Some(cid) = content_id {
+        let _ = write!(out, "Content-ID: {cid}\r\n");
+    }
+    let _ = write!(out, "\r\nHTTP/1.1 {} {}\r\n", resp.status, resp.reason);
     for (k, v) in &resp.headers {
         let _ = write!(out, "{k}: {v}\r\n");
     }
@@ -7678,5 +8606,312 @@ define service ZUI_DCL_O4 {
             .map(|r| r["ordId"].as_str().unwrap().trim().to_string())
             .collect();
         assert_eq!(asp_ids, vec!["O1"]);
+    }
+
+    #[test]
+    fn t8_odata_v4_batch_content_id_apply_compute_prefer_and_draft_admin_data() {
+        let tbl = r#"
+define table z_od9_trv {
+  key travel_id     : abap.char(10) not null;
+      carrier_id    : abap.char(3);
+      connection_id : abap.char(4);
+      price         : abap.dec(10,2);
+      currency_code : abap.cuky(5);
+      description   : abap.char(40);
+      last_changed  : abap.int4;
+}
+"#;
+        let dtbl = r#"
+define table z_od9_dtrv {
+  key travel_id     : abap.char(10) not null;
+      carrier_id    : abap.char(3);
+      connection_id : abap.char(4);
+      price         : abap.dec(10,2);
+      currency_code : abap.cuky(5);
+      description   : abap.char(40);
+      last_changed  : abap.int4;
+      include sych_bdl_draft_admin_inc;
+}
+"#;
+        let cds = r#"
+@AccessControl.authorizationCheck: #NOT_REQUIRED
+define root view entity ZI_OD9_TRV
+  as select from z_od9_trv
+{
+  key travel_id     as TravelId,
+      carrier_id    as CarrierId,
+      connection_id as ConnectionId,
+      price         as Price,
+      currency_code as CurrencyCode,
+      description   as Description,
+      last_changed  as LastChanged
+}
+"#;
+        let bdef = r#"
+managed implementation in class zbp_od9_trv unique;
+strict ( 2 );
+with draft;
+
+define behavior for ZI_OD9_TRV alias Travel
+persistent table z_od9_trv
+draft table z_od9_dtrv
+lock master total etag LastChanged
+etag master LastChanged
+{
+  create;
+  update;
+  delete;
+  draft action Edit;
+  draft action Activate optimized;
+  draft action Discard;
+  draft action Resume;
+  draft determine action Prepare;
+  mapping for z_od9_trv
+  {
+    TravelId     = travel_id;
+    CarrierId    = carrier_id;
+    ConnectionId = connection_id;
+    Price        = price;
+    CurrencyCode = currency_code;
+    Description  = description;
+    LastChanged  = last_changed;
+  }
+}
+"#;
+        let srvd = r#"
+define service ZUI_OD9_O4 {
+  expose ZI_OD9_TRV as Travels;
+}
+"#;
+        let prog = compile_files(vec![
+            ("z_od9_trv.tabl.acds", tbl),
+            ("z_od9_dtrv.tabl.acds", dtbl),
+            ("zi_od9_trv.ddls.asddls", cds),
+            ("zi_od9_trv.bdef.asbdef", bdef),
+            ("zui_od9_o4.srvd.assrvd", srvd),
+        ]);
+        let ctx = RuntimeContext {
+            uname: Some("ALICE".into()),
+            datum: Some("20261231".into()),
+            uzeit: Some("143000".into()),
+            ..RuntimeContext::default()
+        };
+        let mut vm = Vm::with_context(&prog, VmConfig::default(), &ctx);
+
+        // Seed 3 active travels via POST (and test `Prefer: return=minimal` on 3rd!)
+        for (id, carr, conn, price, curr) in [
+            ("T1", "LH", "0400", 100, "EUR"),
+            ("T2", "LH", "0401", 300, "EUR"),
+        ] {
+            let mut req = odata_req("POST", "/odata/v4/ZUI_OD9_O4/Travels");
+            req.body = serde_json::json!({
+                "TravelId": id,
+                "CarrierId": carr,
+                "ConnectionId": conn,
+                "Price": price,
+                "CurrencyCode": curr,
+                "Description": "Seed"
+            })
+            .to_string();
+            let r = vm.handle_odata_request(None, &req, JsonKeyMode::CamelCase);
+            assert_eq!(r.response.status, 201, "{}", r.response.body);
+            assert!(r.response.headers.contains_key("Location"));
+        }
+
+        let mut min_req = odata_req("POST", "/odata/v4/ZUI_OD9_O4/Travels");
+        min_req
+            .headers
+            .insert("Prefer".into(), "return=minimal".into());
+        min_req.body = serde_json::json!({
+            "TravelId": "T3",
+            "CarrierId": "AA",
+            "ConnectionId": "0017",
+            "Price": 500,
+            "CurrencyCode": "USD",
+            "Description": "Minimal"
+        })
+        .to_string();
+        let min_res = vm.handle_odata_request(None, &min_req, JsonKeyMode::CamelCase);
+        assert_eq!(min_res.response.status, 204);
+        assert!(min_res.response.body.is_empty());
+        assert_eq!(
+            min_res
+                .response
+                .headers
+                .get("Preference-Applied")
+                .map(String::as_str),
+            Some("return=minimal")
+        );
+        assert!(min_res.response.headers.contains_key("ETag"));
+
+        // 1. `$apply=filter(...)/groupby((...),aggregate(...))`
+        let mut app_req = odata_req("GET", "/odata/v4/ZUI_OD9_O4/Travels");
+        app_req.query.insert(
+            "$apply".into(),
+            "filter(CurrencyCode eq 'EUR')/groupby((CarrierId),aggregate(Price with sum as TotalPrice,Price with average as AvgPrice,Price with min as MinPrice,Price with max as MaxPrice,ConnectionId with countdistinct as DistinctConns))".into(),
+        );
+        let app_res = vm.handle_odata_request(None, &app_req, JsonKeyMode::CamelCase);
+        assert_eq!(app_res.response.status, 200, "{}", app_res.response.body);
+        let app_json = parse_json(&app_res.response.body);
+        let rows = app_json["value"].as_array().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["CarrierId"], "LH");
+        assert_eq!(rows[0]["TotalPrice"], 400);
+        assert_eq!(rows[0]["AvgPrice"], 200);
+        assert_eq!(rows[0]["MinPrice"].as_f64(), Some(100.0));
+        assert_eq!(rows[0]["MaxPrice"].as_f64(), Some(300.0));
+        assert_eq!(rows[0]["DistinctConns"], 2);
+
+        // 2. `$compute=Price mul 2 as DoublePrice`
+        let mut cmp_req = odata_req("GET", "/odata/v4/ZUI_OD9_O4/Travels");
+        cmp_req
+            .query
+            .insert("$filter".into(), "TravelId eq 'T1'".into());
+        cmp_req
+            .query
+            .insert("$compute".into(), "Price mul 2 as DoublePrice".into());
+        let cmp_res = vm.handle_odata_request(None, &cmp_req, JsonKeyMode::CamelCase);
+        assert_eq!(cmp_res.response.status, 200, "{}", cmp_res.response.body);
+        let cmp_json = parse_json(&cmp_res.response.body);
+        assert_eq!(cmp_json["value"][0]["DoublePrice"], 200);
+
+        // 3. JSON `$batch` with Content-ID `$1` + `dependsOn` + `Prefer: odata.continue-on-error`
+        let mut jbatch = odata_req("POST", "/odata/v4/ZUI_OD9_O4/$batch");
+        jbatch
+            .headers
+            .insert("Content-Type".into(), "application/json".into());
+        jbatch
+            .headers
+            .insert("Prefer".into(), "odata.continue-on-error".into());
+        jbatch.body = serde_json::json!({
+            "requests": [
+                {
+                    "id": "1",
+                    "method": "POST",
+                    "url": "Travels",
+                    "body": { "TravelId": "T4", "CarrierId": "LH", "ConnectionId": "0402", "Price": 150, "CurrencyCode": "EUR", "Description": "CreatedInBatch" }
+                },
+                {
+                    "id": "2",
+                    "dependsOn": ["1"],
+                    "method": "PATCH",
+                    "url": "$1",
+                    "body": { "Description": "PatchedVia$1" }
+                },
+                {
+                    "id": "3",
+                    "method": "GET",
+                    "url": "Travels(TravelId='NO_SUCH_ID',IsActiveEntity=true)"
+                },
+                {
+                    "id": "4",
+                    "method": "GET",
+                    "url": "$1"
+                }
+            ]
+        })
+        .to_string();
+        let jb_res = vm.handle_odata_request(None, &jbatch, JsonKeyMode::CamelCase);
+        assert_eq!(jb_res.response.status, 200, "{}", jb_res.response.body);
+        assert_eq!(
+            jb_res
+                .response
+                .headers
+                .get("Preference-Applied")
+                .map(String::as_str),
+            Some("odata.continue-on-error")
+        );
+        let jb_json = parse_json(&jb_res.response.body);
+        let jresps = jb_json["responses"].as_array().unwrap();
+        assert_eq!(jresps.len(), 4);
+        assert_eq!(jresps[0]["status"], 201);
+        assert_eq!(jresps[1]["status"], 200);
+        assert_eq!(jresps[2]["status"], 404);
+        assert_eq!(jresps[3]["status"], 200);
+        assert_eq!(jresps[3]["body"]["description"], "PatchedVia$1");
+
+        // 4. Multipart `$batch` changeset with `Content-ID: 1` and `$1` reference
+        let mut mbatch = odata_req("POST", "/odata/v4/ZUI_OD9_O4/$batch");
+        mbatch
+            .headers
+            .insert("Content-Type".into(), "multipart/mixed; boundary=b1".into());
+        mbatch.body = concat!(
+            "--b1\r\n",
+            "Content-Type: multipart/mixed; boundary=cs1\r\n\r\n",
+            "--cs1\r\n",
+            "Content-Type: application/http\r\n",
+            "Content-ID: 1\r\n\r\n",
+            "POST Travels HTTP/1.1\r\n",
+            "Content-Type: application/json\r\n\r\n",
+            "{\"TravelId\":\"T5\",\"CarrierId\":\"LH\",\"Price\":250,\"CurrencyCode\":\"EUR\",\"Description\":\"MP\"}\r\n",
+            "--cs1\r\n",
+            "Content-Type: application/http\r\n",
+            "Content-ID: 2\r\n\r\n",
+            "PATCH $1 HTTP/1.1\r\n",
+            "Content-Type: application/json\r\n\r\n",
+            "{\"Description\":\"MP_Patched\"}\r\n",
+            "--cs1--\r\n",
+            "--b1--\r\n"
+        )
+        .into();
+        let mb_res = vm.handle_odata_request(None, &mbatch, JsonKeyMode::CamelCase);
+        assert_eq!(mb_res.response.status, 200);
+        assert!(
+            mb_res.response.body.contains("Content-ID: 1"),
+            "{}",
+            mb_res.response.body
+        );
+        assert!(
+            mb_res.response.body.contains("MP_Patched"),
+            "{}",
+            mb_res.response.body
+        );
+
+        // 5. `DraftAdministrativeData` on draft rows and `$expand=DraftAdministrativeData`
+        let mut dpost = odata_req("POST", "/odata/v4/ZUI_OD9_O4/Travels");
+        dpost.body = serde_json::json!({
+            "TravelId": "TD1",
+            "CarrierId": "LH",
+            "Price": 99,
+            "CurrencyCode": "EUR",
+            "Description": "MyDraft",
+            "IsActiveEntity": false
+        })
+        .to_string();
+        let dp_res = vm.handle_odata_request(None, &dpost, JsonKeyMode::CamelCase);
+        assert_eq!(dp_res.response.status, 201, "{}", dp_res.response.body);
+        let dp_json = parse_json(&dp_res.response.body);
+        assert_eq!(
+            dp_json["DraftAdministrativeData"]["InProcessByUser"],
+            "ALICE"
+        );
+        assert_eq!(
+            dp_json["DraftAdministrativeData"]["DraftIsProcessedByMe"],
+            true
+        );
+
+        let mut dexp = odata_req("GET", "/odata/v4/ZUI_OD9_O4/Travels");
+        dexp.query
+            .insert("$filter".into(), "TravelId eq 'TD1'".into());
+        dexp.query
+            .insert("$expand".into(), "DraftAdministrativeData".into());
+        let de_res = vm.handle_odata_request(None, &dexp, JsonKeyMode::CamelCase);
+        assert_eq!(de_res.response.status, 200, "{}", de_res.response.body);
+        let de_json = parse_json(&de_res.response.body);
+        let admin = &de_json["value"][0]["DraftAdministrativeData"];
+        assert_eq!(admin["InProcessByUser"], "ALICE");
+        assert_eq!(admin["DraftIsProcessedByMe"], true);
+        assert!(
+            admin["CreationDateTime"]
+                .as_str()
+                .unwrap()
+                .contains("2026-12-31")
+        );
+        assert!(
+            admin["LastChangeDateTime"]
+                .as_str()
+                .unwrap()
+                .contains("2026-12-31")
+        );
     }
 }

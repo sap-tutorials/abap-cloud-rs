@@ -1910,6 +1910,340 @@ pub fn compile_query_plan_with_string_params(
     compile_query_plan_to_sql(plan, dialect, &host_vals)
 }
 
+/// Recursively expand any workspace CDS View Entities referenced in `FROM`, `JOIN`, subqueries,
+/// or `UNION` branches into top-level `WITH "<VIEW>" AS ( ... )` CTEs in topological order,
+/// handling diamond dependencies (each view emitted once) and rejecting cycles cleanly.
+pub fn expand_cds_views_as_ctes(
+    prog: &CompiledProgram,
+    plan: &QueryPlan,
+) -> Result<QueryPlan, String> {
+    let mut expanded_ctes: Vec<(String, QueryPlan)> = Vec::new();
+    let mut visiting: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut emitted: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let existing_ctes: std::collections::HashSet<String> = plan
+        .ctes
+        .iter()
+        .map(|(n, _)| n.to_ascii_uppercase())
+        .collect();
+
+    collect_view_ctes_from_plan(
+        prog,
+        plan,
+        &existing_ctes,
+        &mut visiting,
+        &mut emitted,
+        &mut expanded_ctes,
+    )?;
+
+    if expanded_ctes.is_empty() {
+        return Ok(plan.clone());
+    }
+
+    let mut out = plan.clone();
+    let orig_ctes = std::mem::take(&mut out.ctes);
+    expanded_ctes.extend(orig_ctes);
+    out.ctes = expanded_ctes;
+    Ok(out)
+}
+
+/// Compile a named workspace CDS View Entity to parameterized SQL, automatically expanding
+/// any stacked workspace CDS views into `WITH "<VIEW>" AS ( ... )` CTEs.
+pub fn compile_cds_view_to_sql(
+    prog: &CompiledProgram,
+    entity_name: &str,
+    dialect: SqlDialect,
+    raw_params: &HashMap<String, String>,
+) -> Result<CompiledSql, String> {
+    let up = entity_name.trim().to_ascii_uppercase();
+    let Some(view) = prog.cds_views.get(&up) else {
+        return Err(format!("CDS View Entity `{up}` not found in workspace"));
+    };
+    let mut visiting = std::collections::HashSet::new();
+    visiting.insert(up.clone());
+    let mut emitted = std::collections::HashSet::new();
+    let mut expanded_ctes: Vec<(String, QueryPlan)> = Vec::new();
+    let existing_ctes: std::collections::HashSet<String> = view
+        .query
+        .ctes
+        .iter()
+        .map(|(n, _)| n.to_ascii_uppercase())
+        .collect();
+
+    collect_view_ctes_from_plan(
+        prog,
+        &view.query,
+        &existing_ctes,
+        &mut visiting,
+        &mut emitted,
+        &mut expanded_ctes,
+    )?;
+
+    let mut expanded_plan = view.query.clone();
+    if !expanded_ctes.is_empty() {
+        let orig_ctes = std::mem::take(&mut expanded_plan.ctes);
+        expanded_ctes.extend(orig_ctes);
+        expanded_plan.ctes = expanded_ctes;
+    }
+
+    compile_query_plan_with_string_params(&expanded_plan, dialect, raw_params)
+}
+
+fn collect_view_ctes_from_plan(
+    prog: &CompiledProgram,
+    plan: &QueryPlan,
+    local_ctes: &std::collections::HashSet<String>,
+    visiting: &mut std::collections::HashSet<String>,
+    emitted: &mut std::collections::HashSet<String>,
+    out_ctes: &mut Vec<(String, QueryPlan)>,
+) -> Result<(), String> {
+    let mut scoped = local_ctes.clone();
+    for (n, _) in &plan.ctes {
+        scoped.insert(n.to_ascii_uppercase());
+    }
+    for (_, cte_plan) in &plan.ctes {
+        collect_view_ctes_from_plan(prog, cte_plan, &scoped, visiting, emitted, out_ctes)?;
+    }
+    collect_view_ctes_from_source(prog, &plan.from, &scoped, visiting, emitted, out_ctes)?;
+    for j in &plan.joins {
+        collect_view_ctes_from_source(prog, &j.source, &scoped, visiting, emitted, out_ctes)?;
+        collect_view_ctes_from_cond(prog, &j.on, &scoped, visiting, emitted, out_ctes)?;
+    }
+    if let Some(wc) = &plan.where_clause {
+        collect_view_ctes_from_cond(prog, wc, &scoped, visiting, emitted, out_ctes)?;
+    }
+    if let Some(hv) = &plan.having {
+        collect_view_ctes_from_cond(prog, hv, &scoped, visiting, emitted, out_ctes)?;
+    }
+    for u in &plan.unions {
+        collect_view_ctes_from_plan(prog, &u.query, &scoped, visiting, emitted, out_ctes)?;
+    }
+    Ok(())
+}
+
+fn collect_view_ctes_from_source(
+    prog: &CompiledProgram,
+    src: &SqlSource,
+    local_ctes: &std::collections::HashSet<String>,
+    visiting: &mut std::collections::HashSet<String>,
+    emitted: &mut std::collections::HashSet<String>,
+    out_ctes: &mut Vec<(String, QueryPlan)>,
+) -> Result<(), String> {
+    match &src.kind {
+        SqlSourceKind::NamedEntity { name, args } => {
+            let up = name.to_ascii_uppercase();
+            if local_ctes.contains(&up) {
+                return Ok(());
+            }
+            let Some(view) = prog.cds_views.get(&up) else {
+                return Ok(());
+            };
+            if view.is_table_entity || view.is_custom_entity || view.hierarchy.is_some() {
+                return Ok(());
+            }
+            if visiting.contains(&up) {
+                return Err(format!(
+                    "Cyclic CDS view entity dependency detected involving `{up}`"
+                ));
+            }
+            if emitted.contains(&up) {
+                return Ok(());
+            }
+            visiting.insert(up.clone());
+            let mut child_plan = view.query.clone();
+            if !args.is_empty() {
+                let param_map: HashMap<String, SqlExpr> = args
+                    .iter()
+                    .map(|(k, e)| (k.to_ascii_uppercase(), e.clone()))
+                    .collect();
+                substitute_plan_params(&mut child_plan, &param_map);
+            }
+            collect_view_ctes_from_plan(
+                prog,
+                &child_plan,
+                local_ctes,
+                visiting,
+                emitted,
+                out_ctes,
+            )?;
+            visiting.remove(&up);
+            emitted.insert(up.clone());
+            out_ctes.push((up, child_plan));
+            Ok(())
+        }
+        SqlSourceKind::Hierarchy(hspec) => collect_view_ctes_from_source(
+            prog,
+            &hspec.source,
+            local_ctes,
+            visiting,
+            emitted,
+            out_ctes,
+        ),
+        SqlSourceKind::HostTable(_) => Ok(()),
+    }
+}
+
+fn collect_view_ctes_from_cond(
+    prog: &CompiledProgram,
+    cond: &SqlCond,
+    local_ctes: &std::collections::HashSet<String>,
+    visiting: &mut std::collections::HashSet<String>,
+    emitted: &mut std::collections::HashSet<String>,
+    out_ctes: &mut Vec<(String, QueryPlan)>,
+) -> Result<(), String> {
+    match cond {
+        SqlCond::InSubquery { subquery, .. } | SqlCond::Exists { subquery, .. } => {
+            collect_view_ctes_from_plan(prog, subquery, local_ctes, visiting, emitted, out_ctes)
+        }
+        SqlCond::And(a, b) | SqlCond::Or(a, b) => {
+            collect_view_ctes_from_cond(prog, a, local_ctes, visiting, emitted, out_ctes)?;
+            collect_view_ctes_from_cond(prog, b, local_ctes, visiting, emitted, out_ctes)
+        }
+        SqlCond::Not(inner) => {
+            collect_view_ctes_from_cond(prog, inner, local_ctes, visiting, emitted, out_ctes)
+        }
+        _ => Ok(()),
+    }
+}
+
+fn substitute_plan_params(plan: &mut QueryPlan, params: &HashMap<String, SqlExpr>) {
+    for (_, cte) in &mut plan.ctes {
+        substitute_plan_params(cte, params);
+    }
+    for item in &mut plan.projections {
+        if let SelectItem::Expr { expr, .. } = item {
+            substitute_expr_params(expr, params);
+        }
+    }
+    for j in &mut plan.joins {
+        substitute_cond_params(&mut j.on, params);
+    }
+    if let Some(wc) = &mut plan.where_clause {
+        substitute_cond_params(wc, params);
+    }
+    for g in &mut plan.group_by {
+        substitute_expr_params(g, params);
+    }
+    if let Some(hv) = &mut plan.having {
+        substitute_cond_params(hv, params);
+    }
+    for ob in &mut plan.order_by {
+        substitute_expr_params(&mut ob.expr, params);
+    }
+    for u in &mut plan.unions {
+        substitute_plan_params(&mut u.query, params);
+    }
+}
+
+fn substitute_expr_params(expr: &mut SqlExpr, params: &HashMap<String, SqlExpr>) {
+    match expr {
+        SqlExpr::ParameterRef(p) => {
+            if let Some(repl) = params.get(&p.to_ascii_uppercase()) {
+                *expr = repl.clone();
+            }
+        }
+        SqlExpr::Binary { lhs, rhs, .. } => {
+            substitute_expr_params(lhs, params);
+            substitute_expr_params(rhs, params);
+        }
+        SqlExpr::Neg(inner) | SqlExpr::Cast { expr: inner, .. } => {
+            substitute_expr_params(inner, params);
+        }
+        SqlExpr::FuncCall { args, .. } => {
+            for a in args {
+                substitute_expr_params(a, params);
+            }
+        }
+        SqlExpr::NamedFuncCall { named_args, .. } => {
+            for (_, a) in named_args {
+                substitute_expr_params(a, params);
+            }
+        }
+        SqlExpr::Aggregate {
+            arg,
+            separator,
+            order_by,
+            ..
+        } => {
+            if let Some(a) = arg {
+                substitute_expr_params(a, params);
+            }
+            if let Some(s) = separator {
+                substitute_expr_params(s, params);
+            }
+            for ob in order_by {
+                substitute_expr_params(&mut ob.expr, params);
+            }
+        }
+        SqlExpr::CaseSearched {
+            branches,
+            else_expr,
+        } => {
+            for (c, e) in branches {
+                substitute_cond_params(c, params);
+                substitute_expr_params(e, params);
+            }
+            if let Some(el) = else_expr {
+                substitute_expr_params(el, params);
+            }
+        }
+        SqlExpr::CaseSimple {
+            operand,
+            branches,
+            else_expr,
+        } => {
+            substitute_expr_params(operand, params);
+            for (w, t) in branches {
+                substitute_expr_params(w, params);
+                substitute_expr_params(t, params);
+            }
+            if let Some(el) = else_expr {
+                substitute_expr_params(el, params);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn substitute_cond_params(cond: &mut SqlCond, params: &HashMap<String, SqlExpr>) {
+    match cond {
+        SqlCond::Compare { lhs, rhs, .. } => {
+            substitute_expr_params(lhs, params);
+            substitute_expr_params(rhs, params);
+        }
+        SqlCond::Between {
+            expr, low, high, ..
+        } => {
+            substitute_expr_params(expr, params);
+            substitute_expr_params(low, params);
+            substitute_expr_params(high, params);
+        }
+        SqlCond::Like { expr, pattern, .. } => {
+            substitute_expr_params(expr, params);
+            substitute_expr_params(pattern, params);
+        }
+        SqlCond::InList { expr, values, .. } => {
+            substitute_expr_params(expr, params);
+            for v in values {
+                substitute_expr_params(v, params);
+            }
+        }
+        SqlCond::InSubquery { expr, subquery, .. } => {
+            substitute_expr_params(expr, params);
+            substitute_plan_params(subquery, params);
+        }
+        SqlCond::Exists { subquery, .. } => substitute_plan_params(subquery, params),
+        SqlCond::IsNull { expr, .. } | SqlCond::IsInitial { expr, .. } => {
+            substitute_expr_params(expr, params);
+        }
+        SqlCond::And(a, b) | SqlCond::Or(a, b) => {
+            substitute_cond_params(a, params);
+            substitute_cond_params(b, params);
+        }
+        SqlCond::Not(inner) => substitute_cond_params(inner, params),
+        _ => {}
+    }
+}
+
 #[cfg(test)]
 mod gap_sql_compiler_tests {
     use std::collections::HashMap;
@@ -2269,5 +2603,118 @@ mod gap_sql_compiler_tests {
         assert!(sq.sql.contains("STRFTIME('%Y%m%d', DATE("), "sq={}", sq.sql);
         assert!(sq.sql.contains("JULIANDAY("), "sq={}", sq.sql);
         assert!(sq.sql.contains("IN ('KWD', 'BHD'"), "sq={}", sq.sql);
+    }
+
+    #[test]
+    fn compile_cds_view_to_sql_expands_stacked_diamond_ctes_and_rejects_cycles() {
+        use crate::{compile_cds_view_to_sql, compile_workspace};
+        use abap_cloud_hir::{SourceFileInput, lower_workspace};
+
+        let files = vec![
+            SourceFileInput {
+                name: "zi_base_fl.ddls.asddls".into(),
+                content: r#"
+@AccessControl.authorizationCheck: #NOT_REQUIRED
+define view entity ZI_BASE_FL as select from /dmo/flight {
+  key carrier_id as CarrierId,
+  key connection_id as ConnectionId,
+      price as Price
+}
+"#
+                .into(),
+            },
+            SourceFileInput {
+                name: "zi_left_fl.ddls.asddls".into(),
+                content: r#"
+@AccessControl.authorizationCheck: #NOT_REQUIRED
+define view entity ZI_LEFT_FL as select from ZI_BASE_FL {
+  key CarrierId,
+      Price
+} where Price > 100
+"#
+                .into(),
+            },
+            SourceFileInput {
+                name: "zi_right_fl.ddls.asddls".into(),
+                content: r#"
+@AccessControl.authorizationCheck: #NOT_REQUIRED
+define view entity ZI_RIGHT_FL as select from ZI_BASE_FL {
+  key CarrierId,
+      ConnectionId
+}
+"#
+                .into(),
+            },
+            SourceFileInput {
+                name: "zi_diamond_fl.ddls.asddls".into(),
+                content: r#"
+@AccessControl.authorizationCheck: #NOT_REQUIRED
+define view entity ZI_DIAMOND_FL
+  as select from ZI_LEFT_FL as L
+  inner join ZI_RIGHT_FL as R on L.CarrierId = R.CarrierId
+{
+  key L.CarrierId as CarrierId,
+      L.Price as Price,
+      R.ConnectionId as ConnectionId
+}
+"#
+                .into(),
+            },
+        ];
+        let ws = lower_workspace(&files);
+        assert!(!ws.has_errors(), "{:?}", ws.diagnostics);
+        let prog = compile_workspace(&ws);
+
+        for dialect in [SqlDialect::Sqlite, SqlDialect::Postgres, SqlDialect::Hana] {
+            let compiled =
+                compile_cds_view_to_sql(&prog, "ZI_DIAMOND_FL", dialect, &HashMap::new())
+                    .expect("compile diamond");
+            assert!(
+                compiled.sql.starts_with("WITH "),
+                "expected CTE expansion for {dialect:?}: {}",
+                compiled.sql
+            );
+            let base_pos = compiled
+                .sql
+                .find("\"ZI_BASE_FL\" AS (")
+                .expect("ZI_BASE_FL CTE");
+            let left_pos = compiled
+                .sql
+                .find("\"ZI_LEFT_FL\" AS (")
+                .expect("ZI_LEFT_FL CTE");
+            let right_pos = compiled
+                .sql
+                .find("\"ZI_RIGHT_FL\" AS (")
+                .expect("ZI_RIGHT_FL CTE");
+            // Topological order + diamond deduplication (ZI_BASE_FL emitted exactly once before both dependents)
+            assert!(
+                base_pos < left_pos && base_pos < right_pos,
+                "{}",
+                compiled.sql
+            );
+            assert_eq!(
+                compiled.sql.matches("\"ZI_BASE_FL\" AS (").count(),
+                1,
+                "diamond base CTE must not be duplicated"
+            );
+        }
+
+        // Cycle detection
+        let cyc_files = vec![
+            SourceFileInput {
+                name: "zi_cyc_a.ddls.asddls".into(),
+                content: "@AccessControl.authorizationCheck: #NOT_REQUIRED\ndefine view entity ZI_CYC_A as select from ZI_CYC_B { key id as Id }".into(),
+            },
+            SourceFileInput {
+                name: "zi_cyc_b.ddls.asddls".into(),
+                content: "@AccessControl.authorizationCheck: #NOT_REQUIRED\ndefine view entity ZI_CYC_B as select from ZI_CYC_A { key Id as id }".into(),
+            },
+        ];
+        let cyc_ws = lower_workspace(&cyc_files);
+        let cyc_prog = compile_workspace(&cyc_ws);
+        let err =
+            compile_cds_view_to_sql(&cyc_prog, "ZI_CYC_A", SqlDialect::Sqlite, &HashMap::new())
+                .expect_err("expected cycle error");
+        assert!(err.to_ascii_lowercase().contains("cyclic"), "err={err}");
     }
 }

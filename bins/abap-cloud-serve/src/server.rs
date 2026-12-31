@@ -501,6 +501,7 @@ fn build_request_context(
         mandt: find_hdr("x-tenant").or(jwt_tenant),
         datum: Some(datum),
         uzeit: Some(uzeit),
+        timezone: None,
         langu: find_hdr("accept-language")
             .and_then(|s| s.chars().next())
             .map(|c| c.to_ascii_uppercase().to_string()),

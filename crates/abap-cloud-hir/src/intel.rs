@@ -2501,8 +2501,8 @@ pub fn hover_at(
     let u16_map = Utf16Map::new(text);
     let byte_pos = utf16_to_byte_offset(text, utf16_offset);
 
-    if detect_cds_dialect_with_content(&file.name, text).is_some() {
-        return None;
+    if let Some(dialect) = detect_cds_dialect_with_content(&file.name, text) {
+        return hover_cds_at(files, &file.name, text, &u16_map, byte_pos, dialect);
     }
 
     let (word_start, word_end) = ident_bounds_at(text, byte_pos)?;
@@ -2615,6 +2615,902 @@ pub fn hover_at(
             category: "interface".into(),
             documentation: None,
             fields: methods,
+        });
+    }
+
+    None
+}
+
+// ─── 4b. CDS Hover Intelligence (`DDLS`, `BDEF`, `DDLX`, `DCLS`, `SRVD`) ─────
+
+fn cds_annotation_bounds_at(text: &str, byte_pos: usize) -> Option<(usize, usize)> {
+    let bytes = text.as_bytes();
+    if bytes.is_empty() {
+        return None;
+    }
+    let pos = byte_pos.min(bytes.len().saturating_sub(1));
+    let is_ann_char = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'@');
+    let mut probe = pos;
+    if !is_ann_char(bytes[probe]) {
+        if probe > 0 && is_ann_char(bytes[probe - 1]) {
+            probe -= 1;
+        } else {
+            return None;
+        }
+    }
+    let mut start = probe;
+    while start > 0 && is_ann_char(bytes[start - 1]) && bytes[start] != b'@' {
+        start -= 1;
+    }
+    if bytes[start] != b'@' {
+        return None;
+    }
+    let mut end = probe + 1;
+    while end < bytes.len()
+        && (bytes[end].is_ascii_alphanumeric() || matches!(bytes[end], b'_' | b'.'))
+    {
+        end += 1;
+    }
+    if end <= start + 1 {
+        return None;
+    }
+    Some((start, end))
+}
+
+fn cds_ident_bounds_at(text: &str, byte_pos: usize) -> Option<(usize, usize)> {
+    let bytes = text.as_bytes();
+    if bytes.is_empty() {
+        return None;
+    }
+    let is_id = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'/');
+    let mut pos = byte_pos.min(bytes.len());
+    if pos == bytes.len() || !is_id(bytes[pos]) {
+        if pos > 0 && is_id(bytes[pos - 1]) {
+            pos -= 1;
+        } else {
+            return None;
+        }
+    }
+    let mut start = pos;
+    while start > 0 && is_id(bytes[start - 1]) {
+        start -= 1;
+    }
+    let mut end = pos + 1;
+    while end < bytes.len() && is_id(bytes[end]) {
+        end += 1;
+    }
+    if start >= end {
+        return None;
+    }
+    Some((start, end))
+}
+
+fn cds_annotation_doc(ann: &str) -> (&'static str, String) {
+    let clean = ann.trim_start_matches('@');
+    let low = clean.to_ascii_lowercase();
+    let exact: Option<&'static str> = match low.as_str() {
+        "accesscontrol.authorizationcheck" => Some(
+            "Controls CDS Access Control (DCL) evaluation for this entity: `#CHECK` (enforce DCL roles), `#NOT_REQUIRED` (bypass DCL), `#NOT_ALLOWED` (forbid DCL roles), or `#PRIVILEGED_ONLY` (require `WITH PRIVILEGED ACCESS`).",
+        ),
+        "endusertext.label" => Some(
+            "Short human-readable UI label displayed in Fiori Elements list headers, form fields, and ADT Data Preview.",
+        ),
+        "endusertext.quickinfo" => {
+            Some("Tooltip / quick-info text shown on hover in SAP Fiori Elements UIs.")
+        }
+        "metadata.allowextensions" => Some(
+            "Allows separate CDS Metadata Extension (`.ddlx`) files to layer `@UI` / `@Consumption` annotations onto this entity.",
+        ),
+        "metadata.ignorepropagatedannotations" => Some(
+            "When `true`, prevents automatic propagation of annotations from underlying data sources.",
+        ),
+        "metadata.layer" => Some(
+            "Declares the precedence layer of a Metadata Extension (`#CORE`, `#INDUSTRY`, `#LOCALIZATION`, `#PARTNER`, `#CUSTOMER`).",
+        ),
+        "semantics.amount.currencycode" => Some(
+            "Links a monetary amount column to its currency key (`CUKY`) element for currency-aware display and OData formatting.",
+        ),
+        "semantics.quantity.unitofmeasure" => {
+            Some("Links a quantity column to its unit-of-measure (`UNIT`) element.")
+        }
+        "semantics.currencycode" => Some("Marks an element as an ISO currency key (`CUKY`)."),
+        "semantics.unitofmeasure" => Some("Marks an element as a unit-of-measure key (`UNIT`)."),
+        "semantics.systemdatetime.createdat"
+        | "semantics.systemdatetime.lastchangedat"
+        | "semantics.systemdatetime.localinstancelastchangedat" => Some(
+            "System-managed RAP timestamp field automatically stamped on create/update and commonly used as `etag master` or `total etag`.",
+        ),
+        "semantics.user.createdby" | "semantics.user.lastchangedby" => Some(
+            "System-managed user audit field automatically populated with `sy-uname` by the RAP framework.",
+        ),
+        "semantics.largeobject" => Some(
+            "Configures binary/stream Large Object (LOB) attachment metadata (`mimeType`, `fileName`, `contentDispositionPreference`).",
+        ),
+        "ui.lineitem" => Some(
+            "Defines a column (and optional inline action) in a Fiori Elements List Report table (`position`, `importance`, `label`, `criticality`).",
+        ),
+        "ui.identification" => {
+            Some("Defines a field or action button inside an Object Page identification section.")
+        }
+        "ui.selectionfield" => {
+            Some("Adds this element to the Fiori Elements List Report filter bar (`position`).")
+        }
+        "ui.facet" => Some(
+            "Defines Object Page sections and navigation facets (`#IDENTIFICATION_REFERENCE`, `#LINEITEM_REFERENCE`, `#COLLECTION`).",
+        ),
+        "ui.headerinfo" => Some(
+            "Configures the Fiori Elements Object Page header title, typeName, typeNamePlural, and description.",
+        ),
+        "ui.hidden" => Some(
+            "Hides an element from Fiori Elements UI rendering while keeping it in the OData payload.",
+        ),
+        "objectmodel.query.implementedby" => Some(
+            "Binds a CDS Custom Entity to an ABAP Cloud query provider class (`'ABAP:ZCL_...'`) implementing `IF_RAP_QUERY_PROVIDER`.",
+        ),
+        "objectmodel.virtualelementcalculatedby" => Some(
+            "Calculates a virtual CDS element at read time using an ABAP class (`'ABAP:ZCL_...'`) implementing `IF_SADL_EXIT_CALC_ELEMENT_READ`.",
+        ),
+        "objectmodel.text.element" => Some(
+            "Associates a key/code element with its descriptive text element for Fiori Elements text arrangement.",
+        ),
+        "objectmodel.usageType" | "objectmodel.usagetype" => Some(
+            "Declares expected data class, size category, and service quality for a CDS view entity.",
+        ),
+        "search.searchable" => Some(
+            "Enables free-text `$search` across elements annotated with `@Search.defaultSearchElement`.",
+        ),
+        "search.defaultsearchelement" => {
+            Some("Includes this element in OData `$search` free-text matching.")
+        }
+        "search.fuzzinessthreshold" => {
+            Some("Sets fuzzy matching tolerance (`0.0`–`1.0`) for `@Search.defaultSearchElement`.")
+        }
+        "consumption.valuehelpdefinition" => Some(
+            "Binds a Fiori Elements value help (`F4`) popup to a target CDS entity and element.",
+        ),
+        "consumption.filter" => Some(
+            "Configures filter bar behavior for an element (`selectionType`, `mandatory`, `defaultValue`).",
+        ),
+        "consumption.semanticobject" => {
+            Some("Enables intent-based Fiori Launchpad navigation for this element.")
+        }
+        "aggregation.default" | "defaultaggregation" => Some(
+            "Specifies the default analytical aggregation behavior (`#SUM`, `#AVG`, `#MIN`, `#MAX`, `#COUNT_DISTINCT`, `#NONE`).",
+        ),
+        "analytics.datacategory" => Some(
+            "Classifies a CDS view for analytical queries (`#CUBE`, `#DIMENSION`, `#FACT`, `#AGGREGATIONLEVEL`).",
+        ),
+        "analytics.query" => Some("Marks a CDS view entity as an analytical query view."),
+        "mappingrole" => {
+            Some("Marks a CDS Access Control (`DEFINE ROLE`) as active for authorization mapping.")
+        }
+        _ => None,
+    };
+
+    if let Some(doc) = exact {
+        return ("annotation", doc.to_string());
+    }
+
+    let ns = low.split('.').next().unwrap_or("");
+    let ns_doc = match ns {
+        "accesscontrol" => {
+            "CDS Access Control (`@AccessControl.*`) annotation governing DCL authorization checks."
+        }
+        "ui" => {
+            "SAP Fiori Elements UI (`@UI.*`) annotation controlling List Report and Object Page presentation."
+        }
+        "semantics" => {
+            "ABAP CDS Semantics (`@Semantics.*`) annotation declaring currency, unit, audit, or LOB semantics."
+        }
+        "endusertext" => {
+            "End-user text (`@EndUserText.*`) annotation supplying translatable labels and tooltips."
+        }
+        "objectmodel" => {
+            "RAP / SADL Object Model (`@ObjectModel.*`) annotation controlling query providers, virtual elements, text associations, and semantic keys."
+        }
+        "search" => {
+            "Enterprise Search (`@Search.*`) annotation configuring free-text `$search` fields and fuzziness."
+        }
+        "consumption" => {
+            "Consumption (`@Consumption.*`) annotation configuring value helps, filters, and semantic object navigation."
+        }
+        "metadata" => {
+            "CDS Metadata (`@Metadata.*`) annotation controlling metadata extension layering and annotation propagation."
+        }
+        "aggregation" | "defaultaggregation" => {
+            "Analytical Aggregation (`@Aggregation.*`) annotation specifying default rollup behavior."
+        }
+        "analytics" => {
+            "SAP Analytics (`@Analytics.*`) annotation defining analytical data categories and query capabilities."
+        }
+        "abapcatalog" => "ABAP Dictionary (`@AbapCatalog.*`) catalog metadata annotation.",
+        "vdm" => {
+            "Virtual Data Model (`@VDM.*`) classification annotation (`#BASIC`, `#COMPOSITE`, `#CONSUMPTION`)."
+        }
+        "odata" => "OData (`@OData.*`) service exposure and entity-set annotation.",
+        _ => "ABAP CDS metadata annotation.",
+    };
+    ("annotation", ns_doc.to_string())
+}
+
+struct EntityHoverData {
+    signature: String,
+    category: String,
+    doc: Option<String>,
+    fields: Vec<(String, String)>,
+}
+
+fn entity_fields_for_hover(ws: &HirWorkspace, entity_upper: &str) -> Option<EntityHoverData> {
+    if let Some(view) = ws.cds_views.iter().find(|v| v.name == entity_upper) {
+        let kind = if view.hierarchy.is_some() {
+            "CDS hierarchy"
+        } else if view.is_custom_entity {
+            "CDS custom entity"
+        } else if view.is_table_entity {
+            "CDS table entity"
+        } else if view.is_root {
+            "CDS root view entity"
+        } else {
+            "CDS view entity"
+        };
+        let fields: Vec<(String, String)> = view
+            .row_type
+            .fields
+            .iter()
+            .map(|f| {
+                let disp = view
+                    .field_display_names
+                    .get(&f.name)
+                    .cloned()
+                    .unwrap_or_else(|| f.name.to_ascii_lowercase());
+                (disp, f.ty.label())
+            })
+            .collect();
+        let mut doc_parts = Vec::new();
+        if let Some(lbl) = &view.label {
+            doc_parts.push(lbl.clone());
+        }
+        if let Some(prov) = &view.custom_query_provider {
+            doc_parts.push(format!("Query provider: `{prov}`."));
+        }
+        if !view.params.is_empty() {
+            let pnames: Vec<String> = view
+                .params
+                .iter()
+                .map(|p| format!("{}: {}", p.name.to_ascii_lowercase(), p.ty.label()))
+                .collect();
+            doc_parts.push(format!("Parameters: `{}`.", pnames.join(", ")));
+        }
+        let doc = (!doc_parts.is_empty()).then(|| doc_parts.join("\n"));
+        return Some(EntityHoverData {
+            signature: format!("{kind} {}", view.name),
+            category: kind.into(),
+            doc,
+            fields,
+        });
+    }
+
+    if let Some(tbl) = ws.extra_tables.iter().find(|t| t.name == entity_upper) {
+        let fields: Vec<(String, String)> = tbl
+            .row_type
+            .fields
+            .iter()
+            .map(|f| {
+                let is_key = tbl.key_fields.iter().any(|k| k == &f.name);
+                let lbl = if is_key {
+                    format!("{} (key)", f.ty.label())
+                } else {
+                    f.ty.label()
+                };
+                (f.name.to_ascii_lowercase(), lbl)
+            })
+            .collect();
+        let doc = if tbl.key_fields.is_empty() {
+            Some("Workspace DDIC structure / table.".into())
+        } else {
+            Some(format!(
+                "Workspace DDIC table (keys: {}).",
+                tbl.key_fields.join(", ")
+            ))
+        };
+        return Some(EntityHoverData {
+            signature: format!("DDIC table {}", tbl.name),
+            category: "DDIC table".into(),
+            doc,
+            fields,
+        });
+    }
+
+    if let Some(dmo) = crate::dmo_schema::builtin_dmo_schemas()
+        .into_iter()
+        .find(|t| t.name == entity_upper)
+    {
+        let fields: Vec<(String, String)> = dmo
+            .row_type
+            .fields
+            .iter()
+            .map(|f| {
+                let is_key = dmo.key_fields.iter().any(|k| k == &f.name);
+                let lbl = if is_key {
+                    format!("{} (key)", f.ty.label())
+                } else {
+                    f.ty.label()
+                };
+                (f.name.to_ascii_lowercase(), lbl)
+            })
+            .collect();
+        let doc = Some(format!(
+            "Built-in `/DMO/` Flight Reference entity (keys: {}).",
+            dmo.key_fields.join(", ")
+        ));
+        return Some(EntityHoverData {
+            signature: format!("table {}", dmo.name),
+            category: "DDIC table".into(),
+            doc,
+            fields,
+        });
+    }
+
+    None
+}
+
+fn find_ddlx_target_entity(text: &str) -> Option<String> {
+    let words: Vec<&str> = text
+        .split(|c: char| c.is_whitespace() || matches!(c, '{' | '}' | ';'))
+        .filter(|w| !w.is_empty())
+        .collect();
+    for w in words.windows(3) {
+        if w[0].eq_ignore_ascii_case("annotate")
+            && (w[1].eq_ignore_ascii_case("view") || w[1].eq_ignore_ascii_case("entity"))
+        {
+            return Some(w[2].trim().to_ascii_uppercase());
+        }
+    }
+    None
+}
+
+fn format_ui_field_annotations(ui: &crate::ddlx_lower::UiFieldAnnotation) -> Vec<String> {
+    let mut notes = Vec::new();
+    if let Some(lbl) = &ui.label {
+        notes.push(format!("@EndUserText.label: '{lbl}'"));
+    }
+    if let Some(pos) = ui.line_item_position {
+        notes.push(format!("@UI.lineItem.position: {pos}"));
+    }
+    if let Some(pos) = ui.identification_position {
+        notes.push(format!("@UI.identification.position: {pos}"));
+    }
+    if let Some(pos) = ui.selection_field_position {
+        notes.push(format!("@UI.selectionField.position: {pos}"));
+    }
+    if ui.hidden {
+        notes.push("@UI.hidden: true".into());
+    }
+    if let Some(cc) = &ui.currency_code_field {
+        notes.push(format!("@Semantics.amount.currencyCode: '{cc}'"));
+    }
+    if let Some(uom) = &ui.unit_of_measure_field {
+        notes.push(format!("@Semantics.quantity.unitOfMeasure: '{uom}'"));
+    }
+    if let Some(vh) = &ui.value_help {
+        notes.push(format!(
+            "@Consumption.valueHelpDefinition: {}.{}",
+            vh.entity_name, vh.element
+        ));
+    }
+    notes
+}
+
+fn extract_source_assoc_cardinality(text: &str, assoc_name: &str) -> Option<String> {
+    let lower_text = text.to_ascii_lowercase();
+    let needle = format!("as {}", assoc_name.to_ascii_lowercase());
+    let pos = lower_text.find(&needle)?;
+    let prefix = &text[..pos];
+    let open = prefix.rfind('[')?;
+    let close = prefix[open..].find(']')?;
+    let card = prefix[open..=open + close].trim();
+    if card.len() <= 16 {
+        Some(card.to_string())
+    } else {
+        None
+    }
+}
+
+fn hover_cds_at(
+    files: &[SourceFileInput],
+    active_file: &str,
+    text: &str,
+    u16_map: &Utf16Map,
+    byte_pos: usize,
+    dialect: abap_cloud_syntax::cds::Dialect,
+) -> Option<HoverInfo> {
+    // 1. `@Annotation` hover (works across DDLS, DDLX, BDEF, DCLS, SRVD)
+    if let Some((a_start, a_end)) = cds_annotation_bounds_at(text, byte_pos) {
+        let ann = &text[a_start..a_end];
+        let (cat, doc) = cds_annotation_doc(ann);
+        return Some(HoverInfo {
+            start_utf16: u16_map.byte_to_utf16(a_start as u32),
+            end_utf16: u16_map.byte_to_utf16(a_end as u32),
+            signature: ann.to_string(),
+            category: cat.into(),
+            documentation: Some(doc),
+            fields: Vec::new(),
+        });
+    }
+
+    let (word_start, word_end) = cds_ident_bounds_at(text, byte_pos)?;
+    let word = &text[word_start..word_end];
+    let up = word.to_ascii_uppercase();
+    let start_utf16 = u16_map.byte_to_utf16(word_start as u32);
+    let end_utf16 = u16_map.byte_to_utf16(word_end as u32);
+
+    let ws = lower_workspace(files);
+
+    // 2. BDEF-specific hover (entities, actions, functions, determinations, validations, events)
+    if dialect == abap_cloud_syntax::cds::Dialect::Bdef {
+        let active_bdefs: Vec<&crate::rap_ir::RapBdef> = ws
+            .bdefs
+            .iter()
+            .filter(|b| b.loc.file.eq_ignore_ascii_case(active_file))
+            .collect();
+        let search_bdefs: Vec<&crate::rap_ir::RapBdef> = if active_bdefs.is_empty() {
+            ws.bdefs.iter().collect()
+        } else {
+            active_bdefs
+        };
+
+        for bdef in &search_bdefs {
+            let bdef_kind = if bdef.is_interface {
+                "interface BDEF"
+            } else if bdef.is_projection {
+                "projection BDEF"
+            } else if bdef.is_unmanaged {
+                "unmanaged BDEF"
+            } else if bdef.managed {
+                "managed BDEF"
+            } else {
+                "BDEF"
+            };
+            for ent in &bdef.entities {
+                if ent.entity_name == up || ent.alias == up {
+                    let mut fields = Vec::new();
+                    if ent.has_create {
+                        fields.push(("create".into(), "standard operation".into()));
+                    }
+                    if ent.has_update {
+                        fields.push(("update".into(), "standard operation".into()));
+                    }
+                    if ent.has_delete {
+                        fields.push(("delete".into(), "standard operation".into()));
+                    }
+                    for a in &ent.actions {
+                        fields.push((a.name.to_ascii_lowercase(), "action".into()));
+                    }
+                    for f in &ent.functions {
+                        fields.push((f.name.to_ascii_lowercase(), "function".into()));
+                    }
+                    for d in &ent.determinations {
+                        fields.push((d.name.to_ascii_lowercase(), "determination".into()));
+                    }
+                    for v in &ent.validations {
+                        fields.push((v.name.to_ascii_lowercase(), "validation".into()));
+                    }
+                    let mut docs = vec![format!("Defined in {bdef_kind} `{}`.", bdef.root_entity)];
+                    if let Some(pt) = &ent.persistent_table {
+                        docs.push(format!("Persistent table: `{pt}`."));
+                    }
+                    if let Some(dt) = &ent.draft_table {
+                        docs.push(format!("Draft table: `{dt}`."));
+                    }
+                    if let Some(em) = &ent.etag_master {
+                        docs.push(format!("ETag master: `{em}`."));
+                    } else if let Some(ed) = &ent.etag_dependent_by {
+                        docs.push(format!("ETag dependent by `{ed}`."));
+                    }
+                    if let Some(ad) = &ent.auth_dependent_by {
+                        docs.push(format!("Authorization dependent by `{ad}`."));
+                    }
+                    return Some(HoverInfo {
+                        start_utf16,
+                        end_utf16,
+                        signature: format!(
+                            "define behavior for {} alias {}",
+                            ent.entity_name, ent.alias
+                        ),
+                        category: "RAP behavior entity".into(),
+                        documentation: Some(docs.join(" ")),
+                        fields,
+                    });
+                }
+
+                if let Some(act) = ent.actions.iter().find(|a| a.name == up) {
+                    let mut sig = String::new();
+                    if act.is_static {
+                        sig.push_str("static ");
+                    }
+                    if act.is_internal {
+                        sig.push_str("internal ");
+                    }
+                    if act.is_factory {
+                        sig.push_str("factory ");
+                    }
+                    sig.push_str("action ");
+                    sig.push_str(word);
+                    if let Some(pe) = &act.param_entity {
+                        sig.push_str(&format!(" parameter {pe}"));
+                    }
+                    let card = act.result_cardinality.as_deref().unwrap_or("[1]");
+                    if act.returns_self {
+                        sig.push_str(&format!(" result {card} $self"));
+                    } else if let Some(re) = &act.result_entity {
+                        sig.push_str(&format!(" result {card} {re}"));
+                    }
+                    let mut docs = vec![format!("Action on RAP entity `{}`.", ent.entity_name)];
+                    if act.has_instance_features {
+                        docs.push("Dynamic instance feature control enabled.".into());
+                    }
+                    if let Some(df) = &act.default_function {
+                        docs.push(format!("Default function: `{df}`."));
+                    }
+                    return Some(HoverInfo {
+                        start_utf16,
+                        end_utf16,
+                        signature: sig,
+                        category: "RAP action".into(),
+                        documentation: Some(docs.join(" ")),
+                        fields: Vec::new(),
+                    });
+                }
+
+                if let Some(func) = ent.functions.iter().find(|f| f.name == up) {
+                    let mut sig = String::new();
+                    if func.is_static {
+                        sig.push_str("static ");
+                    }
+                    if func.is_internal {
+                        sig.push_str("internal ");
+                    }
+                    sig.push_str("function ");
+                    sig.push_str(word);
+                    if let Some(pe) = &func.parameter_entity {
+                        sig.push_str(&format!(" parameter {pe}"));
+                    }
+                    let card = func.result_cardinality.as_deref().unwrap_or("[1]");
+                    if func.result_self {
+                        sig.push_str(&format!(" result {card} $self"));
+                    } else if let Some(re) = &func.result_entity {
+                        sig.push_str(&format!(" result {card} {re}"));
+                    }
+                    return Some(HoverInfo {
+                        start_utf16,
+                        end_utf16,
+                        signature: sig,
+                        category: "RAP function".into(),
+                        documentation: Some(format!(
+                            "Read-only RAP function on entity `{}`.",
+                            ent.entity_name
+                        )),
+                        fields: Vec::new(),
+                    });
+                }
+
+                if let Some(det) = ent.determinations.iter().find(|d| d.name == up) {
+                    let timing = if det.on_save { "on save" } else { "on modify" };
+                    let mut triggers = Vec::new();
+                    if det.on_create {
+                        triggers.push("create".to_string());
+                    }
+                    if det.on_update {
+                        triggers.push("update".to_string());
+                    }
+                    if det.on_delete {
+                        triggers.push("delete".to_string());
+                    }
+                    for tf in &det.trigger_fields {
+                        triggers.push(format!("field {tf}"));
+                    }
+                    return Some(HoverInfo {
+                        start_utf16,
+                        end_utf16,
+                        signature: format!(
+                            "determination {word} on {timing} {{ {} }}",
+                            triggers.join("; ")
+                        ),
+                        category: "RAP determination".into(),
+                        documentation: Some(format!(
+                            "Determination on RAP entity `{}` executed {timing}.",
+                            ent.entity_name
+                        )),
+                        fields: Vec::new(),
+                    });
+                }
+
+                if let Some(val) = ent.validations.iter().find(|v| v.name == up) {
+                    let mut triggers = Vec::new();
+                    if val.on_create {
+                        triggers.push("create".to_string());
+                    }
+                    if val.on_update {
+                        triggers.push("update".to_string());
+                    }
+                    if val.on_delete {
+                        triggers.push("delete".to_string());
+                    }
+                    for tf in &val.trigger_fields {
+                        triggers.push(format!("field {tf}"));
+                    }
+                    return Some(HoverInfo {
+                        start_utf16,
+                        end_utf16,
+                        signature: format!(
+                            "validation {word} on save {{ {} }}",
+                            triggers.join("; ")
+                        ),
+                        category: "RAP validation".into(),
+                        documentation: Some(format!(
+                            "Save-time validation on RAP entity `{}`.",
+                            ent.entity_name
+                        )),
+                        fields: Vec::new(),
+                    });
+                }
+
+                if let Some(ev) = ent.events.iter().find(|e| e.name == up) {
+                    let sig = match &ev.param_entity {
+                        Some(p) => format!("event {word} parameter {p}"),
+                        None => format!("event {word}"),
+                    };
+                    return Some(HoverInfo {
+                        start_utf16,
+                        end_utf16,
+                        signature: sig,
+                        category: "RAP business event".into(),
+                        documentation: Some(format!(
+                            "Business event declared on RAP entity `{}`.",
+                            ent.entity_name
+                        )),
+                        fields: Vec::new(),
+                    });
+                }
+            }
+        }
+    }
+
+    // 3. Association hover (`_Customer`, `_Booking`, etc.)
+    if up.starts_with('_') {
+        let active_views: Vec<&crate::sql_ir::CdsViewDef> = ws
+            .cds_views
+            .iter()
+            .filter(|v| v.loc.file.eq_ignore_ascii_case(active_file))
+            .collect();
+        for view in active_views.into_iter().chain(ws.cds_views.iter()) {
+            if let Some(assoc) = view.query.associations.iter().find(|a| a.name == up) {
+                let card = extract_source_assoc_cardinality(text, word).unwrap_or_else(|| {
+                    if assoc.is_to_one {
+                        "[1..1]".into()
+                    } else {
+                        "[0..*]".into()
+                    }
+                });
+                let kind_kw = if assoc.is_composition {
+                    "composition"
+                } else if assoc.is_to_parent {
+                    "association to parent"
+                } else {
+                    "association"
+                };
+                let target_fields = entity_fields_for_hover(&ws, &assoc.target)
+                    .map(|e| e.fields)
+                    .unwrap_or_default();
+                let mut doc = format!("Target entity: `{}` (cardinality `{card}`).", assoc.target);
+                if assoc.default_filter.is_some() {
+                    doc.push_str(" Has default filter.");
+                }
+                return Some(HoverInfo {
+                    start_utf16,
+                    end_utf16,
+                    signature: format!("{kind_kw} {card} to {} as {word}", assoc.target),
+                    category: "CDS association".into(),
+                    documentation: Some(doc),
+                    fields: target_fields,
+                });
+            }
+        }
+        for bdef in &ws.bdefs {
+            for ent in &bdef.entities {
+                if let Some(assoc) = ent.associations.iter().find(|a| a.name == up) {
+                    let target_fields = entity_fields_for_hover(&ws, &assoc.target_entity)
+                        .map(|e| e.fields)
+                        .unwrap_or_default();
+                    return Some(HoverInfo {
+                        start_utf16,
+                        end_utf16,
+                        signature: format!("association {word} -> {}", assoc.target_entity),
+                        category: "RAP association".into(),
+                        documentation: Some(format!(
+                            "Association from `{}` to `{}`{}.",
+                            ent.entity_name,
+                            assoc.target_entity,
+                            if assoc.has_create {
+                                " (create enabled)"
+                            } else {
+                                ""
+                            }
+                        )),
+                        fields: target_fields,
+                    });
+                }
+            }
+        }
+    }
+
+    // 4. CDS View Entity / DDIC Table / Built-in `/DMO/*` entity hover
+    if let Some(eh) = entity_fields_for_hover(&ws, &up) {
+        return Some(HoverInfo {
+            start_utf16,
+            end_utf16,
+            signature: eh.signature,
+            category: eh.category,
+            documentation: eh.doc,
+            fields: eh.fields,
+        });
+    }
+
+    // 5. Service definition hover (`SRVD`)
+    if let Some(srv) = ws.services.iter().find(|s| s.name == up) {
+        let fields: Vec<(String, String)> = srv
+            .exposures
+            .iter()
+            .map(|e| (e.alias.clone(), e.entity_name.clone()))
+            .collect();
+        return Some(HoverInfo {
+            start_utf16,
+            end_utf16,
+            signature: format!("define service {}", srv.name),
+            category: "CDS service definition".into(),
+            documentation: Some(format!("Exposes {} CDS entities.", srv.exposures.len())),
+            fields,
+        });
+    }
+
+    // 6. Field / element / parameter hover inside DDLS or DDLX
+    if dialect == abap_cloud_syntax::cds::Dialect::Ddlx
+        && let Some(target_ent) = find_ddlx_target_entity(text)
+    {
+        let ty_label = ws
+            .cds_views
+            .iter()
+            .find(|v| v.name == target_ent)
+            .and_then(|v| v.row_type.fields.iter().find(|f| f.name == up))
+            .map(|f| f.ty.label())
+            .unwrap_or_else(|| "any".into());
+        let ui_notes = ws
+            .ui_metadata
+            .get(&target_ent)
+            .and_then(|m| m.fields.iter().find(|f| f.field_upper == up))
+            .map(format_ui_field_annotations)
+            .unwrap_or_default();
+        let doc = if ui_notes.is_empty() {
+            Some(format!("Element of annotated entity `{target_ent}`."))
+        } else {
+            Some(format!(
+                "Element of `{target_ent}`.\n{}",
+                ui_notes.join("\n")
+            ))
+        };
+        return Some(HoverInfo {
+            start_utf16,
+            end_utf16,
+            signature: format!("{word}: {ty_label}"),
+            category: "CDS element".into(),
+            documentation: doc,
+            fields: Vec::new(),
+        });
+    }
+
+    if dialect == abap_cloud_syntax::cds::Dialect::Ddls {
+        for view in ws
+            .cds_views
+            .iter()
+            .filter(|v| v.loc.file.eq_ignore_ascii_case(active_file))
+        {
+            if let Some(p) = view.params.iter().find(|p| p.name == up) {
+                return Some(HoverInfo {
+                    start_utf16,
+                    end_utf16,
+                    signature: format!("$parameters.{}: {}", word, p.ty.label()),
+                    category: "CDS parameter".into(),
+                    documentation: Some(format!("Input parameter of `{}`.", view.name)),
+                    fields: Vec::new(),
+                });
+            }
+            if let Some(f) = view.row_type.fields.iter().find(|f| f.name == up) {
+                let mut notes = Vec::new();
+                if let Some(ve) = view.virtual_elements.iter().find(|ve| ve.field_name == up) {
+                    notes.push(format!(
+                        "@ObjectModel.virtualElementCalculatedBy: 'ABAP:{}'",
+                        ve.calculator_class
+                    ));
+                }
+                if view.localized_fields.iter().any(|lf| lf == &up) {
+                    notes.push("localized element".into());
+                }
+                if let Some(ui) = ws
+                    .ui_metadata
+                    .get(&view.name)
+                    .and_then(|m| m.fields.iter().find(|f| f.field_upper == up))
+                {
+                    notes.extend(format_ui_field_annotations(ui));
+                }
+                let doc = if notes.is_empty() {
+                    Some(format!("Element of CDS entity `{}`.", view.name))
+                } else {
+                    Some(format!(
+                        "Element of CDS entity `{}`.\n{}",
+                        view.name,
+                        notes.join("\n")
+                    ))
+                };
+                return Some(HoverInfo {
+                    start_utf16,
+                    end_utf16,
+                    signature: format!("{word}: {}", f.ty.label()),
+                    category: "CDS element".into(),
+                    documentation: doc,
+                    fields: extract_type_fields(&f.ty),
+                });
+            }
+            // Source column inside `select from <Base>` aliased as something else
+            if let crate::sql_ir::SqlSourceKind::NamedEntity { name: base_ent, .. } =
+                &view.query.from.kind
+                && let Some(eh) = entity_fields_for_hover(&ws, base_ent)
+                && let Some((bf_name, bf_ty)) =
+                    eh.fields.iter().find(|(n, _)| n.eq_ignore_ascii_case(&up))
+            {
+                return Some(HoverInfo {
+                    start_utf16,
+                    end_utf16,
+                    signature: format!("{bf_name}: {bf_ty}"),
+                    category: "source field".into(),
+                    documentation: Some(format!("Column from data source `{base_ent}`.")),
+                    fields: Vec::new(),
+                });
+            }
+        }
+    }
+
+    // 7. Data element / Domain / Global type hover
+    if let Some(de) = ws.data_elements.get(&up) {
+        let ty_lbl = ws
+            .global_types
+            .get(&up)
+            .map_or_else(|| "any".into(), AbapType::label);
+        let doc = de
+            .long_label
+            .clone()
+            .or_else(|| de.description.clone())
+            .or_else(|| de.short_label.clone());
+        return Some(HoverInfo {
+            start_utf16,
+            end_utf16,
+            signature: format!("data element {} : {ty_lbl}", de.name),
+            category: "DDIC data element".into(),
+            documentation: doc,
+            fields: Vec::new(),
+        });
+    }
+    if let Some(dom) = ws.domains.get(&up) {
+        let ty_lbl = ws
+            .global_types
+            .get(&up)
+            .map_or_else(|| "any".into(), AbapType::label);
+        return Some(HoverInfo {
+            start_utf16,
+            end_utf16,
+            signature: format!("domain {} : {ty_lbl}", dom.name),
+            category: "DDIC domain".into(),
+            documentation: dom.description.clone(),
+            fields: dom.fixed_values.clone(),
         });
     }
 

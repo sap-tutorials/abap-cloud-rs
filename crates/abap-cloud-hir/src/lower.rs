@@ -32,7 +32,10 @@ use crate::sql_lower::{
     lower_fetch_cursor, lower_open_cursor,
 };
 use crate::srvd_dcl_lower::{lower_dcl_files, lower_dcl_files_with_aspects, lower_srvd_files};
-use crate::table_lower::{is_ddic_table_file, lower_table_files};
+use crate::table_lower::{
+    is_ddic_table_file, is_lowerable_aff_json_file, lower_aff_json_files, lower_table_files,
+    lower_table_files_with_types,
+};
 use crate::types_lower::{
     ParsedEnumType, TypeScope, kw_at, parse_type_spec_tokens, read_component_ident,
     read_qualified_name, try_parse_begin_of_enum, try_parse_begin_of_mesh,
@@ -75,6 +78,10 @@ fn empty_error_workspace(diag: CloudDiagnostic) -> HirWorkspace {
         ui_metadata: HashMap::new(),
         extra_tables: Vec::new(),
         global_types: HashMap::new(),
+        data_elements: HashMap::new(),
+        domains: HashMap::new(),
+        message_classes: HashMap::new(),
+        service_bindings: Vec::new(),
         mesh_associations: HashMap::new(),
         struct_groups: HashMap::new(),
         diagnostics: vec![diag],
@@ -99,6 +106,16 @@ pub fn lint_file(file_name: &str, content: &str) -> Vec<CloudDiagnostic> {
 
     if is_ddic_table_file(file_name, src.text()) {
         let _ = lower_table_files(&[(file_name.to_owned(), src)], &mut diagnostics);
+        return diagnostics;
+    }
+
+    if is_lowerable_aff_json_file(file_name) {
+        let mut dummy_types = HashMap::new();
+        let _ = lower_aff_json_files(
+            &[(file_name.to_owned(), src)],
+            &mut dummy_types,
+            &mut diagnostics,
+        );
         return diagnostics;
     }
 
@@ -237,6 +254,7 @@ pub fn lower_workspace_with_tables(
     let mut diagnostics = Vec::new();
     let mut units = Vec::new();
     let mut table_sources: Vec<(String, SourceText)> = Vec::new();
+    let mut aff_json_sources: Vec<(String, SourceText)> = Vec::new();
     let mut cds_sources: Vec<(String, SourceText)> = Vec::new();
     let mut ddlx_sources: Vec<(String, SourceText)> = Vec::new();
     let mut bdef_sources: Vec<(String, SourceText)> = Vec::new();
@@ -247,13 +265,19 @@ pub fn lower_workspace_with_tables(
         let src = SourceText::from_normalized(f.content.clone());
         let u16_map = Utf16Map::new(src.text());
 
-        // ADT DDL Database Tables (`define table z... { ... }`, `.tabl.abap`, `.astabl`, `.tabl`)
+        // ADT DDL Database Tables & Structures (`define table`, `define structure`, `.tabl.abap`, `.stru.abap`, `.stru.acds`)
         if is_ddic_table_file(&f.name, src.text()) {
             table_sources.push((f.name.clone(), src));
             continue;
         }
 
-        // Skip AFF JSON/XML metadata-only files (`.dtel.json`, `.doma.json`, `.msag.json`, `.srvb.json`, etc.)
+        // Lowerable AFF JSON DDIC/metadata objects (`.doma.json`, `.dtel.json`, `.msag.json`, `.srvb.json`)
+        if is_lowerable_aff_json_file(&f.name) {
+            aff_json_sources.push((f.name.clone(), src));
+            continue;
+        }
+
+        // Skip unrelated AFF JSON/XML metadata-only files (`.clas.json`, `.intf.json`, `.ddls.json`, etc.)
         if is_aff_metadata_file(&f.name, src.text()) {
             continue;
         }
@@ -348,6 +372,7 @@ pub fn lower_workspace_with_tables(
         "CL_ABAP_BEHAVIOR_HANDLER",
         "CL_ABAP_BEHAVIOR_SAVER",
         "CL_ABAP_BEHV",
+        "CL_ABAP_BEHV_EVENT_HANDLER",
         "CL_ABAP_BEHAVIOR_SAVER_FAILED",
         "IF_ABAP_BEHV_MESSAGE",
         "IF_ABAP_BEHV",
@@ -432,16 +457,19 @@ pub fn lower_workspace_with_tables(
         }
     }
 
+    let mut global_types: HashMap<String, AbapType> = HashMap::new();
+    register_dmo_types(&mut global_types);
+    let aff_lowered = lower_aff_json_files(&aff_json_sources, &mut global_types, &mut diagnostics);
+
     let mut all_extra_tables: Vec<DdicTableSchema> = extra_tables.to_vec();
-    let workspace_tables = lower_table_files(&table_sources, &mut diagnostics);
+    let workspace_tables =
+        lower_table_files_with_types(&table_sources, &global_types, &mut diagnostics);
     for wt in workspace_tables {
         if !all_extra_tables.iter().any(|t| t.name == wt.name) {
             all_extra_tables.push(wt);
         }
     }
 
-    let mut global_types: HashMap<String, AbapType> = HashMap::new();
-    register_dmo_types(&mut global_types);
     register_table_schemas(&mut global_types, &all_extra_tables);
     let (cds_views, table_entity_schemas) =
         lower_cds_files_with_tables(&cds_sources, &mut global_types, &mut diagnostics);
@@ -733,6 +761,7 @@ pub fn lower_workspace_with_tables(
                 preferred_param: None,
                 raising: Vec::new(),
                 rap_handler: None,
+                rap_event_handler: None,
                 event_handler: None,
                 default_behavior: MethodDefault::None,
             },
@@ -799,6 +828,10 @@ pub fn lower_workspace_with_tables(
         ui_metadata,
         extra_tables: all_extra_tables,
         global_types,
+        data_elements: aff_lowered.data_elements,
+        domains: aff_lowered.domains,
+        message_classes: aff_lowered.message_classes,
+        service_bindings: aff_lowered.service_bindings,
         mesh_associations,
         struct_groups,
         diagnostics,
@@ -807,7 +840,15 @@ pub fn lower_workspace_with_tables(
 
 fn is_aff_metadata_file(file_name: &str, content: &str) -> bool {
     let low = file_name.to_ascii_lowercase();
-    let is_meta_ext = low.ends_with(".dtel.json")
+    let is_meta_ext = low.ends_with(".clas.json")
+        || low.ends_with(".intf.json")
+        || low.ends_with(".ddls.json")
+        || low.ends_with(".bdef.json")
+        || low.ends_with(".ddlx.json")
+        || low.ends_with(".dcls.json")
+        || low.ends_with(".srvd.json")
+        || low.ends_with(".devc.json")
+        || low.ends_with(".dtel.json")
         || low.ends_with(".dtel.xml")
         || low.ends_with(".doma.json")
         || low.ends_with(".doma.xml")
@@ -816,7 +857,14 @@ fn is_aff_metadata_file(file_name: &str, content: &str) -> bool {
         || low.ends_with(".srvb.json")
         || low.ends_with(".srvb.xml")
         || low.ends_with(".tabl.json")
-        || low.ends_with(".stru.json");
+        || low.ends_with(".stru.json")
+        || low.ends_with(".clas.xml")
+        || low.ends_with(".intf.xml")
+        || low.ends_with(".ddls.xml")
+        || low.ends_with(".bdef.xml")
+        || low.ends_with(".ddlx.xml")
+        || low.ends_with(".dcls.xml")
+        || low.ends_with(".srvd.xml");
     if !is_meta_ext {
         return false;
     }
@@ -1873,6 +1921,7 @@ fn default_rap_saver_sig(mname: &str) -> Option<HirMethodSig> {
         preferred_param: None,
         raising: Vec::new(),
         rap_handler: None,
+        rap_event_handler: None,
         event_handler: None,
         default_behavior: MethodDefault::None,
     })
@@ -1898,6 +1947,7 @@ fn default_known_interface_sig(mname: &str) -> HirMethodSig {
             preferred_param: None,
             raising: Vec::new(),
             rap_handler: None,
+            rap_event_handler: None,
             event_handler: None,
             default_behavior: MethodDefault::None,
         };
@@ -1930,6 +1980,7 @@ fn default_known_interface_sig(mname: &str) -> HirMethodSig {
             preferred_param: None,
             raising: Vec::new(),
             rap_handler: None,
+            rap_event_handler: None,
             event_handler: None,
             default_behavior: MethodDefault::None,
         };
@@ -1962,6 +2013,7 @@ fn default_known_interface_sig(mname: &str) -> HirMethodSig {
             preferred_param: None,
             raising: Vec::new(),
             rap_handler: None,
+            rap_event_handler: None,
             event_handler: None,
             default_behavior: MethodDefault::None,
         };
@@ -1994,6 +2046,7 @@ fn default_known_interface_sig(mname: &str) -> HirMethodSig {
             preferred_param: None,
             raising: Vec::new(),
             rap_handler: None,
+            rap_event_handler: None,
             event_handler: None,
             default_behavior: MethodDefault::None,
         };
@@ -2033,6 +2086,7 @@ fn default_known_interface_sig(mname: &str) -> HirMethodSig {
             preferred_param: None,
             raising: Vec::new(),
             rap_handler: None,
+            rap_event_handler: None,
             event_handler: None,
             default_behavior: MethodDefault::None,
         };
@@ -2056,6 +2110,7 @@ fn default_known_interface_sig(mname: &str) -> HirMethodSig {
             preferred_param: None,
             raising: Vec::new(),
             rap_handler: None,
+            rap_event_handler: None,
             event_handler: None,
             default_behavior: MethodDefault::None,
         };
@@ -2072,6 +2127,7 @@ fn default_known_interface_sig(mname: &str) -> HirMethodSig {
         preferred_param: None,
         raising: Vec::new(),
         rap_handler: None,
+        rap_event_handler: None,
         event_handler: None,
         default_behavior: MethodDefault::None,
     }
@@ -2316,6 +2372,7 @@ fn parse_method_sig_stmt(
                     | "INSTANCE"
                     | "GLOBAL"
                     | "NUMBERING"
+                    | "ENTITY"
             )
         })
     {
@@ -2500,6 +2557,7 @@ fn parse_method_sig_stmt(
         preferred_param,
         raising,
         rap_handler: None,
+        rap_event_handler: None,
         event_handler,
         default_behavior,
     }]
@@ -2545,13 +2603,18 @@ fn parse_rap_handler_method_sig(
         if kw_at(toks, i, "FEATURES")
             || kw_at(toks, i, "AUTHORIZATION")
             || kw_at(toks, i, "AUTHORIZATIONS")
+            || kw_at(toks, i, "EVENT")
         {
             i += 1;
             continue;
         }
         if kw_at(toks, i, "IMPORTING") {
             i += 1;
-            if i < toks.len() && !kw_at(toks, i, "FOR") && !kw_at(toks, i, "REQUEST") {
+            if i < toks.len()
+                && !kw_at(toks, i, "FOR")
+                && !kw_at(toks, i, "OF")
+                && !kw_at(toks, i, "REQUEST")
+            {
                 keys_param_name = Some(toks[i].text().to_ascii_uppercase());
                 i += 1;
             }
@@ -2567,7 +2630,9 @@ fn parse_rap_handler_method_sig(
             i += 2;
             continue;
         }
-        if kw_at(toks, i, "FOR") {
+        if kw_at(toks, i, "FOR")
+            || (kind_word == "ENTITY" && sub_kind_word == "EVENT" && kw_at(toks, i, "OF"))
+        {
             i += 1;
             if kw_at(toks, i, "ACTION")
                 || kw_at(toks, i, "FUNCTION")
@@ -2604,10 +2669,12 @@ fn parse_rap_handler_method_sig(
             i += 2;
             continue;
         }
-        // Implicit `keys` parameter without `IMPORTING` keyword (`FOR MODIFY keys FOR ACTION ...`)
+        // Implicit `keys` parameter without `IMPORTING` keyword (`FOR MODIFY keys FOR ACTION ...` / `FOR ENTITY EVENT ev OF ...`)
         if keys_param_name.is_none()
             && i + 1 < toks.len()
-            && (kw_at(toks, i + 1, "FOR") || kw_at(toks, i + 1, "REQUEST"))
+            && (kw_at(toks, i + 1, "FOR")
+                || kw_at(toks, i + 1, "OF")
+                || kw_at(toks, i + 1, "REQUEST"))
         {
             keys_param_name = Some(toks[i].text().to_ascii_uppercase());
         }
@@ -2710,79 +2777,88 @@ fn parse_rap_handler_method_sig(
         }
         _ => None,
     };
+    let rap_event_handler = if kind_word == "ENTITY" && sub_kind_word == "EVENT" {
+        Some((target_entity.clone(), target_item.clone()))
+    } else {
+        None
+    };
 
-    let keys_ty = match &rap_handler {
-        Some(
-            RapHandlerKind::Numbering { .. }
-            | RapHandlerKind::Create { .. }
-            | RapHandlerKind::Precheck {
-                op: RapPrecheckOp::Create,
-                ..
-            }
-            | RapHandlerKind::Augment {
-                op: RapAugmentOp::Create,
-                ..
-            },
-        ) => scope
-            .resolve_named(&format!("RAP::TABLE_FOR_CREATE::{target_entity}"))
-            .unwrap_or(AbapType::Any),
-        Some(
-            RapHandlerKind::Update { .. }
-            | RapHandlerKind::Precheck {
-                op: RapPrecheckOp::Update,
-                ..
-            }
-            | RapHandlerKind::Augment {
-                op: RapAugmentOp::Update,
-                ..
-            },
-        ) => scope
-            .resolve_named(&format!("RAP::TABLE_FOR_UPDATE::{target_entity}"))
-            .unwrap_or(AbapType::Any),
-        Some(
-            RapHandlerKind::Delete { .. }
-            | RapHandlerKind::Precheck {
-                op: RapPrecheckOp::Delete,
-                ..
-            },
-        ) => scope
-            .resolve_named(&format!("RAP::TABLE_FOR_DELETE::{target_entity}"))
-            .or_else(|| scope.resolve_named(&format!("RAP::TABLE_FOR_KEY::{target_entity}")))
-            .unwrap_or(AbapType::Any),
-        Some(RapHandlerKind::CreateByAssoc { assoc, .. }) => scope
-            .resolve_named(&format!("RAP::TABLE_FOR_CREATE::{target_entity}\\{assoc}"))
-            .unwrap_or(AbapType::Any),
-        Some(RapHandlerKind::ReadByAssoc { assoc, .. }) => scope
-            .resolve_named(&format!(
-                "RAP::TABLE_FOR_READ_IMPORT::{target_entity}\\{assoc}"
-            ))
-            .or_else(|| scope.resolve_named(&format!("RAP::TABLE_FOR_KEY::{target_entity}")))
-            .unwrap_or(AbapType::Any),
-        Some(RapHandlerKind::Read { .. }) => scope
-            .resolve_named(&format!("RAP::TABLE_FOR_READ_IMPORT::{target_entity}"))
-            .or_else(|| scope.resolve_named(&format!("RAP::TABLE_FOR_KEY::{target_entity}")))
-            .unwrap_or(AbapType::Any),
-        Some(
-            RapHandlerKind::Action { action, .. }
-            | RapHandlerKind::Precheck {
-                op: RapPrecheckOp::Action(action),
-                ..
-            },
-        ) => scope
-            .resolve_named(&format!(
-                "RAP::TABLE_FOR_ACTION_IMPORT::{target_entity}~{action}"
-            ))
-            .or_else(|| scope.resolve_named(&format!("RAP::TABLE_FOR_KEY::{target_entity}")))
-            .unwrap_or(AbapType::Any),
-        Some(RapHandlerKind::Function { function, .. }) => scope
-            .resolve_named(&format!(
-                "RAP::TABLE_FOR_FUNCTION_IMPORT::{target_entity}~{function}"
-            ))
-            .or_else(|| scope.resolve_named(&format!("RAP::TABLE_FOR_KEY::{target_entity}")))
-            .unwrap_or(AbapType::Any),
-        _ => scope
-            .resolve_named(&format!("RAP::TABLE_FOR_KEY::{target_entity}"))
-            .unwrap_or(AbapType::Any),
+    let keys_ty = if rap_event_handler.is_some() {
+        AbapType::Any
+    } else {
+        match &rap_handler {
+            Some(
+                RapHandlerKind::Numbering { .. }
+                | RapHandlerKind::Create { .. }
+                | RapHandlerKind::Precheck {
+                    op: RapPrecheckOp::Create,
+                    ..
+                }
+                | RapHandlerKind::Augment {
+                    op: RapAugmentOp::Create,
+                    ..
+                },
+            ) => scope
+                .resolve_named(&format!("RAP::TABLE_FOR_CREATE::{target_entity}"))
+                .unwrap_or(AbapType::Any),
+            Some(
+                RapHandlerKind::Update { .. }
+                | RapHandlerKind::Precheck {
+                    op: RapPrecheckOp::Update,
+                    ..
+                }
+                | RapHandlerKind::Augment {
+                    op: RapAugmentOp::Update,
+                    ..
+                },
+            ) => scope
+                .resolve_named(&format!("RAP::TABLE_FOR_UPDATE::{target_entity}"))
+                .unwrap_or(AbapType::Any),
+            Some(
+                RapHandlerKind::Delete { .. }
+                | RapHandlerKind::Precheck {
+                    op: RapPrecheckOp::Delete,
+                    ..
+                },
+            ) => scope
+                .resolve_named(&format!("RAP::TABLE_FOR_DELETE::{target_entity}"))
+                .or_else(|| scope.resolve_named(&format!("RAP::TABLE_FOR_KEY::{target_entity}")))
+                .unwrap_or(AbapType::Any),
+            Some(RapHandlerKind::CreateByAssoc { assoc, .. }) => scope
+                .resolve_named(&format!("RAP::TABLE_FOR_CREATE::{target_entity}\\{assoc}"))
+                .unwrap_or(AbapType::Any),
+            Some(RapHandlerKind::ReadByAssoc { assoc, .. }) => scope
+                .resolve_named(&format!(
+                    "RAP::TABLE_FOR_READ_IMPORT::{target_entity}\\{assoc}"
+                ))
+                .or_else(|| scope.resolve_named(&format!("RAP::TABLE_FOR_KEY::{target_entity}")))
+                .unwrap_or(AbapType::Any),
+            Some(RapHandlerKind::Read { .. }) => scope
+                .resolve_named(&format!("RAP::TABLE_FOR_READ_IMPORT::{target_entity}"))
+                .or_else(|| scope.resolve_named(&format!("RAP::TABLE_FOR_KEY::{target_entity}")))
+                .unwrap_or(AbapType::Any),
+            Some(
+                RapHandlerKind::Action { action, .. }
+                | RapHandlerKind::Precheck {
+                    op: RapPrecheckOp::Action(action),
+                    ..
+                },
+            ) => scope
+                .resolve_named(&format!(
+                    "RAP::TABLE_FOR_ACTION_IMPORT::{target_entity}~{action}"
+                ))
+                .or_else(|| scope.resolve_named(&format!("RAP::TABLE_FOR_KEY::{target_entity}")))
+                .unwrap_or(AbapType::Any),
+            Some(RapHandlerKind::Function { function, .. }) => scope
+                .resolve_named(&format!(
+                    "RAP::TABLE_FOR_FUNCTION_IMPORT::{target_entity}~{function}"
+                ))
+                .or_else(|| scope.resolve_named(&format!("RAP::TABLE_FOR_KEY::{target_entity}")))
+                .unwrap_or(AbapType::Any),
+            _ => scope
+                .resolve_named(&format!("RAP::TABLE_FOR_KEY::{target_entity}"))
+                .unwrap_or(AbapType::Any),
+        }
     };
     let mapped_ty = scope
         .resolve_named(&format!("RAP::RESPONSE_MAPPED::{target_entity}"))
@@ -2946,6 +3022,7 @@ fn parse_rap_handler_method_sig(
         preferred_param: None,
         raising: Vec::new(),
         rap_handler,
+        rap_event_handler,
         event_handler: None,
         default_behavior: MethodDefault::None,
     }

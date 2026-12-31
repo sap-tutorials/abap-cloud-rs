@@ -442,6 +442,10 @@ pub struct Vm<'p> {
     pub(crate) rap_pending_events: Vec<RapRaisedEvent>,
     /// Optional host callbacks invoked deterministically whenever RAP business events commit.
     pub(crate) rap_event_listeners: Vec<RapEventListener>,
+    /// Active `$search` expression pushed down from OData V4 into `IF_RAP_QUERY_REQUEST->get_search_expression()`.
+    pub(crate) active_rap_search: Option<String>,
+    /// Tracks whether an `IF_RAP_QUERY_PROVIDER` consumed `get_paging()->get_offset()` so outer SQL doesn't double-apply `OFFSET`.
+    pub(crate) rap_query_offset_consumed: bool,
     pub(crate) test_double_backups: HashMap<HeapId, HashMap<String, Vec<StructValue>>>,
     pub(crate) test_doubles: HashMap<HeapId, crate::stdlib_classes::TestDoubleState>,
     pub(crate) active_test_injections: HashMap<String, Chunk>,
@@ -522,7 +526,13 @@ impl<'p> Vm<'p> {
             console: MemoryConsole::new(),
             sy,
             user_date: ctx.datum.clone(),
-            user_timezone: "UTC".into(),
+            user_timezone: ctx
+                .timezone
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("UTC")
+                .to_string(),
             system_url,
             caller_roles: ctx.roles.clone(),
             destinations: ctx.destinations.clone(),
@@ -538,6 +548,8 @@ impl<'p> Vm<'p> {
             rap_events: Vec::new(),
             rap_pending_events: Vec::new(),
             rap_event_listeners: Vec::new(),
+            active_rap_search: None,
+            rap_query_offset_consumed: false,
             test_double_backups: HashMap::new(),
             test_doubles: HashMap::new(),
             active_test_injections: HashMap::new(),
@@ -838,7 +850,18 @@ impl<'p> Vm<'p> {
 
     /// Execute the workspace's `if_oo_adt_classrun~main` entrypoint (and optionally `FOR TESTING` classes).
     pub fn execute(&mut self, run_unit_tests: bool) -> ExecutionResult {
-        self.execute_with_entrypoint(None, run_unit_tests)
+        self.execute_filtered(run_unit_tests, None, None)
+    }
+
+    /// Execute the workspace's entrypoint and optionally run a filtered subset of ABAP Unit
+    /// test classes / test methods.
+    pub fn execute_filtered(
+        &mut self,
+        run_unit_tests: bool,
+        test_class: Option<&str>,
+        test_method: Option<&str>,
+    ) -> ExecutionResult {
+        self.execute_with_entrypoint_filtered(None, run_unit_tests, test_class, test_method)
     }
 
     /// Execute a specific (or default) `if_oo_adt_classrun~main` entrypoint (and optionally `FOR TESTING` classes).
@@ -846,6 +869,18 @@ impl<'p> Vm<'p> {
         &mut self,
         entry_class: Option<&str>,
         run_unit_tests: bool,
+    ) -> ExecutionResult {
+        self.execute_with_entrypoint_filtered(entry_class, run_unit_tests, None, None)
+    }
+
+    /// Execute a specific (or default) `if_oo_adt_classrun~main` entrypoint and optionally
+    /// run ABAP Unit tests filtered by class name and/or method name.
+    pub fn execute_with_entrypoint_filtered(
+        &mut self,
+        entry_class: Option<&str>,
+        run_unit_tests: bool,
+        test_class: Option<&str>,
+        test_method: Option<&str>,
     ) -> ExecutionResult {
         let mut runtime_error = None;
         let mut unit_tests = Vec::new();
@@ -860,7 +895,7 @@ impl<'p> Vm<'p> {
         }
 
         if run_unit_tests && runtime_error.is_none() {
-            unit_tests = self.run_all_unit_tests();
+            unit_tests = self.run_filtered_unit_tests(test_class, test_method);
         }
 
         ExecutionResult {
@@ -898,9 +933,31 @@ impl<'p> Vm<'p> {
         Ok(())
     }
 
-    fn run_all_unit_tests(&mut self) -> Vec<UnitMethodResult> {
+    fn run_filtered_unit_tests(
+        &mut self,
+        test_class_filter: Option<&str>,
+        test_method_filter: Option<&str>,
+    ) -> Vec<UnitMethodResult> {
         let mut results = Vec::new();
-        let test_classes = self.program.test_classes.clone();
+        let cls_filter_up = test_class_filter
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_ascii_uppercase);
+        let meth_filter_up = test_method_filter
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_ascii_uppercase);
+        let test_classes: Vec<String> = self
+            .program
+            .test_classes
+            .iter()
+            .filter(|tcls| {
+                cls_filter_up
+                    .as_deref()
+                    .is_none_or(|f| tcls.eq_ignore_ascii_case(f))
+            })
+            .cloned()
+            .collect();
         self.in_unit_test = true;
         let mut quit_all_tests = false;
 
@@ -911,6 +968,22 @@ impl<'p> Vm<'p> {
             let Some(cdef) = self.program.classes.get(&tcls) else {
                 continue;
             };
+            let test_methods: Vec<String> = cdef
+                .method_order
+                .iter()
+                .filter(|mname| {
+                    cdef.methods
+                        .get(*mname)
+                        .is_some_and(|m| m.sig.is_for_testing)
+                        && meth_filter_up
+                            .as_deref()
+                            .is_none_or(|f| mname.eq_ignore_ascii_case(f))
+                })
+                .cloned()
+                .collect();
+            if test_methods.is_empty() {
+                continue;
+            }
             let synth_loc = SourceLoc::synthetic(&tcls);
             if self.ensure_class_initialized(&tcls, &synth_loc).is_err() {
                 continue;
@@ -921,17 +994,6 @@ impl<'p> Vm<'p> {
                 let _ = self.invoke_method(None, &tcls, &tcls, "CLASS_SETUP", &[], &synth_loc);
             }
             let class_setup_injections = self.active_test_injections.clone();
-
-            let test_methods: Vec<String> = cdef
-                .method_order
-                .iter()
-                .filter(|mname| {
-                    cdef.methods
-                        .get(*mname)
-                        .is_some_and(|m| m.sig.is_for_testing)
-                })
-                .cloned()
-                .collect();
 
             for mname in test_methods {
                 self.active_test_injections = class_setup_injections.clone();
@@ -1742,16 +1804,28 @@ impl<'p> Vm<'p> {
             let msg_txt = if let Some(t) = text_val {
                 t
             } else if let Some(id) = id_val {
-                let mut parts = vec![id];
-                if let Some(n) = num_val {
-                    parts.push(n);
-                }
-                for v in vars.into_iter().flatten() {
-                    if !v.is_empty() {
-                        parts.push(v);
+                let id_up = id.trim().to_ascii_uppercase();
+                let num_str = num_val.as_deref().unwrap_or("").trim().to_string();
+                let v_arr = [
+                    vars[0].as_deref().unwrap_or(""),
+                    vars[1].as_deref().unwrap_or(""),
+                    vars[2].as_deref().unwrap_or(""),
+                    vars[3].as_deref().unwrap_or(""),
+                ];
+                if let Some(resolved) = self.resolve_t100_message(&id_up, &num_str, &v_arr) {
+                    resolved
+                } else {
+                    let mut parts = vec![id];
+                    if let Some(n) = num_val {
+                        parts.push(n);
                     }
+                    for v in vars.into_iter().flatten() {
+                        if !v.is_empty() {
+                            parts.push(v);
+                        }
+                    }
+                    parts.join(" ")
                 }
-                parts.join(" ")
             } else {
                 String::from("Validation message")
             };
@@ -1766,6 +1840,11 @@ impl<'p> Vm<'p> {
         // Built-in `CL_ABAP_UNIT_ASSERT=>ASSERT_*`
         if dyn_up == "CL_ABAP_UNIT_ASSERT" {
             return self.invoke_unit_assert(&m_up, args, call_loc);
+        }
+
+        // RAP Custom Entity Query Pushdown (`IF_RAP_QUERY_REQUEST`, `IF_RAP_QUERY_FILTER`, `IF_RAP_QUERY_PAGING`)
+        if let Some(res) = self.try_invoke_rap_query_pushdown(me_id, &dyn_up, &m_up) {
+            return res;
         }
 
         // Released ABAP Cloud Standard Library classes (`/UI2/CL_JSON`, `XCO_CP_JSON`, `CL_SYSTEM_UUID`,
@@ -1887,6 +1966,7 @@ impl<'p> Vm<'p> {
         );
         if resolved_mname != "CONSTRUCTOR"
             && cmethod.sig.rap_handler.is_none()
+            && cmethod.sig.rap_event_handler.is_none()
             && !is_rap_saver_hook
         {
             self.check_member_visibility(
@@ -3841,13 +3921,13 @@ impl<'p> Vm<'p> {
             }
         }
 
-        let rap_snap = snapshot_rap_buffer(&self.rap_buffer);
         let rap_events_snap: Vec<RapRaisedEvent> = self
             .rap_events
             .iter()
             .chain(&self.rap_pending_events)
             .cloned()
             .collect();
+        let rap_snap = snapshot_rap_buffer(&self.rap_buffer, &rap_events_snap);
         let console_len = self.console.entries.len();
 
         if let Some(rec) = &mut self.debug_recorder {
@@ -11569,7 +11649,7 @@ impl<'p> Vm<'p> {
         Ok(())
     }
 
-    fn is_subtype_of(&self, actual_cls: &str, target_type: &str) -> bool {
+    pub(crate) fn is_subtype_of(&self, actual_cls: &str, target_type: &str) -> bool {
         let actual_up = actual_cls.to_ascii_uppercase();
         let target = target_type.to_ascii_uppercase();
         if let Some(mocked) = actual_up.strip_prefix("__TESTDOUBLE_") {
@@ -11694,7 +11774,11 @@ impl<'p> Vm<'p> {
             .into_iter()
             .filter(|s| !s.is_empty())
             .collect();
-        let text = if msgid.is_empty() && !non_empty.is_empty() {
+        let text = if let Some(resolved) =
+            self.resolve_t100_message(&msgid, &msgno, &[&v1, &v2, &v3, &v4])
+        {
+            resolved
+        } else if msgid.is_empty() && !non_empty.is_empty() {
             non_empty.join(" ")
         } else {
             let base = format!("{msgty}{msgno}({msgid})");
@@ -11705,6 +11789,26 @@ impl<'p> Vm<'p> {
             }
         };
         Ok((msgid, msgty, msgno, v1, v2, v3, v4, text))
+    }
+
+    pub(crate) fn resolve_t100_message(
+        &self,
+        msgid: &str,
+        msgno: &str,
+        vars: &[&str; 4],
+    ) -> Option<String> {
+        let id_up = msgid.trim().to_ascii_uppercase();
+        if id_up.is_empty() {
+            return None;
+        }
+        let no_trim = msgno.trim();
+        let no_padded = format!("{no_trim:0>3}");
+        let tmpl = self
+            .program
+            .message_classes
+            .get(&(id_up.clone(), no_padded))
+            .or_else(|| self.program.message_classes.get(&(id_up, no_trim.into())))?;
+        Some(format_t100_template(tmpl, vars))
     }
 
     fn apply_raise_message_to_exception(
@@ -13347,6 +13451,57 @@ fn append_formatted_embed(
         }
     }
     out.push_str(&s);
+}
+
+/// Standard SAP T100 message placeholder formatter (`&1`..`&4` and positional `&`).
+fn format_t100_template(template: &str, vars: &[&str; 4]) -> String {
+    let mut out = String::with_capacity(template.len() + 32);
+    let chars: Vec<char> = template.chars().collect();
+    let mut i = 0;
+    let mut pos_var = 0usize;
+    while i < chars.len() {
+        if chars[i] == '&' {
+            if i + 1 < chars.len() {
+                match chars[i + 1] {
+                    '1' => {
+                        out.push_str(vars[0].trim());
+                        i += 2;
+                        continue;
+                    }
+                    '2' => {
+                        out.push_str(vars[1].trim());
+                        i += 2;
+                        continue;
+                    }
+                    '3' => {
+                        out.push_str(vars[2].trim());
+                        i += 2;
+                        continue;
+                    }
+                    '4' => {
+                        out.push_str(vars[3].trim());
+                        i += 2;
+                        continue;
+                    }
+                    '&' => {
+                        out.push('&');
+                        i += 2;
+                        continue;
+                    }
+                    _ => {}
+                }
+            }
+            if pos_var < 4 {
+                out.push_str(vars[pos_var].trim());
+                pos_var += 1;
+            }
+            i += 1;
+        } else {
+            out.push(chars[i]);
+            i += 1;
+        }
+    }
+    out
 }
 
 /// Standard SAP / IANA timezone offset in seconds from UTC.
