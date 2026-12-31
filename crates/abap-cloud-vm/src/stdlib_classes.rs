@@ -8,13 +8,19 @@
 //! - `CL_ABAP_CHAR_UTILITIES`, `CL_ABAP_CONTEXT_INFO`, `CL_ABAP_TSTMP`
 
 use std::collections::{HashMap, HashSet};
+use std::io::{Read, Write};
 use std::rc::Rc;
 
-use abap_cloud_hir::{AssignOp, HirCallArg, HirExpr, HirMethodSig, HirPlace, ParamKind, SourceLoc};
-use abap_cloud_value::{
-    AbapType, AbapValue, HeapId, ItabData, PackedDecimal, StructField, StructType, StructValue,
-    TableKind, TableType,
+use abap_cloud_hir::{
+    AssignOp, HirCallArg, HirExpr, HirMethodSig, HirPlace, ParamKind, RapHandlerKind, SourceLoc,
 };
+use abap_cloud_value::{
+    AbapType, AbapValue, DecFloat, DecFloatKind, HeapId, ItabData, PackedDecimal, StructField,
+    StructType, StructValue, TableKind, TableType,
+};
+use flate2::Compression;
+use flate2::read::GzDecoder;
+use flate2::write::GzEncoder;
 
 use crate::stdlib::{MiniRegex, format_utclong_epoch_secs, parse_utclong_epoch_secs};
 use crate::vm::{Vm, VmSignal};
@@ -67,6 +73,51 @@ pub(crate) struct TestDoubleState {
     pub interface_name: String,
     pub pending_config: Option<TestDoublePendingConfig>,
     pub rules: Vec<TestDoubleStubRule>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) enum SxmlChild {
+    Elem(SxmlElem),
+    Text(String),
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct SxmlElem {
+    pub name: String,
+    pub attrs: Vec<(String, String)>,
+    pub children: Vec<SxmlChild>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct SxmlWriterState {
+    /// `0` = `IF_SXML=>CO_XT_XML10`, `4` = `IF_SXML=>CO_XT_JSON`
+    pub format: i32,
+    pub stack: Vec<SxmlElem>,
+    pub roots: Vec<SxmlElem>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) enum SxmlToken {
+    ElementOpen {
+        name: String,
+        attrs: Vec<(String, String)>,
+    },
+    ElementClose {
+        name: String,
+    },
+    Value {
+        value: String,
+    },
+    Final,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct SxmlReaderState {
+    pub tokens: Vec<SxmlToken>,
+    /// `None` before the first `NEXT_NODE( )`, `Some(idx)` afterwards.
+    pub pos: Option<usize>,
+    /// Attribute cursor for `NEXT_ATTRIBUTE( )` on an `ElementOpen` token.
+    pub attr_pos: Option<usize>,
 }
 
 impl Vm<'_> {
@@ -682,6 +733,123 @@ impl Vm<'_> {
             }
             ("IF_AUNIT_CONSTANTS", "YES") => Some(AbapValue::Bool(true)),
             ("IF_AUNIT_CONSTANTS", "NO") => Some(AbapValue::Bool(false)),
+            // `CL_ABAP_TYPEDESCR` constants (inherited by all `CL_ABAP_*DESCR` subclasses)
+            (
+                "CL_ABAP_TYPEDESCR"
+                | "CL_ABAP_DATADESCR"
+                | "CL_ABAP_COMPLEXDESCR"
+                | "CL_ABAP_ELEMDESCR"
+                | "CL_ABAP_STRUCTDESCR"
+                | "CL_ABAP_TABLEDESCR"
+                | "CL_ABAP_REFDESCR"
+                | "CL_ABAP_OBJECTDESCR"
+                | "CL_ABAP_CLASSDESCR"
+                | "CL_ABAP_INTFDESCR",
+                _,
+            ) if let Some(ch) = match mem.as_str() {
+                "KIND_ELEM" => Some("E"),
+                "KIND_STRUCT" => Some("S"),
+                "KIND_TABLE" => Some("T"),
+                "KIND_CLASS" => Some("C"),
+                "KIND_INTF" => Some("I"),
+                "KIND_REF" => Some("R"),
+                "TYPEKIND_INT" => Some("I"),
+                "TYPEKIND_INT8" => Some("8"),
+                "TYPEKIND_INT1" => Some("b"),
+                "TYPEKIND_INT2" => Some("s"),
+                "TYPEKIND_PACKED" => Some("P"),
+                "TYPEKIND_FLOAT" => Some("F"),
+                "TYPEKIND_DECFLOAT16" => Some("a"),
+                "TYPEKIND_DECFLOAT34" => Some("e"),
+                "TYPEKIND_CHAR" => Some("C"),
+                "TYPEKIND_NUM" => Some("N"),
+                "TYPEKIND_STRING" => Some("g"),
+                "TYPEKIND_XSTRING" => Some("y"),
+                "TYPEKIND_HEX" => Some("X"),
+                "TYPEKIND_DATE" => Some("D"),
+                "TYPEKIND_TIME" => Some("T"),
+                "TYPEKIND_STRUCT1" => Some("u"),
+                "TYPEKIND_STRUCT2" => Some("v"),
+                "TYPEKIND_TABLE" => Some("h"),
+                "TYPEKIND_OREF" => Some("r"),
+                "TYPEKIND_DREF" => Some("l"),
+                "TYPEKIND_UTCLONG" => Some("p"),
+                "TYPEKIND_ANY" => Some("~"),
+                _ => None,
+            } =>
+            {
+                Some(AbapValue::Char {
+                    value: ch.into(),
+                    len: 1,
+                })
+            }
+            // `CL_ABAP_TABLEDESCR` table-kind & key-definition constants
+            ("CL_ABAP_TABLEDESCR", _)
+                if let Some(ch) = match mem.as_str() {
+                    "TABLEKIND_STD" => Some("S"),
+                    "TABLEKIND_SORTED" => Some("O"),
+                    "TABLEKIND_HASHED" => Some("H"),
+                    "TABLEKIND_INDEX" => Some("I"),
+                    "TABLEKIND_ANY" => Some("A"),
+                    "KEYDEFKIND_DEFAULT" => Some("D"),
+                    "KEYDEFKIND_USER" => Some("U"),
+                    "KEYDEFKIND_EMPTY" => Some("E"),
+                    "KEYDEFKIND_TABLELINE" => Some("L"),
+                    _ => None,
+                } =>
+            {
+                Some(AbapValue::Char {
+                    value: ch.into(),
+                    len: 1,
+                })
+            }
+            // `IF_SXML` format constants (also inherited via `IF_SXML_WRITER` / `IF_SXML_READER` / `CL_SXML_STRING_*`)
+            (
+                "IF_SXML"
+                | "IF_SXML_WRITER"
+                | "IF_SXML_READER"
+                | "CL_SXML_STRING_WRITER"
+                | "CL_SXML_STRING_READER",
+                "CO_XT_XML10",
+            ) => Some(AbapValue::Int4(0)),
+            (
+                "IF_SXML"
+                | "IF_SXML_WRITER"
+                | "IF_SXML_READER"
+                | "CL_SXML_STRING_WRITER"
+                | "CL_SXML_STRING_READER",
+                "CO_XT_JSON",
+            ) => Some(AbapValue::Int4(4)),
+            // `IF_SXML_NODE` node-type constants
+            ("IF_SXML_NODE", "CO_NT_INITIAL") => Some(AbapValue::Int4(0)),
+            ("IF_SXML_NODE", "CO_NT_ELEMENT_OPEN") => Some(AbapValue::Int4(1)),
+            ("IF_SXML_NODE", "CO_NT_ELEMENT_CLOSE") => Some(AbapValue::Int4(2)),
+            ("IF_SXML_NODE", "CO_NT_ATTRIBUTE") => Some(AbapValue::Int4(3)),
+            ("IF_SXML_NODE", "CO_NT_VALUE") => Some(AbapValue::Int4(4)),
+            ("IF_SXML_NODE", "CO_NT_FINAL") => Some(AbapValue::Int4(5)),
+            // `CL_ABAP_BEHV_AUX=>PHASE` helper structure
+            ("CL_ABAP_BEHV_AUX", "PHASE") => {
+                let st = Rc::new(StructType {
+                    name: Some("TY_PHASE".into()),
+                    fields: vec![
+                        StructField {
+                            name: "INTERACTION".into(),
+                            ty: AbapType::String,
+                        },
+                        StructField {
+                            name: "SAVE".into(),
+                            ty: AbapType::String,
+                        },
+                    ],
+                });
+                Some(AbapValue::Struct(Box::new(StructValue {
+                    ty: st,
+                    fields: vec![
+                        AbapValue::Str(Rc::from("INTERACTION")),
+                        AbapValue::Str(Rc::from("SAVE")),
+                    ],
+                })))
+            }
             _ => None,
         }
     }
@@ -755,6 +923,21 @@ impl Vm<'_> {
             "CL_ABAP_HMAC" => Some(self.invoke_hmac(m_up, args, loc)),
             "CL_ABAP_ZIP" => Some(self.invoke_zip(me_id, m_up, args, loc)),
             "CL_ABAP_CORRESPONDING" => Some(self.invoke_corresponding(me_id, m_up, args, loc)),
+            "CL_SXML_STRING_WRITER" | "IF_SXML_WRITER" => {
+                Some(self.invoke_sxml_writer(me_id, m_up, args, loc))
+            }
+            "CL_SXML_STRING_READER" | "IF_SXML_READER" => {
+                Some(self.invoke_sxml_reader(me_id, m_up, args, loc))
+            }
+            "CL_ABAP_GZIP" => Some(self.invoke_gzip(m_up, args, loc)),
+            "CL_ABAP_RUNTIME" | "IF_ABAP_RUNTIME" => Some(self.invoke_runtime(me_id, m_up)),
+            "CL_ABAP_EXCEPTIONAL_VALUES" => Some(self.invoke_exceptional_values(m_up, args, loc)),
+            "CL_ABAP_RANDOM_FLOAT" | "CL_ABAP_RANDOM_PACKED" | "CL_ABAP_RANDOM_DECFLOAT34" => {
+                Some(self.invoke_random_numeric(me_id, dyn_up, m_up, args, loc))
+            }
+            "CL_ABAP_DATFM" => Some(self.invoke_datfm(m_up, args, loc)),
+            "CL_ABAP_TIMEFM" => Some(self.invoke_timefm(m_up, args, loc)),
+            "CL_ABAP_BEHV_AUX" => Some(self.invoke_behv_aux(m_up, args, loc)),
             _ => None,
         }
     }
@@ -1308,12 +1491,12 @@ impl Vm<'_> {
                 Ok(self.alloc_rtti_for_type(&tab_ty))
             }
             "DESCRIBE_BY_DATA" => {
-                let val = if let Some(first) = args.first() {
-                    self.eval_expr(&first.expr, None, loc)?
+                let ty = if let Some(first) = args.first() {
+                    self.resolve_expr_declared_type(&first.expr, loc)?
                 } else {
-                    AbapValue::Str(Rc::from(""))
+                    AbapType::String
                 };
-                Ok(self.alloc_rtti_for_type(&val.abap_type()))
+                Ok(self.alloc_rtti_for_type(&ty))
             }
             "DESCRIBE_BY_NAME" => {
                 let raw_name = if let Some(first) = args.first() {
@@ -3916,6 +4099,1236 @@ impl Vm<'_> {
 
         Ok(())
     }
+
+    // ─── 13. C1 Stdlib Helpers & Classes (sXML, GZIP, Runtime, Exceptional, Random, DatFm/TimeFm, BehvAux) ─
+
+    fn resolve_expr_declared_type(
+        &mut self,
+        expr: &HirExpr,
+        loc: &SourceLoc,
+    ) -> Result<AbapType, VmSignal> {
+        match expr {
+            HirExpr::Var(name) => {
+                let up = name.to_ascii_uppercase();
+                if let Some(frame) = self.frames.last() {
+                    if let Some(&slot) = frame.slot_map.get(&up)
+                        && let Some(Some(ty)) = frame.slot_types.get(slot as usize)
+                    {
+                        return Ok(ty.clone());
+                    }
+                    if let Some(ty) = frame.field_symbol_types.get(&up) {
+                        return Ok(ty.clone());
+                    }
+                }
+            }
+            HirExpr::Field { base, field } => {
+                let bv = self.eval_expr(base, None, loc)?;
+                if let AbapValue::Struct(sv) = &bv
+                    && let Some(idx) = sv.ty.field_index(field)
+                {
+                    return Ok(sv.ty.fields[idx].ty.clone());
+                }
+            }
+            HirExpr::ConstructorConv {
+                type_spec: Some(ty),
+                ..
+            }
+            | HirExpr::ConstructorExact {
+                type_spec: Some(ty),
+                ..
+            }
+            | HirExpr::ConstructorValue {
+                type_spec: Some(ty),
+                ..
+            } => {
+                let resolved = self.resolve_runtime_type(ty);
+                if resolved != AbapType::Any {
+                    return Ok(resolved);
+                }
+            }
+            _ => {}
+        }
+        Ok(self.eval_expr(expr, None, loc)?.abap_type())
+    }
+
+    fn invoke_sxml_writer(
+        &mut self,
+        me_id: Option<HeapId>,
+        m_up: &str,
+        args: &[HirCallArg],
+        loc: &SourceLoc,
+    ) -> Result<AbapValue, VmSignal> {
+        let method = m_up.rsplit_once('~').map_or(m_up, |(_, tail)| tail);
+        match method {
+            "CREATE" => {
+                let fmt = self
+                    .eval_first_or_named(args, &["TYPE"], loc)?
+                    .and_then(|v| v.to_i64().ok())
+                    .unwrap_or(0) as i32;
+                let id = self.alloc_stdlib_object("CL_SXML_STRING_WRITER", HashMap::new());
+                self.sxml_writers.insert(
+                    id,
+                    SxmlWriterState {
+                        format: fmt,
+                        stack: Vec::new(),
+                        roots: Vec::new(),
+                    },
+                );
+                Ok(AbapValue::ObjRef {
+                    class_name: "CL_SXML_STRING_WRITER".into(),
+                    target: Some(id),
+                })
+            }
+            "OPEN_ELEMENT" => {
+                let Some(id) = me_id else {
+                    return Ok(AbapValue::Int4(0));
+                };
+                let name = self
+                    .eval_first_or_named(args, &["NAME"], loc)?
+                    .map_or_else(String::new, |v| v.to_abap_string());
+                let prefix = self
+                    .eval_named_arg(args, &["PREFIX"], loc)?
+                    .map_or_else(String::new, |v| v.to_abap_string());
+                let nsuri = self
+                    .eval_named_arg(args, &["NSURI"], loc)?
+                    .map_or_else(String::new, |v| v.to_abap_string());
+                let full_name = if prefix.is_empty() {
+                    name
+                } else {
+                    format!("{prefix}:{name}")
+                };
+                let mut attrs = Vec::new();
+                if !nsuri.is_empty() {
+                    let xmlns_key = if prefix.is_empty() {
+                        "xmlns".to_string()
+                    } else {
+                        format!("xmlns:{prefix}")
+                    };
+                    attrs.push((xmlns_key, nsuri));
+                }
+                if let Some(st) = self.sxml_writers.get_mut(&id) {
+                    st.stack.push(SxmlElem {
+                        name: full_name,
+                        attrs,
+                        children: Vec::new(),
+                    });
+                }
+                Ok(AbapValue::Int4(0))
+            }
+            "WRITE_ATTRIBUTE" => {
+                let Some(id) = me_id else {
+                    return Ok(AbapValue::Int4(0));
+                };
+                let mut attr_name = String::new();
+                let mut attr_val = String::new();
+                let mut positional = Vec::new();
+                for a in args {
+                    if a.target_place.is_some() {
+                        continue;
+                    }
+                    let v = self.eval_expr(&a.expr, None, loc)?.to_abap_string();
+                    match a.name.as_deref() {
+                        Some("NAME") => attr_name = v,
+                        Some("VALUE") => attr_val = v,
+                        None => positional.push(v),
+                        _ => {}
+                    }
+                }
+                if attr_name.is_empty() && !positional.is_empty() {
+                    attr_name = positional[0].clone();
+                    if positional.len() > 1 {
+                        attr_val = positional[1].clone();
+                    }
+                }
+                if let Some(st) = self.sxml_writers.get_mut(&id)
+                    && let Some(top) = st.stack.last_mut()
+                {
+                    top.attrs.push((attr_name, attr_val));
+                }
+                Ok(AbapValue::Int4(0))
+            }
+            "WRITE_VALUE" => {
+                let Some(id) = me_id else {
+                    return Ok(AbapValue::Int4(0));
+                };
+                let val = self
+                    .eval_first_or_named(args, &["VALUE"], loc)?
+                    .map_or_else(String::new, |v| v.to_abap_string());
+                if let Some(st) = self.sxml_writers.get_mut(&id)
+                    && let Some(top) = st.stack.last_mut()
+                {
+                    top.children.push(SxmlChild::Text(val));
+                }
+                Ok(AbapValue::Int4(0))
+            }
+            "CLOSE_ELEMENT" => {
+                let Some(id) = me_id else {
+                    return Ok(AbapValue::Int4(0));
+                };
+                if let Some(st) = self.sxml_writers.get_mut(&id)
+                    && let Some(done) = st.stack.pop()
+                {
+                    if let Some(parent) = st.stack.last_mut() {
+                        parent.children.push(SxmlChild::Elem(done));
+                    } else {
+                        st.roots.push(done);
+                    }
+                }
+                Ok(AbapValue::Int4(0))
+            }
+            "GET_OUTPUT" => {
+                let Some(id) = me_id else {
+                    return Ok(AbapValue::XString(Vec::new()));
+                };
+                let Some(st) = self.sxml_writers.get(&id).cloned() else {
+                    return Ok(AbapValue::XString(Vec::new()));
+                };
+                let mut roots = st.roots;
+                let mut stack = st.stack;
+                while let Some(done) = stack.pop() {
+                    if let Some(parent) = stack.last_mut() {
+                        parent.children.push(SxmlChild::Elem(done));
+                    } else {
+                        roots.push(done);
+                    }
+                }
+                let rendered = if st.format == 4 {
+                    sxml_render_json(&roots)
+                } else {
+                    sxml_render_xml(&roots)
+                };
+                Ok(AbapValue::XString(rendered.into_bytes()))
+            }
+            _ => Ok(AbapValue::Int4(0)),
+        }
+    }
+
+    fn update_sxml_reader_attrs(&mut self, id: HeapId, node_type: i32, name: &str, value: &str) {
+        let nt_v = AbapValue::Int4(node_type);
+        let name_v = AbapValue::Str(Rc::from(name));
+        let val_v = AbapValue::Str(Rc::from(value));
+        self.set_stdlib_attr(id, "NODE_TYPE", nt_v.clone());
+        self.set_stdlib_attr(id, "NAME", name_v.clone());
+        self.set_stdlib_attr(id, "VALUE", val_v.clone());
+        self.set_stdlib_attr(id, "IF_SXML_READER~NODE_TYPE", nt_v);
+        self.set_stdlib_attr(id, "IF_SXML_READER~NAME", name_v);
+        self.set_stdlib_attr(id, "IF_SXML_READER~VALUE", val_v);
+    }
+
+    fn invoke_sxml_reader(
+        &mut self,
+        me_id: Option<HeapId>,
+        m_up: &str,
+        args: &[HirCallArg],
+        loc: &SourceLoc,
+    ) -> Result<AbapValue, VmSignal> {
+        let method = m_up.rsplit_once('~').map_or(m_up, |(_, tail)| tail);
+        match method {
+            "CREATE" => {
+                let raw_val = self
+                    .eval_first_or_named(args, &["INPUT"], loc)?
+                    .unwrap_or_else(|| AbapValue::XString(Vec::new()));
+                let text = match raw_val {
+                    AbapValue::XString(b) => String::from_utf8_lossy(&b).into_owned(),
+                    other => other.to_abap_string(),
+                };
+                let tokens = sxml_parse_input_to_tokens(&text)
+                    .map_err(|msg| self.raise_system_exception("CX_SXML_PARSE_ERROR", msg, loc))?;
+                let id = self.alloc_stdlib_object("CL_SXML_STRING_READER", HashMap::new());
+                self.update_sxml_reader_attrs(id, 0, "", "");
+                self.sxml_readers.insert(
+                    id,
+                    SxmlReaderState {
+                        tokens,
+                        pos: None,
+                        attr_pos: None,
+                    },
+                );
+                Ok(AbapValue::ObjRef {
+                    class_name: "CL_SXML_STRING_READER".into(),
+                    target: Some(id),
+                })
+            }
+            "NEXT_NODE" => {
+                let Some(id) = me_id else {
+                    return Ok(AbapValue::Int4(0));
+                };
+                let next_info = if let Some(st) = self.sxml_readers.get_mut(&id) {
+                    let next_idx = match st.pos {
+                        None => 0,
+                        Some(i) => (i + 1).min(st.tokens.len().saturating_sub(1)),
+                    };
+                    st.pos = Some(next_idx);
+                    st.attr_pos = None;
+                    st.tokens.get(next_idx).cloned()
+                } else {
+                    None
+                };
+                match next_info {
+                    Some(SxmlToken::ElementOpen { name, .. }) => {
+                        self.update_sxml_reader_attrs(id, 1, &name, "");
+                    }
+                    Some(SxmlToken::ElementClose { name }) => {
+                        self.update_sxml_reader_attrs(id, 2, &name, "");
+                    }
+                    Some(SxmlToken::Value { value }) => {
+                        self.update_sxml_reader_attrs(id, 4, "", &value);
+                    }
+                    Some(SxmlToken::Final) | None => {
+                        self.update_sxml_reader_attrs(id, 5, "", "");
+                    }
+                }
+                Ok(AbapValue::Int4(0))
+            }
+            "NEXT_ATTRIBUTE" => {
+                let Some(id) = me_id else {
+                    return Ok(AbapValue::Int4(0));
+                };
+                let attr_info = if let Some(st) = self.sxml_readers.get_mut(&id) {
+                    if let Some(idx) = st.pos
+                        && let Some(SxmlToken::ElementOpen { name, attrs }) = st.tokens.get(idx)
+                    {
+                        let next_a = match st.attr_pos {
+                            None => 0,
+                            Some(a) => a + 1,
+                        };
+                        if next_a < attrs.len() {
+                            st.attr_pos = Some(next_a);
+                            let (an, av) = attrs[next_a].clone();
+                            Some((3, an, av))
+                        } else {
+                            st.attr_pos = Some(attrs.len());
+                            Some((1, name.clone(), String::new()))
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                if let Some((nt, n, v)) = attr_info {
+                    self.update_sxml_reader_attrs(id, nt, &n, &v);
+                }
+                Ok(AbapValue::Int4(0))
+            }
+            "GET_ATTRIBUTE_VALUE" => {
+                let Some(id) = me_id else {
+                    return Ok(AbapValue::Str(Rc::from("")));
+                };
+                let target_name = self
+                    .eval_first_or_named(args, &["NAME"], loc)?
+                    .map_or_else(String::new, |v| v.to_abap_string());
+                let found = self.sxml_readers.get(&id).and_then(|st| {
+                    let idx = st.pos?;
+                    let SxmlToken::ElementOpen { attrs, .. } = st.tokens.get(idx)? else {
+                        return None;
+                    };
+                    attrs
+                        .iter()
+                        .find(|(k, _)| k == &target_name)
+                        .or_else(|| {
+                            attrs
+                                .iter()
+                                .find(|(k, _)| k.eq_ignore_ascii_case(&target_name))
+                        })
+                        .map(|(_, v)| v.clone())
+                });
+                Ok(AbapValue::Str(Rc::from(found.unwrap_or_default())))
+            }
+            _ => Ok(AbapValue::Int4(0)),
+        }
+    }
+
+    fn invoke_gzip(
+        &mut self,
+        m_up: &str,
+        args: &[HirCallArg],
+        loc: &SourceLoc,
+    ) -> Result<AbapValue, VmSignal> {
+        match m_up {
+            "COMPRESS_BINARY" => {
+                let mut raw_in = Vec::new();
+                let mut raw_in_len: Option<usize> = None;
+                let mut level = 6u32;
+                for a in args {
+                    if a.target_place.is_some() {
+                        continue;
+                    }
+                    match a.name.as_deref() {
+                        Some("RAW_IN") | None => {
+                            let v = self.eval_expr(&a.expr, None, loc)?;
+                            raw_in = value_to_raw_bytes(&v);
+                        }
+                        Some("RAW_IN_LEN") => {
+                            let n = self.eval_expr(&a.expr, None, loc)?.to_i64().unwrap_or(-1);
+                            if n >= 0 {
+                                raw_in_len = Some(n as usize);
+                            }
+                        }
+                        Some("COMPRESS_LEVEL") => {
+                            let l = self.eval_expr(&a.expr, None, loc)?.to_i64().unwrap_or(6);
+                            level = l.clamp(0, 9) as u32;
+                        }
+                        _ => {}
+                    }
+                }
+                if let Some(lim) = raw_in_len {
+                    raw_in.truncate(lim);
+                }
+                let mut encoder = GzEncoder::new(Vec::new(), Compression::new(level));
+                encoder.write_all(&raw_in).map_err(|e| {
+                    self.raise_system_exception(
+                        "CX_SY_COMPRESSION_ERROR",
+                        format!("CL_ABAP_GZIP=>COMPRESS_BINARY failed: {e}"),
+                        loc,
+                    )
+                })?;
+                let compressed = encoder.finish().map_err(|e| {
+                    self.raise_system_exception(
+                        "CX_SY_COMPRESSION_ERROR",
+                        format!("CL_ABAP_GZIP=>COMPRESS_BINARY finish failed: {e}"),
+                        loc,
+                    )
+                })?;
+                let out_len = compressed.len() as i32;
+                for a in args {
+                    if let (Some(aname), Some(place)) = (&a.name, &a.target_place) {
+                        match aname.as_str() {
+                            "GZIP_OUT" => {
+                                self.write_place(
+                                    place,
+                                    AssignOp::Assign,
+                                    AbapValue::XString(compressed.clone()),
+                                    loc,
+                                )?;
+                            }
+                            "GZIP_OUT_LEN" => {
+                                self.write_place(
+                                    place,
+                                    AssignOp::Assign,
+                                    AbapValue::Int4(out_len),
+                                    loc,
+                                )?;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                Ok(AbapValue::XString(compressed))
+            }
+            "DECOMPRESS_BINARY" => {
+                let mut gzip_in = Vec::new();
+                let mut gzip_in_len: Option<usize> = None;
+                for a in args {
+                    if a.target_place.is_some() {
+                        continue;
+                    }
+                    match a.name.as_deref() {
+                        Some("GZIP_IN") | None => {
+                            let v = self.eval_expr(&a.expr, None, loc)?;
+                            gzip_in = value_to_raw_bytes(&v);
+                        }
+                        Some("GZIP_IN_LEN") => {
+                            let n = self.eval_expr(&a.expr, None, loc)?.to_i64().unwrap_or(-1);
+                            if n >= 0 {
+                                gzip_in_len = Some(n as usize);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                if let Some(lim) = gzip_in_len {
+                    gzip_in.truncate(lim);
+                }
+                let mut decoder = GzDecoder::new(gzip_in.as_slice());
+                let mut decompressed = Vec::new();
+                decoder.read_to_end(&mut decompressed).map_err(|e| {
+                    self.raise_system_exception(
+                        "CX_SY_COMPRESSION_ERROR",
+                        format!("CL_ABAP_GZIP=>DECOMPRESS_BINARY failed: {e}"),
+                        loc,
+                    )
+                })?;
+                let out_len = decompressed.len() as i32;
+                for a in args {
+                    if let (Some(aname), Some(place)) = (&a.name, &a.target_place) {
+                        match aname.as_str() {
+                            "RAW_OUT" => {
+                                self.write_place(
+                                    place,
+                                    AssignOp::Assign,
+                                    AbapValue::XString(decompressed.clone()),
+                                    loc,
+                                )?;
+                            }
+                            "RAW_OUT_LEN" => {
+                                self.write_place(
+                                    place,
+                                    AssignOp::Assign,
+                                    AbapValue::Int4(out_len),
+                                    loc,
+                                )?;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                Ok(AbapValue::XString(decompressed))
+            }
+            "COMPRESS_TEXT" => {
+                let mut text_in = String::new();
+                let mut text_in_len: Option<usize> = None;
+                let mut level = 6u32;
+                for a in args {
+                    if a.target_place.is_some() {
+                        continue;
+                    }
+                    match a.name.as_deref() {
+                        Some("TEXT_IN") | None => {
+                            text_in = self.eval_expr(&a.expr, None, loc)?.to_abap_string();
+                        }
+                        Some("TEXT_IN_LEN") => {
+                            let n = self.eval_expr(&a.expr, None, loc)?.to_i64().unwrap_or(-1);
+                            if n >= 0 {
+                                text_in_len = Some(n as usize);
+                            }
+                        }
+                        Some("COMPRESS_LEVEL") => {
+                            let l = self.eval_expr(&a.expr, None, loc)?.to_i64().unwrap_or(6);
+                            level = l.clamp(0, 9) as u32;
+                        }
+                        _ => {}
+                    }
+                }
+                let sliced: String = match text_in_len {
+                    Some(lim) => text_in.chars().take(lim).collect(),
+                    None => text_in,
+                };
+                let mut encoder = GzEncoder::new(Vec::new(), Compression::new(level));
+                encoder.write_all(sliced.as_bytes()).map_err(|e| {
+                    self.raise_system_exception(
+                        "CX_SY_COMPRESSION_ERROR",
+                        format!("CL_ABAP_GZIP=>COMPRESS_TEXT failed: {e}"),
+                        loc,
+                    )
+                })?;
+                let compressed = encoder.finish().map_err(|e| {
+                    self.raise_system_exception(
+                        "CX_SY_COMPRESSION_ERROR",
+                        format!("CL_ABAP_GZIP=>COMPRESS_TEXT finish failed: {e}"),
+                        loc,
+                    )
+                })?;
+                let out_len = compressed.len() as i32;
+                for a in args {
+                    if let (Some(aname), Some(place)) = (&a.name, &a.target_place) {
+                        match aname.as_str() {
+                            "GZIP_OUT" => {
+                                self.write_place(
+                                    place,
+                                    AssignOp::Assign,
+                                    AbapValue::XString(compressed.clone()),
+                                    loc,
+                                )?;
+                            }
+                            "GZIP_OUT_LEN" => {
+                                self.write_place(
+                                    place,
+                                    AssignOp::Assign,
+                                    AbapValue::Int4(out_len),
+                                    loc,
+                                )?;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                Ok(AbapValue::XString(compressed))
+            }
+            "DECOMPRESS_TEXT" => {
+                let mut gzip_in = Vec::new();
+                let mut gzip_in_len: Option<usize> = None;
+                for a in args {
+                    if a.target_place.is_some() {
+                        continue;
+                    }
+                    match a.name.as_deref() {
+                        Some("GZIP_IN") | None => {
+                            let v = self.eval_expr(&a.expr, None, loc)?;
+                            gzip_in = value_to_raw_bytes(&v);
+                        }
+                        Some("GZIP_IN_LEN") => {
+                            let n = self.eval_expr(&a.expr, None, loc)?.to_i64().unwrap_or(-1);
+                            if n >= 0 {
+                                gzip_in_len = Some(n as usize);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                if let Some(lim) = gzip_in_len {
+                    gzip_in.truncate(lim);
+                }
+                let mut decoder = GzDecoder::new(gzip_in.as_slice());
+                let mut decompressed = Vec::new();
+                decoder.read_to_end(&mut decompressed).map_err(|e| {
+                    self.raise_system_exception(
+                        "CX_SY_COMPRESSION_ERROR",
+                        format!("CL_ABAP_GZIP=>DECOMPRESS_TEXT failed: {e}"),
+                        loc,
+                    )
+                })?;
+                let text = String::from_utf8_lossy(&decompressed).into_owned();
+                let char_len = text.chars().count() as i32;
+                for a in args {
+                    if let (Some(aname), Some(place)) = (&a.name, &a.target_place) {
+                        match aname.as_str() {
+                            "TEXT_OUT" => {
+                                self.write_place(
+                                    place,
+                                    AssignOp::Assign,
+                                    AbapValue::Str(Rc::from(text.as_str())),
+                                    loc,
+                                )?;
+                            }
+                            "TEXT_OUT_LEN" => {
+                                self.write_place(
+                                    place,
+                                    AssignOp::Assign,
+                                    AbapValue::Int4(char_len),
+                                    loc,
+                                )?;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                Ok(AbapValue::Str(Rc::from(text)))
+            }
+            _ => Ok(AbapValue::XString(Vec::new())),
+        }
+    }
+
+    fn current_monotonic_us(&mut self) -> u64 {
+        self.runtime_ticks = self.runtime_ticks.saturating_add(1);
+        let fuel_used = self.config.max_fuel.saturating_sub(self.fuel_left);
+        fuel_used
+            .saturating_mul(10)
+            .saturating_add(self.runtime_ticks)
+    }
+
+    fn invoke_runtime(&mut self, me_id: Option<HeapId>, m_up: &str) -> Result<AbapValue, VmSignal> {
+        let method = m_up.rsplit_once('~').map_or(m_up, |(_, tail)| tail);
+        match method {
+            "CREATE_HR_TIMER" | "CREATE_LR_TIMER" => {
+                let start_us = self.current_monotonic_us();
+                let mut attrs = HashMap::new();
+                attrs.insert("__START_US".into(), AbapValue::Int8(start_us as i64));
+                let id = self.alloc_stdlib_object("CL_ABAP_RUNTIME", attrs);
+                Ok(AbapValue::ObjRef {
+                    class_name: "CL_ABAP_RUNTIME".into(),
+                    target: Some(id),
+                })
+            }
+            "GET_RUNTIME" => {
+                let now_us = self.current_monotonic_us();
+                let elapsed = if let Some(id) = me_id
+                    && let Some(AbapValue::Int8(start)) = self.get_stdlib_attr(id, "__START_US")
+                {
+                    now_us.saturating_sub(start.max(0) as u64)
+                } else {
+                    now_us
+                };
+                Ok(AbapValue::Int4((elapsed % (i32::MAX as u64)) as i32))
+            }
+            _ => Ok(AbapValue::Int4(0)),
+        }
+    }
+
+    fn invoke_exceptional_values(
+        &mut self,
+        m_up: &str,
+        args: &[HirCallArg],
+        loc: &SourceLoc,
+    ) -> Result<AbapValue, VmSignal> {
+        let is_max = match m_up {
+            "GET_MAX_VALUE" => true,
+            "GET_MIN_VALUE" => false,
+            _ => {
+                return Ok(AbapValue::DataRef {
+                    target_type: AbapType::Any,
+                    target: None,
+                });
+            }
+        };
+        let target_arg = args
+            .iter()
+            .find(|a| a.target_place.is_none() && a.name.as_deref() == Some("IN"))
+            .or_else(|| args.iter().find(|a| a.target_place.is_none()));
+        let Some(arg) = target_arg else {
+            return Ok(AbapValue::DataRef {
+                target_type: AbapType::Any,
+                target: None,
+            });
+        };
+        let ty = self.resolve_expr_declared_type(&arg.expr, loc)?;
+        let val_opt: Option<AbapValue> = match &ty {
+            AbapType::Int1 => Some(AbapValue::Int4(if is_max { 255 } else { 0 })),
+            AbapType::Int2 => Some(AbapValue::Int4(if is_max {
+                i32::from(i16::MAX)
+            } else {
+                i32::from(i16::MIN)
+            })),
+            AbapType::Int4 => Some(AbapValue::Int4(if is_max { i32::MAX } else { i32::MIN })),
+            AbapType::Int8 => Some(AbapValue::Int8(if is_max { i64::MAX } else { i64::MIN })),
+            AbapType::Float => Some(AbapValue::Float(if is_max { f64::MAX } else { -f64::MAX })),
+            AbapType::DecFloat16 => DecFloat::parse_str(
+                if is_max {
+                    "9.999999999999999E+384"
+                } else {
+                    "-9.999999999999999E+384"
+                },
+                DecFloatKind::DecFloat16,
+            )
+            .ok()
+            .map(AbapValue::DecFloat),
+            AbapType::DecFloat34 => DecFloat::parse_str(
+                if is_max {
+                    "9.999999999999999999999999999999999E+6144"
+                } else {
+                    "-9.999999999999999999999999999999999E+6144"
+                },
+                DecFloatKind::DecFloat34,
+            )
+            .ok()
+            .map(AbapValue::DecFloat),
+            AbapType::Packed { len, decimals } => {
+                let max_digits = u32::from((*len).clamp(1, 16)) * 2 - 1;
+                let max_raw = 10_i128.pow(max_digits) - 1;
+                let raw = if is_max { max_raw } else { -max_raw };
+                Some(AbapValue::Packed(PackedDecimal {
+                    raw,
+                    len: *len,
+                    decimals: *decimals,
+                }))
+            }
+            AbapType::Date => Some(AbapValue::Date(if is_max {
+                *b"99991231"
+            } else {
+                *b"00010101"
+            })),
+            AbapType::Time => Some(AbapValue::Time(if is_max {
+                *b"235959"
+            } else {
+                *b"000000"
+            })),
+            _ => None,
+        };
+        match val_opt {
+            Some(v) => Ok(self.alloc_data_ref(ty, v)),
+            None => Ok(AbapValue::DataRef {
+                target_type: ty,
+                target: None,
+            }),
+        }
+    }
+
+    fn invoke_random_numeric(
+        &mut self,
+        me_id: Option<HeapId>,
+        dyn_up: &str,
+        m_up: &str,
+        args: &[HirCallArg],
+        loc: &SourceLoc,
+    ) -> Result<AbapValue, VmSignal> {
+        match m_up {
+            "CREATE" => {
+                let mut seed = 1_337_i64;
+                let mut min_val: Option<AbapValue> = None;
+                let mut max_val: Option<AbapValue> = None;
+                let mut explicit_dec: Option<u8> = None;
+                for a in args {
+                    if a.target_place.is_some() {
+                        continue;
+                    }
+                    let v = self.eval_expr(&a.expr, None, loc)?;
+                    match a.name.as_deref() {
+                        Some("SEED") => seed = v.to_i64().unwrap_or(1_337),
+                        Some("MIN") => min_val = Some(v),
+                        Some("MAX") => max_val = Some(v),
+                        Some("DECIMALS") => {
+                            explicit_dec = Some(v.to_i64().unwrap_or(0).clamp(0, 14) as u8);
+                        }
+                        _ => {}
+                    }
+                }
+                let state = (seed as u64).wrapping_add(0x9E37_79B9_7F4A_7C15) | 1;
+                let mut attrs = HashMap::new();
+                attrs.insert("__STATE".into(), AbapValue::Int8(state as i64));
+                if dyn_up == "CL_ABAP_RANDOM_PACKED" {
+                    let (min_raw, min_dec, min_len) = min_val
+                        .as_ref()
+                        .map_or((0_i128, 0_u8, 8_u8), extract_packed_bound);
+                    let (max_raw, max_dec, max_len) = max_val
+                        .as_ref()
+                        .map_or((100_i128, 0_u8, 8_u8), extract_packed_bound);
+                    let decimals = explicit_dec.unwrap_or_else(|| min_dec.max(max_dec));
+                    let len = min_len.max(max_len).clamp(8, 16);
+                    let min_scaled = rescale_i128_pow10(min_raw, min_dec, decimals);
+                    let max_scaled = rescale_i128_pow10(max_raw, max_dec, decimals).max(min_scaled);
+                    attrs.insert(
+                        "__MIN_RAW".into(),
+                        AbapValue::Str(Rc::from(min_scaled.to_string())),
+                    );
+                    attrs.insert(
+                        "__MAX_RAW".into(),
+                        AbapValue::Str(Rc::from(max_scaled.to_string())),
+                    );
+                    attrs.insert("__DEC".into(), AbapValue::Int4(i32::from(decimals)));
+                    attrs.insert("__LEN".into(), AbapValue::Int4(i32::from(len)));
+                }
+                let id = self.alloc_stdlib_object(dyn_up, attrs);
+                Ok(AbapValue::ObjRef {
+                    class_name: dyn_up.to_string(),
+                    target: Some(id),
+                })
+            }
+            "GET_NEXT" => {
+                let Some(id) = me_id else {
+                    return Ok(match dyn_up {
+                        "CL_ABAP_RANDOM_FLOAT" => AbapValue::Float(0.0),
+                        "CL_ABAP_RANDOM_PACKED" => AbapValue::Packed(PackedDecimal::zero(8, 0)),
+                        _ => AbapValue::DecFloat(DecFloat::zero(DecFloatKind::DecFloat34)),
+                    });
+                };
+                let mut s = self
+                    .get_stdlib_attr(id, "__STATE")
+                    .and_then(|v| v.to_i64().ok())
+                    .unwrap_or(1) as u64;
+                let out_u = next_xorshift64_star(&mut s);
+                self.set_stdlib_attr(id, "__STATE", AbapValue::Int8(s as i64));
+
+                match dyn_up {
+                    "CL_ABAP_RANDOM_FLOAT" => {
+                        let u01 = ((out_u >> 11) as f64) * (1.0 / ((1_u64 << 53) as f64));
+                        Ok(AbapValue::Float(u01))
+                    }
+                    "CL_ABAP_RANDOM_PACKED" => {
+                        let min_raw: i128 = self
+                            .get_stdlib_attr(id, "__MIN_RAW")
+                            .and_then(|v| v.to_abap_string().parse().ok())
+                            .unwrap_or(0);
+                        let max_raw: i128 = self
+                            .get_stdlib_attr(id, "__MAX_RAW")
+                            .and_then(|v| v.to_abap_string().parse().ok())
+                            .unwrap_or(100);
+                        let decimals = self
+                            .get_stdlib_attr(id, "__DEC")
+                            .and_then(|v| v.to_i64().ok())
+                            .unwrap_or(0)
+                            .clamp(0, 14) as u8;
+                        let len = self
+                            .get_stdlib_attr(id, "__LEN")
+                            .and_then(|v| v.to_i64().ok())
+                            .unwrap_or(8)
+                            .clamp(1, 16) as u8;
+                        let span = max_raw
+                            .saturating_sub(min_raw)
+                            .unsigned_abs()
+                            .saturating_add(1);
+                        let offset = (u128::from(out_u) % span) as i128;
+                        let raw = min_raw.saturating_add(offset);
+                        let packed = PackedDecimal::from_scaled(raw, len, decimals)
+                            .unwrap_or(PackedDecimal::zero(len, decimals));
+                        Ok(AbapValue::Packed(packed))
+                    }
+                    "CL_ABAP_RANDOM_DECFLOAT34" => {
+                        let frac = u128::from(out_u % 1_000_000_000_000_000_000_u64);
+                        let df = DecFloat::from_parts(false, frac, -18, DecFloatKind::DecFloat34)
+                            .unwrap_or(DecFloat::zero(DecFloatKind::DecFloat34));
+                        Ok(AbapValue::DecFloat(df))
+                    }
+                    _ => Ok(AbapValue::Int4(0)),
+                }
+            }
+            _ => Ok(AbapValue::Int4(0)),
+        }
+    }
+
+    fn invoke_datfm(
+        &mut self,
+        m_up: &str,
+        args: &[HirCallArg],
+        loc: &SourceLoc,
+    ) -> Result<AbapValue, VmSignal> {
+        match m_up {
+            "CONV_DATE_INT_TO_EXT" => {
+                let mut datint = String::new();
+                let mut datfm = String::from("1");
+                for a in args {
+                    if a.target_place.is_some() {
+                        continue;
+                    }
+                    let v = self.eval_expr(&a.expr, None, loc)?.to_abap_string();
+                    match a.name.as_deref() {
+                        Some("IM_DATINT") | None => datint = v.trim().to_string(),
+                        Some("IM_DATFM") => {
+                            let t = v.trim();
+                            if !t.is_empty() {
+                                datfm = t.to_string();
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                let ext = if datint.is_empty() || datint == "00000000" {
+                    String::new()
+                } else {
+                    if datint.len() != 8 || !datint.bytes().all(|b| b.is_ascii_digit()) {
+                        return Err(self.raise_system_exception(
+                            "CX_ABAP_DATFM_INVALID_DATE",
+                            format!("Invalid internal date `{datint}`"),
+                            loc,
+                        ));
+                    }
+                    let yyyy = &datint[0..4];
+                    let mm = &datint[4..6];
+                    let dd = &datint[6..8];
+                    match datfm.as_str() {
+                        "1" => format!("{dd}.{mm}.{yyyy}"),
+                        "2" => format!("{mm}/{dd}/{yyyy}"),
+                        "3" => format!("{mm}-{dd}-{yyyy}"),
+                        "4" => format!("{yyyy}.{mm}.{dd}"),
+                        "5" => format!("{yyyy}/{mm}/{dd}"),
+                        "6" => format!("{yyyy}-{mm}-{dd}"),
+                        _ => {
+                            return Err(self.raise_system_exception(
+                                "CX_ABAP_DATFM_FORMAT_UNKNOWN",
+                                format!("Unsupported date format `{datfm}`"),
+                                loc,
+                            ));
+                        }
+                    }
+                };
+                for a in args {
+                    if let (Some(aname), Some(place)) = (&a.name, &a.target_place) {
+                        match aname.as_str() {
+                            "EX_DATEXT" => {
+                                self.write_place(
+                                    place,
+                                    AssignOp::Assign,
+                                    AbapValue::Str(Rc::from(ext.as_str())),
+                                    loc,
+                                )?;
+                            }
+                            "EX_DATFMUSED" => {
+                                self.write_place(
+                                    place,
+                                    AssignOp::Assign,
+                                    AbapValue::Char {
+                                        value: datfm.clone(),
+                                        len: 1,
+                                    },
+                                    loc,
+                                )?;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                Ok(AbapValue::Str(Rc::from(ext)))
+            }
+            "CONV_DATE_EXT_TO_INT" => {
+                let mut datext = String::new();
+                let mut datfm: Option<String> = None;
+                for a in args {
+                    if a.target_place.is_some() {
+                        continue;
+                    }
+                    let v = self.eval_expr(&a.expr, None, loc)?.to_abap_string();
+                    match a.name.as_deref() {
+                        Some("IM_DATEXT") | None => datext = v.trim().to_string(),
+                        Some("IM_DATFM") => {
+                            let t = v.trim();
+                            if !t.is_empty() {
+                                datfm = Some(t.to_string());
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                let (dats, used_fm) = if datext.is_empty() {
+                    (*b"00000000", datfm.unwrap_or_else(|| "1".into()))
+                } else {
+                    parse_datfm_date(&datext, datfm.as_deref()).map_err(|msg| {
+                        self.raise_system_exception("CX_ABAP_DATFM_INVALID_DATE", msg, loc)
+                    })?
+                };
+                for a in args {
+                    if let (Some(aname), Some(place)) = (&a.name, &a.target_place) {
+                        match aname.as_str() {
+                            "EX_DATINT" => {
+                                self.write_place(
+                                    place,
+                                    AssignOp::Assign,
+                                    AbapValue::Date(dats),
+                                    loc,
+                                )?;
+                            }
+                            "EX_DATFMUSED" => {
+                                self.write_place(
+                                    place,
+                                    AssignOp::Assign,
+                                    AbapValue::Char {
+                                        value: used_fm.clone(),
+                                        len: 1,
+                                    },
+                                    loc,
+                                )?;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                Ok(AbapValue::Date(dats))
+            }
+            _ => Ok(AbapValue::Str(Rc::from(""))),
+        }
+    }
+
+    fn invoke_timefm(
+        &mut self,
+        m_up: &str,
+        args: &[HirCallArg],
+        loc: &SourceLoc,
+    ) -> Result<AbapValue, VmSignal> {
+        match m_up {
+            "CONV_TIME_INT_TO_EXT" => {
+                let mut time_int = String::from("000000");
+                let mut is_24 = true;
+                let mut without_seconds = false;
+                for a in args {
+                    if a.target_place.is_some() {
+                        continue;
+                    }
+                    let v = self.eval_expr(&a.expr, None, loc)?;
+                    match a.name.as_deref() {
+                        Some("TIME_INT") | None => time_int = v.to_abap_string().trim().to_string(),
+                        Some("IS_24_ALLOWED") => {
+                            is_24 = match &v {
+                                AbapValue::Bool(b) => *b,
+                                other => other.to_abap_string().eq_ignore_ascii_case("X"),
+                            };
+                        }
+                        Some("WITHOUT_SECONDS") => {
+                            without_seconds = match &v {
+                                AbapValue::Bool(b) => *b,
+                                other => other.to_abap_string().eq_ignore_ascii_case("X"),
+                            };
+                        }
+                        _ => {}
+                    }
+                }
+                if time_int.len() != 6 || !time_int.bytes().all(|b| b.is_ascii_digit()) {
+                    return Err(self.raise_system_exception(
+                        "CX_ABAP_TIMEFM_INVALID",
+                        format!("Invalid internal time `{time_int}`"),
+                        loc,
+                    ));
+                }
+                let h: u32 = time_int[0..2].parse().unwrap_or(0);
+                let m: u32 = time_int[2..4].parse().unwrap_or(0);
+                let s: u32 = time_int[4..6].parse().unwrap_or(0);
+                if h > 23 || m > 59 || s > 59 {
+                    return Err(self.raise_system_exception(
+                        "CX_ABAP_TIMEFM_INVALID",
+                        format!("Out-of-range internal time `{time_int}`"),
+                        loc,
+                    ));
+                }
+                let ext = if is_24 {
+                    if without_seconds {
+                        format!("{h:02}:{m:02}")
+                    } else {
+                        format!("{h:02}:{m:02}:{s:02}")
+                    }
+                } else {
+                    let (h12, mer) = match h {
+                        0 => (12, "AM"),
+                        1..=11 => (h, "AM"),
+                        12 => (12, "PM"),
+                        _ => (h - 12, "PM"),
+                    };
+                    if without_seconds {
+                        format!("{h12:02}:{m:02} {mer}")
+                    } else {
+                        format!("{h12:02}:{m:02}:{s:02} {mer}")
+                    }
+                };
+                for a in args {
+                    if let (Some(aname), Some(place)) = (&a.name, &a.target_place)
+                        && aname == "TIME_EXT"
+                    {
+                        self.write_place(
+                            place,
+                            AssignOp::Assign,
+                            AbapValue::Str(Rc::from(ext.as_str())),
+                            loc,
+                        )?;
+                    }
+                }
+                Ok(AbapValue::Str(Rc::from(ext)))
+            }
+            "CONV_TIME_EXT_TO_INT" => {
+                let mut time_ext = String::new();
+                for a in args {
+                    if a.target_place.is_some() {
+                        continue;
+                    }
+                    if matches!(a.name.as_deref(), Some("TIME_EXT") | None) {
+                        time_ext = self
+                            .eval_expr(&a.expr, None, loc)?
+                            .to_abap_string()
+                            .trim()
+                            .to_string();
+                    }
+                }
+                let tims = parse_timefm_ext(&time_ext).map_err(|msg| {
+                    self.raise_system_exception("CX_ABAP_TIMEFM_INVALID", msg, loc)
+                })?;
+                for a in args {
+                    if let (Some(aname), Some(place)) = (&a.name, &a.target_place)
+                        && aname == "TIME_INT"
+                    {
+                        self.write_place(place, AssignOp::Assign, AbapValue::Time(tims), loc)?;
+                    }
+                }
+                Ok(AbapValue::Time(tims))
+            }
+            _ => Ok(AbapValue::Str(Rc::from(""))),
+        }
+    }
+
+    fn resolve_rap_entity_canonical_name(
+        &self,
+        raw_entity: &str,
+        pool_for: Option<&str>,
+    ) -> String {
+        let up = raw_entity.to_ascii_uppercase();
+        if let Some(pool) = pool_for
+            && let Some(bdef) = self.program.bdefs.get(pool)
+        {
+            for eb in &bdef.entities {
+                if eb.entity_name.eq_ignore_ascii_case(&up) || eb.alias.eq_ignore_ascii_case(&up) {
+                    return eb.entity_name.clone();
+                }
+            }
+        }
+        for bdef in self.program.bdefs.values() {
+            for eb in &bdef.entities {
+                if eb.entity_name.eq_ignore_ascii_case(&up) || eb.alias.eq_ignore_ascii_case(&up) {
+                    return eb.entity_name.clone();
+                }
+            }
+        }
+        up
+    }
+
+    fn invoke_behv_aux(
+        &mut self,
+        m_up: &str,
+        args: &[HirCallArg],
+        loc: &SourceLoc,
+    ) -> Result<AbapValue, VmSignal> {
+        if m_up != "GET_CURRENT_HANDLER_INFO" {
+            return Ok(AbapValue::Int4(0));
+        }
+        let mut is_local = false;
+        let mut phase = String::new();
+        let mut entity = String::new();
+
+        for frame in self.frames.iter().rev() {
+            let Some(cls) = self.program.classes.get(&frame.class_name) else {
+                continue;
+            };
+            if let Some(cm) = cls.methods.get(&frame.method_name)
+                && let Some(handler) = &cm.sig.rap_handler
+            {
+                is_local = true;
+                let (raw_ent, ph) = match handler {
+                    RapHandlerKind::Determination {
+                        entity, on_save, ..
+                    } => (
+                        entity.as_str(),
+                        if *on_save { "SAVE" } else { "INTERACTION" },
+                    ),
+                    RapHandlerKind::Validation { entity, .. } => (entity.as_str(), "SAVE"),
+                    RapHandlerKind::Create { entity }
+                    | RapHandlerKind::Update { entity }
+                    | RapHandlerKind::Delete { entity }
+                    | RapHandlerKind::CreateByAssoc { entity, .. }
+                    | RapHandlerKind::Read { entity }
+                    | RapHandlerKind::ReadByAssoc { entity, .. }
+                    | RapHandlerKind::Lock { entity }
+                    | RapHandlerKind::Action { entity, .. }
+                    | RapHandlerKind::Numbering { entity }
+                    | RapHandlerKind::InstanceFeatures { entity }
+                    | RapHandlerKind::GlobalAuthorization { entity }
+                    | RapHandlerKind::InstanceAuthorization { entity }
+                    | RapHandlerKind::Precheck { entity, .. } => (entity.as_str(), "INTERACTION"),
+                };
+                phase = ph.to_string();
+                entity = self
+                    .resolve_rap_entity_canonical_name(raw_ent, cls.behavior_pool_for.as_deref());
+                break;
+            }
+            if matches!(
+                cls.superclass.as_deref(),
+                Some("CL_ABAP_BEHAVIOR_SAVER" | "CL_ABAP_BEHAVIOR_SAVER_FAILED")
+            ) {
+                is_local = true;
+                phase = "SAVE".to_string();
+                if let Some(pool) = cls.behavior_pool_for.as_deref() {
+                    entity = self
+                        .program
+                        .bdefs
+                        .get(pool)
+                        .map_or_else(|| pool.to_string(), |b| b.root_entity.clone());
+                } else if let Some(bdef) = self.program.bdefs.values().next() {
+                    entity = bdef.root_entity.clone();
+                }
+                break;
+            }
+        }
+
+        for a in args {
+            if let (Some(aname), Some(place)) = (&a.name, &a.target_place) {
+                match aname.as_str() {
+                    "LOCAL" => {
+                        self.write_place(place, AssignOp::Assign, AbapValue::Bool(is_local), loc)?;
+                    }
+                    "PHASE" => {
+                        self.write_place(
+                            place,
+                            AssignOp::Assign,
+                            AbapValue::Str(Rc::from(phase.as_str())),
+                            loc,
+                        )?;
+                    }
+                    "ENTITY" => {
+                        self.write_place(
+                            place,
+                            AssignOp::Assign,
+                            AbapValue::Str(Rc::from(entity.as_str())),
+                            loc,
+                        )?;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Ok(AbapValue::Bool(is_local))
+    }
 }
 
 // ─── JSON <-> `AbapValue` Conversion Helpers ──────────────────────────────────
@@ -5397,4 +6810,626 @@ fn apply_dynamic_corresponding(
             .convert_to(&dst_existing.abap_type())
             .unwrap_or_else(|_| dst_existing.clone()),
     }
+}
+
+// ─── sXML Writer / Reader Helpers ────────────────────────────────────────────
+
+fn sxml_escape_xml_text(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+fn sxml_escape_xml_attr(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+fn sxml_render_xml_elem(elem: &SxmlElem, out: &mut String) {
+    out.push('<');
+    out.push_str(&elem.name);
+    for (k, v) in &elem.attrs {
+        out.push(' ');
+        out.push_str(k);
+        out.push_str("=\"");
+        out.push_str(&sxml_escape_xml_attr(v));
+        out.push('"');
+    }
+    if elem.children.is_empty() {
+        out.push_str("/>");
+    } else {
+        out.push('>');
+        for ch in &elem.children {
+            match ch {
+                SxmlChild::Elem(sub) => sxml_render_xml_elem(sub, out),
+                SxmlChild::Text(txt) => out.push_str(&sxml_escape_xml_text(txt)),
+            }
+        }
+        out.push_str("</");
+        out.push_str(&elem.name);
+        out.push('>');
+    }
+}
+
+fn sxml_render_xml(roots: &[SxmlElem]) -> String {
+    let mut out = String::new();
+    for r in roots {
+        sxml_render_xml_elem(r, &mut out);
+    }
+    out
+}
+
+fn sxml_elem_text(elem: &SxmlElem) -> String {
+    let mut s = String::new();
+    for ch in &elem.children {
+        if let SxmlChild::Text(t) = ch {
+            s.push_str(t);
+        }
+    }
+    s
+}
+
+fn sxml_is_json_xml_tag(name: &str) -> bool {
+    matches!(name, "object" | "array" | "str" | "num" | "bool" | "null")
+}
+
+fn sxml_elem_to_json(elem: &SxmlElem) -> serde_json::Value {
+    match elem.name.as_str() {
+        "object" => {
+            let mut map = serde_json::Map::new();
+            for ch in &elem.children {
+                if let SxmlChild::Elem(sub) = ch {
+                    let key = sub
+                        .attrs
+                        .iter()
+                        .find(|(k, _)| k == "name")
+                        .map_or_else(|| sub.name.clone(), |(_, v)| v.clone());
+                    map.insert(key, sxml_elem_to_json(sub));
+                }
+            }
+            serde_json::Value::Object(map)
+        }
+        "array" => {
+            let mut items = Vec::new();
+            for ch in &elem.children {
+                if let SxmlChild::Elem(sub) = ch {
+                    items.push(sxml_elem_to_json(sub));
+                }
+            }
+            serde_json::Value::Array(items)
+        }
+        "str" => serde_json::Value::String(sxml_elem_text(elem)),
+        "num" => {
+            let txt = sxml_elem_text(elem);
+            let trimmed = txt.trim();
+            if let Ok(i) = trimmed.parse::<i64>() {
+                serde_json::Value::Number(serde_json::Number::from(i))
+            } else if let Ok(f) = trimmed.parse::<f64>()
+                && let Some(n) = serde_json::Number::from_f64(f)
+            {
+                serde_json::Value::Number(n)
+            } else {
+                serde_json::Value::String(txt)
+            }
+        }
+        "bool" => {
+            let txt = sxml_elem_text(elem);
+            let trimmed = txt.trim();
+            let b = trimmed.eq_ignore_ascii_case("true")
+                || trimmed.eq_ignore_ascii_case("x")
+                || trimmed == "1";
+            serde_json::Value::Bool(b)
+        }
+        "null" => serde_json::Value::Null,
+        _ => {
+            // Generic element nesting -> JSON object or scalar string
+            let has_child_elems = elem
+                .children
+                .iter()
+                .any(|c| matches!(c, SxmlChild::Elem(_)));
+            let non_name_attrs: Vec<&(String, String)> =
+                elem.attrs.iter().filter(|(k, _)| k != "name").collect();
+            if !has_child_elems && non_name_attrs.is_empty() {
+                return serde_json::Value::String(sxml_elem_text(elem));
+            }
+            let mut map = serde_json::Map::new();
+            for (k, v) in non_name_attrs {
+                map.insert(k.clone(), serde_json::Value::String(v.clone()));
+            }
+            for ch in &elem.children {
+                if let SxmlChild::Elem(sub) = ch {
+                    let key = sub
+                        .attrs
+                        .iter()
+                        .find(|(k, _)| k == "name")
+                        .map_or_else(|| sub.name.clone(), |(_, v)| v.clone());
+                    let val = sxml_elem_to_json(sub);
+                    if let Some(existing) = map.get_mut(&key) {
+                        if let serde_json::Value::Array(arr) = existing {
+                            arr.push(val);
+                        } else {
+                            let prev = existing.take();
+                            *existing = serde_json::Value::Array(vec![prev, val]);
+                        }
+                    } else {
+                        map.insert(key, val);
+                    }
+                }
+            }
+            let txt = sxml_elem_text(elem);
+            if !txt.trim().is_empty() && !map.contains_key("#text") {
+                map.insert("#text".into(), serde_json::Value::String(txt));
+            }
+            serde_json::Value::Object(map)
+        }
+    }
+}
+
+fn sxml_render_json(roots: &[SxmlElem]) -> String {
+    if roots.is_empty() {
+        return String::new();
+    }
+    let val = if roots.len() == 1 {
+        let r = &roots[0];
+        if sxml_is_json_xml_tag(&r.name) {
+            sxml_elem_to_json(r)
+        } else {
+            let mut map = serde_json::Map::new();
+            map.insert(r.name.clone(), sxml_elem_to_json(r));
+            serde_json::Value::Object(map)
+        }
+    } else {
+        let mut map = serde_json::Map::new();
+        for r in roots {
+            map.insert(r.name.clone(), sxml_elem_to_json(r));
+        }
+        serde_json::Value::Object(map)
+    };
+    serde_json::to_string(&val).unwrap_or_default()
+}
+
+fn sxml_parse_input_to_tokens(raw: &str) -> Result<Vec<SxmlToken>, String> {
+    let trimmed = raw.trim_start_matches('\u{feff}').trim();
+    if trimmed.is_empty() {
+        return Ok(vec![SxmlToken::Final]);
+    }
+    let mut tokens = Vec::new();
+    if trimmed.starts_with('{') || trimmed.starts_with('[') {
+        let jv: serde_json::Value =
+            serde_json::from_str(trimmed).map_err(|e| format!("Invalid sXML JSON input: {e}"))?;
+        sxml_json_to_tokens(&jv, None, &mut tokens);
+    } else {
+        sxml_parse_xml_tokens(trimmed, &mut tokens)?;
+    }
+    tokens.push(SxmlToken::Final);
+    Ok(tokens)
+}
+
+fn sxml_json_to_tokens(val: &serde_json::Value, prop_name: Option<&str>, out: &mut Vec<SxmlToken>) {
+    let attrs: Vec<(String, String)> = prop_name
+        .map(|k| vec![("name".to_string(), k.to_string())])
+        .unwrap_or_default();
+    match val {
+        serde_json::Value::Object(map) => {
+            out.push(SxmlToken::ElementOpen {
+                name: "object".into(),
+                attrs,
+            });
+            for (k, v) in map {
+                sxml_json_to_tokens(v, Some(k), out);
+            }
+            out.push(SxmlToken::ElementClose {
+                name: "object".into(),
+            });
+        }
+        serde_json::Value::Array(arr) => {
+            out.push(SxmlToken::ElementOpen {
+                name: "array".into(),
+                attrs,
+            });
+            for item in arr {
+                sxml_json_to_tokens(item, None, out);
+            }
+            out.push(SxmlToken::ElementClose {
+                name: "array".into(),
+            });
+        }
+        serde_json::Value::String(s) => {
+            out.push(SxmlToken::ElementOpen {
+                name: "str".into(),
+                attrs,
+            });
+            out.push(SxmlToken::Value { value: s.clone() });
+            out.push(SxmlToken::ElementClose { name: "str".into() });
+        }
+        serde_json::Value::Number(n) => {
+            out.push(SxmlToken::ElementOpen {
+                name: "num".into(),
+                attrs,
+            });
+            out.push(SxmlToken::Value {
+                value: n.to_string(),
+            });
+            out.push(SxmlToken::ElementClose { name: "num".into() });
+        }
+        serde_json::Value::Bool(b) => {
+            out.push(SxmlToken::ElementOpen {
+                name: "bool".into(),
+                attrs,
+            });
+            out.push(SxmlToken::Value {
+                value: if *b { "true" } else { "false" }.into(),
+            });
+            out.push(SxmlToken::ElementClose {
+                name: "bool".into(),
+            });
+        }
+        serde_json::Value::Null => {
+            out.push(SxmlToken::ElementOpen {
+                name: "null".into(),
+                attrs,
+            });
+            out.push(SxmlToken::ElementClose {
+                name: "null".into(),
+            });
+        }
+    }
+}
+
+fn sxml_unescape_xml(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'&'
+            && let Some(semi_rel) = s[i..].find(';')
+        {
+            let entity = &s[i + 1..i + semi_rel];
+            let decoded: Option<char> = match entity {
+                "amp" => Some('&'),
+                "lt" => Some('<'),
+                "gt" => Some('>'),
+                "quot" => Some('"'),
+                "apos" => Some('\''),
+                _ if entity.starts_with("#x") || entity.starts_with("#X") => {
+                    u32::from_str_radix(&entity[2..], 16)
+                        .ok()
+                        .and_then(char::from_u32)
+                }
+                _ if entity.starts_with('#') => {
+                    entity[1..].parse::<u32>().ok().and_then(char::from_u32)
+                }
+                _ => None,
+            };
+            if let Some(ch) = decoded {
+                out.push(ch);
+                i += semi_rel + 1;
+                continue;
+            }
+        }
+        let ch = s[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn sxml_parse_xml_tokens(xml: &str, out: &mut Vec<SxmlToken>) -> Result<(), String> {
+    let bytes = xml.as_bytes();
+    let n = bytes.len();
+    let mut i = 0;
+
+    while i < n {
+        if bytes[i] == b'<' {
+            // Comment `<!-- ... -->`
+            if xml[i..].starts_with("<!--") {
+                let end = xml[i + 4..]
+                    .find("-->")
+                    .ok_or_else(|| "Unterminated XML comment".to_string())?;
+                i += 4 + end + 3;
+                continue;
+            }
+            // CDATA `<![CDATA[ ... ]]>`
+            if xml[i..].starts_with("<![CDATA[") {
+                let end = xml[i + 9..]
+                    .find("]]>")
+                    .ok_or_else(|| "Unterminated XML CDATA".to_string())?;
+                let cdata = &xml[i + 9..i + 9 + end];
+                out.push(SxmlToken::Value {
+                    value: cdata.to_string(),
+                });
+                i += 9 + end + 3;
+                continue;
+            }
+            // Processing instruction `<?...?>`
+            if xml[i..].starts_with("<?") {
+                let end = xml[i + 2..]
+                    .find("?>")
+                    .ok_or_else(|| "Unterminated XML processing instruction".to_string())?;
+                i += 2 + end + 2;
+                continue;
+            }
+            // DOCTYPE / declaration `<!...>`
+            if xml[i..].starts_with("<!") {
+                let end = xml[i + 2..]
+                    .find('>')
+                    .ok_or_else(|| "Unterminated XML declaration".to_string())?;
+                i += 2 + end + 1;
+                continue;
+            }
+            // Closing tag `</name>`
+            if xml[i..].starts_with("</") {
+                let end = xml[i + 2..]
+                    .find('>')
+                    .ok_or_else(|| "Unterminated XML closing tag".to_string())?;
+                let name = xml[i + 2..i + 2 + end].trim().to_string();
+                out.push(SxmlToken::ElementClose { name });
+                i += 2 + end + 1;
+                continue;
+            }
+            // Opening / self-closing tag `<name attr="val" ...>`
+            i += 1;
+            let name_start = i;
+            while i < n && !bytes[i].is_ascii_whitespace() && bytes[i] != b'>' && bytes[i] != b'/' {
+                i += 1;
+            }
+            let tag_name = xml[name_start..i].to_string();
+            if tag_name.is_empty() {
+                return Err("Empty XML tag name".into());
+            }
+            let mut attrs = Vec::new();
+            let mut self_closing = false;
+            loop {
+                while i < n && bytes[i].is_ascii_whitespace() {
+                    i += 1;
+                }
+                if i >= n {
+                    return Err(format!("Unterminated XML tag `<{tag_name}`"));
+                }
+                if bytes[i] == b'/' && i + 1 < n && bytes[i + 1] == b'>' {
+                    self_closing = true;
+                    i += 2;
+                    break;
+                }
+                if bytes[i] == b'>' {
+                    i += 1;
+                    break;
+                }
+                // Parse attribute name
+                let a_start = i;
+                while i < n
+                    && !bytes[i].is_ascii_whitespace()
+                    && bytes[i] != b'='
+                    && bytes[i] != b'>'
+                    && bytes[i] != b'/'
+                {
+                    i += 1;
+                }
+                let attr_name = xml[a_start..i].to_string();
+                while i < n && bytes[i].is_ascii_whitespace() {
+                    i += 1;
+                }
+                let mut attr_val = String::new();
+                if i < n && bytes[i] == b'=' {
+                    i += 1;
+                    while i < n && bytes[i].is_ascii_whitespace() {
+                        i += 1;
+                    }
+                    if i < n && (bytes[i] == b'"' || bytes[i] == b'\'') {
+                        let quote = bytes[i];
+                        i += 1;
+                        let v_start = i;
+                        while i < n && bytes[i] != quote {
+                            i += 1;
+                        }
+                        if i >= n {
+                            return Err(format!("Unterminated XML attribute `{attr_name}`"));
+                        }
+                        attr_val = sxml_unescape_xml(&xml[v_start..i]);
+                        i += 1;
+                    }
+                }
+                if !attr_name.is_empty() {
+                    attrs.push((attr_name, attr_val));
+                }
+            }
+            out.push(SxmlToken::ElementOpen {
+                name: tag_name.clone(),
+                attrs,
+            });
+            if self_closing {
+                out.push(SxmlToken::ElementClose { name: tag_name });
+            }
+        } else {
+            let t_start = i;
+            while i < n && bytes[i] != b'<' {
+                i += 1;
+            }
+            let slice = &xml[t_start..i];
+            if !slice.trim().is_empty() {
+                out.push(SxmlToken::Value {
+                    value: sxml_unescape_xml(slice),
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+// ─── PRNG & Packed Bound Helpers ─────────────────────────────────────────────
+
+fn next_xorshift64_star(s: &mut u64) -> u64 {
+    *s ^= *s >> 12;
+    *s ^= *s << 25;
+    *s ^= *s >> 27;
+    s.wrapping_mul(0x2545_F491_4F6C_DD1D)
+}
+
+fn extract_packed_bound(val: &AbapValue) -> (i128, u8, u8) {
+    match val {
+        AbapValue::Packed(p) => (p.raw, p.decimals, p.len),
+        AbapValue::Int4(n) => (i128::from(*n), 0, 8),
+        AbapValue::Int8(n) => (i128::from(*n), 0, 16),
+        _ => {
+            let s = val.to_abap_string();
+            let trimmed = s.trim();
+            let dec = trimmed
+                .split_once('.')
+                .map_or(0, |(_, f)| f.trim_end_matches('-').len().min(14) as u8);
+            if let Ok(p) = PackedDecimal::parse_str(trimmed, 16, dec) {
+                (p.raw, p.decimals, p.len)
+            } else {
+                (0, 0, 8)
+            }
+        }
+    }
+}
+
+fn rescale_i128_pow10(val: i128, from_dec: u8, to_dec: u8) -> i128 {
+    if to_dec >= from_dec {
+        let diff = u32::from(to_dec - from_dec);
+        val.saturating_mul(10_i128.pow(diff))
+    } else {
+        let diff = u32::from(from_dec - to_dec);
+        val / 10_i128.pow(diff)
+    }
+}
+
+// ─── `CL_ABAP_DATFM` & `CL_ABAP_TIMEFM` Helpers ──────────────────────────────
+
+fn days_in_month(year: u32, month: u32) -> u32 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if (year.is_multiple_of(4) && !year.is_multiple_of(100)) || year.is_multiple_of(400) {
+                29
+            } else {
+                28
+            }
+        }
+        _ => 0,
+    }
+}
+
+fn parse_datfm_date(raw: &str, explicit_fm: Option<&str>) -> Result<([u8; 8], String), String> {
+    let s = raw.trim();
+    let fm = match explicit_fm {
+        Some(f) => f.to_string(),
+        None => {
+            if s.contains('.') {
+                let first_len = s.split('.').next().map_or(0, str::len);
+                if first_len == 4 { "4" } else { "1" }.to_string()
+            } else if s.contains('/') {
+                let first_len = s.split('/').next().map_or(0, str::len);
+                if first_len == 4 { "5" } else { "2" }.to_string()
+            } else if s.contains('-') {
+                let first_len = s.split('-').next().map_or(0, str::len);
+                if first_len == 4 { "6" } else { "3" }.to_string()
+            } else {
+                return Err(format!("Cannot detect date format for `{s}`"));
+            }
+        }
+    };
+
+    let sep = match fm.as_str() {
+        "1" | "4" => '.',
+        "2" | "5" => '/',
+        "3" | "6" => '-',
+        _ => return Err(format!("Unsupported date format `{fm}`")),
+    };
+    let parts: Vec<&str> = s.split(sep).collect();
+    if parts.len() != 3 {
+        return Err(format!("Invalid external date `{s}` for format `{fm}`"));
+    }
+    let (y_s, m_s, d_s) = match fm.as_str() {
+        "1" => (parts[2], parts[1], parts[0]),
+        "2" | "3" => (parts[2], parts[0], parts[1]),
+        "4" | "5" | "6" => (parts[0], parts[1], parts[2]),
+        _ => unreachable!(),
+    };
+    let y: u32 = y_s
+        .parse()
+        .map_err(|_| format!("Invalid year `{y_s}` in date `{s}`"))?;
+    let m: u32 = m_s
+        .parse()
+        .map_err(|_| format!("Invalid month `{m_s}` in date `{s}`"))?;
+    let d: u32 = d_s
+        .parse()
+        .map_err(|_| format!("Invalid day `{d_s}` in date `{s}`"))?;
+    let max_d = days_in_month(y, m);
+    if !(1..=9999).contains(&y) || !(1..=12).contains(&m) || d == 0 || d > max_d {
+        return Err(format!("Out-of-range calendar date `{s}`"));
+    }
+    let formatted = format!("{y:04}{m:02}{d:02}");
+    let mut out = *b"00000000";
+    out.copy_from_slice(formatted.as_bytes());
+    Ok((out, fm))
+}
+
+fn parse_timefm_ext(raw: &str) -> Result<[u8; 6], String> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return Ok(*b"000000");
+    }
+    let upper = s.to_ascii_uppercase();
+    let (meridiem, core) = if let Some(rest) = upper.strip_suffix("AM") {
+        (Some(false), rest.trim())
+    } else if let Some(rest) = upper.strip_suffix("PM") {
+        (Some(true), rest.trim())
+    } else {
+        (None, upper.as_str())
+    };
+    let parts: Vec<&str> = core.split(':').collect();
+    if parts.len() != 2 && parts.len() != 3 {
+        return Err(format!("Invalid external time `{raw}`"));
+    }
+    let mut h: u32 = parts[0]
+        .parse()
+        .map_err(|_| format!("Invalid hour in `{raw}`"))?;
+    let m: u32 = parts[1]
+        .parse()
+        .map_err(|_| format!("Invalid minute in `{raw}`"))?;
+    let sec: u32 = if parts.len() == 3 {
+        parts[2]
+            .parse()
+            .map_err(|_| format!("Invalid second in `{raw}`"))?
+    } else {
+        0
+    };
+    if let Some(is_pm) = meridiem {
+        if h > 12 {
+            return Err(format!("Invalid 12-hour value `{h}` in `{raw}`"));
+        }
+        h = match (is_pm, h) {
+            (false, 12) => 0,
+            (false, v) => v,
+            (true, 12) => 12,
+            (true, v) => v + 12,
+        };
+    }
+    if h > 23 || m > 59 || sec > 59 {
+        return Err(format!("Out-of-range time `{raw}`"));
+    }
+    let formatted = format!("{h:02}{m:02}{sec:02}");
+    let mut out = *b"000000";
+    out.copy_from_slice(formatted.as_bytes());
+    Ok(out)
 }

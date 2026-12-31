@@ -11209,4 +11209,741 @@ ENDCLASS.
             "first=101/500 miss=0 sum=1250 ids=101,102, names=Alice,Bob,"
         );
     }
+
+    #[test]
+    fn s3_wt2_rtti_typedescr_and_tabledescr_constants() {
+        let code = r#"
+CLASS zcl_s3_rtti_const DEFINITION PUBLIC FINAL CREATE PUBLIC.
+  PUBLIC SECTION.
+    INTERFACES if_oo_adt_classrun.
+ENDCLASS.
+
+CLASS zcl_s3_rtti_const IMPLEMENTATION.
+  METHOD if_oo_adt_classrun~main.
+    " 1. CL_ABAP_TYPEDESCR KIND_* and TYPEKIND_* constants
+    DATA(lv_kinds) = |{ cl_abap_typedescr=>kind_elem }{ cl_abap_typedescr=>kind_struct }{ cl_abap_typedescr=>kind_table }{ cl_abap_typedescr=>kind_class }{ cl_abap_typedescr=>kind_intf }{ cl_abap_typedescr=>kind_ref }|.
+    DATA(lv_tks) = |{ cl_abap_typedescr=>typekind_int }{ cl_abap_typedescr=>typekind_int8 }{ cl_abap_typedescr=>typekind_int1 }{ cl_abap_typedescr=>typekind_int2 }{ cl_abap_typedescr=>typekind_packed }{ cl_abap_typedescr=>typekind_float }{ cl_abap_typedescr=>typekind_decfloat16 }{ cl_abap_typedescr=>typekind_decfloat34 }{ cl_abap_typedescr=>typekind_char }{ cl_abap_typedescr=>typekind_num }{ cl_abap_typedescr=>typekind_string }{ cl_abap_typedescr=>typekind_xstring }{ cl_abap_typedescr=>typekind_hex }{ cl_abap_typedescr=>typekind_date }{ cl_abap_typedescr=>typekind_time }{ cl_abap_typedescr=>typekind_struct1 }{ cl_abap_typedescr=>typekind_struct2 }{ cl_abap_typedescr=>typekind_table }{ cl_abap_typedescr=>typekind_oref }{ cl_abap_typedescr=>typekind_dref }{ cl_abap_typedescr=>typekind_utclong }{ cl_abap_typedescr=>typekind_any }|.
+
+    " 2. Inherited constants via subclasses
+    DATA(lv_inh) = |{ cl_abap_datadescr=>kind_elem }{ cl_abap_elemdescr=>typekind_int1 }{ cl_abap_structdescr=>kind_struct }{ cl_abap_tabledescr=>kind_table }{ cl_abap_refdescr=>kind_ref }{ cl_abap_objectdescr=>kind_class }{ cl_abap_classdescr=>kind_class }{ cl_abap_intfdescr=>kind_intf }|.
+
+    " 3. CL_ABAP_TABLEDESCR TABLEKIND_* and KEYDEFKIND_* constants
+    DATA(lv_tabk) = |{ cl_abap_tabledescr=>tablekind_std }{ cl_abap_tabledescr=>tablekind_sorted }{ cl_abap_tabledescr=>tablekind_hashed }{ cl_abap_tabledescr=>tablekind_index }{ cl_abap_tabledescr=>tablekind_any }/{ cl_abap_tabledescr=>keydefkind_default }{ cl_abap_tabledescr=>keydefkind_user }{ cl_abap_tabledescr=>keydefkind_empty }{ cl_abap_tabledescr=>keydefkind_tableline }|.
+
+    " 4. Live RTTI matching against constants (including narrow INT1/INT2)
+    DATA lv_i1 TYPE int1 VALUE 5.
+    DATA lv_i2 TYPE int2 VALUE -10.
+    DATA lt_sorted TYPE SORTED TABLE OF string WITH UNIQUE KEY table_line.
+    DATA(lo_i1) = cl_abap_typedescr=>describe_by_data( lv_i1 ).
+    DATA(lo_i2) = cl_abap_typedescr=>describe_by_data( lv_i2 ).
+    DATA(lo_tab) = CAST cl_abap_tabledescr( cl_abap_typedescr=>describe_by_data( lt_sorted ) ).
+    DATA(lv_match) = xsdbool(
+      lo_i1->kind = cl_abap_typedescr=>kind_elem AND
+      lo_i1->type_kind = cl_abap_typedescr=>typekind_int1 AND
+      lo_i2->type_kind = cl_abap_typedescr=>typekind_int2 AND
+      lo_tab->kind = cl_abap_typedescr=>kind_table AND
+      lo_tab->table_kind = cl_abap_tabledescr=>tablekind_sorted
+    ).
+
+    out->write( |kinds={ lv_kinds } tks={ lv_tks } inh={ lv_inh } tabk={ lv_tabk } match={ lv_match }| ).
+  ENDMETHOD.
+ENDCLASS.
+"#;
+        let (_, res) = run_wt1_adt("zcl_s3_rtti_const.clas.abap", code);
+        assert!(
+            res.runtime_error.is_none(),
+            "unexpected runtime error: {:?}",
+            res.runtime_error
+        );
+        assert_eq!(
+            res.console.plain_text(),
+            "kinds=ESTCIR tks=I8bsPFaeCNgyXDTuvhrlp~ inh=EbSTRCCI tabk=SOHIA/DUEL match=X"
+        );
+    }
+
+    #[test]
+    fn s3_wt2_sxml_writer_and_reader_xml_and_json() {
+        let code = r#"
+CLASS zcl_s3_sxml DEFINITION PUBLIC FINAL CREATE PUBLIC.
+  PUBLIC SECTION.
+    INTERFACES if_oo_adt_classrun.
+ENDCLASS.
+
+CLASS zcl_s3_sxml IMPLEMENTATION.
+  METHOD if_oo_adt_classrun~main.
+    " 0. Verify IF_SXML and IF_SXML_NODE constants
+    DATA(lv_consts) = |{ if_sxml=>co_xt_xml10 }/{ if_sxml=>co_xt_json }/{ if_sxml_node=>co_nt_initial }{ if_sxml_node=>co_nt_element_open }{ if_sxml_node=>co_nt_element_close }{ if_sxml_node=>co_nt_attribute }{ if_sxml_node=>co_nt_value }{ if_sxml_node=>co_nt_final }|.
+
+    " 1. XML 1.0 Writer + Reader round-trip
+    DATA lo_xml_w TYPE REF TO cl_sxml_string_writer.
+    lo_xml_w = cl_sxml_string_writer=>create( type = if_sxml=>co_xt_xml10 ).
+    lo_xml_w->open_element( name = 'flight' ).
+    lo_xml_w->write_attribute( name = 'id' value = 'LH400' ).
+    lo_xml_w->open_element( name = 'note' ).
+    lo_xml_w->write_value( 'A & B <ok>' ).
+    lo_xml_w->close_element( ).
+    lo_xml_w->close_element( ).
+    DATA(lv_xml_xstr) = lo_xml_w->get_output( ).
+    DATA(lv_xml_str) = cl_abap_conv_codepage=>create_in( )->convert( lv_xml_xstr ).
+
+    DATA lo_xml_r TYPE REF TO if_sxml_reader.
+    lo_xml_r = cl_sxml_string_reader=>create( input = lv_xml_xstr ).
+    DATA lv_xml_trace TYPE string.
+    DO.
+      lo_xml_r->next_node( ).
+      IF lo_xml_r->node_type = if_sxml_node=>co_nt_final.
+        EXIT.
+      ENDIF.
+      IF lo_xml_r->node_type = if_sxml_node=>co_nt_element_open.
+        DATA(lv_attr) = lo_xml_r->get_attribute_value( name = 'id' ).
+        lv_xml_trace &&= |<{ lo_xml_r->name }:{ lv_attr }>|.
+      ELSEIF lo_xml_r->node_type = if_sxml_node=>co_nt_value.
+        lv_xml_trace &&= |={ lo_xml_r->value }|.
+      ELSEIF lo_xml_r->node_type = if_sxml_node=>co_nt_element_close.
+        lv_xml_trace &&= |</{ lo_xml_r->name }>|.
+      ENDIF.
+    ENDDO.
+
+    " 2. JSON Writer (canonical SAP JSON-XML) + Reader round-trip
+    DATA(lo_json_w) = cl_sxml_string_writer=>create( type = if_sxml=>co_xt_json ).
+    lo_json_w->open_element( name = 'object' ).
+    lo_json_w->open_element( name = 'str' ).
+    lo_json_w->write_attribute( name = 'name' value = 'carrier' ).
+    lo_json_w->write_value( 'LH' ).
+    lo_json_w->close_element( ).
+    lo_json_w->open_element( name = 'num' ).
+    lo_json_w->write_attribute( name = 'name' value = 'seats' ).
+    lo_json_w->write_value( '120' ).
+    lo_json_w->close_element( ).
+    lo_json_w->open_element( name = 'bool' ).
+    lo_json_w->write_attribute( name = 'name' value = 'active' ).
+    lo_json_w->write_value( 'true' ).
+    lo_json_w->close_element( ).
+    lo_json_w->open_element( name = 'array' ).
+    lo_json_w->write_attribute( name = 'name' value = 'codes' ).
+    lo_json_w->open_element( name = 'num' ).
+    lo_json_w->write_value( '1' ).
+    lo_json_w->close_element( ).
+    lo_json_w->open_element( name = 'num' ).
+    lo_json_w->write_value( '2' ).
+    lo_json_w->close_element( ).
+    lo_json_w->close_element( ).
+    lo_json_w->close_element( ).
+    DATA(lv_json_xstr) = lo_json_w->get_output( ).
+    DATA(lv_json_str) = cl_abap_conv_codepage=>create_in( )->convert( lv_json_xstr ).
+
+    DATA(lo_json_r) = cl_sxml_string_reader=>create( input = lv_json_xstr ).
+    DATA lv_json_vals TYPE string.
+    DATA lv_cur_prop TYPE string.
+    DO.
+      lo_json_r->next_node( ).
+      IF lo_json_r->node_type = if_sxml_node=>co_nt_final.
+        EXIT.
+      ENDIF.
+      IF lo_json_r->node_type = if_sxml_node=>co_nt_element_open.
+        DATA(lv_pname) = lo_json_r->get_attribute_value( name = 'name' ).
+        IF lv_pname IS NOT INITIAL.
+          lv_cur_prop = lv_pname.
+        ENDIF.
+      ELSEIF lo_json_r->node_type = if_sxml_node=>co_nt_value.
+        lv_json_vals &&= |{ lv_cur_prop }={ lo_json_r->value };|.
+      ENDIF.
+    ENDDO.
+
+    " 3. JSON Writer with generic element nesting
+    DATA(lo_gen_w) = cl_sxml_string_writer=>create( type = if_sxml=>co_xt_json ).
+    lo_gen_w->open_element( name = 'order' ).
+    lo_gen_w->open_element( name = 'id' ).
+    lo_gen_w->write_value( '99' ).
+    lo_gen_w->close_element( ).
+    lo_gen_w->open_element( name = 'tag' ).
+    lo_gen_w->write_value( 'fast' ).
+    lo_gen_w->close_element( ).
+    lo_gen_w->open_element( name = 'tag' ).
+    lo_gen_w->write_value( 'vip' ).
+    lo_gen_w->close_element( ).
+    lo_gen_w->close_element( ).
+    DATA(lv_gen_json) = cl_abap_conv_codepage=>create_in( )->convert( lo_gen_w->get_output( ) ).
+
+    out->write( lv_consts ).
+    out->write( lv_xml_str ).
+    out->write( lv_xml_trace ).
+    out->write( lv_json_str ).
+    out->write( lv_json_vals ).
+    out->write( lv_gen_json ).
+  ENDMETHOD.
+ENDCLASS.
+"#;
+        let (_, res) = run_wt1_adt("zcl_s3_sxml.clas.abap", code);
+        assert!(
+            res.runtime_error.is_none(),
+            "unexpected runtime error: {:?}",
+            res.runtime_error
+        );
+        let lines: Vec<String> = res
+            .console
+            .plain_text()
+            .lines()
+            .map(str::to_string)
+            .collect();
+        assert_eq!(lines[0], "0/4/012345");
+        assert_eq!(
+            lines[1],
+            r#"<flight id="LH400"><note>A &amp; B &lt;ok&gt;</note></flight>"#
+        );
+        assert_eq!(lines[2], "<flight:LH400><note:>=A & B <ok></note></flight>");
+        let parsed_json: serde_json::Value =
+            serde_json::from_str(&lines[3]).expect("sXML JSON output must be valid JSON");
+        assert_eq!(parsed_json["carrier"], "LH");
+        assert_eq!(parsed_json["seats"], 120);
+        assert_eq!(parsed_json["active"], true);
+        assert_eq!(parsed_json["codes"], serde_json::json!([1, 2]));
+        assert!(lines[4].contains("carrier=LH;"));
+        assert!(lines[4].contains("seats=120;"));
+        assert!(lines[4].contains("active=true;"));
+        let gen_json: serde_json::Value =
+            serde_json::from_str(&lines[5]).expect("generic sXML JSON must be valid JSON");
+        assert_eq!(gen_json["order"]["id"], "99");
+        assert_eq!(gen_json["order"]["tag"], serde_json::json!(["fast", "vip"]));
+    }
+
+    #[test]
+    fn s3_wt2_abap_gzip_binary_and_text() {
+        let code = r#"
+CLASS zcl_s3_gzip DEFINITION PUBLIC FINAL CREATE PUBLIC.
+  PUBLIC SECTION.
+    INTERFACES if_oo_adt_classrun.
+ENDCLASS.
+
+CLASS zcl_s3_gzip IMPLEMENTATION.
+  METHOD if_oo_adt_classrun~main.
+    " 1. Binary compress & decompress
+    DATA(lv_raw) = cl_abap_conv_codepage=>create_out( )->convert( repeat( val = 'ABAP-CLOUD-GZIP-' occ = 20 ) ).
+    DATA lv_gz_bin TYPE xstring.
+    DATA lv_gz_bin_len TYPE i.
+    cl_abap_gzip=>compress_binary(
+      EXPORTING
+        raw_in       = lv_raw
+      IMPORTING
+        gzip_out     = lv_gz_bin
+        gzip_out_len = lv_gz_bin_len
+    ).
+    DATA lv_raw_back TYPE xstring.
+    DATA lv_raw_back_len TYPE i.
+    cl_abap_gzip=>decompress_binary(
+      EXPORTING
+        gzip_in     = lv_gz_bin
+      IMPORTING
+        raw_out     = lv_raw_back
+        raw_out_len = lv_raw_back_len
+    ).
+    DATA(lv_bin_ok) = xsdbool(
+      lv_raw_back = lv_raw AND
+      lv_raw_back_len = xstrlen( lv_raw ) AND
+      lv_gz_bin_len = xstrlen( lv_gz_bin ) AND
+      lv_gz_bin_len < lv_raw_back_len
+    ).
+
+    " 2. Text compress & decompress (including Unicode)
+    DATA(lv_text) = |Hello ABAP Cloud GZIP! Café München 2026 — { repeat( val = 'clean-core ' occ = 10 ) }|.
+    DATA lv_gz_txt TYPE xstring.
+    DATA lv_gz_txt_len TYPE i.
+    cl_abap_gzip=>compress_text(
+      EXPORTING
+        text_in      = lv_text
+      IMPORTING
+        gzip_out     = lv_gz_txt
+        gzip_out_len = lv_gz_txt_len
+    ).
+    DATA lv_text_back TYPE string.
+    DATA lv_text_back_len TYPE i.
+    cl_abap_gzip=>decompress_text(
+      EXPORTING
+        gzip_in      = lv_gz_txt
+      IMPORTING
+        text_out     = lv_text_back
+        text_out_len = lv_text_back_len
+    ).
+    DATA(lv_txt_ok) = xsdbool(
+      lv_text_back = lv_text AND
+      lv_text_back_len = strlen( lv_text ) AND
+      lv_gz_txt_len = xstrlen( lv_gz_txt ) AND
+      lv_gz_txt_len < strlen( lv_text )
+    ).
+
+    " 3. Invalid gzip input raises catchable exception
+    DATA lv_caught TYPE abap_bool VALUE abap_false.
+    TRY.
+        DATA lv_bad TYPE xstring VALUE 'DEADBEEF'.
+        DATA lv_dummy TYPE xstring.
+        cl_abap_gzip=>decompress_binary(
+          EXPORTING gzip_in = lv_bad
+          IMPORTING raw_out = lv_dummy
+        ).
+      CATCH cx_root.
+        lv_caught = abap_true.
+    ENDTRY.
+
+    out->write( |bin={ lv_bin_ok } txt={ lv_txt_ok } caught={ lv_caught }| ).
+  ENDMETHOD.
+ENDCLASS.
+"#;
+        let (_, res) = run_wt1_adt("zcl_s3_gzip.clas.abap", code);
+        assert!(
+            res.runtime_error.is_none(),
+            "unexpected runtime error: {:?}",
+            res.runtime_error
+        );
+        assert_eq!(res.console.plain_text(), "bin=X txt=X caught=X");
+    }
+
+    #[test]
+    fn s3_wt2_abap_runtime_and_exceptional_values() {
+        let code = r#"
+CLASS zcl_s3_rt_exc DEFINITION PUBLIC FINAL CREATE PUBLIC.
+  PUBLIC SECTION.
+    INTERFACES if_oo_adt_classrun.
+ENDCLASS.
+
+CLASS zcl_s3_rt_exc IMPLEMENTATION.
+  METHOD if_oo_adt_classrun~main.
+    " 1. CL_ABAP_RUNTIME static & HR timer monotonic microseconds
+    DATA(lv_t1) = cl_abap_runtime=>get_runtime( ).
+    DATA lo_timer TYPE REF TO if_abap_runtime.
+    lo_timer = cl_abap_runtime=>create_hr_timer( ).
+    DATA(lv_e1) = lo_timer->get_runtime( ).
+    DATA lv_acc TYPE i VALUE 0.
+    DO 5 TIMES.
+      lv_acc += sy-index.
+    ENDDO.
+    DATA(lv_e2) = lo_timer->get_runtime( ).
+    DATA(lv_t2) = cl_abap_runtime=>get_runtime( ).
+    DATA(lv_rt_ok) = xsdbool( lv_t1 > 0 AND lv_t2 > lv_t1 AND lv_e1 > 0 AND lv_e2 > lv_e1 ).
+
+    " 2. CL_ABAP_EXCEPTIONAL_VALUES for all 10 supported types
+    DATA lv_i1 TYPE int1.
+    DATA lv_i2 TYPE int2.
+    DATA lv_i4 TYPE i.
+    DATA lv_i8 TYPE int8.
+    DATA lv_f  TYPE f.
+    DATA lv_d16 TYPE decfloat16.
+    DATA lv_d34 TYPE decfloat34.
+    DATA lv_p  TYPE p LENGTH 4 DECIMALS 2.
+    DATA lv_d  TYPE d.
+    DATA lv_t  TYPE t.
+
+    DATA(lr_i1_min) = cl_abap_exceptional_values=>get_min_value( in = lv_i1 ).
+    DATA(lr_i1_max) = cl_abap_exceptional_values=>get_max_value( in = lv_i1 ).
+    DATA(lr_i2_min) = cl_abap_exceptional_values=>get_min_value( in = lv_i2 ).
+    DATA(lr_i2_max) = cl_abap_exceptional_values=>get_max_value( in = lv_i2 ).
+    DATA(lr_i4_min) = cl_abap_exceptional_values=>get_min_value( in = lv_i4 ).
+    DATA(lr_i4_max) = cl_abap_exceptional_values=>get_max_value( in = lv_i4 ).
+    DATA(lr_i8_min) = cl_abap_exceptional_values=>get_min_value( in = lv_i8 ).
+    DATA(lr_i8_max) = cl_abap_exceptional_values=>get_max_value( in = lv_i8 ).
+    DATA(lr_f_min)  = cl_abap_exceptional_values=>get_min_value( in = lv_f ).
+    DATA(lr_f_max)  = cl_abap_exceptional_values=>get_max_value( in = lv_f ).
+    DATA(lr_16_min) = cl_abap_exceptional_values=>get_min_value( in = lv_d16 ).
+    DATA(lr_16_max) = cl_abap_exceptional_values=>get_max_value( in = lv_d16 ).
+    DATA(lr_34_min) = cl_abap_exceptional_values=>get_min_value( in = lv_d34 ).
+    DATA(lr_34_max) = cl_abap_exceptional_values=>get_max_value( in = lv_d34 ).
+    DATA(lr_p_min)  = cl_abap_exceptional_values=>get_min_value( in = lv_p ).
+    DATA(lr_p_max)  = cl_abap_exceptional_values=>get_max_value( in = lv_p ).
+    DATA(lr_d_min)  = cl_abap_exceptional_values=>get_min_value( in = lv_d ).
+    DATA(lr_d_max)  = cl_abap_exceptional_values=>get_max_value( in = lv_d ).
+    DATA(lr_t_min)  = cl_abap_exceptional_values=>get_min_value( in = lv_t ).
+    DATA(lr_t_max)  = cl_abap_exceptional_values=>get_max_value( in = lv_t ).
+
+    ASSIGN lr_i1_min->* TO FIELD-SYMBOL(<i1_min>).
+    ASSIGN lr_i1_max->* TO FIELD-SYMBOL(<i1_max>).
+    ASSIGN lr_i2_min->* TO FIELD-SYMBOL(<i2_min>).
+    ASSIGN lr_i2_max->* TO FIELD-SYMBOL(<i2_max>).
+    ASSIGN lr_i4_min->* TO FIELD-SYMBOL(<i4_min>).
+    ASSIGN lr_i4_max->* TO FIELD-SYMBOL(<i4_max>).
+    ASSIGN lr_i8_min->* TO FIELD-SYMBOL(<i8_min>).
+    ASSIGN lr_i8_max->* TO FIELD-SYMBOL(<i8_max>).
+    ASSIGN lr_f_min->*  TO FIELD-SYMBOL(<f_min>).
+    ASSIGN lr_f_max->*  TO FIELD-SYMBOL(<f_max>).
+    ASSIGN lr_16_min->* TO FIELD-SYMBOL(<d16_min>).
+    ASSIGN lr_16_max->* TO FIELD-SYMBOL(<d16_max>).
+    ASSIGN lr_34_min->* TO FIELD-SYMBOL(<d34_min>).
+    ASSIGN lr_34_max->* TO FIELD-SYMBOL(<d34_max>).
+    ASSIGN lr_p_min->*  TO FIELD-SYMBOL(<p_min>).
+    ASSIGN lr_p_max->*  TO FIELD-SYMBOL(<p_max>).
+    ASSIGN lr_d_min->*  TO FIELD-SYMBOL(<d_min>).
+    ASSIGN lr_d_max->*  TO FIELD-SYMBOL(<d_max>).
+    ASSIGN lr_t_min->*  TO FIELD-SYMBOL(<t_min>).
+    ASSIGN lr_t_max->*  TO FIELD-SYMBOL(<t_max>).
+
+    DATA(lv_bounds_ok) = xsdbool(
+      <i1_min> = 0 AND <i1_max> = 255 AND
+      <i2_min> = -32768 AND <i2_max> = 32767 AND
+      <i4_min> = -2147483648 AND <i4_max> = 2147483647 AND
+      <i8_min> < 0 AND <i8_max> > 0 AND
+      <f_min> < 0 AND <f_max> > 0 AND
+      <d16_min> < 0 AND <d16_max> > 0 AND
+      <d34_min> < 0 AND <d34_max> > 0 AND
+      <p_min> = '-99999.99' AND <p_max> = '99999.99' AND
+      <d_min> = '00010101' AND <d_max> = '99991231' AND
+      <t_min> = '000000' AND <t_max> = '235959'
+    ).
+
+    out->write( |rt={ lv_rt_ok } bounds={ lv_bounds_ok }| ).
+  ENDMETHOD.
+ENDCLASS.
+"#;
+        let (_, res) = run_wt1_adt("zcl_s3_rt_exc.clas.abap", code);
+        assert!(
+            res.runtime_error.is_none(),
+            "unexpected runtime error: {:?}",
+            res.runtime_error
+        );
+        assert_eq!(res.console.plain_text(), "rt=X bounds=X");
+    }
+
+    #[test]
+    fn s3_wt2_abap_random_float_packed_decfloat34() {
+        let code = r#"
+CLASS zcl_s3_random DEFINITION PUBLIC FINAL CREATE PUBLIC.
+  PUBLIC SECTION.
+    INTERFACES if_oo_adt_classrun.
+ENDCLASS.
+
+CLASS zcl_s3_random IMPLEMENTATION.
+  METHOD if_oo_adt_classrun~main.
+    " 1. CL_ABAP_RANDOM_FLOAT in [0.0, 1.0), deterministic per seed
+    DATA(lo_rf1) = cl_abap_random_float=>create( seed = 42 ).
+    DATA(lo_rf2) = cl_abap_random_float=>create( seed = 42 ).
+    DATA(lv_f1) = lo_rf1->get_next( ).
+    DATA(lv_f2) = lo_rf1->get_next( ).
+    DATA(lv_f1_dup) = lo_rf2->get_next( ).
+    DATA(lv_f_ok) = xsdbool(
+      lv_f1 >= 0 AND lv_f1 < 1 AND
+      lv_f2 >= 0 AND lv_f2 < 1 AND
+      lv_f1 = lv_f1_dup AND lv_f1 <> lv_f2
+    ).
+
+    " 2. CL_ABAP_RANDOM_PACKED in [min, max] with decimals, deterministic per seed
+    DATA lv_pmin TYPE p LENGTH 8 DECIMALS 2 VALUE '1.25'.
+    DATA lv_pmax TYPE p LENGTH 8 DECIMALS 2 VALUE '9.75'.
+    DATA(lo_rp1) = cl_abap_random_packed=>create( seed = 77 min = lv_pmin max = lv_pmax ).
+    DATA(lo_rp2) = cl_abap_random_packed=>create( seed = 77 min = lv_pmin max = lv_pmax ).
+    DATA(lv_p1) = lo_rp1->get_next( ).
+    DATA(lv_p2) = lo_rp1->get_next( ).
+    DATA(lv_p1_dup) = lo_rp2->get_next( ).
+    DATA(lv_p_ok) = xsdbool(
+      lv_p1 >= lv_pmin AND lv_p1 <= lv_pmax AND
+      lv_p2 >= lv_pmin AND lv_p2 <= lv_pmax AND
+      lv_p1 = lv_p1_dup AND lv_p1 <> lv_p2
+    ).
+
+    " 3. CL_ABAP_RANDOM_DECFLOAT34 in [0, 1), deterministic per seed
+    DATA(lo_rd1) = cl_abap_random_decfloat34=>create( seed = 99 ).
+    DATA(lo_rd2) = cl_abap_random_decfloat34=>create( seed = 99 ).
+    DATA(lv_d1) = lo_rd1->get_next( ).
+    DATA(lv_d2) = lo_rd1->get_next( ).
+    DATA(lv_d1_dup) = lo_rd2->get_next( ).
+    DATA(lv_d_ok) = xsdbool(
+      lv_d1 >= 0 AND lv_d1 < 1 AND
+      lv_d2 >= 0 AND lv_d2 < 1 AND
+      lv_d1 = lv_d1_dup AND lv_d1 <> lv_d2
+    ).
+
+    out->write( |float={ lv_f_ok } packed={ lv_p_ok } df34={ lv_d_ok }| ).
+  ENDMETHOD.
+ENDCLASS.
+"#;
+        let (_, res) = run_wt1_adt("zcl_s3_random.clas.abap", code);
+        assert!(
+            res.runtime_error.is_none(),
+            "unexpected runtime error: {:?}",
+            res.runtime_error
+        );
+        assert_eq!(res.console.plain_text(), "float=X packed=X df34=X");
+    }
+
+    #[test]
+    fn s3_wt2_abap_datfm_and_timefm() {
+        let code = r#"
+CLASS zcl_s3_datfm_timefm DEFINITION PUBLIC FINAL CREATE PUBLIC.
+  PUBLIC SECTION.
+    INTERFACES if_oo_adt_classrun.
+ENDCLASS.
+
+CLASS zcl_s3_datfm_timefm IMPLEMENTATION.
+  METHOD if_oo_adt_classrun~main.
+    DATA lv_d TYPE d VALUE '20261225'.
+    DATA: lv_e1 TYPE string, lv_e2 TYPE string, lv_e3 TYPE string,
+          lv_e4 TYPE string, lv_e5 TYPE string, lv_e6 TYPE string.
+    cl_abap_datfm=>conv_date_int_to_ext( EXPORTING im_datint = lv_d im_datfm = '1' IMPORTING ex_datext = lv_e1 ).
+    cl_abap_datfm=>conv_date_int_to_ext( EXPORTING im_datint = lv_d im_datfm = '2' IMPORTING ex_datext = lv_e2 ).
+    cl_abap_datfm=>conv_date_int_to_ext( EXPORTING im_datint = lv_d im_datfm = '3' IMPORTING ex_datext = lv_e3 ).
+    cl_abap_datfm=>conv_date_int_to_ext( EXPORTING im_datint = lv_d im_datfm = '4' IMPORTING ex_datext = lv_e4 ).
+    cl_abap_datfm=>conv_date_int_to_ext( EXPORTING im_datint = lv_d im_datfm = '5' IMPORTING ex_datext = lv_e5 ).
+    cl_abap_datfm=>conv_date_int_to_ext( EXPORTING im_datint = lv_d im_datfm = '6' IMPORTING ex_datext = lv_e6 ).
+
+    DATA: lv_i1 TYPE d, lv_i2 TYPE d, lv_i3 TYPE d,
+          lv_i4 TYPE d, lv_i5 TYPE d, lv_i6 TYPE d.
+    cl_abap_datfm=>conv_date_ext_to_int( EXPORTING im_datext = lv_e1 im_datfm = '1' IMPORTING ex_datint = lv_i1 ).
+    cl_abap_datfm=>conv_date_ext_to_int( EXPORTING im_datext = lv_e2 im_datfm = '2' IMPORTING ex_datint = lv_i2 ).
+    cl_abap_datfm=>conv_date_ext_to_int( EXPORTING im_datext = lv_e3 im_datfm = '3' IMPORTING ex_datint = lv_i3 ).
+    cl_abap_datfm=>conv_date_ext_to_int( EXPORTING im_datext = lv_e4 im_datfm = '4' IMPORTING ex_datint = lv_i4 ).
+    cl_abap_datfm=>conv_date_ext_to_int( EXPORTING im_datext = lv_e5 im_datfm = '5' IMPORTING ex_datint = lv_i5 ).
+    cl_abap_datfm=>conv_date_ext_to_int( EXPORTING im_datext = lv_e6 im_datfm = '6' IMPORTING ex_datint = lv_i6 ).
+
+    DATA(lv_dat_rt) = xsdbool(
+      lv_i1 = lv_d AND lv_i2 = lv_d AND lv_i3 = lv_d AND
+      lv_i4 = lv_d AND lv_i5 = lv_d AND lv_i6 = lv_d
+    ).
+
+    DATA lv_t_pm TYPE t VALUE '143509'.
+    DATA lv_t_am TYPE t VALUE '000500'.
+    DATA: lv_t24 TYPE string, lv_t12_pm TYPE string, lv_t12_am TYPE string.
+    cl_abap_timefm=>conv_time_int_to_ext( EXPORTING time_int = lv_t_pm is_24_allowed = abap_true  IMPORTING time_ext = lv_t24 ).
+    cl_abap_timefm=>conv_time_int_to_ext( EXPORTING time_int = lv_t_pm is_24_allowed = abap_false IMPORTING time_ext = lv_t12_pm ).
+    cl_abap_timefm=>conv_time_int_to_ext( EXPORTING time_int = lv_t_am is_24_allowed = abap_false IMPORTING time_ext = lv_t12_am ).
+
+    DATA: lv_tb1 TYPE t, lv_tb2 TYPE t, lv_tb3 TYPE t.
+    cl_abap_timefm=>conv_time_ext_to_int( EXPORTING time_ext = lv_t24    IMPORTING time_int = lv_tb1 ).
+    cl_abap_timefm=>conv_time_ext_to_int( EXPORTING time_ext = lv_t12_pm IMPORTING time_int = lv_tb2 ).
+    cl_abap_timefm=>conv_time_ext_to_int( EXPORTING time_ext = lv_t12_am IMPORTING time_int = lv_tb3 ).
+
+    DATA(lv_tim_rt) = xsdbool( lv_tb1 = lv_t_pm AND lv_tb2 = lv_t_pm AND lv_tb3 = lv_t_am ).
+
+    out->write( |{ lv_e1 };{ lv_e2 };{ lv_e3 };{ lv_e4 };{ lv_e5 };{ lv_e6 }| ).
+    out->write( |{ lv_t24 };{ lv_t12_pm };{ lv_t12_am }| ).
+    out->write( |dat_rt={ lv_dat_rt } tim_rt={ lv_tim_rt }| ).
+  ENDMETHOD.
+ENDCLASS.
+"#;
+        let (_, res) = run_wt1_adt("zcl_s3_datfm_timefm.clas.abap", code);
+        assert!(
+            res.runtime_error.is_none(),
+            "unexpected runtime error: {:?}",
+            res.runtime_error
+        );
+        let lines: Vec<String> = res
+            .console
+            .plain_text()
+            .lines()
+            .map(str::to_string)
+            .collect();
+        assert_eq!(
+            lines[0],
+            "25.12.2026;12/25/2026;12-25-2026;2026.12.25;2026/12/25;2026-12-25"
+        );
+        assert_eq!(lines[1], "14:35:09;02:35:09 PM;12:05:00 AM");
+        assert_eq!(lines[2], "dat_rt=X tim_rt=X");
+    }
+
+    #[test]
+    fn s3_wt2_abap_behv_aux_handler_info() {
+        let log_tab = r#"
+@EndUserText.label : 'Handler Info Log'
+define table z_s3_aux_log {
+  key seq    : abap.int4;
+      hook   : abap.char(20);
+      local  : abap.char(1);
+      phase  : abap.char(20);
+      entity : abap.char(30);
+}
+"#;
+        let cds = r#"
+@AccessControl.authorizationCheck: #NOT_REQUIRED
+define root view entity ZI_S3_AUX
+  as select from /dmo/travel
+{
+  key travel_id      as TravelId,
+      agency_id      as AgencyId,
+      description    as Description,
+      overall_status as OverallStatus
+}
+"#;
+        let bdef = r#"
+managed implementation in class zbp_i_s3_aux unique;
+strict ( 2 );
+
+define behavior for ZI_S3_AUX alias Travel
+persistent table /dmo/travel
+with additional save
+lock master
+authorization master ( instance )
+{
+  create;
+  update;
+  delete;
+
+  action stamp_info;
+  validation check_info on save { create; }
+
+  mapping for /dmo/travel
+  {
+    TravelId      = travel_id;
+    AgencyId      = agency_id;
+    Description   = description;
+    OverallStatus = overall_status;
+  }
+}
+"#;
+        let bp = r#"
+CLASS zbp_i_s3_aux DEFINITION PUBLIC ABSTRACT FINAL FOR BEHAVIOR OF zi_s3_aux.
+ENDCLASS.
+CLASS zbp_i_s3_aux IMPLEMENTATION.
+ENDCLASS.
+
+CLASS lhc_aux DEFINITION INHERITING FROM cl_abap_behavior_handler.
+  PRIVATE SECTION.
+    METHODS stamp_info FOR MODIFY
+      IMPORTING keys FOR ACTION travel~stamp_info.
+    METHODS check_info FOR VALIDATE ON SAVE
+      IMPORTING keys FOR travel~check_info.
+ENDCLASS.
+
+CLASS lhc_aux IMPLEMENTATION.
+  METHOD stamp_info.
+    DATA lv_local TYPE abap_bool.
+    DATA lv_phase TYPE string.
+    DATA lv_entity TYPE string.
+    cl_abap_behv_aux=>get_current_handler_info(
+      IMPORTING
+        local  = lv_local
+        phase  = lv_phase
+        entity = lv_entity
+    ).
+    INSERT z_s3_aux_log FROM @( VALUE z_s3_aux_log(
+      seq = 2 hook = 'ACTION' local = lv_local phase = lv_phase entity = lv_entity
+    ) ).
+  ENDMETHOD.
+
+  METHOD check_info.
+    DATA lv_local TYPE abap_bool.
+    DATA lv_phase TYPE string.
+    DATA lv_entity TYPE string.
+    cl_abap_behv_aux=>get_current_handler_info(
+      IMPORTING
+        local  = lv_local
+        phase  = lv_phase
+        entity = lv_entity
+    ).
+    INSERT z_s3_aux_log FROM @( VALUE z_s3_aux_log(
+      seq = 3 hook = 'VALIDATE' local = lv_local phase = lv_phase entity = lv_entity
+    ) ).
+  ENDMETHOD.
+ENDCLASS.
+
+CLASS lsc_aux DEFINITION INHERITING FROM cl_abap_behavior_saver.
+  PROTECTED SECTION.
+    METHODS save_modified REDEFINITION.
+ENDCLASS.
+
+CLASS lsc_aux IMPLEMENTATION.
+  METHOD save_modified.
+    DATA lv_local TYPE abap_bool.
+    DATA lv_phase TYPE string.
+    DATA lv_entity TYPE string.
+    cl_abap_behv_aux=>get_current_handler_info(
+      IMPORTING
+        local  = lv_local
+        phase  = lv_phase
+        entity = lv_entity
+    ).
+    INSERT z_s3_aux_log FROM @( VALUE z_s3_aux_log(
+      seq = 4 hook = 'SAVER' local = lv_local phase = lv_phase entity = lv_entity
+    ) ).
+  ENDMETHOD.
+ENDCLASS.
+"#;
+        let runner = r#"
+CLASS zcl_s3_aux_run DEFINITION PUBLIC FINAL CREATE PUBLIC.
+  PUBLIC SECTION.
+    INTERFACES if_oo_adt_classrun.
+ENDCLASS.
+
+CLASS zcl_s3_aux_run IMPLEMENTATION.
+  METHOD if_oo_adt_classrun~main.
+    " 1. Outside any RAP handler
+    DATA lv_local TYPE abap_bool.
+    DATA lv_phase TYPE string.
+    DATA lv_entity TYPE string.
+    cl_abap_behv_aux=>get_current_handler_info(
+      IMPORTING
+        local  = lv_local
+        phase  = lv_phase
+        entity = lv_entity
+    ).
+    INSERT z_s3_aux_log FROM @( VALUE z_s3_aux_log(
+      seq = 1 hook = 'OUTSIDE' local = lv_local phase = lv_phase entity = lv_entity
+    ) ).
+
+    " 2. Trigger CREATE + ACTION (INTERACTION) + COMMIT (VALIDATE + SAVER = SAVE)
+    MODIFY ENTITIES OF zi_s3_aux
+      ENTITY travel
+      CREATE FIELDS ( TravelId AgencyId Description OverallStatus )
+      WITH VALUE #( ( %cid = 'c1' TravelId = '00009301' AgencyId = '070001' Description = 'AuxTest' OverallStatus = 'O' ) ).
+
+    MODIFY ENTITIES OF zi_s3_aux
+      ENTITY travel
+      EXECUTE stamp_info FROM VALUE #( ( TravelId = '00009301' ) ).
+
+    COMMIT ENTITIES.
+
+    SELECT seq, hook, local, phase, entity FROM z_s3_aux_log ORDER BY seq INTO TABLE @DATA(lt_log).
+    LOOP AT lt_log INTO DATA(ls_l).
+      out->write( |{ ls_l-seq }:{ ls_l-hook }:{ ls_l-local }:{ ls_l-phase }:{ ls_l-entity }| ).
+    ENDLOOP.
+  ENDMETHOD.
+ENDCLASS.
+"#;
+        let (ws, res) = run_sources(
+            &[
+                SourceFileInput {
+                    name: "z_s3_aux_log.tabl.acds".into(),
+                    content: log_tab.into(),
+                },
+                SourceFileInput {
+                    name: "zi_s3_aux.ddls.asddls".into(),
+                    content: cds.into(),
+                },
+                SourceFileInput {
+                    name: "zi_s3_aux.bdef.asbdef".into(),
+                    content: bdef.into(),
+                },
+                SourceFileInput {
+                    name: "zbp_i_s3_aux.clas.abap".into(),
+                    content: bp.into(),
+                },
+                SourceFileInput {
+                    name: "zcl_s3_aux_run.clas.abap".into(),
+                    content: runner.into(),
+                },
+            ],
+            VmConfig::default(),
+            false,
+        );
+        assert!(
+            !ws.has_errors(),
+            "unexpected compile/cloud errors: {:?}",
+            ws.diagnostics
+        );
+        let exec = res.expect("expected execution result");
+        assert!(
+            exec.runtime_error.is_none(),
+            "unexpected runtime error: {:?}",
+            exec.runtime_error
+        );
+        let lines: Vec<String> = exec
+            .console
+            .plain_text()
+            .lines()
+            .map(str::to_string)
+            .collect();
+        assert_eq!(
+            lines,
+            vec![
+                "1:OUTSIDE:::",
+                "2:ACTION:X:INTERACTION:ZI_S3_AUX",
+                "3:VALIDATE:X:SAVE:ZI_S3_AUX",
+                "4:SAVER:X:SAVE:ZI_S3_AUX",
+            ]
+        );
+    }
 }

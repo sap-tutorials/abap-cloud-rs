@@ -335,6 +335,10 @@ fn std_class_implements(cls_upper: &str, intf_upper: &str) -> bool {
             | ("/DMO/CM_FLIGHT_MESSAGES", "IF_ABAP_BEHV_MESSAGE")
             | ("CL_CDS_TEST_ENVIRONMENT", "IF_CDS_TEST_ENVIRONMENT")
             | ("CL_OSQL_TEST_ENVIRONMENT", "IF_OSQL_TEST_ENVIRONMENT")
+            | ("CL_SXML_STRING_WRITER", "IF_SXML_WRITER" | "IF_SXML")
+            | ("CL_SXML_STRING_READER", "IF_SXML_READER" | "IF_SXML")
+            | ("IF_SXML_WRITER" | "IF_SXML_READER", "IF_SXML")
+            | ("CL_ABAP_RUNTIME", "IF_ABAP_RUNTIME")
     )
 }
 
@@ -376,15 +380,20 @@ fn is_known_stdlib_nominal(name_upper: &str) -> bool {
             | "CL_ABAP_CONTEXT_INFO"
             | "CL_ABAP_TYPEDESCR"
             | "CL_ABAP_DATADESCR"
+            | "CL_ABAP_COMPLEXDESCR"
             | "CL_ABAP_OBJECTDESCR"
             | "CL_ABAP_ELEMDESCR"
             | "CL_ABAP_STRUCTDESCR"
             | "CL_ABAP_TABLEDESCR"
+            | "CL_ABAP_REFDESCR"
             | "CL_ABAP_CLASSDESCR"
             | "CL_ABAP_INTFDESCR"
             | "CL_ABAP_REGEX"
             | "CL_ABAP_MATCHER"
             | "CL_ABAP_RANDOM_INT"
+            | "CL_ABAP_RANDOM_FLOAT"
+            | "CL_ABAP_RANDOM_PACKED"
+            | "CL_ABAP_RANDOM_DECFLOAT34"
             | "CL_ABAP_CONV_CODEPAGE"
             | "CL_ABAP_CHAR_UTILITIES"
             | "CL_ABAP_TSTMP"
@@ -399,6 +408,19 @@ fn is_known_stdlib_nominal(name_upper: &str) -> bool {
             | "CL_ABAP_FORMAT"
             | "XCO_CP"
             | "CL_ABAP_STRING_UTILITIES"
+            | "CL_SXML_STRING_WRITER"
+            | "CL_SXML_STRING_READER"
+            | "IF_SXML"
+            | "IF_SXML_NODE"
+            | "IF_SXML_WRITER"
+            | "IF_SXML_READER"
+            | "CL_ABAP_GZIP"
+            | "CL_ABAP_RUNTIME"
+            | "IF_ABAP_RUNTIME"
+            | "CL_ABAP_EXCEPTIONAL_VALUES"
+            | "CL_ABAP_DATFM"
+            | "CL_ABAP_TIMEFM"
+            | "CL_ABAP_BEHV_AUX"
     ) || name_upper.starts_with("CX_SY_")
 }
 

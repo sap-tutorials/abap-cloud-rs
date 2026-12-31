@@ -304,7 +304,7 @@ pub(crate) struct CallFrame {
     /// Dynamic locals not statically assigned a method slot (host frames, `WHERE` row fields, `__RAP_*`, etc.).
     pub(crate) dynamic_locals: HashMap<String, AbapValue>,
     field_symbols: HashMap<String, FsBinding>,
-    field_symbol_types: HashMap<String, AbapType>,
+    pub(crate) field_symbol_types: HashMap<String, AbapType>,
     supplied_params: HashSet<String>,
     static_locals: HashSet<String>,
     saved_sy_index: Vec<i32>,
@@ -441,6 +441,9 @@ pub struct Vm<'p> {
     unit_nonfatal_failures: Vec<UnitFailureRecord>,
     pub(crate) number_range_counters: HashMap<String, i64>,
     pub(crate) rtti_types: HashMap<HeapId, AbapType>,
+    pub(crate) sxml_writers: HashMap<HeapId, crate::stdlib_classes::SxmlWriterState>,
+    pub(crate) sxml_readers: HashMap<HeapId, crate::stdlib_classes::SxmlReaderState>,
+    pub(crate) runtime_ticks: u64,
     data_ref_targets: HashMap<HeapId, DataRefTarget>,
     loop_break_stack: Vec<LoopBreakContext>,
     before_unwind_handlers: Vec<BeforeUnwindHandler>,
@@ -530,6 +533,9 @@ impl<'p> Vm<'p> {
             unit_nonfatal_failures: Vec::new(),
             number_range_counters: HashMap::new(),
             rtti_types: HashMap::new(),
+            sxml_writers: HashMap::new(),
+            sxml_readers: HashMap::new(),
+            runtime_ticks: 0,
             data_ref_targets: HashMap::new(),
             loop_break_stack: Vec::new(),
             before_unwind_handlers: Vec::new(),
@@ -9947,7 +9953,7 @@ impl<'p> Vm<'p> {
         }
     }
 
-    fn alloc_data_ref(&mut self, target_type: AbapType, val: AbapValue) -> AbapValue {
+    pub(crate) fn alloc_data_ref(&mut self, target_type: AbapType, val: AbapValue) -> AbapValue {
         self.alloc_data_ref_with_target(target_type, val, None)
     }
 
@@ -10354,7 +10360,7 @@ impl<'p> Vm<'p> {
         Some(cur_ty)
     }
 
-    fn resolve_runtime_type(&self, ty: &AbapType) -> AbapType {
+    pub(crate) fn resolve_runtime_type(&self, ty: &AbapType) -> AbapType {
         match ty {
             AbapType::NamedDataType(n) => self
                 .resolve_named_data_type(n)
@@ -10800,6 +10806,15 @@ impl<'p> Vm<'p> {
             return mocked == target || target == "OBJECT" || self.is_subtype_of(mocked, &target);
         }
         if actual_up == target {
+            return true;
+        }
+        if matches!(
+            (actual_up.as_str(), target.as_str()),
+            ("CL_SXML_STRING_WRITER", "IF_SXML_WRITER" | "IF_SXML")
+                | ("CL_SXML_STRING_READER", "IF_SXML_READER" | "IF_SXML")
+                | ("IF_SXML_WRITER" | "IF_SXML_READER", "IF_SXML")
+                | ("CL_ABAP_RUNTIME", "IF_ABAP_RUNTIME")
+        ) {
             return true;
         }
         // Interface-to-parent-interface transitive inclusion

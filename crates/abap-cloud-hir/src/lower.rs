@@ -380,6 +380,22 @@ pub fn lower_workspace_with_tables(
         "CL_ABAP_ZIP",
         "CL_ABAP_CORRESPONDING",
         "CX_CORR_DYN_ERROR",
+        "CL_SXML_STRING_WRITER",
+        "CL_SXML_STRING_READER",
+        "IF_SXML",
+        "IF_SXML_NODE",
+        "IF_SXML_WRITER",
+        "IF_SXML_READER",
+        "CL_ABAP_GZIP",
+        "CL_ABAP_RUNTIME",
+        "IF_ABAP_RUNTIME",
+        "CL_ABAP_EXCEPTIONAL_VALUES",
+        "CL_ABAP_RANDOM_FLOAT",
+        "CL_ABAP_RANDOM_PACKED",
+        "CL_ABAP_RANDOM_DECFLOAT34",
+        "CL_ABAP_DATFM",
+        "CL_ABAP_TIMEFM",
+        "CL_ABAP_BEHV_AUX",
     ]
     .into_iter()
     .map(str::to_string)
