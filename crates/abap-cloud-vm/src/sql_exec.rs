@@ -7,24 +7,30 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use abap_cloud_hir::cds_lower::infer_default_col_name;
-use abap_cloud_hir::sql_ir::{OrderByItem, SetOpKind, SqlWindowFn};
+use abap_cloud_hir::sql_ir::{
+    CdsHierarchySpec, OrderByItem, SetOpKind, SqlWindowFn, WindowFrame, WindowFrameBound,
+};
 use abap_cloud_hir::{
-    BinOp, CdsAssociation, CdsViewDef, HirExpr, JoinKind, PathSegment, QueryPlan, SelectItem,
-    SourceLoc, SqlAggFn, SqlCond, SqlExpr, SqlJoin, SqlSource, SqlSourceKind,
+    BinOp, CdsAssociation, CdsViewDef, HirCallArg, HirExpr, HirPlace, JoinKind, PathSegment,
+    QueryPlan, SelectItem, SourceLoc, SqlAggFn, SqlCond, SqlExpr, SqlJoin, SqlSource,
+    SqlSourceKind,
 };
 use abap_cloud_value::{
-    AbapType, AbapValue, PackedDecimal, StructField, StructType, StructValue, ValueError,
+    AbapType, AbapValue, ItabData, PackedDecimal, StructField, StructType, StructValue, TableKind,
+    TableType, ValueError,
     datetime::{abap_int_to_dats, dats_to_abap_int},
 };
 
 use crate::stdlib::eval_in_range_table;
-use crate::vm::{Vm, VmSignal};
+use crate::vm::{CallFrame, Vm, VmSignal};
 
 /// Evaluated relation returned by any `SELECT`, CTE, nested CDS View Entity, or `F8` Data Preview.
 #[derive(Debug, Clone)]
 pub struct RelationResult {
     pub row_type: Rc<StructType>,
     pub rows: Vec<StructValue>,
+    /// Per-row SQL NULL indicators (`null_flags[row_idx][col_idx]`).
+    pub null_flags: Vec<Vec<bool>>,
     pub associations: Vec<CdsAssociation>,
 }
 
@@ -124,11 +130,26 @@ impl JoinedTuple {
 struct WindowSpec {
     func: SqlWindowFn,
     arg: Option<SqlExpr>,
+    extra_args: Vec<SqlExpr>,
     partition_by: Vec<SqlExpr>,
     order_by: Vec<OrderByItem>,
+    frame: Option<WindowFrame>,
 }
 
 impl Vm<'_> {
+    pub(crate) fn eval_sql_expr_scalar(
+        &mut self,
+        expr: &SqlExpr,
+        loc: &SourceLoc,
+    ) -> Result<AbapValue, VmSignal> {
+        let empty_tuple = JoinedTuple::empty();
+        let empty_params = HashMap::new();
+        let empty_ctes = HashMap::new();
+        Ok(self
+            .eval_sql_expr(expr, &empty_tuple, &empty_params, &empty_ctes, None, loc)?
+            .0)
+    }
+
     pub(crate) fn eval_query_plan(
         &mut self,
         plan: &QueryPlan,
@@ -414,6 +435,20 @@ impl Vm<'_> {
                         }
                     }
                 }
+                JoinKind::Cross => {
+                    for ltuple in &tuples {
+                        for rrow in &right_rel.rows {
+                            self.consume_fuel(loc)?;
+                            let mut candidate = ltuple.clone();
+                            candidate.sources.insert(
+                                r_alias.clone(),
+                                (Rc::clone(&right_rel.row_type), Some(rrow.clone())),
+                            );
+                            candidate.alias_order.push(r_alias.clone());
+                            next_tuples.push(candidate);
+                        }
+                    }
+                }
             }
             tuples = next_tuples;
         }
@@ -441,10 +476,11 @@ impl Vm<'_> {
         }
 
         let has_aggregates = !plan.group_by.is_empty()
+            || !plan.grouping_sets.is_empty()
             || plan.projections.iter().any(select_item_has_agg)
             || plan.having.as_ref().is_some_and(cond_has_agg);
 
-        let (out_struct_ty, mut out_rows) = if has_aggregates {
+        let (out_struct_ty, mut out_rows, mut out_nulls) = if has_aggregates {
             self.eval_grouped_projections(
                 plan,
                 &tuples,
@@ -477,8 +513,11 @@ impl Vm<'_> {
                 recursion_depth + 1,
             )?;
             let mut coerced_branch = Vec::with_capacity(sub_rel.rows.len());
-            for srow in sub_rel.rows {
+            let mut coerced_nulls = Vec::with_capacity(sub_rel.rows.len());
+            for (ridx, srow) in sub_rel.rows.into_iter().enumerate() {
                 let mut coerced_fields = Vec::with_capacity(out_struct_ty.fields.len());
+                let mut row_nulls = Vec::with_capacity(out_struct_ty.fields.len());
+                let src_nulls = sub_rel.null_flags.get(ridx);
                 for (idx, tf) in out_struct_ty.fields.iter().enumerate() {
                     let v = srow
                         .fields
@@ -489,48 +528,78 @@ impl Vm<'_> {
                         v.convert_to(&tf.ty)
                             .unwrap_or_else(|_| AbapValue::initial_for(&tf.ty)),
                     );
+                    row_nulls.push(src_nulls.and_then(|n| n.get(idx)).copied().unwrap_or(false));
                 }
                 coerced_branch.push(StructValue {
                     ty: Rc::clone(&out_struct_ty),
                     fields: coerced_fields,
                 });
+                coerced_nulls.push(row_nulls);
             }
 
             match ubranch.op {
                 SetOpKind::UnionAll => {
                     out_rows.extend(coerced_branch);
+                    out_nulls.extend(coerced_nulls);
                 }
                 SetOpKind::UnionDistinct => {
-                    out_rows = dedup_struct_rows(out_rows);
-                    for cand in coerced_branch {
+                    (out_rows, out_nulls) = dedup_struct_rows_with_nulls(out_rows, out_nulls);
+                    for (cand, cnull) in coerced_branch.into_iter().zip(coerced_nulls) {
                         if !out_rows.iter().any(|ex| struct_rows_equal(ex, &cand)) {
                             out_rows.push(cand);
+                            out_nulls.push(cnull);
                         }
                     }
                 }
                 SetOpKind::Intersect => {
-                    out_rows = dedup_struct_rows(out_rows);
-                    out_rows.retain(|ex| coerced_branch.iter().any(|b| struct_rows_equal(ex, b)));
+                    (out_rows, out_nulls) = dedup_struct_rows_with_nulls(out_rows, out_nulls);
+                    let mut kept_rows = Vec::new();
+                    let mut kept_nulls = Vec::new();
+                    for (ex, en) in out_rows.into_iter().zip(out_nulls) {
+                        if coerced_branch.iter().any(|b| struct_rows_equal(&ex, b)) {
+                            kept_rows.push(ex);
+                            kept_nulls.push(en);
+                        }
+                    }
+                    out_rows = kept_rows;
+                    out_nulls = kept_nulls;
                 }
                 SetOpKind::Except => {
-                    out_rows = dedup_struct_rows(out_rows);
-                    out_rows.retain(|ex| !coerced_branch.iter().any(|b| struct_rows_equal(ex, b)));
+                    (out_rows, out_nulls) = dedup_struct_rows_with_nulls(out_rows, out_nulls);
+                    let mut kept_rows = Vec::new();
+                    let mut kept_nulls = Vec::new();
+                    for (ex, en) in out_rows.into_iter().zip(out_nulls) {
+                        if !coerced_branch.iter().any(|b| struct_rows_equal(&ex, b)) {
+                            kept_rows.push(ex);
+                            kept_nulls.push(en);
+                        }
+                    }
+                    out_rows = kept_rows;
+                    out_nulls = kept_nulls;
                 }
             }
         }
 
         // 7. `DISTINCT`
         if plan.distinct {
-            out_rows = dedup_struct_rows(out_rows);
+            (out_rows, out_nulls) = dedup_struct_rows_with_nulls(out_rows, out_nulls);
         }
 
-        // 8. `ORDER BY` + `UP TO n ROWS`
-        out_rows =
-            self.apply_order_and_limit(plan, &out_struct_ty, out_rows, params, &active_ctes, loc)?;
+        // 8. `ORDER BY` + `OFFSET` + `UP TO n ROWS`
+        let (out_rows, out_nulls) = self.apply_order_and_limit(
+            plan,
+            &out_struct_ty,
+            out_rows,
+            out_nulls,
+            params,
+            &active_ctes,
+            loc,
+        )?;
 
         Ok(RelationResult {
             row_type: out_struct_ty,
             rows: out_rows,
+            null_flags: out_nulls,
             associations: exposed_assocs,
         })
     }
@@ -555,20 +624,27 @@ impl Vm<'_> {
             ));
         };
 
-        // Authentic ABAP OpenSQL behavior: if `@lt_fae` is empty, `WHERE` is ignored and all rows are selected!
+        // Safe ABAP Cloud `FOR ALL ENTRIES` semantics:
+        // an empty driver table ALWAYS returns 0 rows (`sy-subrc = 4`, NEVER a full table scan!).
         if fae_tab.is_empty() {
-            let mut unrestricted = plan.clone();
-            unrestricted.ctes.clear();
-            unrestricted.for_all_entries = None;
-            unrestricted.where_clause = None;
-            return self.eval_query_plan_ctx(
-                &unrestricted,
-                params,
-                active_ctes,
-                outer_tuple,
-                loc,
-                recursion_depth + 1,
-            );
+            let base_rel =
+                self.load_sql_source(&plan.from, params, active_ctes, loc, recursion_depth)?;
+            let mut schema_by_alias: HashMap<String, Rc<StructType>> = HashMap::new();
+            schema_by_alias.insert(plan.from.alias.clone(), Rc::clone(&base_rel.row_type));
+            for j in &plan.joins {
+                if let Ok(rrel) =
+                    self.load_sql_source(&j.source, params, active_ctes, loc, recursion_depth)
+                {
+                    schema_by_alias.insert(j.source.alias.clone(), rrel.row_type);
+                }
+            }
+            let out_ty = build_output_struct_type(plan, &plan.from.alias, &schema_by_alias);
+            return Ok(RelationResult {
+                row_type: out_ty,
+                rows: Vec::new(),
+                null_flags: Vec::new(),
+                associations: Vec::new(),
+            });
         }
 
         let fae_var_name = match fae_expr {
@@ -581,6 +657,7 @@ impl Vm<'_> {
         single_entry_plan.for_all_entries = None;
         single_entry_plan.order_by.clear();
         single_entry_plan.up_to_rows = None;
+        single_entry_plan.offset = None;
 
         let saved_var = fae_var_name
             .as_ref()
@@ -589,6 +666,7 @@ impl Vm<'_> {
         let mut out_ty: Option<Rc<StructType>> = None;
         let mut out_assocs = Vec::new();
         let mut combined_rows: Vec<StructValue> = Vec::new();
+        let mut combined_nulls: Vec<Vec<bool>> = Vec::new();
         let mut loop_err: Option<VmSignal> = None;
 
         for entry_row in &fae_tab.rows {
@@ -611,9 +689,16 @@ impl Vm<'_> {
                         out_assocs = part_rel.associations;
                     }
                     // `FOR ALL ENTRIES` implicitly deduplicates result rows!
-                    for r in part_rel.rows {
+                    let ncols = part_rel.row_type.fields.len();
+                    for (ridx, r) in part_rel.rows.into_iter().enumerate() {
                         if !combined_rows.iter().any(|ex| struct_rows_equal(ex, &r)) {
+                            let nf = part_rel
+                                .null_flags
+                                .get(ridx)
+                                .cloned()
+                                .unwrap_or_else(|| vec![false; ncols]);
                             combined_rows.push(r);
+                            combined_nulls.push(nf);
                         }
                     }
                 }
@@ -639,29 +724,44 @@ impl Vm<'_> {
                 fields: Vec::new(),
             })
         });
-        let final_rows =
-            self.apply_order_and_limit(plan, &final_ty, combined_rows, params, active_ctes, loc)?;
+        let (final_rows, final_nulls) = self.apply_order_and_limit(
+            plan,
+            &final_ty,
+            combined_rows,
+            combined_nulls,
+            params,
+            active_ctes,
+            loc,
+        )?;
 
         Ok(RelationResult {
             row_type: final_ty,
             rows: final_rows,
+            null_flags: final_nulls,
             associations: out_assocs,
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn apply_order_and_limit(
         &mut self,
         plan: &QueryPlan,
         out_struct_ty: &Rc<StructType>,
         mut out_rows: Vec<StructValue>,
+        mut out_nulls: Vec<Vec<bool>>,
         params: &HashMap<String, AbapValue>,
         active_ctes: &HashMap<String, RelationResult>,
         loc: &SourceLoc,
-    ) -> Result<Vec<StructValue>, VmSignal> {
+    ) -> Result<(Vec<StructValue>, Vec<Vec<bool>>), VmSignal> {
+        let ncols = out_struct_ty.fields.len();
+        if out_nulls.len() < out_rows.len() {
+            out_nulls.resize_with(out_rows.len(), || vec![false; ncols]);
+        }
+
         if !plan.order_by.is_empty() {
-            let mut keyed: Vec<(Vec<(AbapValue, bool)>, StructValue)> =
-                Vec::with_capacity(out_rows.len());
-            for r in out_rows {
+            type OrderKeyedRow = (Vec<(AbapValue, bool)>, StructValue, Vec<bool>);
+            let mut keyed: Vec<OrderKeyedRow> = Vec::with_capacity(out_rows.len());
+            for (r, nf) in out_rows.into_iter().zip(out_nulls) {
                 let mut pt_sources = HashMap::new();
                 pt_sources.insert(
                     "__OUT".to_string(),
@@ -686,10 +786,10 @@ impl Vm<'_> {
                     };
                     keys.push((v, ob.descending));
                 }
-                keyed.push((keys, r));
+                keyed.push((keys, r, nf));
             }
 
-            keyed.sort_by(|(ka, _), (kb, _)| {
+            keyed.sort_by(|(ka, _, _), (kb, _, _)| {
                 for ((va, desc), (vb, _)) in ka.iter().zip(kb.iter()) {
                     let ord = va.abap_cmp(vb);
                     if ord != Ordering::Equal {
@@ -698,7 +798,24 @@ impl Vm<'_> {
                 }
                 Ordering::Equal
             });
-            out_rows = keyed.into_iter().map(|(_, r)| r).collect();
+            out_rows = Vec::with_capacity(keyed.len());
+            out_nulls = Vec::with_capacity(keyed.len());
+            for (_, r, nf) in keyed {
+                out_rows.push(r);
+                out_nulls.push(nf);
+            }
+        }
+
+        if let Some(off_expr) = &plan.offset {
+            let empty_tuple = JoinedTuple::empty();
+            let (off_val, _) =
+                self.eval_sql_expr(off_expr, &empty_tuple, params, active_ctes, None, loc)?;
+            let off = off_val.to_i64().unwrap_or(0);
+            if off > 0 {
+                let skip = (off as usize).min(out_rows.len());
+                out_rows.drain(..skip);
+                out_nulls.drain(..skip);
+            }
         }
 
         if let Some(limit_expr) = &plan.up_to_rows {
@@ -708,10 +825,11 @@ impl Vm<'_> {
             let lim = lim_val.to_i64().unwrap_or(0);
             if lim > 0 && (lim as usize) < out_rows.len() {
                 out_rows.truncate(lim as usize);
+                out_nulls.truncate(lim as usize);
             }
         }
 
-        Ok(out_rows)
+        Ok((out_rows, out_nulls))
     }
 
     fn load_sql_source(
@@ -752,9 +870,12 @@ impl Vm<'_> {
                         }),
                     }
                 }
+                let ncols = row_st.fields.len();
+                let null_flags = vec![vec![false; ncols]; rows.len()];
                 Ok(RelationResult {
                     row_type: row_st,
                     rows,
+                    null_flags,
                     associations: Vec::new(),
                 })
             }
@@ -764,7 +885,7 @@ impl Vm<'_> {
                     return Ok(cte_rel.clone());
                 }
 
-                // 1. Check workspace CDS View Entities (`DEFINE VIEW ENTITY`)
+                // 1. Check workspace CDS View Entities (`DEFINE VIEW ENTITY`, `DEFINE CUSTOM ENTITY`, `DEFINE HIERARCHY`)
                 if let Some(cds_view) = self.program.cds_views.get(name).cloned() {
                     let empty_tuple = JoinedTuple::empty();
                     let mut bound_params: HashMap<String, AbapValue> = HashMap::new();
@@ -789,21 +910,60 @@ impl Vm<'_> {
                             bound_params.insert(pname.clone(), v);
                         }
                     }
-                    return self.eval_query_plan_ctx(
+
+                    // 1a. `DEFINE CUSTOM ENTITY` with `@ObjectModel.query.implementedBy: 'ABAP:ZCL_...'`
+                    if cds_view.is_custom_entity {
+                        if let Some(provider_cls) = &cds_view.custom_query_provider {
+                            return self.exec_custom_entity_provider(
+                                &cds_view,
+                                provider_cls,
+                                &bound_params,
+                                loc,
+                            );
+                        }
+                        return Ok(RelationResult {
+                            row_type: Rc::clone(&cds_view.row_type),
+                            rows: Vec::new(),
+                            null_flags: Vec::new(),
+                            associations: Vec::new(),
+                        });
+                    }
+
+                    // 1b. `DEFINE HIERARCHY ... AS PARENT CHILD HIERARCHY (...)`
+                    if let Some(hspec) = &cds_view.hierarchy {
+                        return self.eval_cds_hierarchy(
+                            &cds_view,
+                            hspec,
+                            &bound_params,
+                            active_ctes,
+                            loc,
+                            recursion_depth + 1,
+                        );
+                    }
+
+                    // 1c. Regular CDS View Entity (+ `@ObjectModel.virtualElementCalculatedBy` post-pass!)
+                    let mut rel = self.eval_query_plan_ctx(
                         &cds_view.query,
                         &bound_params,
                         active_ctes,
                         None,
                         loc,
                         recursion_depth + 1,
-                    );
+                    )?;
+                    if !cds_view.virtual_elements.is_empty() && !rel.rows.is_empty() {
+                        self.apply_virtual_elements(&cds_view, &mut rel, loc)?;
+                    }
+                    return Ok(rel);
                 }
 
                 // 2. Check pre-seeded / in-memory DDIC database tables (`/DMO/*` + `/DMO/I_*`)!
                 if let Some(store) = self.db.get_table(name) {
+                    let ncols = store.schema.row_type.fields.len();
+                    let null_flags = vec![vec![false; ncols]; store.rows.len()];
                     return Ok(RelationResult {
                         row_type: Rc::clone(&store.schema.row_type),
                         rows: store.rows.clone(),
+                        null_flags,
                         associations: Vec::new(),
                     });
                 }
@@ -817,7 +977,675 @@ impl Vm<'_> {
         }
     }
 
+    fn exec_custom_entity_provider(
+        &mut self,
+        cds_view: &CdsViewDef,
+        provider_cls: &str,
+        bound_params: &HashMap<String, AbapValue>,
+        loc: &SourceLoc,
+    ) -> Result<RelationResult, VmSignal> {
+        let cls_up = provider_cls.to_ascii_uppercase();
+        let pushed_host = self.frames.is_empty();
+        if pushed_host {
+            self.frames.push(CallFrame::new_host(
+                "__CUSTOM_ENTITY",
+                HashMap::new(),
+                loc.clone(),
+            ));
+        }
+
+        let exec_res = (|| -> Result<RelationResult, VmSignal> {
+            self.ensure_class_initialized(&cls_up, loc)?;
+            let inst_id = self.instantiate_object(&cls_up, &[], loc)?;
+
+            // Build `GET_PARAMETERS` table from bound CDS parameters
+            let param_st = Rc::new(StructType {
+                name: Some("RAP_QUERY_PARAM".into()),
+                fields: vec![
+                    StructField {
+                        name: "PARAMETER_NAME".into(),
+                        ty: AbapType::String,
+                    },
+                    StructField {
+                        name: "VALUE".into(),
+                        ty: AbapType::String,
+                    },
+                ],
+            });
+            let param_tt = Rc::new(TableType {
+                kind: TableKind::Standard,
+                row_type: AbapType::Struct(Rc::clone(&param_st)),
+                key_fields: Vec::new(),
+                unique: false,
+                secondary_keys: Vec::new(),
+            });
+            let mut param_rows = Vec::with_capacity(bound_params.len());
+            for (k, v) in bound_params {
+                param_rows.push(AbapValue::Struct(Box::new(StructValue {
+                    ty: Rc::clone(&param_st),
+                    fields: vec![
+                        AbapValue::Str(Rc::from(k.as_str())),
+                        AbapValue::Str(Rc::from(v.to_abap_string())),
+                    ],
+                })));
+            }
+
+            let mut req_attrs = HashMap::new();
+            req_attrs.insert(
+                "__ENTITY".into(),
+                AbapValue::Str(Rc::from(cds_view.name.as_str())),
+            );
+            req_attrs.insert("__PAGE_SIZE".into(), AbapValue::Int8(1000));
+            req_attrs.insert("__OFFSET".into(), AbapValue::Int8(0));
+            req_attrs.insert(
+                "__PARAMS".into(),
+                AbapValue::Table(Rc::new(ItabData::from_rows(param_tt, param_rows))),
+            );
+            let req_id = self.alloc_stdlib_object("IF_RAP_QUERY_REQUEST", req_attrs);
+
+            let resp_id = self.alloc_stdlib_object("IF_RAP_QUERY_RESPONSE", HashMap::new());
+
+            let call_args = vec![
+                HirCallArg {
+                    name: Some("IO_REQUEST".into()),
+                    expr: HirExpr::Literal(AbapValue::ObjRef {
+                        class_name: "IF_RAP_QUERY_REQUEST".into(),
+                        target: Some(req_id),
+                    }),
+                    target_place: None,
+                },
+                HirCallArg {
+                    name: Some("IO_RESPONSE".into()),
+                    expr: HirExpr::Literal(AbapValue::ObjRef {
+                        class_name: "IF_RAP_QUERY_RESPONSE".into(),
+                        target: Some(resp_id),
+                    }),
+                    target_place: None,
+                },
+            ];
+
+            let has_intf_select = self
+                .program
+                .classes
+                .get(&cls_up)
+                .is_some_and(|c| c.methods.contains_key("IF_RAP_QUERY_PROVIDER~SELECT"));
+            let (static_ref, meth_name) = if has_intf_select {
+                ("IF_RAP_QUERY_PROVIDER", "IF_RAP_QUERY_PROVIDER~SELECT")
+            } else {
+                (cls_up.as_str(), "SELECT")
+            };
+
+            let _ = self.invoke_method(
+                Some(inst_id),
+                &cls_up,
+                static_ref,
+                meth_name,
+                &call_args,
+                loc,
+            )?;
+
+            let mut out_rows = Vec::new();
+            let mut row_ty = Rc::clone(&cds_view.row_type);
+            if let Some(AbapValue::Table(rc_tab)) = self.get_stdlib_attr(resp_id, "__DATA") {
+                if row_ty.fields.is_empty()
+                    && let AbapType::Struct(st) = &rc_tab.ty.row_type
+                {
+                    row_ty = Rc::clone(st);
+                }
+                for r in &rc_tab.rows {
+                    let mut dst = AbapValue::initial_for(&AbapType::Struct(Rc::clone(&row_ty)));
+                    let _ = dst.move_corresponding_from(r, &[]);
+                    if let AbapValue::Struct(sv) = dst {
+                        out_rows.push(*sv);
+                    }
+                }
+            }
+            let ncols = row_ty.fields.len();
+            let null_flags = vec![vec![false; ncols]; out_rows.len()];
+            Ok(RelationResult {
+                row_type: row_ty,
+                rows: out_rows,
+                null_flags,
+                associations: Vec::new(),
+            })
+        })();
+
+        if pushed_host {
+            self.frames.pop();
+        }
+        exec_res
+    }
+
+    fn apply_virtual_elements(
+        &mut self,
+        cds_view: &CdsViewDef,
+        rel: &mut RelationResult,
+        loc: &SourceLoc,
+    ) -> Result<(), VmSignal> {
+        let mut calc_classes: Vec<String> = Vec::new();
+        for ve in &cds_view.virtual_elements {
+            if !calc_classes.contains(&ve.calculator_class) {
+                calc_classes.push(ve.calculator_class.clone());
+            }
+        }
+
+        let pushed_host = self.frames.is_empty();
+        if pushed_host {
+            self.frames.push(CallFrame::new_host(
+                "__SADL_CALC",
+                HashMap::new(),
+                loc.clone(),
+            ));
+        }
+
+        let res = (|| -> Result<(), VmSignal> {
+            let tab_ty = Rc::new(TableType {
+                kind: TableKind::Standard,
+                row_type: AbapType::Struct(Rc::clone(&rel.row_type)),
+                key_fields: Vec::new(),
+                unique: false,
+                secondary_keys: Vec::new(),
+            });
+
+            for calc_cls in calc_classes {
+                self.ensure_class_initialized(&calc_cls, loc)?;
+                let inst_id = self.instantiate_object(&calc_cls, &[], loc)?;
+
+                let orig_rows: Vec<AbapValue> = rel
+                    .rows
+                    .iter()
+                    .map(|r| AbapValue::Struct(Box::new(r.clone())))
+                    .collect();
+                let orig_tab =
+                    AbapValue::Table(Rc::new(ItabData::from_rows(Rc::clone(&tab_ty), orig_rows)));
+
+                let tmp_var = "__SADL_CT_CALC_DATA";
+                let saved = self
+                    .frames
+                    .last()
+                    .and_then(|f| f.get_local(tmp_var).cloned());
+                if let Some(f) = self.frames.last_mut() {
+                    f.set_local(tmp_var, orig_tab.clone());
+                }
+
+                let call_args = vec![
+                    HirCallArg {
+                        name: Some("IT_ORIGINAL_DATA".into()),
+                        expr: HirExpr::Literal(orig_tab),
+                        target_place: None,
+                    },
+                    HirCallArg {
+                        name: Some("CT_CALCULATED_DATA".into()),
+                        expr: HirExpr::Var(tmp_var.into()),
+                        target_place: Some(HirPlace::Ident {
+                            name: tmp_var.into(),
+                            inline_decl: false,
+                            is_final: false,
+                        }),
+                    },
+                ];
+
+                let has_intf = self.program.classes.get(&calc_cls).is_some_and(|c| {
+                    c.methods
+                        .contains_key("IF_SADL_EXIT_CALC_ELEMENT_READ~CALCULATE")
+                });
+                let (static_ref, meth_name) = if has_intf {
+                    (
+                        "IF_SADL_EXIT_CALC_ELEMENT_READ",
+                        "IF_SADL_EXIT_CALC_ELEMENT_READ~CALCULATE",
+                    )
+                } else {
+                    (calc_cls.as_str(), "CALCULATE")
+                };
+
+                let call_res = self.invoke_method(
+                    Some(inst_id),
+                    &calc_cls,
+                    static_ref,
+                    meth_name,
+                    &call_args,
+                    loc,
+                );
+                let updated = self
+                    .frames
+                    .last()
+                    .and_then(|f| f.get_local(tmp_var).cloned());
+                if let Some(f) = self.frames.last_mut() {
+                    f.restore_local(tmp_var, saved);
+                }
+                let _ = call_res?;
+
+                if let Some(AbapValue::Table(calc_tab)) = updated {
+                    let owned_fields: Vec<String> = cds_view
+                        .virtual_elements
+                        .iter()
+                        .filter(|ve| ve.calculator_class == calc_cls)
+                        .map(|ve| ve.field_name.clone())
+                        .collect();
+                    for (ridx, calc_row) in calc_tab.rows.iter().enumerate() {
+                        if let Some(target_row) = rel.rows.get_mut(ridx) {
+                            for fname in &owned_fields {
+                                if let Some(val) = calc_row.field(fname)
+                                    && let Some(fidx) =
+                                        fuzzy_struct_field_index(&rel.row_type, fname)
+                                {
+                                    let coerced = val
+                                        .convert_to(&rel.row_type.fields[fidx].ty)
+                                        .unwrap_or_else(|_| val.clone());
+                                    target_row.fields[fidx] = coerced;
+                                    if let Some(nf) = rel.null_flags.get_mut(ridx)
+                                        && fidx < nf.len()
+                                    {
+                                        nf[fidx] = false;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(())
+        })();
+
+        if pushed_host {
+            self.frames.pop();
+        }
+        res
+    }
+
     #[allow(clippy::too_many_arguments)]
+    fn eval_cds_hierarchy(
+        &mut self,
+        cds_view: &CdsViewDef,
+        hspec: &CdsHierarchySpec,
+        bound_params: &HashMap<String, AbapValue>,
+        active_ctes: &HashMap<String, RelationResult>,
+        loc: &SourceLoc,
+        recursion_depth: usize,
+    ) -> Result<RelationResult, VmSignal> {
+        let src_rel = self.load_sql_source(
+            &hspec.source,
+            bound_params,
+            active_ctes,
+            loc,
+            recursion_depth,
+        )?;
+        let src_alias = hspec.source.alias.clone();
+
+        // Locate child-to-parent association condition on source view or exposed associations
+        let assoc_def = src_rel
+            .associations
+            .iter()
+            .find(|a| a.name == hspec.child_to_parent_assoc)
+            .cloned()
+            .or_else(|| {
+                if let SqlSourceKind::NamedEntity { name, .. } = &hspec.source.kind {
+                    self.program.cds_views.get(name).and_then(|sv| {
+                        sv.query
+                            .associations
+                            .iter()
+                            .find(|a| a.name == hspec.child_to_parent_assoc)
+                            .cloned()
+                    })
+                } else {
+                    None
+                }
+            });
+
+        let n = src_rel.rows.len();
+        let mut parent_of: Vec<Option<usize>> = vec![None; n];
+        let mut children_of: Vec<Vec<usize>> = vec![Vec::new(); n];
+
+        if let Some(assoc) = &assoc_def {
+            let assoc_name = assoc.name.clone();
+            for i in 0..n {
+                for j in 0..n {
+                    if i == j {
+                        continue;
+                    }
+                    self.consume_fuel(loc)?;
+                    let mut sources = HashMap::new();
+                    sources.insert(
+                        src_alias.clone(),
+                        (Rc::clone(&src_rel.row_type), Some(src_rel.rows[i].clone())),
+                    );
+                    sources.insert(
+                        assoc_name.clone(),
+                        (Rc::clone(&src_rel.row_type), Some(src_rel.rows[j].clone())),
+                    );
+                    let pair = JoinedTuple {
+                        primary_alias: src_alias.clone(),
+                        sources,
+                        alias_order: vec![src_alias.clone(), assoc_name.clone()],
+                        outer: None,
+                    };
+                    if self.eval_sql_cond(&assoc.on, &pair, bound_params, active_ctes, loc)? {
+                        parent_of[i] = Some(j);
+                        children_of[j].push(i);
+                        break;
+                    }
+                }
+            }
+        }
+
+        // Identify roots
+        let mut roots: Vec<usize> = Vec::new();
+        if let Some(start_cond) = &hspec.start_where {
+            for i in 0..n {
+                self.consume_fuel(loc)?;
+                let mut sources = HashMap::new();
+                sources.insert(
+                    src_alias.clone(),
+                    (Rc::clone(&src_rel.row_type), Some(src_rel.rows[i].clone())),
+                );
+                let t = JoinedTuple {
+                    primary_alias: src_alias.clone(),
+                    sources,
+                    alias_order: vec![src_alias.clone()],
+                    outer: None,
+                };
+                if self.eval_sql_cond(start_cond, &t, bound_params, active_ctes, loc)? {
+                    roots.push(i);
+                }
+            }
+        } else {
+            for (i, p) in parent_of.iter().enumerate() {
+                if p.is_none() {
+                    roots.push(i);
+                }
+            }
+        }
+
+        // Optional `siblings order by`
+        if !hspec.siblings_order_by.is_empty() {
+            self.sort_hierarchy_indices(
+                &mut roots,
+                &src_rel.rows,
+                &src_rel.row_type,
+                &src_alias,
+                &hspec.siblings_order_by,
+                bound_params,
+                active_ctes,
+                loc,
+            )?;
+            for kids in &mut children_of {
+                if kids.len() > 1 {
+                    self.sort_hierarchy_indices(
+                        kids,
+                        &src_rel.rows,
+                        &src_rel.row_type,
+                        &src_alias,
+                        &hspec.siblings_order_by,
+                        bound_params,
+                        active_ctes,
+                        loc,
+                    )?;
+                }
+            }
+        }
+
+        // DFS preorder traversal computing SAP HANA hierarchy attributes:
+        // `hierarchy_rank`, `hierarchy_level`, `hierarchy_parent_rank`, `hierarchy_tree_size`, `hierarchy_is_orphan`
+        struct TraversedNode {
+            src_idx: usize,
+            rank: i32,
+            level: i32,
+            parent_rank: i32,
+            tree_size: i32,
+            is_orphan: i32,
+        }
+
+        fn dfs(
+            node: usize,
+            level: i32,
+            parent_rank: i32,
+            is_orphan: i32,
+            children_of: &[Vec<usize>],
+            path_visited: &mut HashSet<usize>,
+            globally_visited: &mut HashSet<usize>,
+            out: &mut Vec<TraversedNode>,
+        ) -> i32 {
+            if !path_visited.insert(node) {
+                return 0;
+            }
+            globally_visited.insert(node);
+            let my_pos = out.len();
+            let my_rank = (my_pos + 1) as i32;
+            out.push(TraversedNode {
+                src_idx: node,
+                rank: my_rank,
+                level,
+                parent_rank,
+                tree_size: 1,
+                is_orphan,
+            });
+            let mut subtree = 1i32;
+            for &child in &children_of[node] {
+                subtree += dfs(
+                    child,
+                    level + 1,
+                    my_rank,
+                    0,
+                    children_of,
+                    path_visited,
+                    globally_visited,
+                    out,
+                );
+            }
+            out[my_pos].tree_size = subtree;
+            path_visited.remove(&node);
+            subtree
+        }
+
+        let mut traversed: Vec<TraversedNode> = Vec::with_capacity(n);
+        let mut globally_visited: HashSet<usize> = HashSet::new();
+        let mut path_visited: HashSet<usize> = HashSet::new();
+        for r in &roots {
+            dfs(
+                *r,
+                1,
+                0,
+                0,
+                &children_of,
+                &mut path_visited,
+                &mut globally_visited,
+                &mut traversed,
+            );
+        }
+        if hspec.orphans_as_root {
+            for i in 0..n {
+                if !globally_visited.contains(&i) {
+                    dfs(
+                        i,
+                        1,
+                        0,
+                        1,
+                        &children_of,
+                        &mut path_visited,
+                        &mut globally_visited,
+                        &mut traversed,
+                    );
+                }
+            }
+        }
+
+        let hnode_st = Rc::new(StructType {
+            name: Some("$NODE".into()),
+            fields: vec![
+                StructField {
+                    name: "HIERARCHY_RANK".into(),
+                    ty: AbapType::Int4,
+                },
+                StructField {
+                    name: "HIERARCHY_LEVEL".into(),
+                    ty: AbapType::Int4,
+                },
+                StructField {
+                    name: "HIERARCHY_PARENT_RANK".into(),
+                    ty: AbapType::Int4,
+                },
+                StructField {
+                    name: "HIERARCHY_TREE_SIZE".into(),
+                    ty: AbapType::Int4,
+                },
+                StructField {
+                    name: "HIERARCHY_IS_ORPHAN".into(),
+                    ty: AbapType::Int4,
+                },
+            ],
+        });
+
+        let mut schema_by_alias = HashMap::new();
+        schema_by_alias.insert(src_alias.clone(), Rc::clone(&src_rel.row_type));
+        schema_by_alias.insert("$NODE".into(), Rc::clone(&hnode_st));
+
+        // Build output StructType matching `cds_view.row_type` (or deriving from projections + 5 hierarchy cols)
+        let out_ty = if !cds_view.row_type.fields.is_empty() {
+            Rc::clone(&cds_view.row_type)
+        } else {
+            let base = build_output_struct_type(&cds_view.query, &src_alias, &schema_by_alias);
+            let mut fields = base.fields.clone();
+            for hf in &hnode_st.fields {
+                if !fields.iter().any(|f| f.name == hf.name) {
+                    fields.push(hf.clone());
+                }
+            }
+            Rc::new(StructType {
+                name: Some(cds_view.name.clone()),
+                fields,
+            })
+        };
+
+        let mut out_rows = Vec::with_capacity(traversed.len());
+        let mut out_nulls = Vec::with_capacity(traversed.len());
+
+        for tn in traversed {
+            self.consume_fuel(loc)?;
+            let hnode_val = StructValue {
+                ty: Rc::clone(&hnode_st),
+                fields: vec![
+                    AbapValue::Int4(tn.rank),
+                    AbapValue::Int4(tn.level),
+                    AbapValue::Int4(tn.parent_rank),
+                    AbapValue::Int4(tn.tree_size),
+                    AbapValue::Int4(tn.is_orphan),
+                ],
+            };
+            let mut sources = HashMap::new();
+            sources.insert(
+                src_alias.clone(),
+                (
+                    Rc::clone(&src_rel.row_type),
+                    Some(src_rel.rows[tn.src_idx].clone()),
+                ),
+            );
+            sources.insert(
+                "$NODE".into(),
+                (Rc::clone(&hnode_st), Some(hnode_val.clone())),
+            );
+            let tuple = JoinedTuple {
+                primary_alias: src_alias.clone(),
+                sources,
+                alias_order: vec![src_alias.clone(), "$NODE".into()],
+                outer: None,
+            };
+
+            let mut row_vals = Vec::with_capacity(out_ty.fields.len());
+            let mut row_nulls = Vec::with_capacity(out_ty.fields.len());
+            let mut col_idx = 0usize;
+
+            for item in &cds_view.query.projections {
+                if let SelectItem::Expr { expr, .. } = item {
+                    let (val, is_null) =
+                        self.eval_sql_expr(expr, &tuple, bound_params, active_ctes, None, loc)?;
+                    let coerced = if let Some(sf) = out_ty.fields.get(col_idx)
+                        && sf.ty != AbapType::Any
+                    {
+                        val.convert_to(&sf.ty).unwrap_or(val)
+                    } else {
+                        val
+                    };
+                    row_vals.push(coerced);
+                    row_nulls.push(is_null);
+                    col_idx += 1;
+                }
+            }
+
+            // Fill any trailing implicit `HIERARCHY_*` columns present in `out_ty`
+            while col_idx < out_ty.fields.len() {
+                let fname = &out_ty.fields[col_idx].name;
+                let v = hnode_val
+                    .get(fname)
+                    .cloned()
+                    .unwrap_or_else(|| AbapValue::initial_for(&out_ty.fields[col_idx].ty));
+                row_vals.push(v);
+                row_nulls.push(false);
+                col_idx += 1;
+            }
+
+            out_rows.push(StructValue {
+                ty: Rc::clone(&out_ty),
+                fields: row_vals,
+            });
+            out_nulls.push(row_nulls);
+        }
+
+        Ok(RelationResult {
+            row_type: out_ty,
+            rows: out_rows,
+            null_flags: out_nulls,
+            associations: Vec::new(),
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn sort_hierarchy_indices(
+        &mut self,
+        indices: &mut Vec<usize>,
+        rows: &[StructValue],
+        row_type: &Rc<StructType>,
+        src_alias: &str,
+        order_by: &[OrderByItem],
+        params: &HashMap<String, AbapValue>,
+        active_ctes: &HashMap<String, RelationResult>,
+        loc: &SourceLoc,
+    ) -> Result<(), VmSignal> {
+        let mut keyed: Vec<(Vec<(AbapValue, bool)>, usize)> = Vec::with_capacity(indices.len());
+        for &idx in indices.iter() {
+            let mut sources = HashMap::new();
+            sources.insert(
+                src_alias.to_string(),
+                (Rc::clone(row_type), Some(rows[idx].clone())),
+            );
+            let tuple = JoinedTuple {
+                primary_alias: src_alias.to_string(),
+                sources,
+                alias_order: vec![src_alias.to_string()],
+                outer: None,
+            };
+            let mut keys = Vec::with_capacity(order_by.len());
+            for ob in order_by {
+                let v = self
+                    .eval_sql_expr(&ob.expr, &tuple, params, active_ctes, None, loc)?
+                    .0;
+                keys.push((v, ob.descending));
+            }
+            keyed.push((keys, idx));
+        }
+        keyed.sort_by(|(ka, _), (kb, _)| {
+            for ((va, desc), (vb, _)) in ka.iter().zip(kb.iter()) {
+                let ord = va.abap_cmp(vb);
+                if ord != Ordering::Equal {
+                    return if *desc { ord.reverse() } else { ord };
+                }
+            }
+            Ordering::Equal
+        });
+        *indices = keyed.into_iter().map(|(_, i)| i).collect();
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
     fn eval_scalar_projections(
         &mut self,
         plan: &QueryPlan,
@@ -827,10 +1655,10 @@ impl Vm<'_> {
         params: &HashMap<String, AbapValue>,
         active_ctes: &HashMap<String, RelationResult>,
         loc: &SourceLoc,
-    ) -> Result<(Rc<StructType>, Vec<StructValue>), VmSignal> {
+    ) -> Result<(Rc<StructType>, Vec<StructValue>, Vec<Vec<bool>>), VmSignal> {
         let out_ty = build_output_struct_type(plan, primary_alias, schema_by_alias);
 
-        // Pre-compute any Window Function columns (`ROW_NUMBER`, `RANK`, `DENSE_RANK`, `SUM(...) OVER(...)`, etc.)!
+        // Pre-compute any Window Function columns (`ROW_NUMBER`, `RANK`, `DENSE_RANK`, `LEAD`, `LAG`, `FIRST_VALUE`, `LAST_VALUE`, `NTILE`, `SUM(...) OVER(...)`, etc.)!
         let mut win_specs = Vec::new();
         for item in &plan.projections {
             if let SelectItem::Expr { expr, .. } = item {
@@ -844,10 +1672,12 @@ impl Vm<'_> {
         };
 
         let mut out_rows = Vec::with_capacity(tuples.len());
+        let mut out_nulls = Vec::with_capacity(tuples.len());
 
         for (row_idx, tuple) in tuples.iter().enumerate() {
             self.consume_fuel(loc)?;
             let mut row_vals = Vec::with_capacity(out_ty.fields.len());
+            let mut row_nulls = Vec::with_capacity(out_ty.fields.len());
             let mut col_idx = 0usize;
             let mut win_cursor = 0usize;
 
@@ -855,22 +1685,28 @@ impl Vm<'_> {
                 match item {
                     SelectItem::AllColumns => {
                         if let Some((_, Some(ps_val))) = tuple.sources.get(primary_alias) {
+                            let n = ps_val.fields.len();
                             row_vals.extend(ps_val.fields.iter().cloned());
-                            col_idx += ps_val.fields.len();
+                            row_nulls.extend(std::iter::repeat_n(false, n));
+                            col_idx += n;
                         } else if let Some(st) = schema_by_alias.get(primary_alias) {
                             for f in &st.fields {
                                 row_vals.push(AbapValue::initial_for(&f.ty));
+                                row_nulls.push(true);
                             }
                             col_idx += st.fields.len();
                         }
                     }
                     SelectItem::AllFromAlias(al) => {
                         if let Some((_, Some(s_val))) = tuple.sources.get(al) {
+                            let n = s_val.fields.len();
                             row_vals.extend(s_val.fields.iter().cloned());
-                            col_idx += s_val.fields.len();
+                            row_nulls.extend(std::iter::repeat_n(false, n));
+                            col_idx += n;
                         } else if let Some(st) = schema_by_alias.get(al) {
                             for f in &st.fields {
                                 row_vals.push(AbapValue::initial_for(&f.ty));
+                                row_nulls.push(true);
                             }
                             col_idx += st.fields.len();
                         }
@@ -878,7 +1714,7 @@ impl Vm<'_> {
                     SelectItem::ExposeAssociation(_) => {}
                     SelectItem::Expr { expr, .. } => {
                         let mut win_state = (&win_columns[..], row_idx, &mut win_cursor);
-                        let (val, _) = self.eval_sql_expr(
+                        let (val, is_null) = self.eval_sql_expr(
                             expr,
                             tuple,
                             params,
@@ -894,6 +1730,7 @@ impl Vm<'_> {
                             val
                         };
                         row_vals.push(coerced);
+                        row_nulls.push(is_null);
                         col_idx += 1;
                     }
                 }
@@ -903,9 +1740,10 @@ impl Vm<'_> {
                 ty: Rc::clone(&out_ty),
                 fields: row_vals,
             });
+            out_nulls.push(row_nulls);
         }
 
-        Ok((out_ty, out_rows))
+        Ok((out_ty, out_rows, out_nulls))
     }
 
     fn compute_window_columns(
@@ -973,6 +1811,9 @@ impl Vm<'_> {
                     indices = order_keys_by_pos.iter().map(|(i, _)| *i).collect();
                 }
 
+                let plen = indices.len();
+                let has_order = !spec.order_by.is_empty();
+
                 match spec.func {
                     SqlWindowFn::RowNumber => {
                         for (pos, &orig_i) in indices.iter().enumerate() {
@@ -999,27 +1840,152 @@ impl Vm<'_> {
                             col[order_keys_by_pos[pos].0] = AbapValue::Int4(cur_rank);
                         }
                     }
-                    SqlWindowFn::Agg(agg_fn) => {
-                        // Without `ORDER BY` -> whole partition; with `ORDER BY` -> running frame `0..=pos`!
+                    SqlWindowFn::Ntile => {
+                        let buckets = if let Some(arg_e) = &spec.arg
+                            && let Some(&first_i) = indices.first()
+                        {
+                            self.eval_sql_expr(
+                                arg_e,
+                                &tuples[first_i],
+                                params,
+                                active_ctes,
+                                None,
+                                loc,
+                            )?
+                            .0
+                            .to_i64()
+                            .unwrap_or(1)
+                            .max(1) as usize
+                        } else {
+                            1
+                        };
+                        let q = plen / buckets;
+                        let r = plen % buckets;
+                        let large_cutoff = r * (q + 1);
                         for (pos, &orig_i) in indices.iter().enumerate() {
-                            let frame_end = if spec.order_by.is_empty() {
-                                indices.len()
+                            let bucket = if pos < large_cutoff {
+                                (pos / (q + 1)) + 1
                             } else {
-                                pos + 1
+                                r + ((pos - large_cutoff) / q.max(1)) + 1
                             };
-                            let frame_tuples: Vec<&JoinedTuple> =
-                                indices[..frame_end].iter().map(|&ti| &tuples[ti]).collect();
+                            col[orig_i] = AbapValue::Int4(bucket as i32);
+                        }
+                    }
+                    SqlWindowFn::Lead | SqlWindowFn::Lag => {
+                        let is_lead = spec.func == SqlWindowFn::Lead;
+                        // Determine sample type for default fallback when out of partition bounds
+                        let sample_ty = if let Some(arg_e) = &spec.arg
+                            && let Some(&first_i) = indices.first()
+                        {
+                            self.eval_sql_expr(
+                                arg_e,
+                                &tuples[first_i],
+                                params,
+                                active_ctes,
+                                None,
+                                loc,
+                            )?
+                            .0
+                            .abap_type()
+                        } else {
+                            AbapType::Int4
+                        };
+                        for (pos, &orig_i) in indices.iter().enumerate() {
+                            let offset = if let Some(off_e) = spec.extra_args.first() {
+                                self.eval_sql_expr(
+                                    off_e,
+                                    &tuples[orig_i],
+                                    params,
+                                    active_ctes,
+                                    None,
+                                    loc,
+                                )?
+                                .0
+                                .to_i64()
+                                .unwrap_or(1) as isize
+                            } else {
+                                1isize
+                            };
+                            let target_pos = if is_lead {
+                                pos as isize + offset
+                            } else {
+                                pos as isize - offset
+                            };
+                            if target_pos >= 0 && (target_pos as usize) < plen {
+                                let tgt_i = indices[target_pos as usize];
+                                if let Some(arg_e) = &spec.arg {
+                                    col[orig_i] = self
+                                        .eval_sql_expr(
+                                            arg_e,
+                                            &tuples[tgt_i],
+                                            params,
+                                            active_ctes,
+                                            None,
+                                            loc,
+                                        )?
+                                        .0;
+                                }
+                            } else if let Some(def_e) = spec.extra_args.get(1) {
+                                col[orig_i] = self
+                                    .eval_sql_expr(
+                                        def_e,
+                                        &tuples[orig_i],
+                                        params,
+                                        active_ctes,
+                                        None,
+                                        loc,
+                                    )?
+                                    .0;
+                            } else {
+                                col[orig_i] = AbapValue::initial_for(&sample_ty);
+                            }
+                        }
+                    }
+                    SqlWindowFn::FirstValue | SqlWindowFn::LastValue => {
+                        let is_first = spec.func == SqlWindowFn::FirstValue;
+                        for (pos, &orig_i) in indices.iter().enumerate() {
+                            let (fstart, fend) =
+                                compute_frame_bounds(pos, plen, spec.frame.as_ref(), has_order);
+                            if fstart < fend
+                                && let Some(arg_e) = &spec.arg
+                            {
+                                let pick_pos = if is_first { fstart } else { fend - 1 };
+                                let pick_i = indices[pick_pos];
+                                col[orig_i] = self
+                                    .eval_sql_expr(
+                                        arg_e,
+                                        &tuples[pick_i],
+                                        params,
+                                        active_ctes,
+                                        None,
+                                        loc,
+                                    )?
+                                    .0;
+                            }
+                        }
+                    }
+                    SqlWindowFn::Agg(agg_fn) => {
+                        for (pos, &orig_i) in indices.iter().enumerate() {
+                            let (fstart, fend) =
+                                compute_frame_bounds(pos, plen, spec.frame.as_ref(), has_order);
+                            let frame_tuples: Vec<&JoinedTuple> = indices[fstart..fend]
+                                .iter()
+                                .map(|&ti| &tuples[ti])
+                                .collect();
                             let agg_expr = SqlExpr::Aggregate {
                                 func: agg_fn,
                                 arg: spec.arg.clone().map(Box::new),
                             };
-                            col[orig_i] = self.eval_group_expr(
-                                &agg_expr,
-                                &frame_tuples,
-                                params,
-                                active_ctes,
-                                loc,
-                            )?;
+                            col[orig_i] = self
+                                .eval_group_expr(
+                                    &agg_expr,
+                                    &frame_tuples,
+                                    None,
+                                    params,
+                                    active_ctes,
+                                    loc,
+                                )?
+                                .0;
                         }
                     }
                 }
@@ -1031,7 +1997,7 @@ impl Vm<'_> {
         Ok(matrix)
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
     fn eval_grouped_projections(
         &mut self,
         plan: &QueryPlan,
@@ -1041,83 +2007,156 @@ impl Vm<'_> {
         params: &HashMap<String, AbapValue>,
         active_ctes: &HashMap<String, RelationResult>,
         loc: &SourceLoc,
-    ) -> Result<(Rc<StructType>, Vec<StructValue>), VmSignal> {
+    ) -> Result<(Rc<StructType>, Vec<StructValue>, Vec<Vec<bool>>), VmSignal> {
         let out_ty = build_output_struct_type(plan, primary_alias, schema_by_alias);
 
-        let mut groups: Vec<(Vec<AbapValue>, Vec<&JoinedTuple>)> = Vec::new();
-        if plan.group_by.is_empty() {
-            groups.push((Vec::new(), tuples.iter().collect()));
+        let using_grouping_sets = !plan.grouping_sets.is_empty();
+        let sets_to_run: Vec<Vec<SqlExpr>> = if using_grouping_sets {
+            plan.grouping_sets.clone()
         } else {
-            for t in tuples {
-                let mut gkey = Vec::with_capacity(plan.group_by.len());
-                for ge in &plan.group_by {
-                    gkey.push(self.eval_sql_expr(ge, t, params, active_ctes, None, loc)?.0);
-                }
-                if let Some((_, bucket)) = groups
-                    .iter_mut()
-                    .find(|(existing_k, _)| existing_k.iter().zip(&gkey).all(|(a, b)| a.abap_eq(b)))
-                {
-                    bucket.push(t);
-                } else {
-                    groups.push((gkey, vec![t]));
-                }
-            }
-        }
+            vec![plan.group_by.clone()]
+        };
 
-        let mut out_rows = Vec::with_capacity(groups.len());
-        for (_, group_tuples) in groups {
-            if let Some(hcond) = &plan.having
-                && !self.eval_group_cond(hcond, &group_tuples, params, active_ctes, loc)?
-            {
-                continue;
-            }
+        let mut out_rows = Vec::new();
+        let mut out_nulls = Vec::new();
 
-            let mut row_vals = Vec::with_capacity(out_ty.fields.len());
-            let mut col_idx = 0usize;
-            for item in &plan.projections {
-                if let SelectItem::Expr { expr, .. } = item {
-                    let v = self.eval_group_expr(expr, &group_tuples, params, active_ctes, loc)?;
-                    let coerced = if let Some(sf) = out_ty.fields.get(col_idx)
-                        && sf.ty != AbapType::Any
-                    {
-                        v.convert_to(&sf.ty).unwrap_or(v)
+        for active_set in &sets_to_run {
+            let mut groups: Vec<(Vec<AbapValue>, Vec<&JoinedTuple>)> = Vec::new();
+            if active_set.is_empty() {
+                if !tuples.is_empty() || !using_grouping_sets {
+                    groups.push((Vec::new(), tuples.iter().collect()));
+                }
+            } else {
+                for t in tuples {
+                    let mut gkey = Vec::with_capacity(active_set.len());
+                    for ge in active_set {
+                        gkey.push(self.eval_sql_expr(ge, t, params, active_ctes, None, loc)?.0);
+                    }
+                    if let Some((_, bucket)) = groups.iter_mut().find(|(existing_k, _)| {
+                        existing_k.iter().zip(&gkey).all(|(a, b)| a.abap_eq(b))
+                    }) {
+                        bucket.push(t);
                     } else {
-                        v
-                    };
-                    row_vals.push(coerced);
-                    col_idx += 1;
+                        groups.push((gkey, vec![t]));
+                    }
                 }
             }
-            out_rows.push(StructValue {
-                ty: Rc::clone(&out_ty),
-                fields: row_vals,
-            });
+
+            let active_cols: HashSet<String> = active_set
+                .iter()
+                .filter_map(infer_default_col_name)
+                .collect();
+            let active_ref = using_grouping_sets.then_some(&active_cols);
+
+            for (_, group_tuples) in groups {
+                if let Some(hcond) = &plan.having
+                    && !self.eval_group_cond(
+                        hcond,
+                        &group_tuples,
+                        active_ref,
+                        params,
+                        active_ctes,
+                        loc,
+                    )?
+                {
+                    continue;
+                }
+
+                let mut row_vals = Vec::with_capacity(out_ty.fields.len());
+                let mut row_nulls = Vec::with_capacity(out_ty.fields.len());
+                let mut col_idx = 0usize;
+                for item in &plan.projections {
+                    if let SelectItem::Expr { expr, .. } = item {
+                        let (v, is_null) = self.eval_group_expr(
+                            expr,
+                            &group_tuples,
+                            active_ref,
+                            params,
+                            active_ctes,
+                            loc,
+                        )?;
+                        let coerced = if let Some(sf) = out_ty.fields.get(col_idx)
+                            && sf.ty != AbapType::Any
+                        {
+                            v.convert_to(&sf.ty).unwrap_or(v)
+                        } else {
+                            v
+                        };
+                        row_vals.push(coerced);
+                        row_nulls.push(is_null);
+                        col_idx += 1;
+                    }
+                }
+                out_rows.push(StructValue {
+                    ty: Rc::clone(&out_ty),
+                    fields: row_vals,
+                });
+                out_nulls.push(row_nulls);
+            }
         }
 
-        Ok((out_ty, out_rows))
+        Ok((out_ty, out_rows, out_nulls))
     }
 
     fn eval_group_cond(
         &mut self,
         cond: &SqlCond,
         group: &[&JoinedTuple],
+        active_group_cols: Option<&HashSet<String>>,
         params: &HashMap<String, AbapValue>,
         active_ctes: &HashMap<String, RelationResult>,
         loc: &SourceLoc,
     ) -> Result<bool, VmSignal> {
         match cond {
             SqlCond::True => Ok(true),
-            SqlCond::And(a, b) => Ok(self.eval_group_cond(a, group, params, active_ctes, loc)?
-                && self.eval_group_cond(b, group, params, active_ctes, loc)?),
-            SqlCond::Or(a, b) => Ok(self.eval_group_cond(a, group, params, active_ctes, loc)?
-                || self.eval_group_cond(b, group, params, active_ctes, loc)?),
-            SqlCond::Not(inner) => {
-                Ok(!self.eval_group_cond(inner, group, params, active_ctes, loc)?)
+            SqlCond::And(a, b) => {
+                Ok(
+                    self.eval_group_cond(a, group, active_group_cols, params, active_ctes, loc)?
+                        && self.eval_group_cond(
+                            b,
+                            group,
+                            active_group_cols,
+                            params,
+                            active_ctes,
+                            loc,
+                        )?,
+                )
             }
+            SqlCond::Or(a, b) => {
+                Ok(
+                    self.eval_group_cond(a, group, active_group_cols, params, active_ctes, loc)?
+                        || self.eval_group_cond(
+                            b,
+                            group,
+                            active_group_cols,
+                            params,
+                            active_ctes,
+                            loc,
+                        )?,
+                )
+            }
+            SqlCond::Not(inner) => Ok(!self.eval_group_cond(
+                inner,
+                group,
+                active_group_cols,
+                params,
+                active_ctes,
+                loc,
+            )?),
             SqlCond::Compare { op, lhs, rhs } => {
-                let lv = self.eval_group_expr(lhs, group, params, active_ctes, loc)?;
-                let rv = self.eval_group_expr(rhs, group, params, active_ctes, loc)?;
+                let (lv, ln) =
+                    self.eval_group_expr(lhs, group, active_group_cols, params, active_ctes, loc)?;
+                let (rv, rn) =
+                    self.eval_group_expr(rhs, group, active_group_cols, params, active_ctes, loc)?;
+                if ln || rn {
+                    return Ok(false);
+                }
                 Ok(compare_values(*op, &lv, &rv))
+            }
+            SqlCond::IsNull { expr, negated } => {
+                let (_, is_null) =
+                    self.eval_group_expr(expr, group, active_group_cols, params, active_ctes, loc)?;
+                Ok(is_null ^ *negated)
             }
             other => {
                 if let Some(first) = group.first() {
@@ -1133,12 +2172,22 @@ impl Vm<'_> {
         &mut self,
         expr: &SqlExpr,
         group: &[&JoinedTuple],
+        active_group_cols: Option<&HashSet<String>>,
         params: &HashMap<String, AbapValue>,
         active_ctes: &HashMap<String, RelationResult>,
         loc: &SourceLoc,
-    ) -> Result<AbapValue, VmSignal> {
+    ) -> Result<(AbapValue, bool), VmSignal> {
         match expr {
             SqlExpr::Aggregate { func, arg } => match func {
+                SqlAggFn::Grouping => {
+                    let col = arg.as_deref().and_then(infer_default_col_name);
+                    let is_subtotal = match (active_group_cols, col) {
+                        (Some(active), Some(c)) => !active.contains(&c),
+                        (Some(_), None) => true,
+                        (None, _) => false,
+                    };
+                    Ok((AbapValue::Int4(i32::from(is_subtotal)), false))
+                }
                 SqlAggFn::CountAll => {
                     if let Some(inner) = arg {
                         let mut c = 0i32;
@@ -1149,14 +2198,14 @@ impl Vm<'_> {
                                 c += 1;
                             }
                         }
-                        Ok(AbapValue::Int4(c))
+                        Ok((AbapValue::Int4(c), false))
                     } else {
-                        Ok(AbapValue::Int4(group.len() as i32))
+                        Ok((AbapValue::Int4(group.len() as i32), false))
                     }
                 }
                 SqlAggFn::CountDistinct => {
                     let Some(inner) = arg else {
-                        return Ok(AbapValue::Int4(group.len() as i32));
+                        return Ok((AbapValue::Int4(group.len() as i32), false));
                     };
                     let mut distinct_vals: Vec<AbapValue> = Vec::new();
                     for t in group {
@@ -1166,11 +2215,11 @@ impl Vm<'_> {
                             distinct_vals.push(v);
                         }
                     }
-                    Ok(AbapValue::Int4(distinct_vals.len() as i32))
+                    Ok((AbapValue::Int4(distinct_vals.len() as i32), false))
                 }
                 SqlAggFn::Sum => {
                     let Some(inner) = arg else {
-                        return Ok(AbapValue::Int4(0));
+                        return Ok((AbapValue::Int4(0), false));
                     };
                     let mut acc: Option<AbapValue> = None;
                     for t in group {
@@ -1184,11 +2233,11 @@ impl Vm<'_> {
                             Some(cur) => self.eval_sql_binary(BinOp::Add, &cur, &v, loc)?,
                         });
                     }
-                    Ok(acc.unwrap_or(AbapValue::Int4(0)))
+                    Ok((acc.unwrap_or(AbapValue::Int4(0)), false))
                 }
                 SqlAggFn::Avg => {
                     let Some(inner) = arg else {
-                        return Ok(AbapValue::Packed(PackedDecimal::zero(8, 2)));
+                        return Ok((AbapValue::Packed(PackedDecimal::zero(8, 2)), false));
                     };
                     let mut sum = PackedDecimal::zero(16, 4);
                     let mut count = 0i64;
@@ -1203,18 +2252,18 @@ impl Vm<'_> {
                         }
                     }
                     if count == 0 {
-                        Ok(AbapValue::Packed(PackedDecimal::zero(8, 2)))
+                        Ok((AbapValue::Packed(PackedDecimal::zero(8, 2)), false))
                     } else {
                         let den = PackedDecimal::from_i64(count, 16, 0).unwrap();
                         let avg = sum
                             .div_to_scale(den, 2)
                             .map_err(|e| self.raise_value_error(e, loc))?;
-                        Ok(AbapValue::Packed(avg))
+                        Ok((AbapValue::Packed(avg), false))
                     }
                 }
                 SqlAggFn::Min | SqlAggFn::Max => {
                     let Some(inner) = arg else {
-                        return Ok(AbapValue::Int4(0));
+                        return Ok((AbapValue::Int4(0), false));
                     };
                     let want_max = *func == SqlAggFn::Max;
                     let mut best: Option<AbapValue> = None;
@@ -1236,29 +2285,166 @@ impl Vm<'_> {
                             }
                         });
                     }
-                    Ok(best.unwrap_or(AbapValue::Int4(0)))
+                    Ok((best.unwrap_or(AbapValue::Int4(0)), false))
                 }
             },
             SqlExpr::Binary { op, lhs, rhs } => {
-                let lv = self.eval_group_expr(lhs, group, params, active_ctes, loc)?;
-                let rv = self.eval_group_expr(rhs, group, params, active_ctes, loc)?;
-                self.eval_sql_binary(*op, &lv, &rv, loc)
+                let (lv, ln) =
+                    self.eval_group_expr(lhs, group, active_group_cols, params, active_ctes, loc)?;
+                let (rv, rn) =
+                    self.eval_group_expr(rhs, group, active_group_cols, params, active_ctes, loc)?;
+                if ln || rn {
+                    return Ok((AbapValue::Int4(0), true));
+                }
+                Ok((self.eval_sql_binary(*op, &lv, &rv, loc)?, false))
+            }
+            SqlExpr::Neg(inner) => {
+                let (v, n) = self.eval_group_expr(
+                    inner,
+                    group,
+                    active_group_cols,
+                    params,
+                    active_ctes,
+                    loc,
+                )?;
+                if n {
+                    return Ok((v, true));
+                }
+                Ok((
+                    self.eval_sql_binary(BinOp::Sub, &AbapValue::Int4(0), &v, loc)?,
+                    false,
+                ))
             }
             SqlExpr::Cast {
                 expr: inner,
                 target_type,
             } => {
-                let v = self.eval_group_expr(inner, group, params, active_ctes, loc)?;
-                v.convert_to(target_type)
-                    .map_err(|e| self.raise_value_error(e, loc))
+                let (v, n) = self.eval_group_expr(
+                    inner,
+                    group,
+                    active_group_cols,
+                    params,
+                    active_ctes,
+                    loc,
+                )?;
+                if n {
+                    return Ok((AbapValue::initial_for(target_type), true));
+                }
+                Ok((
+                    v.convert_to(target_type)
+                        .map_err(|e| self.raise_value_error(e, loc))?,
+                    false,
+                ))
+            }
+            SqlExpr::CaseSearched {
+                branches,
+                else_expr,
+            } => {
+                for (c, ve) in branches {
+                    if self.eval_group_cond(
+                        c,
+                        group,
+                        active_group_cols,
+                        params,
+                        active_ctes,
+                        loc,
+                    )? {
+                        return self.eval_group_expr(
+                            ve,
+                            group,
+                            active_group_cols,
+                            params,
+                            active_ctes,
+                            loc,
+                        );
+                    }
+                }
+                if let Some(ee) = else_expr {
+                    self.eval_group_expr(ee, group, active_group_cols, params, active_ctes, loc)
+                } else {
+                    Ok((AbapValue::Str(Rc::from("")), true))
+                }
+            }
+            SqlExpr::CaseSimple {
+                operand,
+                branches,
+                else_expr,
+            } => {
+                let (opv, opn) = self.eval_group_expr(
+                    operand,
+                    group,
+                    active_group_cols,
+                    params,
+                    active_ctes,
+                    loc,
+                )?;
+                if !opn {
+                    for (me, ve) in branches {
+                        let (mv, mn) = self.eval_group_expr(
+                            me,
+                            group,
+                            active_group_cols,
+                            params,
+                            active_ctes,
+                            loc,
+                        )?;
+                        if !mn && opv.abap_eq(&mv) {
+                            return self.eval_group_expr(
+                                ve,
+                                group,
+                                active_group_cols,
+                                params,
+                                active_ctes,
+                                loc,
+                            );
+                        }
+                    }
+                }
+                if let Some(ee) = else_expr {
+                    self.eval_group_expr(ee, group, active_group_cols, params, active_ctes, loc)
+                } else {
+                    Ok((AbapValue::Str(Rc::from("")), true))
+                }
+            }
+            SqlExpr::FuncCall { name, args } if name == "COALESCE" => {
+                for a in args {
+                    let (v, is_null) = self.eval_group_expr(
+                        a,
+                        group,
+                        active_group_cols,
+                        params,
+                        active_ctes,
+                        loc,
+                    )?;
+                    if !is_null {
+                        return Ok((v, false));
+                    }
+                }
+                Ok((AbapValue::Str(Rc::from("")), true))
+            }
+            SqlExpr::ColumnPath { .. } | SqlExpr::ProjectionRef(_) => {
+                if let Some(active) = active_group_cols
+                    && let Some(cname) = infer_default_col_name(expr)
+                    && !active.contains(&cname)
+                {
+                    if let Some(first) = group.first() {
+                        let (sample, _) =
+                            self.eval_sql_expr(expr, first, params, active_ctes, None, loc)?;
+                        return Ok((AbapValue::initial_for(&sample.abap_type()), true));
+                    }
+                    return Ok((AbapValue::Str(Rc::from("")), true));
+                }
+                if let Some(first) = group.first() {
+                    self.eval_sql_expr(expr, first, params, active_ctes, None, loc)
+                } else {
+                    Ok((AbapValue::Int4(0), false))
+                }
             }
             other => {
                 if let Some(first) = group.first() {
-                    Ok(self
-                        .eval_sql_expr(other, first, params, active_ctes, None, loc)?
-                        .0)
+                    self.eval_sql_expr(other, first, params, active_ctes, None, loc)
                 } else {
-                    Ok(AbapValue::Int4(0))
+                    Ok((AbapValue::Int4(0), false))
                 }
             }
         }
@@ -1901,8 +3087,10 @@ impl Vm<'_> {
                 let months = evaled.get(1).and_then(|v| v.to_i64().ok()).unwrap_or(0);
                 AbapValue::Date(dats_add_months_bytes(&raw, months))
             }
-            "TSTMP_CURRENT_UTCTIMESTAMP" => AbapValue::Str(Rc::from("20261227120000")),
-            "UTCLONG_CURRENT" => AbapValue::Str(Rc::from("2026-12-27T12:00:00.0000000")),
+            "TSTMP_CURRENT_UTCTIMESTAMP" => {
+                AbapValue::Str(Rc::from(format!("{}{}", self.sy.datum, self.sy.uzeit)))
+            }
+            "UTCLONG_CURRENT" => AbapValue::Str(Rc::from(self.sy.format_utclong())),
             _ => AbapValue::Str(Rc::from(s0())),
         };
         Ok((val, false))
@@ -2098,8 +3286,12 @@ fn convert_unit_value(qty: f64, src: &str, dst: &str) -> f64 {
     }
     let to_meters = |u: &str| -> Option<f64> {
         match u {
+            "MM" => Some(0.001),
+            "CM" => Some(0.01),
             "M" => Some(1.0),
             "KM" => Some(1_000.0),
+            "IN" => Some(0.0254),
+            "FT" => Some(0.3048),
             "MI" => Some(1_609.344),
             _ => None,
         }
@@ -2109,14 +3301,29 @@ fn convert_unit_value(qty: f64, src: &str, dst: &str) -> f64 {
     }
     let to_grams = |u: &str| -> Option<f64> {
         match u {
+            "MG" => Some(0.001),
             "G" => Some(1.0),
             "KG" => Some(1_000.0),
+            "TO" | "T" => Some(1_000_000.0),
+            "OZ" => Some(28.349523125),
             "LB" => Some(453.59237),
             _ => None,
         }
     };
     if let (Some(sg), Some(dg)) = (to_grams(src), to_grams(dst)) {
         return qty * sg / dg;
+    }
+    let to_milliliters = |u: &str| -> Option<f64> {
+        match u {
+            "ML" => Some(1.0),
+            "CL" => Some(10.0),
+            "L" => Some(1_000.0),
+            "GAL" => Some(3_785.411784),
+            _ => None,
+        }
+    };
+    if let (Some(sv), Some(dv)) = (to_milliliters(src), to_milliliters(dst)) {
+        return qty * sv / dv;
     }
     qty
 }
@@ -2166,14 +3373,52 @@ fn order_keys_equal(a: &[(AbapValue, bool)], b: &[(AbapValue, bool)]) -> bool {
     a.len() == b.len() && a.iter().zip(b).all(|((va, _), (vb, _))| va.abap_eq(vb))
 }
 
-fn dedup_struct_rows(rows: Vec<StructValue>) -> Vec<StructValue> {
-    let mut out: Vec<StructValue> = Vec::with_capacity(rows.len());
-    for r in rows {
-        if !out.iter().any(|ex| struct_rows_equal(ex, &r)) {
-            out.push(r);
+fn compute_frame_bounds(
+    pos: usize,
+    len: usize,
+    frame: Option<&WindowFrame>,
+    has_order_by: bool,
+) -> (usize, usize) {
+    if len == 0 {
+        return (0, 0);
+    }
+    let Some(f) = frame else {
+        return if has_order_by { (0, pos + 1) } else { (0, len) };
+    };
+    let p = pos as isize;
+    let n = len as isize;
+    let resolve = |b: WindowFrameBound| -> isize {
+        match b {
+            WindowFrameBound::UnboundedPreceding => 0,
+            WindowFrameBound::Preceding(k) => p - k as isize,
+            WindowFrameBound::CurrentRow => p,
+            WindowFrameBound::Following(k) => p + k as isize,
+            WindowFrameBound::UnboundedFollowing => n - 1,
+        }
+    };
+    let s = resolve(f.start).max(0);
+    let e = resolve(f.end).min(n - 1);
+    if s > e {
+        (0, 0)
+    } else {
+        (s as usize, (e + 1) as usize)
+    }
+}
+
+fn dedup_struct_rows_with_nulls(
+    rows: Vec<StructValue>,
+    nulls: Vec<Vec<bool>>,
+) -> (Vec<StructValue>, Vec<Vec<bool>>) {
+    let mut out_rows: Vec<StructValue> = Vec::with_capacity(rows.len());
+    let mut out_nulls: Vec<Vec<bool>> = Vec::with_capacity(rows.len());
+    for (idx, r) in rows.into_iter().enumerate() {
+        if !out_rows.iter().any(|ex| struct_rows_equal(ex, &r)) {
+            let nf = nulls.get(idx).cloned().unwrap_or_default();
+            out_rows.push(r);
+            out_nulls.push(nf);
         }
     }
-    out
+    (out_rows, out_nulls)
 }
 
 fn collect_window_specs(expr: &SqlExpr, out: &mut Vec<WindowSpec>) {
@@ -2181,14 +3426,18 @@ fn collect_window_specs(expr: &SqlExpr, out: &mut Vec<WindowSpec>) {
         SqlExpr::Window {
             func,
             arg,
+            extra_args,
             partition_by,
             order_by,
+            frame,
         } => {
             out.push(WindowSpec {
                 func: *func,
                 arg: arg.as_deref().cloned(),
+                extra_args: extra_args.clone(),
                 partition_by: partition_by.clone(),
                 order_by: order_by.clone(),
+                frame: *frame,
             });
         }
         SqlExpr::Binary { lhs, rhs, .. } => {

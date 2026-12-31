@@ -5,10 +5,10 @@ use std::fmt::Write as _;
 use std::rc::Rc;
 
 use abap_cloud_hir::{
-    AssignOp, BinOp, CdsViewDef, DclRoleDef, DdicTableSchema, ExecutionMode, HirAttrDecl, HirExpr,
-    HirLoopAt, HirMethodSig, HirPlace, HirSelect, HirStmtKind, RapBdef, ServiceDefinition,
-    SourceLoc, TemplateAlign, TemplateCase, TemplateDateFormat, TemplateNumberFormat,
-    TemplateTimeFormat, TemplateTimestampFormat, UnaryOp, Visibility,
+    AssignOp, AtBreakKind, BinOp, CdsViewDef, DclRoleDef, DdicTableSchema, ExecutionMode,
+    HirAttrDecl, HirExpr, HirLoopAt, HirMethodSig, HirPlace, HirSelect, HirStmtKind, RapBdef,
+    ServiceDefinition, SourceLoc, TemplateAlign, TemplateCase, TemplateDateFormat,
+    TemplateNumberFormat, TemplateTimeFormat, TemplateTimestampFormat, UnaryOp, Visibility,
 };
 use abap_cloud_value::{AbapType, AbapValue};
 
@@ -139,6 +139,8 @@ pub enum Op {
     ExecTry(u32),
     /// Execute `LOOP AT` descriptor `loops[idx]`.
     ExecLoopAt(u32),
+    /// Check whether the enclosing `LOOP AT` control-level break (`AT FIRST`/`NEW`/`END OF`/`LAST`) is active; pushes `Bool`.
+    CheckAtBreak(AtBreakKind),
     /// Execute ABAP SQL `SELECT` descriptor `selects[idx]`.
     ExecSelect(u32),
     /// Execute high-level statement descriptor `stmts[idx]` (`APPEND`, `READ TABLE`, `SORT`, `RAISE`, `ASSERT`, DB DML, string stmts).
@@ -199,6 +201,7 @@ pub struct CatchDescriptor {
     pub exception_classes: Vec<String>,
     pub into_var: Option<(String, bool)>,
     pub into_slot: Option<u16>,
+    pub before_unwind: bool,
     pub body: Chunk,
 }
 
@@ -208,6 +211,7 @@ pub struct LoopAtDescriptor {
     pub table_slot: Option<u16>,
     pub into_slot: Option<u16>,
     pub into_inline_decl: bool,
+    pub has_at_break: bool,
     pub body: Chunk,
 }
 
@@ -297,6 +301,7 @@ pub struct CompiledClass {
     pub methods: HashMap<String, CompiledMethod>,
     pub method_order: Vec<String>,
     pub types: HashMap<String, AbapType>,
+    pub behavior_pool_for: Option<String>,
 }
 
 #[derive(Debug, Clone)]

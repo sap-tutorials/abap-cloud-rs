@@ -30,7 +30,7 @@ pub use http_client::{
 };
 pub use http_runtime::{HttpInvokeResult, HttpRequestData, HttpResponseData};
 pub use odata_runtime::{ODataServiceInfo, ServiceActionInfo, ServiceEntityInfo, ServiceFieldInfo};
-pub use rap_exec::InstanceFeatureFlags;
+pub use rap_exec::{InstanceFeatureFlags, RapRaisedEvent};
 pub use script::{JsonKeyMode, RuntimeContext, ScriptInvokeResult, TableDelta, TableSnapshot};
 pub use sql_compiler::{
     CompiledSql, MethodTableAccess, SqlDialect, SqlParam, analyze_method_table_access,
@@ -5606,5 +5606,3836 @@ out->write( |rnd={ lv_r_even }/{ lv_r_up } url={ lv_url } je={ lv_json_e } xco={
             res.console.plain_text(),
             "rnd=2/3 url=a%20b%26c je=hi \\\"you\\\" xco=ABAP_CLOUD:2026 util=[trim] dyn=1"
         );
+    }
+
+    #[test]
+    fn wt2_01_sql_offset_cross_join_and_sql_compiler_dialects() {
+        let res = eval_ok(
+            r#"
+TYPES: BEGIN OF ty_a,
+         code TYPE c LENGTH 2,
+       END OF ty_a,
+       BEGIN OF ty_b,
+         num TYPE i,
+       END OF ty_b.
+DATA lt_a TYPE STANDARD TABLE OF ty_a WITH EMPTY KEY.
+DATA lt_b TYPE STANDARD TABLE OF ty_b WITH EMPTY KEY.
+lt_a = VALUE #( ( code = 'A1' ) ( code = 'A2' ) ).
+lt_b = VALUE #( ( num = 10 ) ( num = 20 ) ( num = 30 ) ).
+
+" 1. CROSS JOIN (2 x 3 = 6 Cartesian product rows)
+SELECT a~code, b~num
+  FROM @lt_a AS a
+  CROSS JOIN @lt_b AS b
+  ORDER BY a~code ASCENDING, b~num ASCENDING
+  INTO TABLE @FINAL(lt_cross).
+
+" 2. Pagination: UP TO 2 ROWS OFFSET 2 -> (A1,30), (A2,10)
+SELECT a~code, b~num
+  FROM @lt_a AS a
+  CROSS JOIN @lt_b AS b
+  ORDER BY a~code ASCENDING, b~num ASCENDING
+  UP TO 2 ROWS
+  OFFSET 2
+  INTO TABLE @FINAL(lt_page).
+
+" 3. OFFSET alone (skip first 4 -> 2 remaining: (A2,20), (A2,30))
+SELECT a~code, b~num
+  FROM @lt_a AS a
+  CROSS JOIN @lt_b AS b
+  ORDER BY a~code ASCENDING, b~num ASCENDING
+  OFFSET 4
+  INTO TABLE @FINAL(lt_off_only).
+
+out->write( |cross={ lines( lt_cross ) } page={ lt_page[ 1 ]-code }:{ lt_page[ 1 ]-num },{ lt_page[ 2 ]-code }:{ lt_page[ 2 ]-num }({ lines( lt_page ) }) off={ lt_off_only[ 1 ]-code }:{ lt_off_only[ 1 ]-num }({ lines( lt_off_only ) })| ).
+"#,
+        );
+        assert_eq!(
+            res.console.plain_text(),
+            "cross=6 page=A1:30,A2:10(2) off=A2:20(2)"
+        );
+
+        // Verify parameterized SQL compilation across HANA, Postgres, and SQLite
+        let ws = lower_workspace(&[SourceFileInput {
+            name: "zcl_sql_emit.clas.abap".into(),
+            content: r#"
+CLASS zcl_sql_emit DEFINITION PUBLIC FINAL CREATE PUBLIC.
+  PUBLIC SECTION.
+    INTERFACES if_oo_adt_classrun.
+ENDCLASS.
+CLASS zcl_sql_emit IMPLEMENTATION.
+  METHOD if_oo_adt_classrun~main.
+    SELECT c~carrier_id,
+           LEAD( f~price, 1, 0 ) OVER( PARTITION BY c~carrier_id ORDER BY f~flight_date ASCENDING ) AS next_p,
+           LAST_VALUE( f~price ) OVER( PARTITION BY c~carrier_id ORDER BY f~flight_date ASCENDING ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING ) AS last_p,
+           NTILE( 4 ) OVER( ORDER BY f~price DESCENDING ) AS qtile
+      FROM /dmo/carrier AS c
+      CROSS JOIN /dmo/flight AS f
+      ORDER BY c~carrier_id ASCENDING
+      UP TO 10 ROWS
+      OFFSET 5
+      INTO TABLE @DATA(lt_out).
+
+    SELECT carrier_id, currency_code, GROUPING( carrier_id ) AS g_carr, SUM( price ) AS tot
+      FROM /dmo/flight
+      GROUP BY GROUPING SETS ( ( carrier_id, currency_code ), ( carrier_id ), ( ) )
+      OFFSET 2
+      INTO TABLE @DATA(lt_gs).
+    out->write( lines( lt_out ) + lines( lt_gs ) ).
+  ENDMETHOD.
+ENDCLASS.
+"#
+            .into(),
+        }]);
+        assert!(!ws.has_errors(), "{:?}", ws.diagnostics);
+        let prog = compile_workspace(&ws);
+        let main_chunk = &prog.classes["ZCL_SQL_EMIT"].methods["IF_OO_ADT_CLASSRUN~MAIN"].chunk;
+        let plan1 = &main_chunk.selects[0].spec.query;
+        let plan2 = &main_chunk.selects[1].spec.query;
+
+        for dialect in [SqlDialect::Hana, SqlDialect::Postgres, SqlDialect::Sqlite] {
+            let sql1 = compile_query_plan_to_sql(plan1, dialect, &std::collections::HashMap::new())
+                .unwrap();
+            assert!(sql1.sql.contains("CROSS JOIN"), "{dialect:?}: {}", sql1.sql);
+            assert!(
+                !sql1.sql.contains("CROSS JOIN \"/DMO/FLIGHT\" AS \"F\" ON"),
+                "CROSS JOIN must not emit ON: {}",
+                sql1.sql
+            );
+            assert!(sql1.sql.contains("LEAD("), "{}", sql1.sql);
+            assert!(sql1.sql.contains("LAST_VALUE("), "{}", sql1.sql);
+            assert!(
+                sql1.sql
+                    .contains("ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING"),
+                "{}",
+                sql1.sql
+            );
+            assert!(sql1.sql.contains("NTILE("), "{}", sql1.sql);
+            assert!(
+                sql1.sql.contains("LIMIT ") && sql1.sql.contains("OFFSET "),
+                "{}",
+                sql1.sql
+            );
+
+            let sql2 = compile_query_plan_to_sql(plan2, dialect, &std::collections::HashMap::new())
+                .unwrap();
+            assert!(sql2.sql.contains("GROUPING SETS"), "{}", sql2.sql);
+            assert!(sql2.sql.contains("GROUPING("), "{}", sql2.sql);
+            assert!(sql2.sql.contains("OFFSET "), "{}", sql2.sql);
+        }
+    }
+
+    #[test]
+    fn wt2_02_sql_window_functions_lead_lag_first_last_ntile_and_frames() {
+        let res = eval_ok(
+            r#"
+TYPES: BEGIN OF ty_sale,
+         region TYPE c LENGTH 1,
+         day    TYPE i,
+         amt    TYPE i,
+       END OF ty_sale.
+DATA lt_sales TYPE STANDARD TABLE OF ty_sale WITH EMPTY KEY.
+lt_sales = VALUE #(
+  ( region = 'E' day = 1 amt = 10 )
+  ( region = 'E' day = 2 amt = 20 )
+  ( region = 'E' day = 3 amt = 30 )
+  ( region = 'W' day = 1 amt = 100 )
+  ( region = 'W' day = 2 amt = 200 )
+).
+
+SELECT region, day, amt,
+       LEAD( amt, 1, -1 ) OVER( PARTITION BY region ORDER BY day ASCENDING ) AS next_amt,
+       LAG( amt, 1, -1 )  OVER( PARTITION BY region ORDER BY day ASCENDING ) AS prev_amt,
+       FIRST_VALUE( amt ) OVER( PARTITION BY region ORDER BY day ASCENDING ) AS first_amt,
+       LAST_VALUE( amt )  OVER( PARTITION BY region ORDER BY day ASCENDING ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING ) AS last_amt,
+       SUM( amt )         OVER( PARTITION BY region ORDER BY day ASCENDING ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING ) AS win_sum,
+       NTILE( 2 )         OVER( ORDER BY amt ASCENDING ) AS bucket
+  FROM @lt_sales AS s
+  ORDER BY region ASCENDING, day ASCENDING
+  INTO TABLE @FINAL(lt_win).
+
+DATA(lv_out) = ||.
+LOOP AT lt_win INTO DATA(ls_w).
+  IF lv_out IS NOT INITIAL.
+    lv_out = lv_out && `;`.
+  ENDIF.
+  lv_out = lv_out && |{ ls_w-region }{ ls_w-day }:{ ls_w-prev_amt }/{ ls_w-next_amt }/{ ls_w-first_amt }/{ ls_w-last_amt }/{ ls_w-win_sum }/b{ ls_w-bucket }|.
+ENDLOOP.
+out->write( lv_out ).
+"#,
+        );
+        assert_eq!(
+            res.console.plain_text(),
+            "E1:-1/20/10/30/30/b1;E2:10/30/10/30/60/b1;E3:20/-1/10/30/50/b1;W1:-1/200/100/200/300/b2;W2:100/-1/100/200/300/b2"
+        );
+    }
+
+    #[test]
+    fn wt2_03_sql_grouping_sets_rollup_cube_and_grouping_helper() {
+        let res = eval_ok(
+            r#"
+TYPES: BEGIN OF ty_rev,
+         dept TYPE c LENGTH 3,
+         team TYPE c LENGTH 2,
+         rev  TYPE i,
+       END OF ty_rev.
+DATA lt_rev TYPE STANDARD TABLE OF ty_rev WITH EMPTY KEY.
+lt_rev = VALUE #(
+  ( dept = 'ENG' team = 'T1' rev = 100 )
+  ( dept = 'ENG' team = 'T2' rev = 200 )
+  ( dept = 'SLS' team = 'T1' rev = 50 )
+).
+
+" 1. GROUPING SETS with GROUPING( col ) + CASE
+SELECT CASE WHEN GROUPING( dept ) = 1 THEN 'ALL' ELSE dept END AS dept,
+       CASE WHEN GROUPING( team ) = 1 THEN 'ALL' ELSE team END AS team,
+       GROUPING( dept ) AS gd,
+       GROUPING( team ) AS gt,
+       SUM( rev ) AS total
+  FROM @lt_rev AS r
+  GROUP BY GROUPING SETS ( ( dept, team ), ( dept ), ( ) )
+  INTO TABLE @FINAL(lt_gs).
+
+" 2. ROLLUP( dept, team ) -> 3 detail + 2 dept subtotals + 1 grand total = 6 rows
+SELECT dept, team, GROUPING( dept ) AS gd, GROUPING( team ) AS gt, SUM( rev ) AS total
+  FROM @lt_rev AS r
+  GROUP BY ROLLUP( dept, team )
+  INTO TABLE @FINAL(lt_rollup).
+
+" 3. CUBE( dept, team ) -> 3 detail + 2 dept + 2 team + 1 grand total = 8 rows
+SELECT dept, team, GROUPING( dept ) AS gd, GROUPING( team ) AS gt, SUM( rev ) AS total
+  FROM @lt_rev AS r
+  GROUP BY CUBE( dept, team )
+  INTO TABLE @FINAL(lt_cube).
+
+DATA(lv_gs) = ||.
+LOOP AT lt_gs INTO DATA(ls_g).
+  IF lv_gs IS NOT INITIAL.
+    lv_gs = lv_gs && `,`.
+  ENDIF.
+  lv_gs = lv_gs && |{ ls_g-dept }/{ ls_g-team }({ ls_g-gd }{ ls_g-gt })={ ls_g-total }|.
+ENDLOOP.
+out->write( |gs=[{ lv_gs }] rollup={ lines( lt_rollup ) } cube={ lines( lt_cube ) }| ).
+"#,
+        );
+        assert_eq!(
+            res.console.plain_text(),
+            "gs=[ENG/T1(00)=100,ENG/T2(00)=200,SLS/T1(00)=50,ENG/ALL(01)=300,SLS/ALL(01)=50,ALL/ALL(11)=350] rollup=6 cube=8"
+        );
+    }
+
+    #[test]
+    fn wt2_04_sql_package_size_indicators_and_for_all_entries_empty_safe() {
+        let res = eval_ok(
+            r#"
+TYPES: BEGIN OF ty_item,
+         id  TYPE i,
+         val TYPE c LENGTH 4,
+       END OF ty_item,
+       BEGIN OF ty_extra,
+         id   TYPE i,
+         note TYPE c LENGTH 4,
+       END OF ty_extra,
+       BEGIN OF ty_ind,
+         id   TYPE c LENGTH 1,
+         val  TYPE c LENGTH 1,
+         note TYPE c LENGTH 1,
+       END OF ty_ind,
+       BEGIN OF ty_joined_ind,
+         id   TYPE i,
+         val  TYPE c LENGTH 4,
+         note TYPE c LENGTH 4,
+         ind  TYPE ty_ind,
+       END OF ty_joined_ind.
+
+DATA lt_items TYPE STANDARD TABLE OF ty_item WITH EMPTY KEY.
+lt_items = VALUE #(
+  ( id = 1 val = 'ONE' )
+  ( id = 2 val = 'TWO' )
+  ( id = 3 val = 'THR' )
+  ( id = 4 val = 'FOU' )
+  ( id = 5 val = 'FIV' )
+).
+DATA lt_extra TYPE STANDARD TABLE OF ty_extra WITH EMPTY KEY.
+lt_extra = VALUE #( ( id = 1 note = 'OK' ) ).
+
+" 1. SELECT ... INTO TABLE <itab> PACKAGE SIZE 2 ... ENDSELECT.
+DATA lt_batch TYPE STANDARD TABLE OF ty_item WITH EMPTY KEY.
+DATA lv_batches TYPE string.
+DATA lv_iter TYPE i VALUE 0.
+SELECT id, val
+  FROM @lt_items AS i
+  ORDER BY id ASCENDING
+  INTO TABLE @lt_batch
+  PACKAGE SIZE 2.
+  lv_iter += 1.
+  IF lv_batches IS NOT INITIAL.
+    lv_batches = lv_batches && `,`.
+  ENDIF.
+  lv_batches = lv_batches && |{ lines( lt_batch ) }@{ sy-dbcnt }|.
+ENDSELECT.
+
+" 2. PACKAGE SIZE with 0 matching rows must execute loop 0 times and set sy-subrc = 4
+DATA lv_zero_iter TYPE i VALUE 0.
+SELECT id, val
+  FROM @lt_items AS i
+  WHERE id > 999
+  INTO TABLE @lt_batch
+  PACKAGE SIZE 2.
+  lv_zero_iter += 1.
+ENDSELECT.
+DATA(lv_zero_subrc) = sy-subrc.
+
+" 3. INDICATORS SET STRUCTURE ind & INDICATORS NOT SET STRUCTURE ind on LEFT OUTER JOIN
+DATA lt_set TYPE STANDARD TABLE OF ty_joined_ind WITH EMPTY KEY.
+SELECT i~id, i~val, e~note
+  FROM @lt_items AS i
+  LEFT OUTER JOIN @lt_extra AS e ON i~id = e~id
+  WHERE i~id <= 2
+  ORDER BY i~id ASCENDING
+  INTO CORRESPONDING FIELDS OF TABLE @lt_set
+  INDICATORS SET STRUCTURE ind.
+
+DATA lt_not_set TYPE STANDARD TABLE OF ty_joined_ind WITH EMPTY KEY.
+SELECT i~id, i~val, e~note
+  FROM @lt_items AS i
+  LEFT OUTER JOIN @lt_extra AS e ON i~id = e~id
+  WHERE i~id <= 2
+  ORDER BY i~id ASCENDING
+  INTO CORRESPONDING FIELDS OF TABLE @lt_not_set
+  INDICATORS NOT SET STRUCTURE ind.
+
+" 4. FOR ALL ENTRIES with EMPTY driver table -> 0 rows and sy-subrc = 4 (NEVER full table scan!)
+DATA lt_empty_keys TYPE STANDARD TABLE OF ty_item WITH EMPTY KEY.
+SELECT FROM /dmo/carrier
+  FIELDS carrier_id, name
+  FOR ALL ENTRIES IN @lt_empty_keys
+  WHERE carrier_id = @lt_empty_keys-val
+  INTO TABLE @FINAL(lt_fae_empty).
+DATA(lv_fae_empty_subrc) = sy-subrc.
+DATA(lv_fae_empty_dbcnt) = sy-dbcnt.
+
+" 5. FOR ALL ENTRIES with duplicate keys -> deduplicated result
+DATA lt_dup_keys TYPE STANDARD TABLE OF ty_item WITH EMPTY KEY.
+lt_dup_keys = VALUE #( ( id = 1 val = 'LH' ) ( id = 2 val = 'LH' ) ( id = 3 val = 'AA' ) ).
+SELECT FROM /dmo/carrier
+  FIELDS carrier_id
+  FOR ALL ENTRIES IN @lt_dup_keys
+  WHERE carrier_id = @lt_dup_keys-val
+  INTO TABLE @FINAL(lt_fae_dedup).
+
+out->write( |pkg={ lv_iter }({ lv_batches }) zero={ lv_zero_iter }/{ lv_zero_subrc } set={ lt_set[ 1 ]-ind-val }{ lt_set[ 1 ]-ind-note }/{ lt_set[ 2 ]-ind-val }{ lt_set[ 2 ]-ind-note } nset={ lt_not_set[ 1 ]-ind-val }{ lt_not_set[ 1 ]-ind-note }/{ lt_not_set[ 2 ]-ind-val }{ lt_not_set[ 2 ]-ind-note } fae0={ lines( lt_fae_empty ) }/{ lv_fae_empty_subrc }/{ lv_fae_empty_dbcnt } faedup={ lines( lt_fae_dedup ) }| ).
+"#,
+        );
+        assert_eq!(
+            res.console.plain_text(),
+            "pkg=3(2@2,2@4,1@5) zero=0/4 set=XX/X nset=/X fae0=0/4/0 faedup=2"
+        );
+    }
+
+    #[test]
+    fn wt2_05_cds_custom_entity_query_provider_end_to_end() {
+        let ws = lower_workspace(&[
+            SourceFileInput {
+                name: "zce_ext_flight.ddls.asddls".into(),
+                content: r#"
+@EndUserText.label: 'External Flights'
+@ObjectModel.query.implementedBy: 'ABAP:ZCL_EXT_FLIGHT_QRY'
+define custom entity ZCE_EXT_FLIGHT
+{
+  key carrier_id : abap.char( 3 );
+      airline    : abap.char( 30 );
+      fare       : abap.int4;
+}
+"#
+                .into(),
+            },
+            SourceFileInput {
+                name: "zcl_ext_flight_qry.clas.abap".into(),
+                content: r#"
+CLASS zcl_ext_flight_qry DEFINITION PUBLIC FINAL CREATE PUBLIC.
+  PUBLIC SECTION.
+    INTERFACES if_rap_query_provider.
+ENDCLASS.
+
+CLASS zcl_ext_flight_qry IMPLEMENTATION.
+  METHOD if_rap_query_provider~select.
+    IF io_request->is_data_requested( ) = abap_true.
+      FINAL(lv_psize) = io_request->get_paging( )->get_page_size( ).
+      DATA lt_rows TYPE STANDARD TABLE OF zce_ext_flight WITH EMPTY KEY.
+      lt_rows = VALUE #(
+        ( carrier_id = 'EXT' airline = 'Cloud Air' fare = 450 )
+        ( carrier_id = 'SKY' airline = 'Sky Express' fare = lv_psize )
+      ).
+      io_response->set_data( lt_rows ).
+      io_response->set_total_number_of_records( lines( lt_rows ) ).
+    ENDIF.
+  ENDMETHOD.
+ENDCLASS.
+"#
+                .into(),
+            },
+            SourceFileInput {
+                name: "zcl_ce_runner.clas.abap".into(),
+                content: r#"
+CLASS zcl_ce_runner DEFINITION PUBLIC FINAL CREATE PUBLIC.
+  PUBLIC SECTION.
+    INTERFACES if_oo_adt_classrun.
+ENDCLASS.
+CLASS zcl_ce_runner IMPLEMENTATION.
+  METHOD if_oo_adt_classrun~main.
+    SELECT carrier_id, airline, fare
+      FROM zce_ext_flight
+      ORDER BY carrier_id ASCENDING
+      INTO TABLE @FINAL(lt_ce).
+    out->write( |n={ lines( lt_ce ) } { lt_ce[ 1 ]-carrier_id }={ lt_ce[ 1 ]-airline }:{ lt_ce[ 1 ]-fare } { lt_ce[ 2 ]-carrier_id }={ lt_ce[ 2 ]-fare }| ).
+  ENDMETHOD.
+ENDCLASS.
+"#
+                .into(),
+            },
+        ]);
+        assert!(!ws.has_errors(), "{:?}", ws.diagnostics);
+        let prog = compile_workspace(&ws);
+        let mut vm = Vm::new(&prog, VmConfig::default());
+        let exec = vm.execute(false);
+        assert!(exec.runtime_error.is_none(), "{:?}", exec.runtime_error);
+        assert_eq!(exec.console.plain_text(), "n=2 EXT=Cloud Air:450 SKY=1000");
+
+        // Also test F8 Data Preview directly on the Custom Entity!
+        let mut vm2 = Vm::new(&prog, VmConfig::default());
+        let preview = vm2
+            .preview_entity("ZCE_EXT_FLIGHT", &std::collections::HashMap::new(), 50)
+            .expect("custom entity preview");
+        assert_eq!(preview.row_count, 2);
+        assert_eq!(preview.rows[0][0], "EXT");
+        assert_eq!(preview.rows[1][0], "SKY");
+    }
+
+    #[test]
+    fn wt2_06_cds_hierarchy_parent_child_traversal_and_node_attributes() {
+        let ws = lower_workspace(&[
+            SourceFileInput {
+                name: "zemp_org.tabl.json".into(),
+                content: r#"
+define table zemp_org {
+  key emp_id : abap.char(4) not null;
+  mgr_id     : abap.char(4);
+  emp_name   : abap.char(20);
+}
+"#
+                .into(),
+            },
+            SourceFileInput {
+                name: "zi_org_emp.ddls.asddls".into(),
+                content: r#"
+define view entity ZI_ORG_EMP
+  as select from zemp_org
+  association [0..1] to ZI_ORG_EMP as _Manager
+    on $projection.ManagerId = _Manager.EmpId
+{
+  key emp_id   as EmpId,
+      mgr_id   as ManagerId,
+      emp_name as EmpName,
+      _Manager
+}
+"#
+                .into(),
+            },
+            SourceFileInput {
+                name: "zi_org_hier.ddls.asddls".into(),
+                content: r#"
+@EndUserText.label: 'Org Hierarchy'
+define hierarchy ZI_ORG_HIER
+  as parent child hierarchy (
+    source ZI_ORG_EMP
+    child to parent association _Manager
+    start where ManagerId is initial
+    siblings order by EmpId ascending
+    orphans root
+  )
+{
+  EmpId,
+  ManagerId,
+  EmpName,
+  $node.hierarchy_rank        as HierarchyRank,
+  $node.hierarchy_level       as HierarchyLevel,
+  $node.hierarchy_parent_rank as HierarchyParentRank,
+  $node.hierarchy_tree_size   as HierarchyTreeSize,
+  $node.hierarchy_is_orphan   as HierarchyIsOrphan
+}
+"#
+                .into(),
+            },
+            SourceFileInput {
+                name: "zcl_hier_demo.clas.abap".into(),
+                content: r#"
+CLASS zcl_hier_demo DEFINITION PUBLIC FINAL CREATE PUBLIC.
+  PUBLIC SECTION.
+    INTERFACES if_oo_adt_classrun.
+ENDCLASS.
+CLASS zcl_hier_demo IMPLEMENTATION.
+  METHOD if_oo_adt_classrun~main.
+    DATA lt_seed TYPE STANDARD TABLE OF zemp_org WITH EMPTY KEY.
+    lt_seed = VALUE #(
+      ( emp_id = 'E1' mgr_id = ''   emp_name = 'CEO' )
+      ( emp_id = 'E2' mgr_id = 'E1' emp_name = 'VP_A' )
+      ( emp_id = 'E3' mgr_id = 'E1' emp_name = 'VP_B' )
+      ( emp_id = 'E4' mgr_id = 'E2' emp_name = 'DEV_1' )
+      ( emp_id = 'E9' mgr_id = 'XX' emp_name = 'ORPHAN' )
+    ).
+    INSERT zemp_org FROM TABLE @lt_seed.
+
+    SELECT EmpId, HierarchyRank, HierarchyLevel, HierarchyParentRank, HierarchyTreeSize, HierarchyIsOrphan
+      FROM zi_org_hier
+      INTO TABLE @FINAL(lt_h).
+
+    DATA(lv_s) = ||.
+    LOOP AT lt_h INTO DATA(ls_h).
+      IF lv_s IS NOT INITIAL.
+        lv_s = lv_s && `;`.
+      ENDIF.
+      lv_s = lv_s && |{ ls_h-empid }:r{ ls_h-hierarchyrank }/l{ ls_h-hierarchylevel }/p{ ls_h-hierarchyparentrank }/s{ ls_h-hierarchytreesize }/o{ ls_h-hierarchyisorphan }|.
+    ENDLOOP.
+    out->write( lv_s ).
+  ENDMETHOD.
+ENDCLASS.
+"#
+                .into(),
+            },
+        ]);
+        assert!(!ws.has_errors(), "{:?}", ws.diagnostics);
+        let prog = compile_workspace(&ws);
+        let mut vm = Vm::new(&prog, VmConfig::default());
+        let exec = vm.execute(false);
+        assert!(exec.runtime_error.is_none(), "{:?}", exec.runtime_error);
+        // Preorder DFS:
+        // E1 (rank 1, level 1, parent 0, size 4, orphan 0)
+        //   E2 (rank 2, level 2, parent 1, size 2, orphan 0)
+        //     E4 (rank 3, level 3, parent 2, size 1, orphan 0)
+        //   E3 (rank 4, level 2, parent 1, size 1, orphan 0)
+        // E9 (rank 5, level 1, parent 0, size 1, orphan 1)
+        assert_eq!(
+            exec.console.plain_text(),
+            "E1:r1/l1/p0/s4/o0;E2:r2/l2/p1/s2/o0;E4:r3/l3/p2/s1/o0;E3:r4/l2/p1/s1/o0;E9:r5/l1/p0/s1/o1"
+        );
+    }
+
+    #[test]
+    fn wt2_07_cds_extend_view_table_scalar_functions_typed_literals_and_conversions() {
+        let ws = lower_workspace(&[
+            SourceFileInput {
+                name: "zi_base_flight.ddls.asddls".into(),
+                content: r#"
+define view entity ZI_BASE_FLIGHT
+  as select from /dmo/flight as Flight
+{
+  key Flight.carrier_id    as CarrierId,
+  key Flight.connection_id as ConnectionId,
+      Flight.price         as Price,
+      Flight.currency_code as CurrencyCode
+}
+"#
+                .into(),
+            },
+            SourceFileInput {
+                name: "ze_base_flight.ddls.asddls".into(),
+                content: r#"
+extend view entity ZI_BASE_FLIGHT with
+  association [0..1] to /dmo/carrier as _ExtCarrier
+    on $projection.CarrierId = _ExtCarrier.carrier_id
+{
+  Flight.plane_type_id as ExtPlaneType,
+  _ExtCarrier.name     as ExtCarrierName,
+  _ExtCarrier
+}
+"#
+                .into(),
+            },
+            SourceFileInput {
+                name: "ztf_demo.ddls.asddls".into(),
+                content: r#"
+define table function ZTF_DEMO
+  with parameters p_carr : abap.char( 3 )
+returns {
+  carrier_id : abap.char( 3 );
+  cnt        : abap.int4;
+}
+implemented by method zcl_amdp=>run;
+"#
+                .into(),
+            },
+            SourceFileInput {
+                name: "zsf_demo.ddls.asddls".into(),
+                content: r#"
+define scalar function ZSF_DEMO
+  with parameters p_val : abap.dec( 10, 2 )
+  returns abap.dec( 10, 2 );
+"#
+                .into(),
+            },
+            SourceFileInput {
+                name: "zi_lits_and_conv.ddls.asddls".into(),
+                content: r#"
+define view entity ZI_LITS_AND_CONV
+  as select from /dmo/carrier as c
+{
+  key c.carrier_id            as CarrierId,
+      abap.char'X'            as LitChar,
+      abap.int4'42'           as LitInt,
+      abap.dec(10,2)'12.34'   as LitDec,
+      abap.dats'20261231'     as LitDats,
+      abap.curr'EUR'          as LitCurr,
+      abap.unit'KG'           as LitUnit,
+      abap.sstring'abc'       as LitStr,
+      abap.fltp'1.5'          as LitFlt,
+      abap.decfloat34'0.1'    as LitDf34,
+      currency_conversion(
+        amount             => abap.dec(10,2)'100.00',
+        source_currency    => abap.curr'USD',
+        target_currency    => abap.curr'EUR',
+        exchange_rate_date => abap.dats'20261231'
+      )                       as UsdToEur,
+      unit_conversion(
+        quantity    => abap.dec(10,2)'2.50',
+        source_unit => abap.unit'KG',
+        target_unit => abap.unit'G'
+      )                       as KgToG,
+      unit_conversion(
+        quantity    => abap.dec(10,2)'1.50',
+        source_unit => abap.unit'M',
+        target_unit => abap.unit'CM'
+      )                       as MToCm,
+      unit_conversion(
+        quantity    => abap.dec(10,2)'2.00',
+        source_unit => abap.unit'L',
+        target_unit => abap.unit'ML'
+      )                       as LToMl
+}
+where c.carrier_id = 'LH'
+"#
+                .into(),
+            },
+            SourceFileInput {
+                name: "zcl_ext_demo.clas.abap".into(),
+                content: r#"
+CLASS zcl_ext_demo DEFINITION PUBLIC FINAL CREATE PUBLIC.
+  PUBLIC SECTION.
+    INTERFACES if_oo_adt_classrun.
+ENDCLASS.
+CLASS zcl_ext_demo IMPLEMENTATION.
+  METHOD if_oo_adt_classrun~main.
+    SELECT SINGLE CarrierId, ExtPlaneType, ExtCarrierName
+      FROM zi_base_flight
+      WHERE CarrierId = 'LH' AND ConnectionId = '0400'
+      INTO @FINAL(ls_ext).
+
+    SELECT SINGLE LitChar, LitInt, LitDec, LitDats, LitCurr, LitUnit, LitStr, LitFlt, LitDf34,
+                  UsdToEur, KgToG, MToCm, LToMl
+      FROM zi_lits_and_conv
+      INTO @FINAL(ls_lc).
+
+    FINAL(lv_int_plus) = ls_lc-litint + 8.
+    FINAL(lv_df_sum)   = ls_lc-litdf34 + decfloat34`0.2`.
+    out->write( |ext={ ls_ext-carrierid }/{ ls_ext-extplanetype }/{ ls_ext-extcarriername } lits={ ls_lc-litchar }/{ lv_int_plus }/{ ls_lc-litdec }/{ ls_lc-litdats }/{ ls_lc-litcurr }/{ ls_lc-litunit }/{ ls_lc-litstr }/{ ls_lc-litflt }/{ lv_df_sum } conv={ ls_lc-usdtoeur }/{ ls_lc-kgtog }/{ ls_lc-mtocm }/{ ls_lc-ltoml }| ).
+  ENDMETHOD.
+ENDCLASS.
+"#
+                .into(),
+            },
+        ]);
+        assert!(!ws.has_errors(), "{:?}", ws.diagnostics);
+        assert!(ws.global_types.contains_key("ZTF_DEMO"));
+        assert!(ws.global_types.contains_key("ZSF_DEMO"));
+
+        let prog = compile_workspace(&ws);
+        let mut vm = Vm::new(&prog, VmConfig::default());
+        let exec = vm.execute(false);
+        assert!(exec.runtime_error.is_none(), "{:?}", exec.runtime_error);
+        assert_eq!(
+            exec.console.plain_text(),
+            "ext=LH/A350-900/Lufthansa lits=X/50/12.34/20261231/EUR/KG/abc/1.5/0.3 conv=92.00/2500.00/150.00/2000.00"
+        );
+    }
+
+    #[test]
+    fn wt2_08_cds_virtual_elements_and_redirected_associations() {
+        let ws = lower_workspace(&[
+            SourceFileInput {
+                name: "zi_p_travel.ddls.asddls".into(),
+                content: r#"
+define root view entity ZI_P_TRAVEL
+  as select from /dmo/travel as Travel
+  composition [0..*] of ZI_P_BOOKING as _Booking
+{
+  key Travel.travel_id     as TravelId,
+      Travel.total_price   as TotalPrice,
+      Travel.currency_code as CurrencyCode,
+      _Booking
+}
+"#
+                .into(),
+            },
+            SourceFileInput {
+                name: "zi_p_booking.ddls.asddls".into(),
+                content: r#"
+define view entity ZI_P_BOOKING
+  as select from /dmo/booking as Booking
+  association to parent ZI_P_TRAVEL as _Travel
+    on $projection.TravelId = _Travel.TravelId
+{
+  key Booking.travel_id   as TravelId,
+  key Booking.booking_id  as BookingId,
+      Booking.carrier_id  as CarrierId,
+      _Travel
+}
+"#
+                .into(),
+            },
+            SourceFileInput {
+                name: "zc_p_travel.ddls.asddls".into(),
+                content: r#"
+define root view entity ZC_P_TRAVEL
+  as projection on ZI_P_TRAVEL
+{
+  key TravelId,
+      TotalPrice,
+      CurrencyCode,
+      @ObjectModel.virtualElementCalculatedBy: 'ABAP:ZCL_TRAVEL_VIRT'
+      virtual DiscountedPrice : abap.dec( 16, 2 ),
+      @ObjectModel.virtualElementCalculatedBy: 'ABAP:ZCL_TRAVEL_VIRT'
+      virtual TierLabel       : abap.char( 10 ),
+      _Booking : redirected to composition child ZC_P_BOOKING
+}
+"#
+                .into(),
+            },
+            SourceFileInput {
+                name: "zc_p_booking.ddls.asddls".into(),
+                content: r#"
+define view entity ZC_P_BOOKING
+  as projection on ZI_P_BOOKING
+{
+  key TravelId,
+  key BookingId,
+      CarrierId,
+      _Travel : redirected to parent ZC_P_TRAVEL
+}
+"#
+                .into(),
+            },
+            SourceFileInput {
+                name: "zcl_travel_virt.clas.abap".into(),
+                content: r#"
+CLASS zcl_travel_virt DEFINITION PUBLIC FINAL CREATE PUBLIC.
+  PUBLIC SECTION.
+    INTERFACES if_sadl_exit_calc_element_read.
+ENDCLASS.
+CLASS zcl_travel_virt IMPLEMENTATION.
+  METHOD if_sadl_exit_calc_element_read~calculate.
+    DATA lt_calc TYPE STANDARD TABLE OF zc_p_travel WITH EMPTY KEY.
+    lt_calc = CORRESPONDING #( it_original_data ).
+    LOOP AT lt_calc ASSIGNING FIELD-SYMBOL(<ls>).
+      <ls>-discountedprice = <ls>-totalprice * 9 / 10.
+      <ls>-tierlabel = COND #( WHEN <ls>-totalprice >= 5000 THEN 'VIP' ELSE 'STD' ).
+    ENDLOOP.
+    ct_calculated_data = CORRESPONDING #( lt_calc ).
+  ENDMETHOD.
+  METHOD if_sadl_exit_calc_element_read~get_calculation_info.
+  ENDMETHOD.
+ENDCLASS.
+"#
+                .into(),
+            },
+            SourceFileInput {
+                name: "zcl_virt_runner.clas.abap".into(),
+                content: r#"
+CLASS zcl_virt_runner DEFINITION PUBLIC FINAL CREATE PUBLIC.
+  PUBLIC SECTION.
+    INTERFACES if_oo_adt_classrun.
+ENDCLASS.
+CLASS zcl_virt_runner IMPLEMENTATION.
+  METHOD if_oo_adt_classrun~main.
+    SELECT SINGLE TravelId, TotalPrice, DiscountedPrice, TierLabel
+      FROM zc_p_travel
+      WHERE TravelId = '00000001'
+      INTO @FINAL(ls_t).
+
+    " Traverse redirected parent association from ZC_P_BOOKING -> ZC_P_TRAVEL (including virtual element!)
+    SELECT SINGLE BookingId, \_Travel-TierLabel AS parent_tier
+      FROM zc_p_booking
+      WHERE TravelId = '00000001' AND BookingId = '0001'
+      INTO @FINAL(ls_b).
+
+    out->write( |t={ ls_t-travelid }:{ ls_t-totalprice }->{ ls_t-discountedprice }({ ls_t-tierlabel }) b={ ls_b-bookingid }:{ ls_b-parent_tier }| ).
+  ENDMETHOD.
+ENDCLASS.
+"#
+                .into(),
+            },
+        ]);
+        assert!(!ws.has_errors(), "{:?}", ws.diagnostics);
+
+        // Verify redirected targets were resolved cleanly in `cds_lower.rs`!
+        let zc_travel = ws
+            .cds_views
+            .iter()
+            .find(|v| v.name == "ZC_P_TRAVEL")
+            .unwrap();
+        let b_assoc = zc_travel
+            .query
+            .associations
+            .iter()
+            .find(|a| a.name == "_BOOKING")
+            .unwrap();
+        assert_eq!(b_assoc.target, "ZC_P_BOOKING");
+
+        let zc_booking = ws
+            .cds_views
+            .iter()
+            .find(|v| v.name == "ZC_P_BOOKING")
+            .unwrap();
+        let t_assoc = zc_booking
+            .query
+            .associations
+            .iter()
+            .find(|a| a.name == "_TRAVEL")
+            .unwrap();
+        assert_eq!(t_assoc.target, "ZC_P_TRAVEL");
+
+        let prog = compile_workspace(&ws);
+        let mut vm = Vm::new(&prog, VmConfig::default());
+        let exec = vm.execute(false);
+        assert!(exec.runtime_error.is_none(), "{:?}", exec.runtime_error);
+        assert_eq!(
+            exec.console.plain_text(),
+            "t=00000001:1689.50->1520.55(STD) b=0001:STD"
+        );
+
+        // Also verify F8 Data Preview populates virtual elements!
+        let mut vm2 = Vm::new(&prog, VmConfig::default());
+        let prev = vm2
+            .preview_entity("ZC_P_TRAVEL", &std::collections::HashMap::new(), 50)
+            .expect("preview with virtual elements");
+        let tier_col = prev
+            .columns
+            .iter()
+            .position(|(n, _)| n == "TIERLABEL")
+            .expect("TIERLABEL column");
+        assert!(
+            prev.rows
+                .iter()
+                .any(|r| r[tier_col] == "STD" || r[tier_col] == "VIP")
+        );
+    }
+
+    #[test]
+    fn wt5_real_clock_utclong_current() {
+        let code = r#"
+FINAL(lv_ts) = utclong_current( ).
+SELECT SINGLE utclong_current( ) AS sql_ts
+  FROM /dmo/carrier
+  INTO @FINAL(lv_sql_ts).
+out->write( |abap={ lv_ts } sql={ lv_sql_ts }| ).
+"#;
+        // 1. Default deterministic SyState (unit tests stay deterministic)
+        let res_default = eval_ok(code);
+        assert_eq!(
+            res_default.console.plain_text(),
+            "abap=2026-12-27T12:00:00.0000000 sql=2026-12-27T12:00:00.0000000"
+        );
+
+        // 2. Real/custom UTC clock passed via RuntimeContext (datum + uzeit)
+        let ws = lower_workspace(&[SourceFileInput {
+            name: "wt5_clock.abap".into(),
+            content: code.into(),
+        }]);
+        assert!(!ws.has_errors(), "diagnostics: {:?}", ws.diagnostics);
+        let prog = compile_workspace(&ws);
+        let ctx = RuntimeContext {
+            datum: Some("20270315".into()),
+            uzeit: Some("094530".into()),
+            ..RuntimeContext::default()
+        };
+        let mut vm = Vm::with_context(&prog, VmConfig::default(), &ctx);
+        let res_live = vm.execute(false);
+        assert!(
+            res_live.runtime_error.is_none(),
+            "error: {:?}",
+            res_live.runtime_error
+        );
+        assert_eq!(
+            res_live.console.plain_text(),
+            "abap=2027-03-15T09:45:30.0000000 sql=2027-03-15T09:45:30.0000000"
+        );
+    }
+
+    #[test]
+    fn wt5_math_and_rescale_builtins() {
+        let res = eval_ok(
+            r#"
+FINAL(lv_sin0)  = round( val = sin( 0 ) dec = 4 ).
+FINAL(lv_cos0)  = round( val = cos( 0 ) dec = 4 ).
+FINAL(lv_tan0)  = round( val = tan( 0 ) dec = 4 ).
+FINAL(lv_asin)  = round( val = asin( 0 ) dec = 4 ).
+FINAL(lv_acos)  = round( val = acos( 1 ) dec = 4 ).
+FINAL(lv_atan)  = round( val = atan( 1 ) dec = 4 ).
+FINAL(lv_exp0)  = round( val = exp( 0 ) dec = 4 ).
+FINAL(lv_exp1)  = round( val = exp( 1 ) dec = 4 ).
+FINAL(lv_log1)  = round( val = log( 1 ) dec = 4 ).
+FINAL(lv_log10) = round( val = log10( 1000 ) dec = 4 ).
+FINAL(lv_cosh0) = round( val = cosh( 0 ) dec = 4 ).
+FINAL(lv_sinh0) = round( val = sinh( 0 ) dec = 4 ).
+FINAL(lv_tanh0) = round( val = tanh( 0 ) dec = 4 ).
+
+" RESCALE on decfloat34, decfloat16, and packed values with DEC, PREC, and MODE
+FINAL(lv_rs_dec)   = rescale( val = decfloat34`12.3456` dec = 2 ).
+FINAL(lv_rs_even)  = rescale( val = decfloat34`1.225` dec = 2 mode = cl_abap_math=>round_half_even ).
+FINAL(lv_rs_up)    = rescale( val = decfloat34`1.225` dec = 2 mode = cl_abap_math=>round_half_up ).
+FINAL(lv_rs_down)  = rescale( val = decfloat34`1.299` dec = 1 mode = cl_abap_math=>round_down ).
+FINAL(lv_rs_prec)  = rescale( val = decfloat16`12345.678` prec = 4 ).
+FINAL(lv_rs_pack)  = rescale( val = P`9.876` dec = 2 ).
+
+out->write( |trig={ lv_sin0 }/{ lv_cos0 }/{ lv_tan0 }/{ lv_asin }/{ lv_acos }/{ lv_atan }| ).
+out->write( |explog={ lv_exp0 }/{ lv_exp1 }/{ lv_log1 }/{ lv_log10 }/{ lv_cosh0 }/{ lv_sinh0 }/{ lv_tanh0 }| ).
+out->write( |rs={ lv_rs_dec }/{ lv_rs_even }/{ lv_rs_up }/{ lv_rs_down }/{ lv_rs_prec }/{ lv_rs_pack }| ).
+"#,
+        );
+        assert_eq!(
+            res.console.plain_text(),
+            "trig=0.0000/1.0000/0.0000/0.0000/0.0000/0.7854\n\
+explog=1.0000/2.7183/0.0000/3.0000/1.0000/0.0000/0.0000\n\
+rs=12.35/1.22/1.23/1.2/12350/9.88"
+        );
+    }
+
+    #[test]
+    fn wt5_string_and_bit_builtins() {
+        let res = eval_ok(
+            r#"
+DATA lv_c10 TYPE c LENGTH 10 VALUE 'hi'.
+DATA lv_n4  TYPE n LENGTH 4  VALUE '42'.
+DATA lv_d   TYPE d VALUE '20261227'.
+DATA lv_t   TYPE t VALUE '120000'.
+DATA lv_str TYPE string VALUE 'abap'.
+
+FINAL(lv_cl_a)  = charlen( `hello` ).
+FINAL(lv_cl_e)  = charlen( `` ).
+FINAL(lv_cl_u)  = charlen( `😀ok` ).
+FINAL(lv_dbm)   = |{ dbmaxlen( lv_c10 ) }/{ dbmaxlen( lv_n4 ) }/{ dbmaxlen( lv_d ) }/{ dbmaxlen( lv_t ) }/{ dbmaxlen( lv_str ) }|.
+
+FINAL(lv_fao1)  = find_any_of( val = `abc-123_xyz` sub = `-_` ).
+FINAL(lv_fao2)  = find_any_of( val = `abc-123_xyz` sub = `-_` occ = -1 ).
+FINAL(lv_fano)  = find_any_not_of( val = `0000420` sub = `0` ).
+FINAL(lv_fend1) = find_end( val = `one-two-three` sub = `two` ).
+FINAL(lv_fend2) = find_end( val = `LH-0400 / SQ-0026` pcre = '\d{4}' occ = 2 ).
+FINAL(lv_cao)   = count_any_of( val = `abap cloud 2026` sub = `aeiou` ).
+FINAL(lv_cano)  = count_any_not_of( val = `001200` sub = `0` ).
+
+FINAL(lv_sfrom1) = substring_from( val = `one-two-three` sub = `-` ).
+FINAL(lv_sfrom2) = substring_from( val = `one-two-three` sub = `-` occ = 2 len = 4 ).
+FINAL(lv_sto1)   = substring_to( val = `one-two-three` sub = `-` ).
+FINAL(lv_sto2)   = substring_to( val = `one-two-three` sub = `-` occ = 2 ).
+FINAL(lv_coff1)  = char_off( val = `abcdef` add = 3 ).
+FINAL(lv_coff2)  = char_off( val = `abcdef` off = 4 add = -2 ).
+FINAL(lv_coff3)  = char_off( val = `abcdef` off = 4 add = 5 ).
+
+" Both hyphenated `bit-set(...)` and underscored `bit_set(...)`
+FINAL(lv_b1)  = bit-set( 1 ).
+FINAL(lv_b8)  = bit-set( 8 ).
+FINAL(lv_b9)  = bit-set( 9 ).
+FINAL(lv_b2)  = bit_set( 2 ).
+FINAL(lv_b0)  = bit-set( 0 ).
+FINAL(lv_bor) = lv_b1 BIT-OR lv_b8.
+
+out->write( |cl={ lv_cl_a }/{ lv_cl_e }/{ lv_cl_u } dbm={ lv_dbm }| ).
+out->write( |find={ lv_fao1 }/{ lv_fao2 }/{ lv_fano }/{ lv_fend1 }/{ lv_fend2 } cnt={ lv_cao }/{ lv_cano }| ).
+out->write( |sub={ lv_sfrom1 }\|{ lv_sfrom2 }\|{ lv_sto1 }\|{ lv_sto2 } coff={ lv_coff1 }/{ lv_coff2 }/{ lv_coff3 }| ).
+out->write( |bit={ lv_b1 }/{ lv_b2 }/{ lv_b8 }/{ lv_b9 }/{ lv_bor }/z={ xstrlen( lv_b0 ) }| ).
+"#,
+        );
+        assert_eq!(
+            res.console.plain_text(),
+            "cl=1/0/2 dbm=10/4/8/6/0\n\
+find=3/7/4/7/17 cnt=4/2\n\
+sub=-two-three|-thr|one-|one-two- coff=3/2/-1\n\
+bit=80/40/01/0080/81/z=0"
+        );
+    }
+
+    #[test]
+    fn wt5_rtti_elemdescr_structdescr_and_create_data_handle() {
+        let res = eval_ok(
+            r#"
+" Exercise all 15 CL_ABAP_ELEMDESCR=>GET_* factories
+FINAL(lo_c)   = cl_abap_elemdescr=>get_c( p_length = 12 ).
+FINAL(lo_n)   = cl_abap_elemdescr=>get_n( p_length = 4 ).
+FINAL(lo_x)   = cl_abap_elemdescr=>get_x( p_length = 2 ).
+FINAL(lo_p)   = cl_abap_elemdescr=>get_p( p_length = 8 p_decimals = 2 ).
+FINAL(lo_i)   = cl_abap_elemdescr=>get_i( ).
+FINAL(lo_i8)  = cl_abap_elemdescr=>get_int8( ).
+FINAL(lo_i1)  = cl_abap_elemdescr=>get_int1( ).
+FINAL(lo_i2)  = cl_abap_elemdescr=>get_int2( ).
+FINAL(lo_f)   = cl_abap_elemdescr=>get_f( ).
+FINAL(lo_d)   = cl_abap_elemdescr=>get_d( ).
+FINAL(lo_t)   = cl_abap_elemdescr=>get_t( ).
+FINAL(lo_str) = cl_abap_elemdescr=>get_string( ).
+FINAL(lo_xs)  = cl_abap_elemdescr=>get_xstring( ).
+FINAL(lo_d16) = cl_abap_elemdescr=>get_decfloat16( ).
+FINAL(lo_d34) = cl_abap_elemdescr=>get_decfloat34( ).
+
+" Build dynamic structure via CL_ABAP_STRUCTDESCR=>CREATE + CREATE DATA TYPE HANDLE
+DATA lt_comp TYPE cl_abap_structdescr=>component_table.
+lt_comp = VALUE #(
+  ( name = 'ID'     type = lo_n )
+  ( name = 'TITLE'  type = lo_c )
+  ( name = 'AMOUNT' type = lo_p )
+  ( name = 'COUNT'  type = lo_i )
+  ( name = 'EXACT'  type = lo_d34 )
+).
+FINAL(lo_struct) = cl_abap_structdescr=>create( p_components = lt_comp ).
+DATA lr_row TYPE REF TO data.
+CREATE DATA lr_row TYPE HANDLE lo_struct.
+FIELD-SYMBOLS <ls_row> TYPE any.
+ASSIGN lr_row->* TO <ls_row>.
+
+FIELD-SYMBOLS: <lv_id> TYPE any, <lv_title> TYPE any, <lv_amt> TYPE any, <lv_cnt> TYPE any.
+ASSIGN COMPONENT 'ID'     OF STRUCTURE <ls_row> TO <lv_id>.
+ASSIGN COMPONENT 'TITLE'  OF STRUCTURE <ls_row> TO <lv_title>.
+ASSIGN COMPONENT 'AMOUNT' OF STRUCTURE <ls_row> TO <lv_amt>.
+ASSIGN COMPONENT 'COUNT'  OF STRUCTURE <ls_row> TO <lv_cnt>.
+<lv_id>    = 7.
+<lv_title> = 'Cloud'.
+<lv_amt>   = '123.45'.
+<lv_cnt>   = 42.
+
+" Dynamic table of the dynamic structure!
+FINAL(lo_tabd) = cl_abap_tabledescr=>create( p_line_type = lo_struct ).
+DATA lr_tab TYPE REF TO data.
+CREATE DATA lr_tab TYPE HANDLE lo_tabd.
+FIELD-SYMBOLS <lt_dyn> TYPE STANDARD TABLE.
+ASSIGN lr_tab->* TO <lt_dyn>.
+APPEND <ls_row> TO <lt_dyn>.
+
+out->write( |kinds={ lo_c->type_kind }{ lo_n->type_kind }{ lo_x->type_kind }{ lo_p->type_kind }{ lo_i->type_kind }{ lo_i8->type_kind }{ lo_i1->type_kind }{ lo_i2->type_kind }{ lo_f->type_kind }{ lo_d->type_kind }{ lo_t->type_kind }{ lo_str->type_kind }{ lo_xs->type_kind }{ lo_d16->type_kind }{ lo_d34->type_kind }| ).
+out->write( |lens={ lo_c->length }/{ lo_p->length }.{ lo_p->decimals } comps={ lines( lo_struct->get_components( ) ) }| ).
+out->write( |row={ <lv_id> }/{ <lv_title> }/{ <lv_amt> }/{ <lv_cnt> } tab={ lines( <lt_dyn> ) }| ).
+"#,
+        );
+        assert_eq!(
+            res.console.plain_text(),
+            "kinds=CNXPI8bsFDTgyae\n\
+lens=12/8.2 comps=5\n\
+row=0007/Cloud/123.45/42 tab=1"
+        );
+    }
+
+    #[test]
+    fn wt5_web_http_utility_encoding_and_escaping() {
+        let res = eval_ok(
+            r#"
+FINAL(lv_b64_1) = cl_web_http_utility=>encode_base64( unencoded = `Man` ).
+FINAL(lv_b64_2) = cl_web_http_utility=>encode_base64( unencoded = `Ma` ).
+FINAL(lv_b64_3) = cl_web_http_utility=>encode_base64( unencoded = `M` ).
+FINAL(lv_b64_rt) = cl_web_http_utility=>decode_base64(
+  encoded = cl_web_http_utility=>encode_base64( unencoded = `Hello ABAP Cloud!` ) ).
+
+FINAL(lv_raw) = cl_abap_conv_codepage=>create_out( )->convert( `RawBytes!42` ).
+FINAL(lv_xb64) = cl_web_http_utility=>encode_x_base64( unencoded = lv_raw ).
+FINAL(lv_xdec) = cl_web_http_utility=>decode_x_base64( encoded = lv_xb64 ).
+FINAL(lv_xstr) = cl_abap_conv_codepage=>create_in( )->convert( lv_xdec ).
+
+FINAL(lv_url_e) = cl_web_http_utility=>escape_url( unescaped = `a b&c=1+2 Zürich` ).
+FINAL(lv_url_u) = cl_web_http_utility=>unescape_url( escaped = lv_url_e ).
+FINAL(lv_html)  = cl_web_http_utility=>escape_html( input = `<a href="x" title='y'>&</a>` ).
+FINAL(lv_js)    = cl_web_http_utility=>escape_javascript( input = `a"b'c\d` ).
+
+out->write( |b64={ lv_b64_1 }/{ lv_b64_2 }/{ lv_b64_3 }/{ lv_b64_rt }| ).
+out->write( |xb64={ lv_xb64 }/{ lv_xstr }| ).
+out->write( |url={ lv_url_e }=>{ lv_url_u }| ).
+out->write( |html={ lv_html }| ).
+out->write( |js={ lv_js }| ).
+"#,
+        );
+        assert_eq!(
+            res.console.plain_text(),
+            "b64=TWFu/TWE=/TQ==/Hello ABAP Cloud!\n\
+xb64=UmF3Qnl0ZXMhNDI=/RawBytes!42\n\
+url=a%20b%26c%3D1%2B2%20Z%C3%BCrich=>a b&c=1+2 Zürich\n\
+html=&lt;a href=&quot;x&quot; title=&#39;y&#39;&gt;&amp;&lt;/a&gt;\n\
+js=a\\\"b\\'c\\\\d"
+        );
+    }
+
+    #[test]
+    fn wt5_message_digest_and_hmac_rfc_vectors() {
+        let res = eval_ok(
+            r#"
+" Official NIST FIPS 180-4 vectors for "abc"
+cl_abap_message_digest=>calculate_hash_for_char(
+  EXPORTING if_algorithm = 'SHA256' if_data = `abc`
+  IMPORTING ef_hashstring = DATA(lv_sha256)
+            ef_hashxstring = DATA(lv_sha256_x)
+            ef_hashb64string = DATA(lv_sha256_b64) ).
+
+cl_abap_message_digest=>calculate_hash_for_char(
+  EXPORTING if_algorithm = 'SHA1' if_data = `abc`
+  IMPORTING ef_hashstring = DATA(lv_sha1) ).
+
+cl_abap_message_digest=>calculate_hash_for_char(
+  EXPORTING if_algorithm = 'SHA512' if_data = `abc`
+  IMPORTING ef_hashstring = DATA(lv_sha512) ).
+
+FINAL(lv_raw_abc) = cl_abap_conv_codepage=>create_out( )->convert( `abc` ).
+cl_abap_message_digest=>calculate_hash_for_raw(
+  EXPORTING if_algorithm = 'SHA256' if_data = lv_raw_abc
+  IMPORTING ef_hashstring = DATA(lv_sha256_raw) ).
+
+" Official RFC 4231 Test Case 2 (key = "Jefe", data = "what do ya want for nothing?")
+FINAL(lv_key) = cl_abap_conv_codepage=>create_out( )->convert( `Jefe` ).
+cl_abap_hmac=>calculate_hmac_for_char(
+  EXPORTING if_algorithm = 'SHA256' if_key = lv_key if_data = `what do ya want for nothing?`
+  IMPORTING ef_hmacstring = DATA(lv_hmac256)
+            ef_hmacxstring = DATA(lv_hmac256_x)
+            ef_hmacb64string = DATA(lv_hmac256_b64) ).
+
+cl_abap_hmac=>calculate_hmac_for_char(
+  EXPORTING if_algorithm = 'SHA1' if_key = lv_key if_data = `what do ya want for nothing?`
+  IMPORTING ef_hmacstring = DATA(lv_hmac1) ).
+
+cl_abap_hmac=>calculate_hmac_for_char(
+  EXPORTING if_algorithm = 'SHA512' if_key = lv_key if_data = `what do ya want for nothing?`
+  IMPORTING ef_hmacstring = DATA(lv_hmac512) ).
+
+FINAL(lv_raw_msg) = cl_abap_conv_codepage=>create_out( )->convert( `what do ya want for nothing?` ).
+cl_abap_hmac=>calculate_hmac_for_raw(
+  EXPORTING if_algorithm = 'SHA256' if_key = lv_key if_data = lv_raw_msg
+  IMPORTING ef_hmacstring = DATA(lv_hmac256_raw) ).
+
+out->write( |sha256={ lv_sha256 }| ).
+out->write( |sha256_eq={ xsdbool( lv_sha256 = lv_sha256_raw ) } xlen={ xstrlen( lv_sha256_x ) } b64={ lv_sha256_b64 }| ).
+out->write( |sha1={ lv_sha1 }| ).
+out->write( |sha512={ lv_sha512 }| ).
+out->write( |hmac256={ lv_hmac256 }| ).
+out->write( |hmac256_eq={ xsdbool( lv_hmac256 = lv_hmac256_raw ) } xlen={ xstrlen( lv_hmac256_x ) } b64={ lv_hmac256_b64 }| ).
+out->write( |hmac1={ lv_hmac1 }| ).
+out->write( |hmac512={ lv_hmac512 }| ).
+"#,
+        );
+        assert_eq!(
+            res.console.plain_text(),
+            "sha256=BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD\n\
+sha256_eq=X xlen=32 b64=ungWv48Bz+pBQUDeXa4iI7ADYaOWF3qctBD/YfIAFa0=\n\
+sha1=A9993E364706816ABA3E25717850C26C9CD0D89D\n\
+sha512=DDAF35A193617ABACC417349AE20413112E6FA4E89A97EA20A9EEEE64B55D39A2192992A274FC1A836BA3C23A3FEEBBD454D4423643CE80E2A9AC94FA54CA49F\n\
+hmac256=5BDCC146BF60754E6A042426089575C75A003F089D2739839DEC58B964EC3843\n\
+hmac256_eq=X xlen=32 b64=W9zBRr9gdU5qBCQmCJV1x1oAPwidJzmDnexYuWTsOEM=\n\
+hmac1=EFFCDF6AE5EB2FA2D27416D5F184DF9C259A7C79\n\
+hmac512=164B7A7BFCF819E2E395FBE73B56E0A387BD64222E831FD610270CD7EA2505549758BF75C05A994A6D034F65F8F0E6FDCAEAB1A34D4A6B4B636E070A38BCE737"
+        );
+    }
+
+    #[test]
+    fn wt5_cl_abap_zip_roundtrip() {
+        let res = eval_ok(
+            r#"
+FINAL(lo_zip) = NEW cl_abap_zip( ).
+FINAL(lv_f1)  = cl_abap_conv_codepage=>create_out( )->convert( `Hello from ABAP ZIP!` ).
+FINAL(lv_f2)  = cl_abap_conv_codepage=>create_out( )->convert( `temporary` ).
+FINAL(lv_f3)  = cl_abap_conv_codepage=>create_out( )->convert( `{"ok":true}` ).
+
+lo_zip->add( name = `hello.txt` content = lv_f1 ).
+lo_zip->add( name = `temp.txt` content = lv_f2 ).
+lo_zip->add( name = `dir/data.json` content = lv_f3 ).
+FINAL(lv_cnt_before) = lines( lo_zip->files ).
+
+lo_zip->delete( name = `temp.txt` ).
+FINAL(lv_cnt_after) = lines( lo_zip->files ).
+
+FINAL(lv_archive) = lo_zip->save( ).
+
+" Reload into a fresh CL_ABAP_ZIP instance and verify PKZIP magic + entries + payload!
+FINAL(lo_reader) = NEW cl_abap_zip( ).
+lo_reader->load( zip = lv_archive ).
+
+DATA lv_out1 TYPE xstring.
+DATA lv_out3 TYPE xstring.
+lo_reader->get( EXPORTING name = `hello.txt` IMPORTING content = lv_out1 ).
+lo_reader->get( EXPORTING name = `dir/data.json` IMPORTING content = lv_out3 ).
+
+FINAL(lv_txt1) = cl_abap_conv_codepage=>create_in( )->convert( lv_out1 ).
+FINAL(lv_txt3) = cl_abap_conv_codepage=>create_in( )->convert( lv_out3 ).
+FINAL(lv_magic) = substring( val = |{ lv_archive }| off = 0 len = 8 ).
+
+out->write( |cnt={ lv_cnt_before }->{ lv_cnt_after }/{ lines( lo_reader->files ) } magic={ lv_magic }| ).
+out->write( |f1={ lo_reader->files[ 1 ]-name }({ lo_reader->files[ 1 ]-size })={ lv_txt1 }| ).
+out->write( |f2={ lo_reader->files[ 2 ]-name }({ lo_reader->files[ 2 ]-size })={ lv_txt3 }| ).
+"#,
+        );
+        assert_eq!(
+            res.console.plain_text(),
+            "cnt=3->2/2 magic=504B0304\n\
+f1=hello.txt(20)=Hello from ABAP ZIP!\n\
+f2=dir/data.json(11)={\"ok\":true}"
+        );
+    }
+
+    #[test]
+    fn wt5_cl_abap_corresponding_xco_uuid_time_and_cl_abap_behv() {
+        let res = eval_ok(
+            r#"
+TYPES: BEGIN OF ty_src,
+         first_name TYPE string,
+         age        TYPE i,
+         secret     TYPE string,
+       END OF ty_src,
+       BEGIN OF ty_dst,
+         given_name TYPE string,
+         age        TYPE i,
+         secret     TYPE string,
+         preserved  TYPE string,
+       END OF ty_dst.
+
+FINAL(ls_src) = VALUE ty_src( first_name = `Ada` age = 36 secret = `hidden` ).
+DATA(ls_dst)  = VALUE ty_dst( secret = `keep_secret` preserved = `stay` ).
+
+DATA lt_map TYPE cl_abap_corresponding=>mapping_table.
+lt_map = VALUE #(
+  ( level = 0 kind = cl_abap_corresponding=>mapping_component srcname = 'FIRST_NAME' dstname = 'GIVEN_NAME' )
+  ( level = 0 kind = cl_abap_corresponding=>mapping_except_component srcname = 'SECRET' )
+).
+FINAL(lo_mapper) = cl_abap_corresponding=>create(
+  source      = ls_src
+  destination = ls_dst
+  mapping     = lt_map ).
+lo_mapper->execute( EXPORTING source = ls_src CHANGING destination = ls_dst ).
+
+" XCO_CP=>UUID & XCO_CP=>SY->TIME
+FINAL(lv_u32) = xco_cp=>uuid( )->value.
+FINAL(lv_u36) = xco_cp=>uuid( )->as( xco_cp_uuid=>format->c36 )->value.
+FINAL(lv_u36_ok) = matches(
+  val  = lv_u36
+  pcre = '^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$' ).
+
+FINAL(lo_time) = xco_cp=>sy->time( ).
+FINAL(lv_t_hms) = |{ lo_time->hour }:{ lo_time->minute }:{ lo_time->second }|.
+FINAL(lv_t_iso) = lo_time->as( xco_cp_time=>format->iso_8601_extended ).
+
+" CL_ABAP_BEHV=>NEW_MESSAGE_WITH_TEXT & NEW_MESSAGE
+FINAL(lv_m1) = cl_abap_behv=>new_message_with_text(
+  severity = if_abap_behv_message=>severity-error
+  text     = `Price must be positive` ).
+FINAL(lv_m2) = cl_abap_behv=>new_message(
+  id       = 'ZMSG'
+  number   = '001'
+  severity = if_abap_behv_message=>severity-warning
+  v1       = 'LH' ).
+
+out->write( |corr={ ls_dst-given_name }/{ ls_dst-age }/{ ls_dst-secret }/{ ls_dst-preserved }| ).
+out->write( |uuid={ strlen( lv_u32 ) }/{ lv_u36_ok } time={ lv_t_hms }/{ lo_time->value }/{ lv_t_iso }| ).
+out->write( |behv={ lv_m1 }\|{ lv_m2 }| ).
+"#,
+        );
+        assert_eq!(
+            res.console.plain_text(),
+            "corr=Ada/36/keep_secret/stay\n\
+uuid=32/X time=12:00:00/120000/12:00:00\n\
+behv=Price must be positive|ZMSG 001 LH"
+        );
+    }
+
+    #[test]
+    fn wt4_unknown_struct_component_read_write_nested_global_and_valid() {
+        let bad_ws = lower_workspace(&[SourceFileInput {
+            name: "zcl_wt4_comp_bad.clas.abap".into(),
+            content: r#"
+CLASS zcl_wt4_comp_bad DEFINITION PUBLIC FINAL CREATE PUBLIC.
+  PUBLIC SECTION.
+    INTERFACES if_oo_adt_classrun.
+    TYPES: BEGIN OF ty_inner,
+             code TYPE i,
+           END OF ty_inner,
+           BEGIN OF ty_outer,
+             name  TYPE string,
+             inner TYPE ty_inner,
+           END OF ty_outer,
+           BEGIN OF ty_node,
+             val  TYPE i,
+             next TYPE REF TO ty_node,
+           END OF ty_node.
+    TYPES ty_outers TYPE STANDARD TABLE OF ty_outer WITH EMPTY KEY.
+ENDCLASS.
+CLASS zcl_wt4_comp_bad IMPLEMENTATION.
+  METHOD if_oo_adt_classrun~main.
+    DATA ls_o TYPE ty_outer.
+    DATA ls_fl TYPE /dmo/flight.
+    DATA lr_n TYPE REF TO ty_node.
+    DATA lt_o TYPE ty_outers.
+
+    " 1. Unknown component read
+    out->write( ls_o-bogus_read ).
+    " 2. Unknown component write
+    ls_o-bogus_write = 1.
+    " 3. Nested unknown component read & write
+    out->write( ls_o-inner-missing_inner ).
+    ls_o-inner-missing_write = 2.
+    " 4. Global DDIC /DMO/FLIGHT unknown column
+    out->write( ls_fl-no_such_col ).
+    " 5. Recursive DataRef(NamedDataType) unknown field
+    out->write( lr_n->bad_node_field ).
+    lr_n->bad_node_write = 3.
+    " 6. Inline VALUE struct & LOOP AT INTO DATA(...)
+    FINAL(ls_inline) = VALUE ty_outer( name = 'ok' ).
+    out->write( ls_inline-inline_bogus ).
+    LOOP AT lt_o INTO DATA(ls_row).
+      out->write( ls_row-row_bogus ).
+    ENDLOOP.
+  ENDMETHOD.
+ENDCLASS.
+"#
+            .into(),
+        }]);
+        let comp_diags: Vec<_> = bad_ws
+            .diagnostics
+            .iter()
+            .filter(|d| d.code == "SEMANTIC_UNKNOWN_COMPONENT")
+            .collect();
+        assert_eq!(
+            comp_diags.len(),
+            9,
+            "expected 9 SEMANTIC_UNKNOWN_COMPONENT diagnostics, got: {:?}",
+            bad_ws.diagnostics
+        );
+
+        // Valid accesses must produce ZERO diagnostics (case-insensitive, sy-subrc, ->*, %* pseudo-fields)
+        let ok_ws = lower_workspace(&[SourceFileInput {
+            name: "zcl_wt4_comp_ok.clas.abap".into(),
+            content: r#"
+CLASS zcl_wt4_comp_ok DEFINITION PUBLIC FINAL CREATE PUBLIC.
+  PUBLIC SECTION.
+    INTERFACES if_oo_adt_classrun.
+    TYPES: BEGIN OF ty_inner,
+             code TYPE i,
+           END OF ty_inner,
+           BEGIN OF ty_outer,
+             name  TYPE string,
+             inner TYPE ty_inner,
+           END OF ty_outer,
+           BEGIN OF ty_node,
+             val  TYPE i,
+             next TYPE REF TO ty_node,
+           END OF ty_node.
+ENDCLASS.
+CLASS zcl_wt4_comp_ok IMPLEMENTATION.
+  METHOD if_oo_adt_classrun~main.
+    DATA ls_o TYPE ty_outer.
+    DATA ls_fl TYPE /dmo/flight.
+    DATA lr_n TYPE REF TO ty_node.
+    ls_o-Name = 'hi'.
+    ls_o-inner-CODE = 42.
+    ls_fl-carrier_id = 'LH'.
+    lr_n = NEW ty_node( val = 7 ).
+    FIELD-SYMBOLS <ls_n> TYPE ty_node.
+    ASSIGN lr_n->* TO <ls_n>.
+    out->write( |{ ls_o-name }:{ ls_o-inner-code }:{ ls_fl-carrier_id }:{ lr_n->val }:{ sy-subrc }| ).
+  ENDMETHOD.
+ENDCLASS.
+"#
+            .into(),
+        }]);
+        assert!(
+            !ok_ws.has_errors(),
+            "unexpected diagnostics on valid struct access: {:?}",
+            ok_ws.diagnostics
+        );
+    }
+
+    #[test]
+    fn wt4_incompatible_assignment_type_mismatch_and_valid_upcasts_casts() {
+        let bad_ws = lower_workspace(&[SourceFileInput {
+            name: "zcl_wt4_types_bad.clas.abap".into(),
+            content: r#"
+INTERFACE zif_alpha.
+  METHODS ping.
+ENDINTERFACE.
+INTERFACE zif_beta.
+  METHODS pong.
+ENDINTERFACE.
+
+CLASS lcl_base DEFINITION CREATE PUBLIC.
+  PUBLIC SECTION.
+    INTERFACES zif_alpha.
+ENDCLASS.
+CLASS lcl_base IMPLEMENTATION.
+  METHOD zif_alpha~ping.
+  ENDMETHOD.
+ENDCLASS.
+
+CLASS lcl_sub DEFINITION INHERITING FROM lcl_base CREATE PUBLIC.
+ENDCLASS.
+CLASS lcl_sub IMPLEMENTATION.
+ENDCLASS.
+
+CLASS lcl_other DEFINITION CREATE PUBLIC.
+ENDCLASS.
+CLASS lcl_other IMPLEMENTATION.
+ENDCLASS.
+
+CLASS zcl_wt4_types_bad DEFINITION PUBLIC FINAL CREATE PUBLIC.
+  PUBLIC SECTION.
+    INTERFACES if_oo_adt_classrun.
+    TYPES: BEGIN OF ty_s,
+             a TYPE i,
+           END OF ty_s.
+    TYPES ty_t TYPE STANDARD TABLE OF ty_s WITH EMPTY KEY.
+ENDCLASS.
+CLASS zcl_wt4_types_bad IMPLEMENTATION.
+  METHOD if_oo_adt_classrun~main.
+    DATA lo_base  TYPE REF TO lcl_base.
+    DATA lo_sub   TYPE REF TO lcl_sub.
+    DATA lo_other TYPE REF TO lcl_other.
+    DATA lo_beta  TYPE REF TO zif_beta.
+    DATA lv_i     TYPE i.
+    DATA lv_s     TYPE string.
+    DATA ls_s     TYPE ty_s.
+    DATA lt_t     TYPE ty_t.
+
+    " 1-2. ObjRef <-> scalar
+    lo_base = 42.
+    lv_i = lo_base.
+    " 3-4. ObjRef <-> Struct
+    lo_base = ls_s.
+    ls_s = lo_base.
+    " 5-6. ObjRef <-> Table
+    lo_base = lt_t.
+    lt_t = lo_base.
+    " 7-8. Table <-> scalar
+    lt_t = lv_s.
+    lv_s = lt_t.
+    " 9-10. Table <-> Struct
+    lt_t = ls_s.
+    ls_s = lt_t.
+    " 11. Unrelated classes
+    lo_base = lo_other.
+    " 12. Unchecked downcast without CAST / ?=
+    lo_sub = lo_base.
+    " 13. Unimplemented interface
+    lo_beta = lo_base.
+  ENDMETHOD.
+ENDCLASS.
+"#
+            .into(),
+        }]);
+        let mismatch_diags: Vec<_> = bad_ws
+            .diagnostics
+            .iter()
+            .filter(|d| d.code == "SEMANTIC_TYPE_MISMATCH")
+            .collect();
+        assert_eq!(
+            mismatch_diags.len(),
+            13,
+            "expected 13 SEMANTIC_TYPE_MISMATCH diagnostics, got: {:?}",
+            bad_ws.diagnostics
+        );
+
+        // Valid assignments: scalar conversions, inline decls, upcasts, interface upcasts, OBJECT, CAST, ?=, NEW #( )
+        let ok_ws = lower_workspace(&[SourceFileInput {
+            name: "zcl_wt4_types_ok.clas.abap".into(),
+            content: r#"
+INTERFACE zif_alpha.
+  METHODS ping.
+ENDINTERFACE.
+
+CLASS lcl_base DEFINITION CREATE PUBLIC.
+  PUBLIC SECTION.
+    INTERFACES zif_alpha.
+ENDCLASS.
+CLASS lcl_base IMPLEMENTATION.
+  METHOD zif_alpha~ping.
+  ENDMETHOD.
+ENDCLASS.
+
+CLASS lcl_sub DEFINITION INHERITING FROM lcl_base CREATE PUBLIC.
+ENDCLASS.
+CLASS lcl_sub IMPLEMENTATION.
+ENDCLASS.
+
+CLASS lcx_my_err DEFINITION INHERITING FROM cx_static_check CREATE PUBLIC.
+ENDCLASS.
+CLASS lcx_my_err IMPLEMENTATION.
+ENDCLASS.
+
+CLASS zcl_wt4_types_ok DEFINITION PUBLIC FINAL CREATE PUBLIC.
+  PUBLIC SECTION.
+    INTERFACES if_oo_adt_classrun.
+    TYPES ty_nums TYPE STANDARD TABLE OF i WITH EMPTY KEY.
+ENDCLASS.
+CLASS zcl_wt4_types_ok IMPLEMENTATION.
+  METHOD if_oo_adt_classrun~main.
+    DATA lo_base  TYPE REF TO lcl_base.
+    DATA lo_sub   TYPE REF TO lcl_sub.
+    DATA lo_alpha TYPE REF TO zif_alpha.
+    DATA lo_obj   TYPE REF TO object.
+    DATA lo_root  TYPE REF TO cx_root.
+    DATA lv_i     TYPE i VALUE 5.
+    DATA lv_s     TYPE string.
+    DATA lt_nums  TYPE ty_nums.
+
+    lo_sub = NEW #( ).
+    lo_base = lo_sub.
+    lo_alpha = lo_sub.
+    lo_obj = lo_sub.
+    lo_sub = CAST lcl_sub( lo_base ).
+    lo_sub ?= lo_base.
+    lo_root = NEW lcx_my_err( ).
+    lv_s = lv_i.
+    lv_i = '42'.
+    lt_nums = VALUE #( ( 1 ) ( 2 ) ).
+    DATA(lo_inline) = lo_sub.
+    FINAL(lv_fin) = lv_s.
+    out->write( |{ lv_i }:{ lv_fin }:{ lines( lt_nums ) }| ).
+  ENDMETHOD.
+ENDCLASS.
+"#
+            .into(),
+        }]);
+        assert!(
+            !ok_ws.has_errors(),
+            "unexpected diagnostics on valid assignments: {:?}",
+            ok_ws.diagnostics
+        );
+    }
+
+    #[test]
+    fn wt4_unknown_named_method_parameter_and_valid_calls() {
+        let bad_ws = lower_workspace(&[SourceFileInput {
+            name: "zcl_wt4_params_bad.clas.abap".into(),
+            content: r#"
+INTERFACE zif_runner.
+  METHODS run IMPORTING iv_cmd TYPE string.
+ENDINTERFACE.
+
+CLASS lcl_calc DEFINITION CREATE PUBLIC.
+  PUBLIC SECTION.
+    INTERFACES zif_runner.
+    METHODS compute
+      IMPORTING iv_a TYPE i
+                iv_b TYPE i OPTIONAL
+      EXPORTING ev_out TYPE i
+      RETURNING VALUE(rv_sum) TYPE i.
+    CLASS-METHODS add
+      IMPORTING iv_x TYPE i
+                iv_y TYPE i
+      RETURNING VALUE(rv_z) TYPE i.
+ENDCLASS.
+CLASS lcl_calc IMPLEMENTATION.
+  METHOD zif_runner~run.
+  ENDMETHOD.
+  METHOD compute.
+    rv_sum = iv_a + iv_b.
+    ev_out = rv_sum.
+  ENDMETHOD.
+  METHOD add.
+    rv_z = iv_x + iv_y.
+  ENDMETHOD.
+ENDCLASS.
+
+CLASS zcl_wt4_params_bad DEFINITION PUBLIC FINAL CREATE PUBLIC.
+  PUBLIC SECTION.
+    INTERFACES if_oo_adt_classrun.
+ENDCLASS.
+CLASS zcl_wt4_params_bad IMPLEMENTATION.
+  METHOD if_oo_adt_classrun~main.
+    FINAL(lo_c) = NEW lcl_calc( ).
+    DATA lo_r TYPE REF TO zif_runner.
+    lo_r = lo_c.
+    DATA lv_out TYPE i.
+    DATA lv_res TYPE i.
+
+    " 1. Unknown named IMPORTING arg
+    lv_res = lo_c->compute( iv_a = 1 bogus_param = 2 ).
+    " 2. Unknown named static method arg
+    lv_res = lcl_calc=>add( iv_x = 1 iv_y = 2 extra = 3 ).
+    " 3. Unknown named interface method arg
+    lo_r->run( iv_cmd = 'go' bad_flag = 1 ).
+    " 4. Unknown named EXPORTING/IMPORTING writeback arg
+    lo_c->compute( EXPORTING iv_a = 1 IMPORTING no_such_out = lv_out ).
+    out->write( lv_res ).
+  ENDMETHOD.
+ENDCLASS.
+"#
+            .into(),
+        }]);
+        let param_diags: Vec<_> = bad_ws
+            .diagnostics
+            .iter()
+            .filter(|d| d.code == "OO_UNKNOWN_PARAM")
+            .collect();
+        assert_eq!(
+            param_diags.len(),
+            4,
+            "expected 4 OO_UNKNOWN_PARAM diagnostics, got: {:?}",
+            bad_ws.diagnostics
+        );
+
+        // Valid calls: named params, optional params, EXPORTING/IMPORTING/RECEIVING, positional shorthand, redefinition
+        let ok_ws = lower_workspace(&[SourceFileInput {
+            name: "zcl_wt4_params_ok.clas.abap".into(),
+            content: r#"
+CLASS lcl_base DEFINITION CREATE PUBLIC.
+  PUBLIC SECTION.
+    METHODS greet IMPORTING iv_who TYPE string RETURNING VALUE(rv_msg) TYPE string.
+    METHODS pair  IMPORTING iv_a TYPE i EXPORTING ev_double TYPE i.
+ENDCLASS.
+CLASS lcl_base IMPLEMENTATION.
+  METHOD greet.
+    rv_msg = |Hi { iv_who }|.
+  ENDMETHOD.
+  METHOD pair.
+    ev_double = iv_a * 2.
+  ENDMETHOD.
+ENDCLASS.
+
+CLASS lcl_child DEFINITION INHERITING FROM lcl_base CREATE PUBLIC.
+  PUBLIC SECTION.
+    METHODS greet REDEFINITION.
+ENDCLASS.
+CLASS lcl_child IMPLEMENTATION.
+  METHOD greet.
+    rv_msg = |Hello { iv_who }|.
+  ENDMETHOD.
+ENDCLASS.
+
+CLASS zcl_wt4_params_ok DEFINITION PUBLIC FINAL CREATE PUBLIC.
+  PUBLIC SECTION.
+    INTERFACES if_oo_adt_classrun.
+ENDCLASS.
+CLASS zcl_wt4_params_ok IMPLEMENTATION.
+  METHOD if_oo_adt_classrun~main.
+    FINAL(lo) = NEW lcl_child( ).
+    DATA lv_m TYPE string.
+    DATA lv_d TYPE i.
+    lv_m = lo->greet( 'Cloud' ).
+    lo->greet( EXPORTING iv_who = 'ABAP' RECEIVING rv_msg = lv_m ).
+    lo->pair( EXPORTING iv_a = 21 IMPORTING ev_double = lv_d ).
+    out->write( |{ lv_m }:{ lv_d }| ).
+  ENDMETHOD.
+ENDCLASS.
+"#
+            .into(),
+        }]);
+        assert!(
+            !ok_ws.has_errors(),
+            "unexpected diagnostics on valid method calls: {:?}",
+            ok_ws.diagnostics
+        );
+    }
+
+    #[test]
+    fn wt4_unhandled_cx_static_check_raise_and_callee_raising() {
+        let bad_ws = lower_workspace(&[SourceFileInput {
+            name: "zcl_wt4_exc_bad.clas.abap".into(),
+            content: r#"
+CLASS lcx_domain DEFINITION INHERITING FROM cx_static_check CREATE PUBLIC.
+ENDCLASS.
+CLASS lcx_domain IMPLEMENTATION.
+ENDCLASS.
+
+CLASS lcx_sub DEFINITION INHERITING FROM lcx_domain CREATE PUBLIC.
+ENDCLASS.
+CLASS lcx_sub IMPLEMENTATION.
+ENDCLASS.
+
+CLASS lcl_worker DEFINITION CREATE PUBLIC.
+  PUBLIC SECTION.
+    METHODS risky RAISING lcx_domain.
+ENDCLASS.
+CLASS lcl_worker IMPLEMENTATION.
+  METHOD risky.
+    RAISE EXCEPTION TYPE lcx_domain.
+  ENDMETHOD.
+ENDCLASS.
+
+CLASS lcl_worker_sub DEFINITION INHERITING FROM lcl_worker CREATE PUBLIC.
+  PUBLIC SECTION.
+    METHODS risky REDEFINITION.
+ENDCLASS.
+CLASS lcl_worker_sub IMPLEMENTATION.
+  METHOD risky.
+    RAISE EXCEPTION NEW lcx_sub( ).
+  ENDMETHOD.
+ENDCLASS.
+
+CLASS zcl_wt4_exc_bad DEFINITION PUBLIC FINAL CREATE PUBLIC.
+  PUBLIC SECTION.
+    INTERFACES if_oo_adt_classrun.
+ENDCLASS.
+CLASS zcl_wt4_exc_bad IMPLEMENTATION.
+  METHOD if_oo_adt_classrun~main.
+    FINAL(lo_w) = NEW lcl_worker( ).
+    FINAL(lo_ws) = NEW lcl_worker_sub( ).
+
+    " 1. Unhandled RAISE EXCEPTION TYPE <custom CX_STATIC_CHECK>
+    RAISE EXCEPTION TYPE lcx_domain.
+    " 2. Unhandled RAISE EXCEPTION NEW <multi-level CX_STATIC_CHECK>
+    RAISE EXCEPTION NEW lcx_sub( ).
+    " 3. Unhandled stdlib CX_WEB_HTTP_CLIENT_ERROR (inherits from CX_STATIC_CHECK)
+    RAISE EXCEPTION TYPE cx_web_http_client_error.
+    " 4. Unhandled call to method with RAISING lcx_domain
+    lo_w->risky( ).
+    " 5. Unhandled call to REDEFINITION method inheriting RAISING lcx_domain
+    lo_ws->risky( ).
+    " 6. Wrong CATCH class does NOT cover CX_STATIC_CHECK
+    TRY.
+        lo_w->risky( ).
+      CATCH cx_sy_zerodivide.
+        " 7. Raising inside CATCH block is NOT covered by the same TRY's CATCH
+        RAISE EXCEPTION TYPE lcx_domain.
+    ENDTRY.
+  ENDMETHOD.
+ENDCLASS.
+"#
+            .into(),
+        }]);
+        let exc_diags: Vec<_> = bad_ws
+            .diagnostics
+            .iter()
+            .filter(|d| d.code == "SEMANTIC_UNHANDLED_STATIC_CHECK")
+            .collect();
+        assert_eq!(
+            exc_diags.len(),
+            7,
+            "expected 7 SEMANTIC_UNHANDLED_STATIC_CHECK diagnostics, got: {:?}",
+            bad_ws.diagnostics
+        );
+
+        // Properly handled CX_STATIC_CHECK (CATCH exact / superclass / CX_ROOT, RAISING propagation, RESUMABLE)
+        // plus CX_DYNAMIC_CHECK / CX_NO_CHECK (do NOT require TRY or RAISING)
+        let ok_ws = lower_workspace(&[SourceFileInput {
+            name: "zcl_wt4_exc_ok.clas.abap".into(),
+            content: r#"
+CLASS lcx_domain DEFINITION INHERITING FROM cx_static_check CREATE PUBLIC.
+ENDCLASS.
+CLASS lcx_domain IMPLEMENTATION.
+ENDCLASS.
+
+CLASS lcx_sub DEFINITION INHERITING FROM lcx_domain CREATE PUBLIC.
+ENDCLASS.
+CLASS lcx_sub IMPLEMENTATION.
+ENDCLASS.
+
+CLASS lcl_worker DEFINITION CREATE PUBLIC.
+  PUBLIC SECTION.
+    METHODS risky RAISING lcx_domain.
+    METHODS propagate_parent RAISING cx_static_check.
+    METHODS propagate_resumable RAISING RESUMABLE(lcx_domain).
+    METHODS dynamic_only.
+ENDCLASS.
+CLASS lcl_worker IMPLEMENTATION.
+  METHOD risky.
+    RAISE EXCEPTION TYPE lcx_sub.
+  ENDMETHOD.
+  METHOD propagate_parent.
+    me->risky( ).
+  ENDMETHOD.
+  METHOD propagate_resumable.
+    RAISE RESUMABLE EXCEPTION TYPE lcx_domain.
+  ENDMETHOD.
+  METHOD dynamic_only.
+    RAISE EXCEPTION TYPE cx_sy_zerodivide.
+  ENDMETHOD.
+ENDCLASS.
+
+CLASS zcl_wt4_exc_ok DEFINITION PUBLIC FINAL CREATE PUBLIC.
+  PUBLIC SECTION.
+    INTERFACES if_oo_adt_classrun.
+ENDCLASS.
+CLASS zcl_wt4_exc_ok IMPLEMENTATION.
+  METHOD if_oo_adt_classrun~main.
+    FINAL(lo_w) = NEW lcl_worker( ).
+    lo_w->dynamic_only( ).
+    TRY.
+        lo_w->risky( ).
+      CATCH lcx_domain.
+    ENDTRY.
+    TRY.
+        lo_w->propagate_parent( ).
+      CATCH cx_static_check.
+    ENDTRY.
+    TRY.
+        lo_w->propagate_resumable( ).
+        RAISE EXCEPTION TYPE cx_http_dest_provider_error.
+      CATCH cx_root.
+    ENDTRY.
+    out->write( 'ok' ).
+  ENDMETHOD.
+ENDCLASS.
+"#
+            .into(),
+        }]);
+        assert!(
+            !ok_ws.has_errors(),
+            "unexpected diagnostics on properly handled CX_STATIC_CHECK: {:?}",
+            ok_ws.diagnostics
+        );
+    }
+
+    // ─── WT3: Unmanaged RAP, Additional/Unmanaged Save, Late Numbering, Events, Side Effects,
+    //          Auth/Precheck, BDEF Extensions & Abstract BDEFs, SET LOCKS & GET PERMISSIONS ───
+
+    #[test]
+    fn wt3_01_unmanaged_rap_crud_cba_read_lock_and_saver_save() {
+        let cds_travel = r#"
+@AccessControl.authorizationCheck: #NOT_REQUIRED
+define root view entity ZI_UM_Travel
+  as select from /dmo/travel
+  composition [0..*] of ZI_UM_Booking as _Booking
+{
+  key travel_id      as TravelId,
+      agency_id      as AgencyId,
+      customer_id    as CustomerId,
+      total_price    as TotalPrice,
+      currency_code  as CurrencyCode,
+      description    as Description,
+      overall_status as OverallStatus,
+      _Booking
+}
+"#;
+        let cds_booking = r#"
+@AccessControl.authorizationCheck: #NOT_REQUIRED
+define view entity ZI_UM_Booking
+  as select from /dmo/booking
+  association to parent ZI_UM_Travel as _Travel
+    on $projection.TravelId = _Travel.TravelId
+{
+  key travel_id     as TravelId,
+  key booking_id    as BookingId,
+      carrier_id    as CarrierId,
+      flight_price  as FlightPrice,
+      currency_code as CurrencyCode,
+      _Travel
+}
+"#;
+        let bdef = r#"
+unmanaged implementation in class zbp_i_um_travel unique;
+strict ( 2 );
+
+define behavior for ZI_UM_Travel alias Travel
+lock master
+authorization master ( instance )
+{
+  create;
+  update;
+  delete;
+  association _Booking { create; }
+}
+
+define behavior for ZI_UM_Booking alias Booking
+lock dependent by _Travel
+authorization dependent by _Travel
+{
+  update;
+  delete;
+  association _Travel;
+}
+"#;
+        let bhp = r#"
+CLASS zbp_i_um_travel DEFINITION PUBLIC ABSTRACT FINAL FOR BEHAVIOR OF zi_um_travel.
+ENDCLASS.
+CLASS zbp_i_um_travel IMPLEMENTATION.
+ENDCLASS.
+
+CLASS lcl_um_buf DEFINITION CREATE PUBLIC.
+  PUBLIC SECTION.
+    CLASS-DATA gt_travels  TYPE STANDARD TABLE OF /dmo/travel WITH EMPTY KEY.
+    CLASS-DATA gt_bookings TYPE STANDARD TABLE OF /dmo/booking WITH EMPTY KEY.
+    CLASS-DATA gt_deleted  TYPE STANDARD TABLE OF /dmo/travel_id WITH EMPTY KEY.
+    CLASS-DATA gv_locked   TYPE i VALUE 0.
+    CLASS-DATA gv_saved    TYPE i VALUE 0.
+ENDCLASS.
+CLASS lcl_um_buf IMPLEMENTATION.
+ENDCLASS.
+
+CLASS lhc_travel DEFINITION INHERITING FROM cl_abap_behavior_handler.
+  PRIVATE SECTION.
+    METHODS create FOR MODIFY
+      IMPORTING entities FOR CREATE Travel.
+    METHODS update FOR MODIFY
+      IMPORTING entities FOR UPDATE Travel.
+    METHODS delete FOR MODIFY
+      IMPORTING keys FOR DELETE Travel.
+    METHODS read FOR READ
+      IMPORTING keys FOR READ Travel RESULT result.
+    METHODS lock FOR LOCK
+      IMPORTING keys FOR LOCK Travel.
+    METHODS cba_booking FOR MODIFY
+      IMPORTING entities_cba FOR CREATE Travel\_Booking.
+    METHODS rba_booking FOR READ
+      IMPORTING keys_rba FOR READ Travel\_Booking FULL result_requested RESULT result LINK association_links.
+ENDCLASS.
+
+CLASS lhc_travel IMPLEMENTATION.
+  METHOD create.
+    LOOP AT entities INTO FINAL(ls_ent).
+      APPEND VALUE /dmo/travel(
+        travel_id      = ls_ent-TravelId
+        agency_id      = ls_ent-AgencyId
+        customer_id    = ls_ent-CustomerId
+        total_price    = ls_ent-TotalPrice
+        currency_code  = ls_ent-CurrencyCode
+        description    = ls_ent-Description
+        overall_status = ls_ent-OverallStatus
+      ) TO lcl_um_buf=>gt_travels.
+      APPEND VALUE #( %cid = ls_ent-%cid TravelId = ls_ent-TravelId ) TO mapped-travel.
+    ENDLOOP.
+  ENDMETHOD.
+
+  METHOD update.
+    LOOP AT entities INTO FINAL(ls_upd).
+      LOOP AT lcl_um_buf=>gt_travels ASSIGNING FIELD-SYMBOL(<ls_t>) WHERE travel_id = ls_upd-TravelId.
+        IF ls_upd-%control-Description = if_abap_behv=>mk-on.
+          <ls_t>-description = ls_upd-Description.
+        ENDIF.
+        IF ls_upd-%control-OverallStatus = if_abap_behv=>mk-on.
+          <ls_t>-overall_status = ls_upd-OverallStatus.
+        ENDIF.
+      ENDLOOP.
+    ENDLOOP.
+  ENDMETHOD.
+
+  METHOD delete.
+    LOOP AT keys INTO FINAL(ls_k).
+      DELETE lcl_um_buf=>gt_travels WHERE travel_id = ls_k-TravelId.
+      APPEND ls_k-TravelId TO lcl_um_buf=>gt_deleted.
+    ENDLOOP.
+  ENDMETHOD.
+
+  METHOD read.
+    LOOP AT keys INTO FINAL(ls_k).
+      LOOP AT lcl_um_buf=>gt_travels INTO FINAL(ls_t) WHERE travel_id = ls_k-TravelId.
+        APPEND VALUE #(
+          TravelId      = ls_t-travel_id
+          AgencyId      = ls_t-agency_id
+          CustomerId    = ls_t-customer_id
+          TotalPrice    = ls_t-total_price
+          CurrencyCode  = ls_t-currency_code
+          Description   = ls_t-description
+          OverallStatus = ls_t-overall_status
+        ) TO result.
+      ENDLOOP.
+    ENDLOOP.
+  ENDMETHOD.
+
+  METHOD lock.
+    lcl_um_buf=>gv_locked = lcl_um_buf=>gv_locked + lines( keys ).
+  ENDMETHOD.
+
+  METHOD cba_booking.
+    LOOP AT entities_cba INTO FINAL(ls_wrap).
+      LOOP AT ls_wrap-%target INTO FINAL(ls_b).
+        APPEND VALUE /dmo/booking(
+          travel_id     = ls_wrap-TravelId
+          booking_id    = ls_b-BookingId
+          carrier_id    = ls_b-CarrierId
+          flight_price  = ls_b-FlightPrice
+          currency_code = ls_b-CurrencyCode
+        ) TO lcl_um_buf=>gt_bookings.
+        APPEND VALUE #( %cid = ls_b-%cid TravelId = ls_wrap-TravelId BookingId = ls_b-BookingId ) TO mapped-booking.
+      ENDLOOP.
+    ENDLOOP.
+  ENDMETHOD.
+
+  METHOD rba_booking.
+    LOOP AT keys_rba INTO FINAL(ls_k).
+      LOOP AT lcl_um_buf=>gt_bookings INTO FINAL(ls_b) WHERE travel_id = ls_k-TravelId.
+        IF result_requested = abap_true.
+          APPEND VALUE #(
+            TravelId     = ls_b-travel_id
+            BookingId    = ls_b-booking_id
+            CarrierId    = ls_b-carrier_id
+            FlightPrice  = ls_b-flight_price
+            CurrencyCode = ls_b-currency_code
+          ) TO result.
+        ENDIF.
+        APPEND VALUE #(
+          source-TravelId  = ls_k-TravelId
+          target-TravelId  = ls_b-travel_id
+          target-BookingId = ls_b-booking_id
+        ) TO association_links.
+      ENDLOOP.
+    ENDLOOP.
+  ENDMETHOD.
+ENDCLASS.
+
+CLASS lsc_travel DEFINITION INHERITING FROM cl_abap_behavior_saver.
+  PROTECTED SECTION.
+    METHODS save REDEFINITION.
+ENDCLASS.
+CLASS lsc_travel IMPLEMENTATION.
+  METHOD save.
+    lcl_um_buf=>gv_saved += 1.
+    LOOP AT lcl_um_buf=>gt_travels INTO FINAL(ls_t).
+      INSERT /dmo/travel FROM @ls_t.
+    ENDLOOP.
+    LOOP AT lcl_um_buf=>gt_bookings INTO FINAL(ls_b).
+      INSERT /dmo/booking FROM @ls_b.
+    ENDLOOP.
+  ENDMETHOD.
+ENDCLASS.
+"#;
+        let runner = r#"
+MODIFY ENTITIES OF ZI_UM_Travel
+  ENTITY Travel
+  CREATE FIELDS ( TravelId AgencyId CustomerId TotalPrice CurrencyCode Description OverallStatus )
+  WITH VALUE #(
+    ( %cid = 't1' TravelId = '00008101' AgencyId = '070001' CustomerId = '000001'
+      TotalPrice = 950 CurrencyCode = 'EUR' Description = 'Unmanaged Trip' OverallStatus = 'O' )
+    ( %cid = 't2' TravelId = '00008102' AgencyId = '070001' CustomerId = '000002'
+      TotalPrice = 400 CurrencyCode = 'USD' Description = 'Temp Trip' OverallStatus = 'O' )
+  )
+  CREATE BY \_Booking
+  FIELDS ( BookingId CarrierId FlightPrice CurrencyCode )
+  WITH VALUE #(
+    ( TravelId = '00008101'
+      %target = VALUE #( ( %cid = 'b1' BookingId = '0001' CarrierId = 'LH' FlightPrice = 450 CurrencyCode = 'EUR' ) ) )
+  )
+  MAPPED FINAL(ls_mapped)
+  FAILED FINAL(ls_failed).
+
+SET LOCKS OF ZI_UM_Travel
+  ENTITY Travel
+  FROM VALUE #( ( TravelId = '00008101' ) )
+  FAILED DATA(ls_lfail).
+
+MODIFY ENTITIES OF ZI_UM_Travel
+  ENTITY Travel
+  UPDATE FIELDS ( Description OverallStatus )
+  WITH VALUE #( ( TravelId = '00008101' Description = 'Updated Unmanaged' OverallStatus = 'A' ) )
+  DELETE FROM VALUE #( ( TravelId = '00008102' ) ).
+
+READ ENTITIES OF ZI_UM_Travel
+  ENTITY Travel
+  ALL FIELDS WITH VALUE #( ( TravelId = '00008101' ) )
+  RESULT FINAL(lt_read)
+  BY \_Booking
+  ALL FIELDS WITH VALUE #( ( TravelId = '00008101' ) )
+  RESULT FINAL(lt_bk)
+  LINK FINAL(lt_links).
+
+COMMIT ENTITIES.
+
+SELECT SINGLE description, overall_status
+  FROM /dmo/travel
+  WHERE travel_id = '00008101'
+  INTO @DATA(ls_db_t).
+
+SELECT SINGLE carrier_id
+  FROM /dmo/booking
+  WHERE travel_id = '00008101' AND booking_id = '0001'
+  INTO @DATA(lv_db_carr).
+
+out->write( |map={ lines( ls_mapped-travel ) }/{ lines( ls_mapped-booking ) } rd={ lt_read[ 1 ]-Description }/{ lt_read[ 1 ]-OverallStatus } bk={ lines( lt_bk ) }/{ lines( lt_links ) }/{ lt_bk[ 1 ]-CarrierId } lck={ lcl_um_buf=>gv_locked } sav={ lcl_um_buf=>gv_saved } db={ ls_db_t-description }/{ ls_db_t-overall_status }/{ lv_db_carr }| ).
+"#;
+        let files = vec![
+            SourceFileInput {
+                name: "zi_um_travel.ddls.asddls".into(),
+                content: cds_travel.into(),
+            },
+            SourceFileInput {
+                name: "zi_um_booking.ddls.asddls".into(),
+                content: cds_booking.into(),
+            },
+            SourceFileInput {
+                name: "zi_um_travel.bdef.asbdef".into(),
+                content: bdef.into(),
+            },
+            SourceFileInput {
+                name: "zbp_i_um_travel.clas.abap".into(),
+                content: bhp.into(),
+            },
+            SourceFileInput {
+                name: "zcl_um_runner.abap".into(),
+                content: runner.into(),
+            },
+        ];
+        let (ws, res) = run_sources(&files, VmConfig::default(), false);
+        assert!(!ws.has_errors(), "compile errors: {:?}", ws.diagnostics);
+        assert!(ws.bdefs[0].is_unmanaged);
+        assert!(ws.bdefs[0].entities[0].is_unmanaged);
+        let exec = res.expect("exec result");
+        assert!(
+            exec.runtime_error.is_none(),
+            "runtime error: {:?}",
+            exec.runtime_error
+        );
+        assert_eq!(
+            exec.console.plain_text(),
+            "map=2/1 rd=Updated Unmanaged/A bk=1/1/LH lck=1 sav=1 db=Updated Unmanaged/A/LH"
+        );
+    }
+
+    #[test]
+    fn wt3_02_additional_save_and_unmanaged_save_invoke_save_modified() {
+        let audit_tbl = r#"
+define table z_travel_audit {
+  key travel_id : /dmo/travel_id;
+  key op_kind   : abap.char(10);
+      note      : abap.char(40);
+}
+"#;
+        let cds = r#"
+@AccessControl.authorizationCheck: #NOT_REQUIRED
+define root view entity ZI_AddSave_Travel
+  as select from /dmo/travel
+{
+  key travel_id      as TravelId,
+      agency_id      as AgencyId,
+      description    as Description,
+      overall_status as OverallStatus
+}
+"#;
+        let bdef_add = r#"
+managed implementation in class zbp_i_addsave unique;
+strict ( 2 );
+
+define behavior for ZI_AddSave_Travel alias Travel
+persistent table /dmo/travel
+with additional save
+lock master
+authorization master ( instance )
+{
+  create;
+  update;
+  delete;
+
+  mapping for /dmo/travel
+  {
+    TravelId      = travel_id;
+    AgencyId      = agency_id;
+    Description   = description;
+    OverallStatus = overall_status;
+  }
+}
+"#;
+        let saver = r#"
+CLASS zbp_i_addsave DEFINITION PUBLIC ABSTRACT FINAL FOR BEHAVIOR OF zi_addsave_travel.
+ENDCLASS.
+CLASS zbp_i_addsave IMPLEMENTATION.
+ENDCLASS.
+
+CLASS lsc_addsave DEFINITION INHERITING FROM cl_abap_behavior_saver.
+  PROTECTED SECTION.
+    METHODS save_modified REDEFINITION.
+ENDCLASS.
+CLASS lsc_addsave IMPLEMENTATION.
+  METHOD save_modified.
+    LOOP AT create-travel INTO FINAL(ls_c).
+      INSERT z_travel_audit FROM @( VALUE z_travel_audit(
+        travel_id = ls_c-TravelId op_kind = 'CREATE' note = ls_c-Description ) ).
+    ENDLOOP.
+    LOOP AT update-travel INTO FINAL(ls_u).
+      INSERT z_travel_audit FROM @( VALUE z_travel_audit(
+        travel_id = ls_u-TravelId op_kind = 'UPDATE' note = ls_u-Description ) ).
+    ENDLOOP.
+    LOOP AT delete-travel INTO FINAL(ls_d).
+      INSERT z_travel_audit FROM @( VALUE z_travel_audit(
+        travel_id = ls_d-TravelId op_kind = 'DELETE' note = 'REMOVED' ) ).
+    ENDLOOP.
+  ENDMETHOD.
+ENDCLASS.
+"#;
+        let runner_add = r#"
+MODIFY ENTITIES OF ZI_AddSave_Travel
+  ENTITY Travel
+  CREATE FIELDS ( TravelId AgencyId Description OverallStatus )
+  WITH VALUE #( ( %cid = 'c1' TravelId = '00008201' AgencyId = '070001' Description = 'CreatedAudit' OverallStatus = 'O' ) )
+  UPDATE FIELDS ( Description )
+  WITH VALUE #( ( TravelId = '00000001' Description = 'UpdatedAudit' ) )
+  DELETE FROM VALUE #( ( TravelId = '00000002' ) ).
+
+COMMIT ENTITIES.
+
+SELECT COUNT( * ) FROM z_travel_audit INTO @DATA(lv_audit_cnt).
+SELECT SINGLE description FROM /dmo/travel WHERE travel_id = '00008201' INTO @DATA(lv_persisted).
+SELECT SINGLE op_kind, note FROM z_travel_audit WHERE travel_id = '00000001' INTO @DATA(ls_uaudit).
+SELECT SINGLE op_kind FROM z_travel_audit WHERE travel_id = '00000002' INTO @DATA(lv_dop).
+out->write( |cnt={ lv_audit_cnt } db={ lv_persisted } upd={ ls_uaudit-op_kind }:{ ls_uaudit-note } del={ lv_dop }| ).
+"#;
+        let files_add = vec![
+            SourceFileInput {
+                name: "z_travel_audit.tabl.abap".into(),
+                content: audit_tbl.into(),
+            },
+            SourceFileInput {
+                name: "zi_addsave_travel.ddls.asddls".into(),
+                content: cds.into(),
+            },
+            SourceFileInput {
+                name: "zi_addsave_travel.bdef.asbdef".into(),
+                content: bdef_add.into(),
+            },
+            SourceFileInput {
+                name: "zbp_i_addsave.clas.abap".into(),
+                content: saver.into(),
+            },
+            SourceFileInput {
+                name: "zcl_add_run.abap".into(),
+                content: runner_add.into(),
+            },
+        ];
+        let (ws, res) = run_sources(&files_add, VmConfig::default(), false);
+        assert!(
+            !ws.has_errors(),
+            "additional save errors: {:?}",
+            ws.diagnostics
+        );
+        assert!(ws.bdefs[0].with_additional_save);
+        let exec = res.expect("exec");
+        assert!(exec.runtime_error.is_none(), "{:?}", exec.runtime_error);
+        assert_eq!(
+            exec.console.plain_text(),
+            "cnt=3 db=CreatedAudit upd=UPDATE:UpdatedAudit del=DELETE"
+        );
+
+        // Part B: `with unmanaged save` invokes `save_modified` and SKIPS managed DB flush!
+        let bdef_um_save = bdef_add.replace("with additional save", "with unmanaged save");
+        let runner_um_save = r#"
+MODIFY ENTITIES OF ZI_AddSave_Travel
+  ENTITY Travel
+  CREATE FIELDS ( TravelId AgencyId Description OverallStatus )
+  WITH VALUE #( ( %cid = 'c1' TravelId = '00008299' AgencyId = '070001' Description = 'OnlyInSaveMod' OverallStatus = 'O' ) ).
+COMMIT ENTITIES.
+SELECT COUNT( * ) FROM /dmo/travel WHERE travel_id = '00008299' INTO @DATA(lv_std_cnt).
+SELECT SINGLE note FROM z_travel_audit WHERE travel_id = '00008299' INTO @DATA(lv_custom_note).
+out->write( |std={ lv_std_cnt } custom={ lv_custom_note }| ).
+"#;
+        let files_um_save = vec![
+            SourceFileInput {
+                name: "z_travel_audit.tabl.abap".into(),
+                content: audit_tbl.into(),
+            },
+            SourceFileInput {
+                name: "zi_addsave_travel.ddls.asddls".into(),
+                content: cds.into(),
+            },
+            SourceFileInput {
+                name: "zi_addsave_travel.bdef.asbdef".into(),
+                content: bdef_um_save,
+            },
+            SourceFileInput {
+                name: "zbp_i_addsave.clas.abap".into(),
+                content: saver.into(),
+            },
+            SourceFileInput {
+                name: "zcl_umsave_run.abap".into(),
+                content: runner_um_save.into(),
+            },
+        ];
+        let (ws2, res2) = run_sources(&files_um_save, VmConfig::default(), false);
+        assert!(
+            !ws2.has_errors(),
+            "unmanaged save errors: {:?}",
+            ws2.diagnostics
+        );
+        assert!(ws2.bdefs[0].with_unmanaged_save);
+        let exec2 = res2.expect("exec2");
+        assert!(exec2.runtime_error.is_none(), "{:?}", exec2.runtime_error);
+        assert_eq!(exec2.console.plain_text(), "std=0 custom=OnlyInSaveMod");
+    }
+
+    #[test]
+    fn wt3_03_late_numbering_adjust_numbers_assigns_final_keys_before_persist() {
+        let cds = r#"
+@AccessControl.authorizationCheck: #NOT_REQUIRED
+define root view entity ZI_Late_Travel
+  as select from /dmo/travel
+{
+  key travel_id      as TravelId,
+      agency_id      as AgencyId,
+      description    as Description,
+      overall_status as OverallStatus
+}
+"#;
+        let bdef = r#"
+managed implementation in class zbp_i_late unique;
+strict ( 2 );
+
+define behavior for ZI_Late_Travel alias Travel
+persistent table /dmo/travel
+late numbering
+lock master
+authorization master ( instance )
+{
+  create;
+  update;
+  delete;
+
+  field ( readonly ) TravelId;
+
+  mapping for /dmo/travel
+  {
+    TravelId      = travel_id;
+    AgencyId      = agency_id;
+    Description   = description;
+    OverallStatus = overall_status;
+  }
+}
+"#;
+        let saver = r#"
+CLASS zbp_i_late DEFINITION PUBLIC ABSTRACT FINAL FOR BEHAVIOR OF zi_late_travel.
+ENDCLASS.
+CLASS zbp_i_late IMPLEMENTATION.
+ENDCLASS.
+
+CLASS lsc_late DEFINITION INHERITING FROM cl_abap_behavior_saver.
+  PROTECTED SECTION.
+    METHODS adjust_numbers REDEFINITION.
+ENDCLASS.
+CLASS lsc_late IMPLEMENTATION.
+  METHOD adjust_numbers.
+    DATA lv_next TYPE i VALUE 9500.
+    LOOP AT mapped-travel ASSIGNING FIELD-SYMBOL(<ls_m>).
+      lv_next += 1.
+      <ls_m>-TravelId = |0000{ lv_next }|.
+    ENDLOOP.
+  ENDMETHOD.
+ENDCLASS.
+"#;
+        let runner = r#"
+MODIFY ENTITIES OF ZI_Late_Travel
+  ENTITY Travel
+  CREATE FIELDS ( AgencyId Description OverallStatus )
+  WITH VALUE #(
+    ( %cid = 'l1' AgencyId = '070001' Description = 'Late One' OverallStatus = 'O' )
+    ( %cid = 'l2' AgencyId = '070001' Description = 'Late Two' OverallStatus = 'O' )
+  )
+  MAPPED FINAL(ls_early_map).
+
+COMMIT ENTITIES.
+
+SELECT SINGLE description FROM /dmo/travel WHERE travel_id = '00009501' INTO @DATA(lv_d1).
+SELECT SINGLE description FROM /dmo/travel WHERE travel_id = '00009502' INTO @DATA(lv_d2).
+out->write( |pid1={ ls_early_map-travel[ 1 ]-%pid } d1={ lv_d1 } d2={ lv_d2 }| ).
+"#;
+        let files = vec![
+            SourceFileInput {
+                name: "zi_late_travel.ddls.asddls".into(),
+                content: cds.into(),
+            },
+            SourceFileInput {
+                name: "zi_late_travel.bdef.asbdef".into(),
+                content: bdef.into(),
+            },
+            SourceFileInput {
+                name: "zbp_i_late.clas.abap".into(),
+                content: saver.into(),
+            },
+            SourceFileInput {
+                name: "zcl_late_run.abap".into(),
+                content: runner.into(),
+            },
+        ];
+        let (ws, res) = run_sources(&files, VmConfig::default(), false);
+        assert!(
+            !ws.has_errors(),
+            "late numbering errors: {:?}",
+            ws.diagnostics
+        );
+        assert!(ws.bdefs[0].entities[0].late_numbering);
+        let exec = res.expect("exec");
+        assert!(exec.runtime_error.is_none(), "{:?}", exec.runtime_error);
+        assert_eq!(exec.console.plain_text(), "pid1=l1 d1=Late One d2=Late Two");
+    }
+
+    #[test]
+    fn wt3_04_rap_business_events_raise_commit_rollback_and_trace() {
+        let abs_param = r#"
+define abstract entity ZA_TravelEvtParam
+{
+  Reason : abap.char(30);
+}
+"#;
+        let cds = r#"
+@AccessControl.authorizationCheck: #NOT_REQUIRED
+define root view entity ZI_Evt_Travel
+  as select from /dmo/travel
+{
+  key travel_id      as TravelId,
+      description    as Description,
+      overall_status as OverallStatus
+}
+"#;
+        let bdef = r#"
+managed implementation in class zbp_i_evt unique;
+strict ( 2 );
+
+define behavior for ZI_Evt_Travel alias Travel
+persistent table /dmo/travel
+with additional save
+lock master
+authorization master ( instance )
+{
+  create;
+  update;
+  delete;
+
+  action emitEvent result [1] $self;
+
+  event TravelCreated parameter ZA_TravelEvtParam;
+  event TravelApproved;
+
+  mapping for /dmo/travel
+  {
+    TravelId      = travel_id;
+    Description   = description;
+    OverallStatus = overall_status;
+  }
+}
+"#;
+        let bhp = r#"
+CLASS zbp_i_evt DEFINITION PUBLIC ABSTRACT FINAL FOR BEHAVIOR OF zi_evt_travel.
+ENDCLASS.
+CLASS zbp_i_evt IMPLEMENTATION.
+ENDCLASS.
+
+CLASS lhc_evt DEFINITION INHERITING FROM cl_abap_behavior_handler.
+  PRIVATE SECTION.
+    METHODS emitEvent FOR MODIFY
+      IMPORTING keys FOR ACTION Travel~emitEvent RESULT result.
+ENDCLASS.
+CLASS lhc_evt IMPLEMENTATION.
+  METHOD emitEvent.
+    DATA lt_ev TYPE TABLE FOR EVENT ZI_Evt_Travel~TravelCreated.
+    LOOP AT keys INTO FINAL(ls_k).
+      APPEND VALUE #( TravelId = ls_k-TravelId %param-Reason = 'APPROVED_BY_ACTION' ) TO lt_ev.
+    ENDLOOP.
+    RAISE ENTITY EVENT ZI_Evt_Travel~TravelCreated FROM lt_ev.
+  ENDMETHOD.
+ENDCLASS.
+
+CLASS lsc_evt DEFINITION INHERITING FROM cl_abap_behavior_saver.
+  PROTECTED SECTION.
+    METHODS save_modified REDEFINITION.
+ENDCLASS.
+CLASS lsc_evt IMPLEMENTATION.
+  METHOD save_modified.
+    IF create-travel IS NOT INITIAL.
+      RAISE ENTITY EVENT ZI_Evt_Travel~TravelApproved
+        FROM VALUE #( FOR t IN create-travel ( TravelId = t-TravelId ) ).
+    ENDIF.
+  ENDMETHOD.
+ENDCLASS.
+"#;
+        let runner = r#"
+" 1. Raise event then ROLLBACK -> must NOT appear in committed rap_events!
+MODIFY ENTITIES OF ZI_Evt_Travel
+  ENTITY Travel
+  EXECUTE emitEvent FROM VALUE #( ( TravelId = '00000001' ) ).
+ROLLBACK ENTITIES.
+
+" 2. Create + Raise event + COMMIT -> both early & save_modified events flushed!
+MODIFY ENTITIES OF ZI_Evt_Travel
+  ENTITY Travel
+  CREATE FIELDS ( TravelId Description OverallStatus )
+  WITH VALUE #( ( %cid = 'e1' TravelId = '00008401' Description = 'EventTrip' OverallStatus = 'O' ) )
+  EXECUTE emitEvent FROM VALUE #( ( TravelId = '00000002' ) ).
+COMMIT ENTITIES.
+out->write( 'EVENTS_OK' ).
+"#;
+        let files = vec![
+            SourceFileInput {
+                name: "za_travelevtparam.ddls.asddls".into(),
+                content: abs_param.into(),
+            },
+            SourceFileInput {
+                name: "zi_evt_travel.ddls.asddls".into(),
+                content: cds.into(),
+            },
+            SourceFileInput {
+                name: "zi_evt_travel.bdef.asbdef".into(),
+                content: bdef.into(),
+            },
+            SourceFileInput {
+                name: "zbp_i_evt.clas.abap".into(),
+                content: bhp.into(),
+            },
+            SourceFileInput {
+                name: "zcl_evt_run.abap".into(),
+                content: runner.into(),
+            },
+        ];
+        let ws = lower_workspace(&files);
+        assert!(!ws.has_errors(), "event errors: {:?}", ws.diagnostics);
+        assert_eq!(ws.bdefs[0].entities[0].events.len(), 2);
+        assert_eq!(ws.bdefs[0].entities[0].events[0].name, "TRAVELCREATED");
+        assert_eq!(
+            ws.bdefs[0].entities[0].events[0].param_entity.as_deref(),
+            Some("ZA_TRAVELEVTPARAM")
+        );
+
+        let prog = compile_workspace(&ws);
+        let mut vm = Vm::new(&prog, VmConfig::default());
+        let trace = vm.execute_with_trace(false, 500);
+        assert!(
+            trace.execution.runtime_error.is_none(),
+            "{:?}",
+            trace.execution.runtime_error
+        );
+        assert_eq!(trace.execution.console.plain_text(), "EVENTS_OK");
+        assert_eq!(trace.execution.rap_events.len(), 2);
+        assert_eq!(trace.execution.rap_events[0].entity, "ZI_EVT_TRAVEL");
+        assert_eq!(trace.execution.rap_events[0].event, "TRAVELCREATED");
+        assert!(trace.execution.rap_events[0].committed);
+        // Rolled-back TravelId '00000001' must NOT be present; committed '00000002' must be!
+        let p0 = trace.execution.rap_events[0].payloads[0].to_string();
+        assert!(p0.contains("00000002"), "payload0: {p0}");
+        assert!(p0.contains("APPROVED_BY_ACTION"), "payload0: {p0}");
+        assert_eq!(trace.execution.rap_events[1].event, "TRAVELAPPROVED");
+        assert!(
+            trace.execution.rap_events[1].payloads[0]
+                .to_string()
+                .contains("00008401")
+        );
+        // Debugger trace must capture rap_events snapshots too!
+        assert!(
+            trace.steps.iter().any(|s| !s.rap_events.is_empty()),
+            "expected debugger trace to include rap_events"
+        );
+    }
+
+    #[test]
+    fn wt3_05_rap_side_effects_bdef_lowering_and_odata_v4_metadata_xml() {
+        let cds_t = r#"
+@AccessControl.authorizationCheck: #NOT_REQUIRED
+define root view entity ZI_SE_Travel
+  as select from /dmo/travel
+  composition [0..*] of ZI_SE_Booking as _Booking
+{
+  key travel_id      as TravelId,
+      agency_id      as AgencyId,
+      currency_code  as CurrencyCode,
+      total_price    as TotalPrice,
+      overall_status as OverallStatus,
+      _Booking
+}
+"#;
+        let cds_b = r#"
+@AccessControl.authorizationCheck: #NOT_REQUIRED
+define view entity ZI_SE_Booking
+  as select from /dmo/booking
+{
+  key travel_id  as TravelId,
+  key booking_id as BookingId
+}
+"#;
+        let bdef = r#"
+managed implementation in class zbp_i_se unique;
+strict ( 2 );
+
+define behavior for ZI_SE_Travel alias Travel
+persistent table /dmo/travel
+lock master
+authorization master ( instance )
+{
+  create;
+  update;
+  delete;
+  action acceptTravel result [1] $self;
+  association _Booking { create; }
+
+  side effects
+  {
+    field AgencyId affects field TotalPrice;
+    field CurrencyCode affects entity _Booking, $self;
+    field OverallStatus affects permissions ( update, delete, action acceptTravel );
+    action acceptTravel affects $self;
+  }
+}
+
+define behavior for ZI_SE_Booking alias Booking
+persistent table /dmo/booking
+lock dependent by _Travel
+authorization dependent by _Travel
+{
+  update;
+  delete;
+}
+"#;
+        let srvd = r#"
+define service ZUI_SE_Travel {
+  expose ZI_SE_Travel as Travel;
+  expose ZI_SE_Booking as Booking;
+}
+"#;
+        let files = vec![
+            SourceFileInput {
+                name: "zi_se_travel.ddls.asddls".into(),
+                content: cds_t.into(),
+            },
+            SourceFileInput {
+                name: "zi_se_booking.ddls.asddls".into(),
+                content: cds_b.into(),
+            },
+            SourceFileInput {
+                name: "zi_se_travel.bdef.asbdef".into(),
+                content: bdef.into(),
+            },
+            SourceFileInput {
+                name: "zui_se_travel.srvd.assrvd".into(),
+                content: srvd.into(),
+            },
+        ];
+        let ws = lower_workspace(&files);
+        assert!(
+            !ws.has_errors(),
+            "side effects errors: {:?}",
+            ws.diagnostics
+        );
+        assert_eq!(ws.bdefs[0].entities[0].side_effects.len(), 4);
+
+        let prog = compile_workspace(&ws);
+        let mut vm = Vm::new(&prog, VmConfig::default());
+        let resp = vm.handle_odata_request(
+            Some("ZUI_SE_Travel"),
+            &HttpRequestData {
+                method: "GET".into(),
+                path: "/odata/v4/ZUI_SE_Travel/$metadata".into(),
+                headers: Default::default(),
+                query: Default::default(),
+                body: String::new(),
+            },
+            JsonKeyMode::CamelCase,
+        );
+        assert_eq!(resp.response.status, 200);
+        let xml = &resp.response.body;
+        assert!(
+            xml.contains(r#"Term="com.sap.vocabularies.Common.v1.SideEffects""#),
+            "missing SideEffects annotation in:\n{xml}"
+        );
+        assert!(
+            xml.contains("<PropertyPath>agencyId</PropertyPath>"),
+            "missing SourceProperties agencyId:\n{xml}"
+        );
+        assert!(
+            xml.contains("<String>totalPrice</String>"),
+            "missing TargetProperties totalPrice:\n{xml}"
+        );
+        assert!(
+            xml.contains("<NavigationPropertyPath>_BOOKING</NavigationPropertyPath>"),
+            "missing TargetEntities _BOOKING:\n{xml}"
+        );
+        assert!(
+            xml.contains("<NavigationPropertyPath/>"),
+            "missing $self NavigationPropertyPath:\n{xml}"
+        );
+        assert!(
+            xml.contains("__OperationControl"),
+            "missing permissions TargetProperties:\n{xml}"
+        );
+        assert!(
+            xml.contains(r#"Target="com.sap.gateway.srvd.ZUI_SE_Travel.ACCEPTTRAVEL(com.sap.gateway.srvd.ZUI_SE_Travel.TravelType)""#),
+            "missing bound action SideEffects target:\n{xml}"
+        );
+    }
+
+    #[test]
+    fn wt3_06_global_and_instance_authorization_plus_precheck() {
+        let cds = r#"
+@AccessControl.authorizationCheck: #NOT_REQUIRED
+define root view entity ZI_Auth_Travel
+  as select from /dmo/travel
+{
+  key travel_id      as TravelId,
+      total_price    as TotalPrice,
+      description    as Description,
+      overall_status as OverallStatus
+}
+"#;
+        let bdef = r#"
+managed implementation in class zbp_i_auth unique;
+strict ( 2 );
+
+define behavior for ZI_Auth_Travel alias Travel
+persistent table /dmo/travel
+lock master
+authorization master ( global, instance )
+{
+  create ( precheck );
+  update ( precheck );
+  delete ( precheck );
+
+  mapping for /dmo/travel
+  {
+    TravelId      = travel_id;
+    TotalPrice    = total_price;
+    Description   = description;
+    OverallStatus = overall_status;
+  }
+}
+"#;
+        let bhp = r#"
+CLASS zbp_i_auth DEFINITION PUBLIC ABSTRACT FINAL FOR BEHAVIOR OF zi_auth_travel.
+  PUBLIC SECTION.
+    CLASS-DATA gv_block_global_create TYPE abap_bool VALUE abap_false.
+ENDCLASS.
+CLASS zbp_i_auth IMPLEMENTATION.
+ENDCLASS.
+
+CLASS lhc_auth DEFINITION INHERITING FROM cl_abap_behavior_handler.
+  PRIVATE SECTION.
+    METHODS get_global_authorizations FOR GLOBAL AUTHORIZATION
+      IMPORTING REQUEST requested_authorizations FOR Travel RESULT result.
+    METHODS get_instance_authorizations FOR INSTANCE AUTHORIZATION
+      IMPORTING keys REQUEST requested_authorizations FOR Travel RESULT result.
+    METHODS precheck_create FOR PRECHECK
+      IMPORTING entities FOR CREATE Travel.
+    METHODS precheck_update FOR PRECHECK
+      IMPORTING entities FOR UPDATE Travel.
+    METHODS precheck_delete FOR PRECHECK
+      IMPORTING keys FOR DELETE Travel.
+ENDCLASS.
+
+CLASS lhc_auth IMPLEMENTATION.
+  METHOD get_global_authorizations.
+    IF requested_authorizations-%create = if_abap_behv=>mk-on
+       AND zbp_i_auth=>gv_block_global_create = abap_true.
+      result-%create = if_abap_behv=>auth-unauthorized.
+    ENDIF.
+  ENDMETHOD.
+
+  METHOD get_instance_authorizations.
+    READ ENTITIES OF ZI_Auth_Travel IN LOCAL MODE
+      ENTITY Travel
+      FIELDS ( OverallStatus ) WITH CORRESPONDING #( keys )
+      RESULT FINAL(lt_travels).
+    LOOP AT lt_travels INTO FINAL(ls_t).
+      APPEND VALUE #(
+        %tky    = ls_t-%tky
+        %update = COND #( WHEN ls_t-OverallStatus = 'X' THEN if_abap_behv=>auth-unauthorized
+                          ELSE if_abap_behv=>auth-allowed )
+        %delete = COND #( WHEN ls_t-OverallStatus = 'X' THEN if_abap_behv=>auth-unauthorized
+                          ELSE if_abap_behv=>auth-allowed )
+      ) TO result.
+    ENDLOOP.
+  ENDMETHOD.
+
+  METHOD precheck_create.
+    LOOP AT entities INTO FINAL(ls_e).
+      IF ls_e-TotalPrice < 0.
+        APPEND VALUE #( %cid = ls_e-%cid ) TO failed-travel.
+        APPEND VALUE #( %cid = ls_e-%cid %msg = new_message_with_text( text = `Negative price` ) ) TO reported-travel.
+      ENDIF.
+    ENDLOOP.
+  ENDMETHOD.
+
+  METHOD precheck_update.
+    LOOP AT entities INTO FINAL(ls_e).
+      IF ls_e-Description = 'FORBIDDEN'.
+        APPEND VALUE #( %tky = ls_e-%tky ) TO failed-travel.
+        APPEND VALUE #( %tky = ls_e-%tky %msg = new_message_with_text( text = `Forbidden desc` ) ) TO reported-travel.
+      ENDIF.
+    ENDLOOP.
+  ENDMETHOD.
+
+  METHOD precheck_delete.
+    LOOP AT keys INTO FINAL(ls_k).
+      IF ls_k-TravelId = '00000001'.
+        APPEND VALUE #( %tky = ls_k-%tky ) TO failed-travel.
+      ENDIF.
+    ENDLOOP.
+  ENDMETHOD.
+ENDCLASS.
+"#;
+        let runner = r#"
+" 1. precheck_create rejects negative TotalPrice while accepting positive row!
+MODIFY ENTITIES OF ZI_Auth_Travel
+  ENTITY Travel
+  CREATE FIELDS ( TravelId TotalPrice Description OverallStatus )
+  WITH VALUE #(
+    ( %cid = 'bad'  TravelId = '00008601' TotalPrice = -50 Description = 'Bad'  OverallStatus = 'O' )
+    ( %cid = 'good' TravelId = '00008602' TotalPrice = 200 Description = 'Good' OverallStatus = 'X' )
+  )
+  MAPPED FINAL(ls_m1)
+  FAILED FINAL(ls_f1)
+  REPORTED FINAL(ls_r1).
+
+" 2. Instance authorization blocks UPDATE on status 'X' ('00008602')
+MODIFY ENTITIES OF ZI_Auth_Travel
+  ENTITY Travel
+  UPDATE FIELDS ( Description )
+  WITH VALUE #( ( TravelId = '00008602' Description = 'Hacked' ) )
+  FAILED FINAL(ls_f2).
+
+" 3. precheck_update blocks Description = 'FORBIDDEN' on active '00000001'
+MODIFY ENTITIES OF ZI_Auth_Travel
+  ENTITY Travel
+  UPDATE FIELDS ( Description )
+  WITH VALUE #( ( TravelId = '00000001' Description = 'FORBIDDEN' ) )
+  FAILED FINAL(ls_f3).
+
+" 4. precheck_delete blocks deleting '00000001'
+MODIFY ENTITIES OF ZI_Auth_Travel
+  ENTITY Travel
+  DELETE FROM VALUE #( ( TravelId = '00000001' ) )
+  FAILED FINAL(ls_f4).
+
+" 5. Global authorization blocks external CREATE, but IN LOCAL MODE bypasses it!
+zbp_i_auth=>gv_block_global_create = abap_true.
+MODIFY ENTITIES OF ZI_Auth_Travel
+  ENTITY Travel
+  CREATE FIELDS ( TravelId TotalPrice Description OverallStatus )
+  WITH VALUE #( ( %cid = 'g1' TravelId = '00008603' TotalPrice = 100 Description = 'Blocked' OverallStatus = 'O' ) )
+  FAILED FINAL(ls_f5).
+
+MODIFY ENTITIES OF ZI_Auth_Travel IN LOCAL MODE
+  ENTITY Travel
+  CREATE FIELDS ( TravelId TotalPrice Description OverallStatus )
+  WITH VALUE #( ( %cid = 'g2' TravelId = '00008604' TotalPrice = 100 Description = 'LocalOK' OverallStatus = 'O' ) )
+  MAPPED FINAL(ls_m6)
+  FAILED FINAL(ls_f6).
+
+out->write( |m1={ lines( ls_m1-travel ) } f1={ lines( ls_f1-travel ) } r1={ lines( ls_r1-travel ) } f2={ lines( ls_f2-travel ) }/{ ls_f2-travel[ 1 ]-%fail-cause } f3={ lines( ls_f3-travel ) } f4={ lines( ls_f4-travel ) } f5={ lines( ls_f5-travel ) }/{ ls_f5-travel[ 1 ]-%fail-cause } m6={ lines( ls_m6-travel ) } f6={ lines( ls_f6-travel ) }| ).
+"#;
+        let files = vec![
+            SourceFileInput {
+                name: "zi_auth_travel.ddls.asddls".into(),
+                content: cds.into(),
+            },
+            SourceFileInput {
+                name: "zi_auth_travel.bdef.asbdef".into(),
+                content: bdef.into(),
+            },
+            SourceFileInput {
+                name: "zbp_i_auth.clas.abap".into(),
+                content: bhp.into(),
+            },
+            SourceFileInput {
+                name: "zcl_auth_run.abap".into(),
+                content: runner.into(),
+            },
+        ];
+        let (ws, res) = run_sources(&files, VmConfig::default(), false);
+        assert!(
+            !ws.has_errors(),
+            "auth/precheck errors: {:?}",
+            ws.diagnostics
+        );
+        let eb = &ws.bdefs[0].entities[0];
+        assert!(eb.global_authorization && eb.instance_authorization);
+        assert!(eb.create_precheck && eb.update_precheck && eb.delete_precheck);
+        let exec = res.expect("exec");
+        assert!(exec.runtime_error.is_none(), "{:?}", exec.runtime_error);
+        assert_eq!(
+            exec.console.plain_text(),
+            "m1=1 f1=1 r1=1 f2=1/UNAUTHORIZED f3=1 f4=1 f5=1/UNAUTHORIZED m6=1 f6=0"
+        );
+    }
+
+    #[test]
+    fn wt3_07_bdef_extensions_and_abstract_bdef_derived_types() {
+        let abs_order = r#"
+define root abstract entity ZA_Order
+{
+  OrderId  : abap.char(10);
+  Customer : abap.char(20);
+  _Items   : composition [0..*] of ZA_OrderItem;
+}
+"#;
+        let abs_item = r#"
+define abstract entity ZA_OrderItem
+{
+  ItemNo : abap.int4;
+  Amount : abap.int4;
+}
+"#;
+        let abs_bdef = r#"
+abstract;
+strict ( 2 );
+with hierarchy;
+
+define behavior for ZA_Order
+{
+  association _Items;
+}
+
+define behavior for ZA_OrderItem;
+"#;
+        let cds_travel = r#"
+@AccessControl.authorizationCheck: #NOT_REQUIRED
+define root view entity ZI_Ext_Travel
+  as select from /dmo/travel
+{
+  key travel_id      as TravelId,
+      agency_id      as AgencyId,
+      total_price    as TotalPrice,
+      description    as Description,
+      overall_status as OverallStatus
+}
+"#;
+        let base_bdef = r#"
+managed implementation in class zbp_ext_base unique;
+strict ( 2 );
+extensible;
+
+define behavior for ZI_Ext_Travel alias Travel
+persistent table /dmo/travel
+lock master
+authorization master ( instance )
+{
+  create;
+  update;
+  delete;
+
+  mapping for /dmo/travel
+  {
+    TravelId      = travel_id;
+    AgencyId      = agency_id;
+    TotalPrice    = total_price;
+    Description   = description;
+    OverallStatus = overall_status;
+  }
+}
+"#;
+        let ext_bdef = r#"
+extension implementation in class zbp_ext_travel unique;
+
+extend behavior for ZI_Ext_Travel
+{
+  field ( readonly ) AgencyId;
+  action extBoost parameter ZA_Order result [1] $self;
+  validation extCheck on save { create; }
+  event TravelBoosted;
+  side effects
+  {
+    action extBoost affects $self;
+  }
+}
+"#;
+        let ext_bhp = r#"
+CLASS zbp_ext_travel DEFINITION PUBLIC ABSTRACT FINAL FOR BEHAVIOR OF zi_ext_travel.
+ENDCLASS.
+CLASS zbp_ext_travel IMPLEMENTATION.
+ENDCLASS.
+
+CLASS lhc_ext DEFINITION INHERITING FROM cl_abap_behavior_handler.
+  PRIVATE SECTION.
+    METHODS extBoost FOR MODIFY
+      IMPORTING keys FOR ACTION Travel~extBoost RESULT result.
+    METHODS extCheck FOR VALIDATE ON SAVE
+      IMPORTING keys FOR Travel~extCheck.
+ENDCLASS.
+CLASS lhc_ext IMPLEMENTATION.
+  METHOD extBoost.
+    LOOP AT keys INTO FINAL(ls_k).
+      DATA lv_bonus TYPE i VALUE 0.
+      LOOP AT ls_k-%param-_items INTO FINAL(ls_it).
+        lv_bonus += ls_it-Amount.
+      ENDLOOP.
+      MODIFY ENTITIES OF ZI_Ext_Travel IN LOCAL MODE
+        ENTITY Travel
+        UPDATE FIELDS ( TotalPrice Description )
+        WITH VALUE #( ( %tky = ls_k-%tky TotalPrice = lv_bonus Description = ls_k-%param-OrderId ) ).
+      RAISE ENTITY EVENT ZI_Ext_Travel~TravelBoosted
+        FROM VALUE #( ( TravelId = ls_k-TravelId ) ).
+    ENDLOOP.
+    READ ENTITIES OF ZI_Ext_Travel IN LOCAL MODE
+      ENTITY Travel
+      ALL FIELDS WITH CORRESPONDING #( keys )
+      RESULT FINAL(lt_res).
+    result = VALUE #( FOR r IN lt_res ( %tky = r-%tky %param = r ) ).
+  ENDMETHOD.
+
+  METHOD extCheck.
+    READ ENTITIES OF ZI_Ext_Travel IN LOCAL MODE
+      ENTITY Travel
+      FIELDS ( Description ) WITH CORRESPONDING #( keys )
+      RESULT FINAL(lt_t).
+    LOOP AT lt_t INTO FINAL(ls_t).
+      IF ls_t-Description = 'INVALID_EXT'.
+        APPEND VALUE #( %tky = ls_t-%tky ) TO failed-travel.
+      ENDIF.
+    ENDLOOP.
+  ENDMETHOD.
+ENDCLASS.
+"#;
+        let runner = r#"
+DATA ls_hier TYPE STRUCTURE FOR HIERARCHY ZA_Order.
+ls_hier-OrderId = 'ORD-77'.
+ls_hier-Customer = 'ACME'.
+APPEND VALUE #( ItemNo = 1 Amount = 120 ) TO ls_hier-_items.
+APPEND VALUE #( ItemNo = 2 Amount = 80 )  TO ls_hier-_items.
+
+DATA lt_hier TYPE TABLE FOR HIERARCHY ZA_Order.
+APPEND ls_hier TO lt_hier.
+
+DATA lt_imp TYPE TABLE FOR ACTION IMPORT ZI_Ext_Travel~extBoost.
+APPEND VALUE #( TravelId = '00000001' %param = ls_hier ) TO lt_imp.
+
+MODIFY ENTITIES OF ZI_Ext_Travel
+  ENTITY Travel
+  EXECUTE extBoost FROM lt_imp
+  RESULT FINAL(lt_boosted).
+
+COMMIT ENTITIES.
+
+out->write( |hier={ lines( lt_hier ) }/{ lines( ls_hier-_items ) } boosted={ lt_boosted[ 1 ]-%param-Description }/{ lt_boosted[ 1 ]-%param-TotalPrice }| ).
+"#;
+        let files = vec![
+            SourceFileInput {
+                name: "za_order.ddls.asddls".into(),
+                content: abs_order.into(),
+            },
+            SourceFileInput {
+                name: "za_orderitem.ddls.asddls".into(),
+                content: abs_item.into(),
+            },
+            SourceFileInput {
+                name: "za_order.bdef.asbdef".into(),
+                content: abs_bdef.into(),
+            },
+            SourceFileInput {
+                name: "zi_ext_travel.ddls.asddls".into(),
+                content: cds_travel.into(),
+            },
+            SourceFileInput {
+                name: "zi_ext_travel.bdef.asbdef".into(),
+                content: base_bdef.into(),
+            },
+            SourceFileInput {
+                name: "zext_travel.bdef.asbdef".into(),
+                content: ext_bdef.into(),
+            },
+            SourceFileInput {
+                name: "zbp_ext_travel.clas.abap".into(),
+                content: ext_bhp.into(),
+            },
+            SourceFileInput {
+                name: "zcl_ext_run.abap".into(),
+                content: runner.into(),
+            },
+        ];
+        let (ws, res) = run_sources(&files, VmConfig::default(), false);
+        assert!(
+            !ws.has_errors(),
+            "ext/abstract bdef errors: {:?}",
+            ws.diagnostics
+        );
+        let abs_b = ws
+            .bdefs
+            .iter()
+            .find(|b| b.root_entity == "ZA_ORDER")
+            .expect("abstract BDEF");
+        assert!(abs_b.is_abstract);
+        let base_b = ws
+            .bdefs
+            .iter()
+            .find(|b| b.root_entity == "ZI_EXT_TRAVEL")
+            .expect("base BDEF");
+        let base_eb = &base_b.entities[0];
+        assert!(base_eb.actions.iter().any(|a| a.name == "EXTBOOST"));
+        assert!(base_eb.validations.iter().any(|v| v.name == "EXTCHECK"));
+        assert!(base_eb.events.iter().any(|e| e.name == "TRAVELBOOSTED"));
+        assert_eq!(base_eb.side_effects.len(), 1);
+        assert!(base_eb.readonly_fields.contains(&"AGENCYID".to_string()));
+
+        let exec = res.expect("exec");
+        assert!(exec.runtime_error.is_none(), "{:?}", exec.runtime_error);
+        assert_eq!(exec.console.plain_text(), "hier=1/2 boosted=ORD-77/200.00");
+        assert_eq!(exec.rap_events.len(), 1);
+        assert_eq!(exec.rap_events[0].event, "TRAVELBOOSTED");
+    }
+
+    #[test]
+    fn wt3_08_set_locks_of_and_get_permissions_of_eml() {
+        let cds = r#"
+@AccessControl.authorizationCheck: #NOT_REQUIRED
+define root view entity ZI_Perm_Travel
+  as select from /dmo/travel
+{
+  key travel_id      as TravelId,
+      customer_id    as CustomerId,
+      overall_status as OverallStatus
+}
+"#;
+        let bdef = r#"
+managed implementation in class zbp_i_perm unique;
+strict ( 2 );
+
+define behavior for ZI_Perm_Travel alias Travel
+persistent table /dmo/travel
+lock master
+authorization master ( global, instance )
+{
+  create;
+  update ( features : instance );
+  delete ( features : instance );
+
+  field ( readonly ) TravelId;
+  field ( mandatory ) CustomerId;
+
+  action ( features : instance ) acceptTravel result [1] $self;
+}
+"#;
+        let bhp = r#"
+CLASS zbp_i_perm DEFINITION PUBLIC ABSTRACT FINAL FOR BEHAVIOR OF zi_perm_travel.
+ENDCLASS.
+CLASS zbp_i_perm IMPLEMENTATION.
+ENDCLASS.
+
+CLASS lhc_perm DEFINITION INHERITING FROM cl_abap_behavior_handler.
+  PRIVATE SECTION.
+    METHODS get_global_authorizations FOR GLOBAL AUTHORIZATION
+      IMPORTING REQUEST requested_authorizations FOR Travel RESULT result.
+    METHODS get_instance_authorizations FOR INSTANCE AUTHORIZATION
+      IMPORTING keys REQUEST requested_authorizations FOR Travel RESULT result.
+    METHODS get_instance_features FOR INSTANCE FEATURES
+      IMPORTING keys REQUEST requested_features FOR Travel RESULT result.
+ENDCLASS.
+
+CLASS lhc_perm IMPLEMENTATION.
+  METHOD get_global_authorizations.
+    result-%create = if_abap_behv=>auth-unauthorized.
+  ENDMETHOD.
+
+  METHOD get_instance_authorizations.
+    LOOP AT keys INTO FINAL(ls_k).
+      APPEND VALUE #(
+        %tky    = ls_k-%tky
+        %delete = COND #( WHEN ls_k-TravelId = '00000002' THEN if_abap_behv=>auth-unauthorized
+                          ELSE if_abap_behv=>auth-allowed )
+      ) TO result.
+    ENDLOOP.
+  ENDMETHOD.
+
+  METHOD get_instance_features.
+    LOOP AT keys INTO FINAL(ls_k).
+      APPEND VALUE #(
+        %tky                 = ls_k-%tky
+        %update              = COND #( WHEN ls_k-TravelId = '00000001' THEN if_abap_behv=>fc-o-disabled
+                                       ELSE if_abap_behv=>fc-o-enabled )
+        %action-acceptTravel = COND #( WHEN ls_k-TravelId = '00000001' THEN if_abap_behv=>fc-o-disabled
+                                       ELSE if_abap_behv=>fc-o-enabled )
+      ) TO result.
+    ENDLOOP.
+  ENDMETHOD.
+ENDCLASS.
+"#;
+        let runner = r#"
+" 1. SET LOCKS OF on valid + missing key (with inline DATA(...) targets!)
+SET LOCKS OF ZI_Perm_Travel
+  ENTITY Travel
+  FROM VALUE #( ( TravelId = '00000001' ) )
+  FAILED DATA(ls_lfail_ok)
+  REPORTED DATA(ls_lrep_ok).
+FINAL(lv_lock_ok_rc) = sy-subrc.
+
+SET LOCKS OF ZI_Perm_Travel
+  ENTITY Travel
+  FROM VALUE #( ( TravelId = '99999999' ) )
+  FAILED FINAL(ls_lfail_miss).
+FINAL(lv_lock_miss_rc) = sy-subrc.
+
+" 2. GET PERMISSIONS OF (full: global + instance features + instance auth)
+DATA ls_req TYPE STRUCTURE FOR PERMISSIONS REQUEST ZI_Perm_Travel.
+ls_req-%create = if_abap_behv=>mk-on.
+ls_req-%update = if_abap_behv=>mk-on.
+ls_req-%delete = if_abap_behv=>mk-on.
+ls_req-%action-acceptTravel = if_abap_behv=>mk-on.
+
+GET PERMISSIONS OF ZI_Perm_Travel
+  ENTITY Travel
+  FROM VALUE #( ( TravelId = '00000001' ) ( TravelId = '00000002' ) )
+  REQUEST ls_req
+  RESULT DATA(ls_perm)
+  FAILED DATA(ls_pfail)
+  REPORTED DATA(ls_prep).
+
+" 3. GET PERMISSIONS ONLY GLOBAL AUTHORIZATION
+GET PERMISSIONS ONLY GLOBAL AUTHORIZATION OF ZI_Perm_Travel
+  ENTITY Travel
+  REQUEST ls_req
+  RESULT FINAL(ls_gperm).
+
+" 4. GET PERMISSIONS ONLY INSTANCE FEATURES (excludes instance auth!)
+GET PERMISSIONS ONLY INSTANCE FEATURES OF ZI_Perm_Travel
+  ENTITY Travel
+  FROM VALUE #( ( TravelId = '00000002' ) )
+  REQUEST ls_req
+  RESULT DATA(ls_iperm).
+
+out->write( |lck={ lv_lock_ok_rc }/{ lv_lock_miss_rc }/{ ls_lfail_miss-travel[ 1 ]-%fail-cause } gc={ ls_perm-global-%create }/{ ls_gperm-%create } f={ ls_perm-global-%field-TravelId }/{ ls_perm-global-%field-CustomerId } i1={ ls_perm-instances[ 1 ]-%update }/{ ls_perm-instances[ 1 ]-%action-acceptTravel } i2={ ls_perm-instances[ 2 ]-%update }/{ ls_perm-instances[ 2 ]-%delete } ifeat2={ ls_iperm-instances[ 1 ]-%delete }| ).
+"#;
+        let files = vec![
+            SourceFileInput {
+                name: "zi_perm_travel.ddls.asddls".into(),
+                content: cds.into(),
+            },
+            SourceFileInput {
+                name: "zi_perm_travel.bdef.asbdef".into(),
+                content: bdef.into(),
+            },
+            SourceFileInput {
+                name: "zbp_i_perm.clas.abap".into(),
+                content: bhp.into(),
+            },
+            SourceFileInput {
+                name: "zcl_perm_run.abap".into(),
+                content: runner.into(),
+            },
+        ];
+        let (ws, res) = run_sources(&files, VmConfig::default(), false);
+        assert!(
+            !ws.has_errors(),
+            "locks/permissions errors: {:?}",
+            ws.diagnostics
+        );
+        let exec = res.expect("exec");
+        assert!(exec.runtime_error.is_none(), "{:?}", exec.runtime_error);
+        assert_eq!(
+            exec.console.plain_text(),
+            "lck=0/4/NOT_FOUND gc=01/01 f=01/02 i1=01/01 i2=00/01 ifeat2=00"
+        );
+    }
+
+    fn run_wt1_adt(name: &str, code: &str) -> (abap_cloud_hir::HirWorkspace, ExecutionResult) {
+        let (ws, res) = run_sources(
+            &[SourceFileInput {
+                name: name.into(),
+                content: code.into(),
+            }],
+            VmConfig::default(),
+            false,
+        );
+        assert!(
+            ws.diagnostics.is_empty(),
+            "unexpected diagnostics: {:?}",
+            ws.diagnostics
+        );
+        (ws, res.expect("expected execution result"))
+    }
+
+    #[test]
+    fn wt1_reference_into_live_mutation_on_all_itab_stmts() {
+        let code = r#"
+CLASS zcl_wt1_ref DEFINITION PUBLIC FINAL CREATE PUBLIC.
+  PUBLIC SECTION.
+    INTERFACES if_oo_adt_classrun.
+ENDCLASS.
+
+CLASS zcl_wt1_ref IMPLEMENTATION.
+  METHOD if_oo_adt_classrun~main.
+    TYPES: BEGIN OF ty_item,
+             id    TYPE i,
+             label TYPE string,
+             price TYPE i,
+           END OF ty_item.
+    TYPES tt_items TYPE STANDARD TABLE OF ty_item WITH NON-UNIQUE KEY id.
+
+    DATA(lt_items) = VALUE tt_items(
+      ( id = 1 label = 'A' price = 10 )
+      ( id = 2 label = 'B' price = 20 )
+    ).
+
+    " 1. LOOP AT ... REFERENCE INTO DATA(...) + live field mutation
+    LOOP AT lt_items REFERENCE INTO DATA(lr_row).
+      lr_row->price += 5.
+    ENDLOOP.
+
+    " 2. LOOP AT ... REFERENCE INTO FINAL(...) + live field mutation (no SEMANTIC_FINAL_WRITE)
+    LOOP AT lt_items REFERENCE INTO FINAL(lr_fin) WHERE id = 2.
+      lr_fin->label = 'B2'.
+    ENDLOOP.
+
+    " 3. READ TABLE ... REFERENCE INTO DATA(...) + lr->* full-row overwrite
+    READ TABLE lt_items WITH KEY id = 1 REFERENCE INTO DATA(lr_hit).
+    lr_hit->* = VALUE ty_item( id = 1 label = 'A1' price = 99 ).
+
+    " 4. READ TABLE ... REFERENCE INTO pre-declared ref
+    DATA lr_pre TYPE REF TO ty_item.
+    READ TABLE lt_items INDEX 2 REFERENCE INTO lr_pre.
+    lr_pre->price += 100.
+
+    " 5. APPEND ... REFERENCE INTO DATA(...)
+    APPEND VALUE ty_item( id = 3 label = 'C' price = 30 ) TO lt_items REFERENCE INTO DATA(lr_app).
+    lr_app->price = 35.
+
+    " 6. INSERT ... INTO TABLE ... REFERENCE INTO DATA(...)
+    INSERT VALUE ty_item( id = 4 label = 'D' price = 40 ) INTO TABLE lt_items REFERENCE INTO DATA(lr_ins).
+    lr_ins->label = 'D4'.
+
+    DATA lv_out TYPE string.
+    LOOP AT lt_items INTO DATA(ls).
+      lv_out &&= |{ ls-id }:{ ls-label }={ ls-price };|.
+    ENDLOOP.
+    out->write( lv_out ).
+  ENDMETHOD.
+ENDCLASS.
+"#;
+        let (_, res) = run_wt1_adt("zcl_wt1_ref.clas.abap", code);
+        assert!(
+            res.runtime_error.is_none(),
+            "unexpected runtime error: {:?}",
+            res.runtime_error
+        );
+        assert_eq!(res.console.plain_text(), "1:A1=99;2:B2=125;3:C=35;4:D4=40;");
+    }
+
+    #[test]
+    fn wt1_internal_table_modify_insert_collect_and_at_breaks() {
+        let code = r#"
+CLASS zcl_wt1_itab DEFINITION PUBLIC FINAL CREATE PUBLIC.
+  PUBLIC SECTION.
+    INTERFACES if_oo_adt_classrun.
+ENDCLASS.
+
+CLASS zcl_wt1_itab IMPLEMENTATION.
+  METHOD if_oo_adt_classrun~main.
+    TYPES: BEGIN OF ty_prod,
+             code   TYPE c LENGTH 3,
+             name   TYPE string,
+             price  TYPE i,
+             status TYPE c LENGTH 1,
+           END OF ty_prod.
+    TYPES tt_prod TYPE STANDARD TABLE OF ty_prod WITH NON-UNIQUE KEY code.
+
+    DATA(lt_p) = VALUE tt_prod(
+      ( code = 'P01' name = 'Pen'   price = 50  status = 'O' )
+      ( code = 'P02' name = 'Book'  price = 150 status = 'O' )
+      ( code = 'P03' name = 'Chair' price = 300 status = 'O' )
+    ).
+
+    " 1. MODIFY INDEX ... TRANSPORTING (partial field update)
+    DATA(ls_upd) = VALUE ty_prod( code = 'XXX' name = 'IGNORED' price = 180 status = 'Z' ).
+    MODIFY lt_p FROM ls_upd INDEX 2 TRANSPORTING price.
+
+    " 2. MODIFY ... TRANSPORTING ... WHERE (conditional bulk update)
+    DATA(ls_bulk) = VALUE ty_prod( status = 'H' ).
+    MODIFY lt_p FROM ls_bulk TRANSPORTING status WHERE price > 100.
+
+    " 3. MODIFY TABLE ... TRANSPORTING (key lookup)
+    DATA(ls_key) = VALUE ty_prod( code = 'P01' name = 'FountainPen' ).
+    MODIFY TABLE lt_p FROM ls_key TRANSPORTING name.
+
+    " 4. INSERT INITIAL LINE ... ASSIGNING / REFERENCE INTO
+    INSERT INITIAL LINE INTO TABLE lt_p ASSIGNING FIELD-SYMBOL(<ls_i>).
+    <ls_i>-code = 'P04'.
+    <ls_i>-name = 'Lamp'.
+    <ls_i>-price = 90.
+    <ls_i>-status = 'N'.
+
+    INSERT INITIAL LINE INTO lt_p INDEX 1 REFERENCE INTO DATA(lr_first).
+    lr_first->code = 'P00'.
+    lr_first->name = 'Clip'.
+    lr_first->price = 5.
+    lr_first->status = 'N'.
+
+    " 5. INSERT LINES OF ... FROM i TO j INTO ... INDEX k
+    DATA(lt_extra) = VALUE tt_prod(
+      ( code = 'E01' name = 'Skip' price = 1 status = 'X' )
+      ( code = 'E02' name = 'Mid1' price = 2 status = 'X' )
+      ( code = 'E03' name = 'Mid2' price = 3 status = 'X' )
+    ).
+    DATA lt_sub TYPE tt_prod.
+    INSERT LINES OF lt_extra FROM 2 TO 3 INTO TABLE lt_sub.
+    INSERT LINES OF lt_sub INTO lt_p INDEX 2.
+
+    " 6. COLLECT (numeric aggregation for matching key fields)
+    TYPES: BEGIN OF ty_sum,
+             region TYPE c LENGTH 4,
+             amount TYPE i,
+             qty    TYPE i,
+           END OF ty_sum.
+    TYPES tt_sum TYPE STANDARD TABLE OF ty_sum WITH EMPTY KEY.
+    DATA lt_sum TYPE tt_sum.
+    COLLECT VALUE ty_sum( region = 'EMEA' amount = 100 qty = 2 ) INTO lt_sum.
+    COLLECT VALUE ty_sum( region = 'AMER' amount = 250 qty = 5 ) INTO lt_sum.
+    COLLECT VALUE ty_sum( region = 'EMEA' amount = 50  qty = 3 ) INTO lt_sum.
+
+    " 7. LOOP AT control-level breaks: AT FIRST / AT NEW / AT END OF / AT LAST ... ENDAT
+    TYPES: BEGIN OF ty_sale,
+             region TYPE c LENGTH 4,
+             item   TYPE string,
+             amount TYPE i,
+           END OF ty_sale.
+    TYPES tt_sales TYPE STANDARD TABLE OF ty_sale WITH EMPTY KEY.
+    DATA(lt_sales) = VALUE tt_sales(
+      ( region = 'AMER' item = 'A' amount = 10 )
+      ( region = 'AMER' item = 'B' amount = 25 )
+      ( region = 'EMEA' item = 'C' amount = 40 )
+    ).
+    DATA lv_log TYPE string.
+    DATA lv_sub_tot TYPE i.
+    DATA lv_grand TYPE i.
+    LOOP AT lt_sales INTO DATA(ls_s).
+      AT FIRST.
+        lv_log &&= '[F]'.
+      ENDAT.
+      AT NEW region.
+        lv_sub_tot = 0.
+        lv_log &&= |<{ ls_s-region }:|.
+      ENDAT.
+      lv_sub_tot += ls_s-amount.
+      lv_grand += ls_s-amount.
+      AT END OF region.
+        lv_log &&= |{ lv_sub_tot }>|.
+      ENDAT.
+      AT LAST.
+        lv_log &&= |[L={ lv_grand }]|.
+      ENDAT.
+    ENDLOOP.
+
+    out->write( |p1={ lt_p[ 1 ]-code } p2={ lt_p[ 2 ]-code } p4={ lt_p[ 4 ]-name } p5={ lt_p[ 5 ]-price }/{ lt_p[ 5 ]-status } p6={ lt_p[ 6 ]-status } cnt={ lines( lt_p ) }| ).
+    out->write( |col={ lt_sum[ 1 ]-region }:{ lt_sum[ 1 ]-amount }/{ lt_sum[ 1 ]-qty };{ lt_sum[ 2 ]-region }:{ lt_sum[ 2 ]-amount }/{ lt_sum[ 2 ]-qty }| ).
+    out->write( |at={ lv_log }| ).
+  ENDMETHOD.
+ENDCLASS.
+"#;
+        let (_, res) = run_wt1_adt("zcl_wt1_itab.clas.abap", code);
+        assert!(
+            res.runtime_error.is_none(),
+            "unexpected runtime error: {:?}",
+            res.runtime_error
+        );
+        assert_eq!(
+            res.console.plain_text(),
+            "p1=P00 p2=E02 p4=FountainPen p5=180/H p6=H cnt=7\ncol=EMEA:150/5;AMER:250/5\nat=[F]<AMER:35><EMEA:40>[L=75]"
+        );
+    }
+
+    #[test]
+    fn wt1_constructor_throw_lines_of_filter_corresponding_and_for_groups() {
+        let code = r#"
+CLASS zcx_wt1_err DEFINITION PUBLIC INHERITING FROM cx_static_check CREATE PUBLIC.
+ENDCLASS.
+CLASS zcx_wt1_err IMPLEMENTATION.
+ENDCLASS.
+
+CLASS zcl_wt1_ctor DEFINITION PUBLIC FINAL CREATE PUBLIC.
+  PUBLIC SECTION.
+    INTERFACES if_oo_adt_classrun.
+ENDCLASS.
+
+CLASS zcl_wt1_ctor IMPLEMENTATION.
+  METHOD if_oo_adt_classrun~main.
+    " 1. THROW inside COND and SWITCH
+    DATA(lv_ok) = COND i( WHEN 5 > 0 THEN 42 ELSE THROW zcx_wt1_err( text = 'neg' ) ).
+    DATA lv_c_msg TYPE string.
+    TRY.
+        DATA(lv_bad) = COND i( WHEN 0 > 1 THEN 1 ELSE THROW zcx_wt1_err( text = 'cond_boom' ) ).
+        out->write( lv_bad ).
+      CATCH zcx_wt1_err INTO DATA(lx1).
+        lv_c_msg = lx1->get_text( ).
+    ENDTRY.
+
+    DATA lv_s_msg TYPE string.
+    TRY.
+        DATA(lv_sw) = SWITCH string( 'Z'
+          WHEN 'A' THEN 'alpha'
+          ELSE THROW zcx_wt1_err( text = 'switch_boom' ) ).
+        out->write( lv_sw ).
+      CATCH zcx_wt1_err INTO DATA(lx2).
+        lv_s_msg = lx2->get_text( ).
+    ENDTRY.
+
+    " 2. VALUE #( ... ( LINES OF <itab> [FROM i] [TO j] ) ... )
+    TYPES tt_int TYPE STANDARD TABLE OF i WITH EMPTY KEY.
+    DATA(lt_mid) = VALUE tt_int( ( 10 ) ( 20 ) ( 30 ) ( 40 ) ).
+    DATA(lt_tail) = VALUE tt_int( ( 90 ) ( 99 ) ).
+    DATA(lt_merged) = VALUE tt_int( ( 1 ) ( LINES OF lt_mid FROM 2 TO 3 ) ( LINES OF lt_tail ) ).
+
+    " 3. Two-table FILTER #( <lt_src> [EXCEPT] IN <lt_filter> WHERE k1 = k2 [AND ...] )
+    TYPES: BEGIN OF ty_fl,
+             carrid TYPE c LENGTH 3,
+             connid TYPE i,
+             price  TYPE i,
+           END OF ty_fl.
+    TYPES tt_fl TYPE STANDARD TABLE OF ty_fl WITH NON-UNIQUE KEY carrid connid.
+    TYPES: BEGIN OF ty_allow,
+             carrid TYPE c LENGTH 3,
+           END OF ty_allow.
+    TYPES tt_allow TYPE SORTED TABLE OF ty_allow WITH UNIQUE KEY carrid.
+    TYPES: BEGIN OF ty_blk,
+             cid  TYPE c LENGTH 3,
+             cnum TYPE i,
+           END OF ty_blk.
+    TYPES tt_blk TYPE SORTED TABLE OF ty_blk WITH UNIQUE KEY cid cnum.
+
+    DATA(lt_src) = VALUE tt_fl(
+      ( carrid = 'LH' connid = 400 price = 500 )
+      ( carrid = 'AA' connid = 17  price = 300 )
+      ( carrid = 'LH' connid = 402 price = 600 )
+      ( carrid = 'UA' connid = 900 price = 400 )
+    ).
+    DATA(lt_allow) = VALUE tt_allow( ( carrid = 'LH' ) ( carrid = 'UA' ) ).
+    DATA(lt_in) = FILTER tt_fl( lt_src IN lt_allow WHERE carrid = carrid ).
+
+    DATA(lt_blk) = VALUE tt_blk( ( cid = 'LH' cnum = 402 ) ).
+    DATA(lt_ex) = FILTER tt_fl( lt_in EXCEPT IN lt_blk WHERE carrid = cid AND connid = cnum ).
+
+    " 4. CORRESPONDING #( <lt_a> FROM <lt_b> USING k1 = k2 [MAPPING ...] ) + DEEP
+    TYPES: BEGIN OF ty_ord,
+             ord_id    TYPE i,
+             cust_id   TYPE i,
+             cust_name TYPE string,
+             city      TYPE string,
+           END OF ty_ord.
+    TYPES tt_ord TYPE STANDARD TABLE OF ty_ord WITH EMPTY KEY.
+    TYPES: BEGIN OF ty_cust,
+             cust_id TYPE i,
+             name    TYPE string,
+             city    TYPE string,
+           END OF ty_cust.
+    TYPES tt_cust TYPE HASHED TABLE OF ty_cust WITH UNIQUE KEY cust_id.
+
+    DATA(lt_ord) = VALUE tt_ord(
+      ( ord_id = 1 cust_id = 10 )
+      ( ord_id = 2 cust_id = 20 )
+      ( ord_id = 3 cust_id = 99 )
+    ).
+    DATA(lt_cust) = VALUE tt_cust(
+      ( cust_id = 10 name = 'Acme'   city = 'Berlin' )
+      ( cust_id = 20 name = 'Globex' city = 'Walldorf' )
+    ).
+    DATA(lt_enriched) = CORRESPONDING tt_ord(
+      DEEP lt_ord FROM lt_cust USING cust_id = cust_id MAPPING cust_name = name ).
+
+    " 5. FOR ... INDEX INTO and FOR GROUPS ... GROUP BY in VALUE & REDUCE
+    TYPES: BEGIN OF ty_grp_out,
+             cat   TYPE string,
+             cnt   TYPE i,
+             total TYPE i,
+           END OF ty_grp_out.
+    TYPES tt_grp_out TYPE STANDARD TABLE OF ty_grp_out WITH EMPTY KEY.
+    DATA(lt_indexed) = VALUE string_table(
+      FOR ls_f IN lt_ex INDEX INTO lv_i ( |{ lv_i }:{ ls_f-carrid }-{ ls_f-connid }| ) ).
+    DATA(lt_grouped) = VALUE tt_grp_out(
+      FOR GROUPS grp OF ls_g IN lt_src
+      GROUP BY ( cat = ls_g-carrid size = GROUP SIZE )
+      ( cat   = grp-cat
+        cnt   = grp-size
+        total = REDUCE i( INIT s = 0 FOR m IN GROUP grp NEXT s += m-price ) ) ).
+    DATA(lv_gcount) = REDUCE i(
+      INIT gc = 0
+      FOR GROUPS g2 OF ls_g2 IN lt_src GROUP BY ls_g2-carrid
+      NEXT gc += 1 ).
+
+    out->write( |throw={ lv_ok }/{ lv_c_msg }/{ lv_s_msg } lines={ lines( lt_merged ) }:{ lt_merged[ 2 ] }:{ lt_merged[ 5 ] }| ).
+    out->write( |flt={ lines( lt_in ) }/{ lines( lt_ex ) } idx={ concat_lines_of( table = lt_indexed sep = ',' ) }| ).
+    out->write( |lkp={ lt_enriched[ 1 ]-cust_name }@{ lt_enriched[ 1 ]-city };{ lt_enriched[ 2 ]-cust_name }@{ lt_enriched[ 2 ]-city };{ lt_enriched[ 3 ]-cust_name }| ).
+    out->write( |grp={ lv_gcount }:{ lt_grouped[ 1 ]-cat }({ lt_grouped[ 1 ]-cnt })={ lt_grouped[ 1 ]-total }| ).
+  ENDMETHOD.
+ENDCLASS.
+"#;
+        let (_, res) = run_wt1_adt("zcl_wt1_ctor.clas.abap", code);
+        assert!(
+            res.runtime_error.is_none(),
+            "unexpected runtime error: {:?}",
+            res.runtime_error
+        );
+        assert_eq!(
+            res.console.plain_text(),
+            "throw=42/cond_boom/switch_boom lines=5:20:99\nflt=3/2 idx=1:LH-400,2:UA-900\nlkp=Acme@Berlin;Globex@Walldorf;\ngrp=3:LH(2)=1100"
+        );
+
+        // Also verify `THROW SHORTDUMP` inside SWITCH bypasses `CATCH cx_root`!
+        let (_, sd_res) = run_wt1_adt(
+            "zcl_wt1_sd.clas.abap",
+            r#"
+CLASS zcx_sd_test DEFINITION PUBLIC INHERITING FROM cx_no_check CREATE PUBLIC.
+ENDCLASS.
+CLASS zcx_sd_test IMPLEMENTATION.
+ENDCLASS.
+CLASS zcl_wt1_sd DEFINITION PUBLIC FINAL CREATE PUBLIC.
+  PUBLIC SECTION.
+    INTERFACES if_oo_adt_classrun.
+ENDCLASS.
+CLASS zcl_wt1_sd IMPLEMENTATION.
+  METHOD if_oo_adt_classrun~main.
+    TRY.
+        DATA(lv) = SWITCH i( 'X' WHEN 'A' THEN 1 ELSE THROW SHORTDUMP zcx_sd_test( text = 'sd_switch' ) ).
+        out->write( lv ).
+      CATCH cx_root.
+        out->write( 'MUST_NOT_CATCH' ).
+    ENDTRY.
+  ENDMETHOD.
+ENDCLASS.
+"#,
+        );
+        assert_eq!(sd_res.console.plain_text(), "");
+        let err = sd_res
+            .runtime_error
+            .expect("THROW SHORTDUMP must bypass CATCH cx_root");
+        assert_eq!(err.exception_class, "ZCX_SD_TEST");
+        assert_eq!(err.message, "sd_switch");
+    }
+
+    #[test]
+    fn wt1_rich_find_and_replace_pcre_results_submatches_and_tables() {
+        let code = r#"
+CLASS zcl_wt1_regex DEFINITION PUBLIC FINAL CREATE PUBLIC.
+  PUBLIC SECTION.
+    INTERFACES if_oo_adt_classrun.
+ENDCLASS.
+
+CLASS zcl_wt1_regex IMPLEMENTATION.
+  METHOD if_oo_adt_classrun~main.
+    " 1. FIND ALL OCCURRENCES OF PCRE ... RESULTS + SUBMATCHES + MATCH OFFSET/LENGTH/COUNT
+    DATA(lv_str) = |Order ab-101 and XY-202 done|.
+    FIND ALL OCCURRENCES OF PCRE '([A-Z]{2})-(\d{3})' IN lv_str
+      IGNORING CASE
+      RESULTS DATA(lt_res)
+      SUBMATCHES DATA(lv_g1) DATA(lv_g2)
+      MATCH OFFSET DATA(lv_off)
+      MATCH LENGTH DATA(lv_len)
+      MATCH COUNT DATA(lv_cnt).
+
+    DATA(ls_r1) = lt_res[ 1 ].
+    DATA(ls_r1_sm1) = ls_r1-submatches[ 1 ].
+    DATA(ls_r1_sm2) = ls_r1-submatches[ 2 ].
+
+    " 2. FIND FIRST OCCURRENCE OF PCRE ... IN TABLE ... RESULTS + SUBMATCHES + MATCH LINE
+    DATA(lt_lines) = VALUE string_table(
+      ( |no match here| )
+      ( |host=server01 port=8080| )
+      ( |port=9090| )
+    ).
+    FIND FIRST OCCURRENCE OF PCRE '(\w+)=(\d+)' IN TABLE lt_lines
+      IGNORING CASE
+      RESULTS DATA(ls_tmatch)
+      SUBMATCHES DATA(lv_k) DATA(lv_v)
+      MATCH LINE DATA(lv_ln)
+      MATCH OFFSET DATA(lv_to)
+      MATCH LENGTH DATA(lv_tl).
+
+    " 3. REPLACE ALL OCCURRENCES OF PCRE ... WITH backreferences + REPLACEMENT COUNT/OFFSET/LENGTH
+    DATA(lv_txt) = |item1 and ITEM22|.
+    REPLACE ALL OCCURRENCES OF PCRE '([a-z]+)(\d+)' IN lv_txt
+      WITH '$1#$2'
+      IGNORING CASE
+      REPLACEMENT COUNT DATA(lv_rc)
+      REPLACEMENT OFFSET DATA(lv_ro)
+      REPLACEMENT LENGTH DATA(lv_rl).
+
+    " 4. REPLACE ALL OCCURRENCES OF PCRE ... IN TABLE
+    DATA(lt_doc) = VALUE string_table(
+      ( |Foo and foo| )
+      ( |foobar stays, FOO changes| )
+    ).
+    REPLACE ALL OCCURRENCES OF PCRE '\bfoo\b' IN TABLE lt_doc
+      WITH 'bar'
+      IGNORING CASE
+      REPLACEMENT COUNT DATA(lv_tc).
+
+    out->write( |find={ lv_cnt }/{ lv_off }:{ lv_len }/{ lv_g1 }-{ lv_g2 } r1={ ls_r1-offset }:{ ls_r1-length }({ ls_r1_sm1-offset }:{ ls_r1_sm1-length },{ ls_r1_sm2-offset }:{ ls_r1_sm2-length })| ).
+    out->write( |tfind={ lv_ln }/{ ls_tmatch-line }:{ lv_to }:{ lv_tl }/{ lv_k }={ lv_v }| ).
+    out->write( |rep=[{ lv_txt }] { lv_rc }/{ lv_ro }:{ lv_rl }| ).
+    out->write( |trep={ lv_tc }/[{ lt_doc[ 1 ] }];[{ lt_doc[ 2 ] }]| ).
+  ENDMETHOD.
+ENDCLASS.
+"#;
+        let (_, res) = run_wt1_adt("zcl_wt1_regex.clas.abap", code);
+        assert!(
+            res.runtime_error.is_none(),
+            "unexpected runtime error: {:?}",
+            res.runtime_error
+        );
+        assert_eq!(
+            res.console.plain_text(),
+            "find=2/17:6/XY-202 r1=6:6(6:2,9:3)\ntfind=2/2:14:9/port=8080\nrep=[item#1 and ITEM#22] 2/11:7\ntrep=3/[bar and bar];[foobar stays, bar changes]"
+        );
+    }
+
+    #[test]
+    fn wt1_dynamic_oo_and_exceptions_message_shortdump_before_unwind() {
+        let code = r#"
+CLASS zcx_wt1_msg DEFINITION PUBLIC INHERITING FROM cx_static_check CREATE PUBLIC.
+ENDCLASS.
+CLASS zcx_wt1_msg IMPLEMENTATION.
+ENDCLASS.
+
+CLASS zcx_wt1_res DEFINITION PUBLIC INHERITING FROM cx_static_check CREATE PUBLIC.
+ENDCLASS.
+CLASS zcx_wt1_res IMPLEMENTATION.
+ENDCLASS.
+
+CLASS zcl_wt1_worker DEFINITION PUBLIC CREATE PUBLIC.
+  PUBLIC SECTION.
+    DATA mv_val TYPE i.
+    METHODS constructor IMPORTING iv_seed TYPE i DEFAULT 1.
+    METHODS compute
+      IMPORTING iv_add TYPE i
+      EXPORTING ev_dbl TYPE i
+      CHANGING  cv_acc TYPE i
+      RETURNING VALUE(rv_res) TYPE i.
+    METHODS run_resumable
+      RETURNING VALUE(rv_trace) TYPE string
+      RAISING RESUMABLE(zcx_wt1_res).
+    CLASS-METHODS static_mul
+      IMPORTING iv_a TYPE i iv_b TYPE i
+      RETURNING VALUE(rv_p) TYPE i.
+ENDCLASS.
+
+CLASS zcl_wt1_worker IMPLEMENTATION.
+  METHOD constructor.
+    mv_val = iv_seed.
+  ENDMETHOD.
+  METHOD compute.
+    mv_val += iv_add.
+    ev_dbl = mv_val * 2.
+    cv_acc += mv_val.
+    rv_res = mv_val.
+  ENDMETHOD.
+  METHOD run_resumable.
+    DATA(lv_step) = `before`.
+    RAISE RESUMABLE EXCEPTION TYPE zcx_wt1_res EXPORTING text = 'soft_warn'.
+    lv_step &&= `_after`.
+    rv_trace = lv_step.
+  ENDMETHOD.
+  METHOD static_mul.
+    rv_p = iv_a * iv_b.
+  ENDMETHOD.
+ENDCLASS.
+
+CLASS zcl_wt1_dynoo DEFINITION PUBLIC FINAL CREATE PUBLIC.
+  PUBLIC SECTION.
+    INTERFACES if_oo_adt_classrun.
+ENDCLASS.
+
+CLASS zcl_wt1_dynoo IMPLEMENTATION.
+  METHOD if_oo_adt_classrun~main.
+    " 1. Dynamic ASSIGN (lv_name) TO <fs> and ASSIGN lo->(lv_attr) TO <fs>
+    DATA lv_target TYPE i VALUE 10.
+    DATA(lv_vname) = 'LV_TARGET'.
+    ASSIGN (lv_vname) TO FIELD-SYMBOL(<lv_dyn>).
+    <lv_dyn> = 25.
+
+    " 2. Dynamic CREATE OBJECT TYPE (lv_cls) EXPORTING ... & PARAMETER-TABLE
+    DATA(lv_cls) = 'ZCL_WT1_WORKER'.
+    DATA lo_obj TYPE REF TO object.
+    CREATE OBJECT lo_obj TYPE (lv_cls) EXPORTING iv_seed = 7.
+
+    " Also test CREATE OBJECT ... TYPE (lv_cls) PARAMETER-TABLE ...
+    DATA(lv_seed2) = 50.
+    DATA(lt_ctor_ptab) = VALUE abap_parmbind_tab(
+      ( name = 'IV_SEED' kind = cl_abap_objectdescr=>exporting value = REF #( lv_seed2 ) )
+    ).
+    DATA lo_obj2 TYPE REF TO object.
+    CREATE OBJECT lo_obj2 TYPE (lv_cls) PARAMETER-TABLE lt_ctor_ptab.
+    ASSIGN lo_obj2->('MV_VAL') TO FIELD-SYMBOL(<lv_v2>).
+
+    DATA(lv_aname) = 'MV_VAL'.
+    ASSIGN lo_obj->(lv_aname) TO FIELD-SYMBOL(<lv_attr>).
+    <lv_attr> += 3.
+
+    " 3. Dynamic CALL METHOD lo->(lv_meth) PARAMETER-TABLE ...
+    DATA(lv_add) = 5.
+    DATA lv_dbl TYPE i.
+    DATA lv_acc TYPE i VALUE 100.
+    DATA lv_ret TYPE i.
+    DATA(lt_ptab) = VALUE abap_parmbind_tab(
+      ( name = 'IV_ADD' kind = cl_abap_objectdescr=>exporting value = REF #( lv_add ) )
+      ( name = 'EV_DBL' kind = cl_abap_objectdescr=>importing value = REF #( lv_dbl ) )
+      ( name = 'CV_ACC' kind = cl_abap_objectdescr=>changing  value = REF #( lv_acc ) )
+      ( name = 'RV_RES' kind = cl_abap_objectdescr=>receiving value = REF #( lv_ret ) )
+    ).
+    DATA(lv_meth) = 'COMPUTE'.
+    CALL METHOD lo_obj->(lv_meth) PARAMETER-TABLE lt_ptab.
+
+    " 4. Dynamic static CALL METHOD (lv_cls)=>(lv_smeth) PARAMETER-TABLE ...
+    DATA(lv_a) = 6.
+    DATA(lv_b) = 7.
+    DATA lv_prod TYPE i.
+    DATA(lt_sptab) = VALUE abap_parmbind_tab(
+      ( name = 'IV_A' kind = cl_abap_objectdescr=>exporting value = REF #( lv_a ) )
+      ( name = 'IV_B' kind = cl_abap_objectdescr=>exporting value = REF #( lv_b ) )
+      ( name = 'RV_P' kind = cl_abap_objectdescr=>receiving value = REF #( lv_prod ) )
+    ).
+    DATA(lv_smeth) = 'STATIC_MUL'.
+    CALL METHOD (lv_cls)=>(lv_smeth) PARAMETER-TABLE lt_sptab.
+
+    " 5. RAISE EXCEPTION ... MESSAGE ID/TYPE/NUMBER, MESSAGE e001(zmsg), and USING MESSAGE
+    DATA lv_m1 TYPE string.
+    TRY.
+        RAISE EXCEPTION TYPE zcx_wt1_msg MESSAGE ID 'ZAPP' TYPE 'E' NUMBER '042' WITH 'ORDER' '99'.
+      CATCH zcx_wt1_msg INTO DATA(lx_m1).
+        lv_m1 = lx_m1->get_text( ).
+    ENDTRY.
+
+    DATA lv_m2 TYPE string.
+    TRY.
+        RAISE EXCEPTION TYPE zcx_wt1_msg MESSAGE e001(zmsg) WITH 'FOO' 'BAR'.
+      CATCH zcx_wt1_msg INTO DATA(lx_m2).
+        lv_m2 = lx_m2->get_text( ).
+    ENDTRY.
+
+    DATA lv_m3 TYPE string.
+    sy-msgid = 'ZSYS'.
+    sy-msgty = 'W'.
+    sy-msgno = '123'.
+    sy-msgv1 = 'WARN1'.
+    sy-msgv2 = ''.
+    TRY.
+        RAISE EXCEPTION TYPE zcx_wt1_msg USING MESSAGE.
+      CATCH zcx_wt1_msg INTO DATA(lx_m3).
+        lv_m3 = lx_m3->get_text( ).
+    ENDTRY.
+
+    " 6. CATCH BEFORE UNWIND + RESUME (preserves raising method's stack frame & resumes right after RAISE!)
+    DATA(lo_w) = NEW zcl_wt1_worker( ).
+    DATA lv_res_caught TYPE string.
+    DATA lv_trace TYPE string.
+    TRY.
+        lv_trace = lo_w->run_resumable( ).
+      CATCH BEFORE UNWIND zcx_wt1_res INTO DATA(lx_r).
+        lv_res_caught = |{ lx_r->get_text( ) }:{ lx_r->is_resumable }|.
+        RESUME.
+    ENDTRY.
+
+    out->write( |dyn={ lv_target }/{ lv_ret }/{ lv_dbl }/{ lv_acc }/{ lv_prod }/{ <lv_v2> }| ).
+    out->write( |msg={ lv_m1 };{ lv_m2 };{ lv_m3 }| ).
+    out->write( |bu={ lv_res_caught }->{ lv_trace }| ).
+  ENDMETHOD.
+ENDCLASS.
+"#;
+        let (_, res) = run_wt1_adt("zcl_wt1_dynoo.clas.abap", code);
+        assert!(
+            res.runtime_error.is_none(),
+            "unexpected runtime error: {:?}",
+            res.runtime_error
+        );
+        assert_eq!(
+            res.console.plain_text(),
+            "dyn=25/15/30/115/42/50\nmsg=E042(ZAPP): ORDER 99;E001(ZMSG): FOO BAR;W123(ZSYS): WARN1\nbu=soft_warn:X->before_after"
+        );
+
+        // 7. Verify `RAISE SHORTDUMP TYPE ...` bypasses `CATCH cx_root`!
+        let (_, sd_res) = run_wt1_adt(
+            "zcl_wt1_shortdump.clas.abap",
+            r#"
+CLASS zcx_wt1_fatal DEFINITION PUBLIC INHERITING FROM cx_no_check CREATE PUBLIC.
+ENDCLASS.
+CLASS zcx_wt1_fatal IMPLEMENTATION.
+ENDCLASS.
+CLASS zcl_wt1_shortdump DEFINITION PUBLIC FINAL CREATE PUBLIC.
+  PUBLIC SECTION.
+    INTERFACES if_oo_adt_classrun.
+ENDCLASS.
+CLASS zcl_wt1_shortdump IMPLEMENTATION.
+  METHOD if_oo_adt_classrun~main.
+    TRY.
+        RAISE SHORTDUMP TYPE zcx_wt1_fatal EXPORTING text = 'unrecoverable_dump'.
+      CATCH cx_root.
+        out->write( 'SHOULD_NOT_RUN' ).
+    ENDTRY.
+  ENDMETHOD.
+ENDCLASS.
+"#,
+        );
+        assert_eq!(sd_res.console.plain_text(), "");
+        let err = sd_res
+            .runtime_error
+            .expect("RAISE SHORTDUMP must bypass CATCH cx_root");
+        assert_eq!(err.exception_class, "ZCX_WT1_FATAL");
+        assert_eq!(err.message, "unrecoverable_dump");
     }
 }

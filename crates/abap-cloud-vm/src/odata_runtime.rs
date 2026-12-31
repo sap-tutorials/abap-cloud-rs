@@ -925,9 +925,12 @@ impl Vm<'_> {
                 }
             }
 
-            // Emit CSDL 4.0 `<Annotations>` from merged DDLS + DDLX `ui_metadata` & DraftRoot!
+            // Emit CSDL 4.0 `<Annotations>` from merged DDLS + DDLX `ui_metadata`, DraftRoot & RAP Side Effects!
             let ui_meta = self.program.ui_metadata.get(&ex.entity_name);
-            if with_draft || ui_meta.is_some() {
+            let side_effects: &[abap_cloud_hir::RapSideEffectDef] = bdef_ent
+                .map(|(_, eb)| eb.side_effects.as_slice())
+                .unwrap_or(&[]);
+            if with_draft || ui_meta.is_some() || !side_effects.is_empty() {
                 append_csdl_annotations(
                     &mut annotations_xml,
                     &ns,
@@ -935,6 +938,7 @@ impl Vm<'_> {
                     &type_name,
                     with_draft,
                     ui_meta,
+                    side_effects,
                     &disp,
                 );
             }
@@ -990,9 +994,11 @@ impl Vm<'_> {
             projections: vec![SelectItem::AllColumns],
             where_clause: None,
             group_by: Vec::new(),
+            grouping_sets: Vec::new(),
             having: None,
             order_by: Vec::new(),
             up_to_rows: None,
+            offset: None,
             unions: Vec::new(),
         };
         self.push_host_frame("__ODATA", HashMap::new(), loc.clone());
@@ -2266,6 +2272,122 @@ fn xml_escape(s: &str) -> String {
         .replace('"', "&quot;")
 }
 
+fn write_side_effect_record(
+    out: &mut String,
+    sources: &[abap_cloud_hir::RapSideEffectSource],
+    targets: &[abap_cloud_hir::RapSideEffectTarget],
+    disp: &HashMap<String, String>,
+) {
+    use abap_cloud_hir::{RapSideEffectSource as Src, RapSideEffectTarget as Tgt};
+    let _ = writeln!(
+        out,
+        r#"          <Record Type="com.sap.vocabularies.Common.v1.SideEffectsType">"#
+    );
+
+    let src_props: Vec<String> = sources
+        .iter()
+        .filter_map(|s| match s {
+            Src::Field(f) => Some(format_odata_prop_name(f, disp, "X")),
+            _ => None,
+        })
+        .collect();
+    if !src_props.is_empty() {
+        let _ = writeln!(
+            out,
+            r#"            <PropertyValue Property="SourceProperties"><Collection>"#
+        );
+        for p in &src_props {
+            let _ = writeln!(
+                out,
+                r#"              <PropertyPath>{}</PropertyPath>"#,
+                xml_escape(p)
+            );
+        }
+        let _ = writeln!(out, r#"            </Collection></PropertyValue>"#);
+    }
+
+    let src_entities: Vec<&str> = sources
+        .iter()
+        .filter_map(|s| match s {
+            Src::Entity(e) => Some(e.as_str()),
+            _ => None,
+        })
+        .collect();
+    if !src_entities.is_empty() {
+        let _ = writeln!(
+            out,
+            r#"            <PropertyValue Property="SourceEntities"><Collection>"#
+        );
+        for e in &src_entities {
+            let _ = writeln!(
+                out,
+                r#"              <NavigationPropertyPath>{}</NavigationPropertyPath>"#,
+                xml_escape(e)
+            );
+        }
+        let _ = writeln!(out, r#"            </Collection></PropertyValue>"#);
+    }
+
+    let mut tgt_props: Vec<String> = Vec::new();
+    let mut tgt_entities: Vec<String> = Vec::new();
+    let mut has_messages = false;
+    for t in targets {
+        match t {
+            Tgt::Field(f) => tgt_props.push(format_odata_prop_name(f, disp, "X")),
+            Tgt::Entity(e) => tgt_entities.push(e.clone()),
+            Tgt::SelfEntity => tgt_entities.push(String::new()),
+            Tgt::Permissions(detail) => {
+                if let Some(d) = detail {
+                    tgt_props.push(format!("__OperationControl:{d}"));
+                } else {
+                    tgt_props.push("__OperationControl".into());
+                }
+            }
+            Tgt::Messages => has_messages = true,
+        }
+    }
+
+    if !tgt_props.is_empty() {
+        let _ = writeln!(
+            out,
+            r#"            <PropertyValue Property="TargetProperties"><Collection>"#
+        );
+        for p in &tgt_props {
+            let _ = writeln!(out, r#"              <String>{}</String>"#, xml_escape(p));
+        }
+        let _ = writeln!(out, r#"            </Collection></PropertyValue>"#);
+    }
+
+    if !tgt_entities.is_empty() {
+        let _ = writeln!(
+            out,
+            r#"            <PropertyValue Property="TargetEntities"><Collection>"#
+        );
+        for e in &tgt_entities {
+            if e.is_empty() {
+                let _ = writeln!(out, r#"              <NavigationPropertyPath/>"#);
+            } else {
+                let _ = writeln!(
+                    out,
+                    r#"              <NavigationPropertyPath>{}</NavigationPropertyPath>"#,
+                    xml_escape(e)
+                );
+            }
+        }
+        let _ = writeln!(out, r#"            </Collection></PropertyValue>"#);
+    }
+
+    if has_messages {
+        let _ = writeln!(
+            out,
+            r#"            <PropertyValue Property="EffectTypes" EnumMember="com.sap.vocabularies.Common.v1.EffectType/ValidationMessage"/>"#
+        );
+    }
+
+    let _ = writeln!(out, r#"          </Record>"#);
+}
+
+#[allow(clippy::too_many_arguments)]
 fn append_csdl_annotations(
     out: &mut String,
     ns: &str,
@@ -2273,6 +2395,7 @@ fn append_csdl_annotations(
     type_name: &str,
     with_draft: bool,
     ui_meta: Option<&EntityUiMetadata>,
+    side_effects: &[abap_cloud_hir::RapSideEffectDef],
     disp: &HashMap<String, String>,
 ) {
     if with_draft {
@@ -2302,10 +2425,64 @@ fn append_csdl_annotations(
         let _ = writeln!(out, r#"      </Annotations>"#);
     }
 
+    // Separate entity-level side effects (field/entity/event) from bound action side effects
+    let mut entity_se = Vec::new();
+    let mut action_se = Vec::new();
+    for se in side_effects {
+        let has_action_src = se.sources.iter().any(|s| {
+            matches!(
+                s,
+                abap_cloud_hir::RapSideEffectSource::Action(_)
+                    | abap_cloud_hir::RapSideEffectSource::DetermineAction(_)
+            )
+        });
+        if has_action_src {
+            action_se.push(se);
+        } else {
+            entity_se.push(se);
+        }
+    }
+
+    // Emit bound action `com.sap.vocabularies.Common.v1.SideEffects` annotations
+    for se in &action_se {
+        for src in &se.sources {
+            let act_name = match src {
+                abap_cloud_hir::RapSideEffectSource::Action(a)
+                | abap_cloud_hir::RapSideEffectSource::DetermineAction(a) => a,
+                _ => continue,
+            };
+            let _ = writeln!(
+                out,
+                r#"      <Annotations Target="{ns}.{act_name}({ns}.{type_name})">"#
+            );
+            let _ = writeln!(
+                out,
+                r#"        <Annotation Term="com.sap.vocabularies.Common.v1.SideEffects">"#
+            );
+            write_side_effect_record(out, &[], &se.targets, disp);
+            let _ = writeln!(out, r#"        </Annotation>"#);
+            let _ = writeln!(out, r#"      </Annotations>"#);
+        }
+    }
+
+    if ui_meta.is_none() && entity_se.is_empty() {
+        return;
+    }
+    let _ = writeln!(out, r#"      <Annotations Target="{ns}.{type_name}">"#);
+
+    for (se_idx, se) in entity_se.iter().enumerate() {
+        let _ = writeln!(
+            out,
+            r#"        <Annotation Term="com.sap.vocabularies.Common.v1.SideEffects" Qualifier="SideEffect_{se_idx}">"#
+        );
+        write_side_effect_record(out, &se.sources, &se.targets, disp);
+        let _ = writeln!(out, r#"        </Annotation>"#);
+    }
+
     let Some(ui) = ui_meta else {
+        let _ = writeln!(out, r#"      </Annotations>"#);
         return;
     };
-    let _ = writeln!(out, r#"      <Annotations Target="{ns}.{type_name}">"#);
 
     if let Some(hi) = &ui.header_info {
         let _ = writeln!(

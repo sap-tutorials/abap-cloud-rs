@@ -114,11 +114,280 @@ pub fn builtin_type_by_name(up: &str) -> Option<AbapType> {
             unique: false,
             secondary_keys: Vec::new(),
         }))),
+        "ABAP_COMPONENTDESCR" => Some(AbapType::Struct(Rc::new(StructType {
+            name: Some("ABAP_COMPONENTDESCR".into()),
+            fields: vec![
+                StructField {
+                    name: "NAME".into(),
+                    ty: AbapType::String,
+                },
+                StructField {
+                    name: "TYPE".into(),
+                    ty: AbapType::ObjRef("CL_ABAP_DATADESCR".into()),
+                },
+                StructField {
+                    name: "AS_INCLUDE".into(),
+                    ty: AbapType::Bool,
+                },
+                StructField {
+                    name: "SUFFIX".into(),
+                    ty: AbapType::String,
+                },
+            ],
+        }))),
+        "ABAP_COMPONENT_TAB" | "CL_ABAP_STRUCTDESCR=>COMPONENT_TABLE" => {
+            let row_st = Rc::new(StructType {
+                name: Some("ABAP_COMPONENTDESCR".into()),
+                fields: vec![
+                    StructField {
+                        name: "NAME".into(),
+                        ty: AbapType::String,
+                    },
+                    StructField {
+                        name: "TYPE".into(),
+                        ty: AbapType::ObjRef("CL_ABAP_DATADESCR".into()),
+                    },
+                    StructField {
+                        name: "AS_INCLUDE".into(),
+                        ty: AbapType::Bool,
+                    },
+                    StructField {
+                        name: "SUFFIX".into(),
+                        ty: AbapType::String,
+                    },
+                ],
+            });
+            Some(AbapType::Table(Rc::new(TableType {
+                kind: TableKind::Standard,
+                row_type: AbapType::Struct(row_st),
+                key_fields: Vec::new(),
+                unique: false,
+                secondary_keys: Vec::new(),
+            })))
+        }
+        "CL_ABAP_CORRESPONDING=>MAPPING_LINE" => Some(AbapType::Struct(Rc::new(StructType {
+            name: Some("MAPPING_LINE".into()),
+            fields: vec![
+                StructField {
+                    name: "LEVEL".into(),
+                    ty: AbapType::Int4,
+                },
+                StructField {
+                    name: "KIND".into(),
+                    ty: AbapType::Int4,
+                },
+                StructField {
+                    name: "SRCNAME".into(),
+                    ty: AbapType::String,
+                },
+                StructField {
+                    name: "DSTNAME".into(),
+                    ty: AbapType::String,
+                },
+            ],
+        }))),
+        "CL_ABAP_CORRESPONDING=>MAPPING_TABLE" => {
+            let row_st = Rc::new(StructType {
+                name: Some("MAPPING_LINE".into()),
+                fields: vec![
+                    StructField {
+                        name: "LEVEL".into(),
+                        ty: AbapType::Int4,
+                    },
+                    StructField {
+                        name: "KIND".into(),
+                        ty: AbapType::Int4,
+                    },
+                    StructField {
+                        name: "SRCNAME".into(),
+                        ty: AbapType::String,
+                    },
+                    StructField {
+                        name: "DSTNAME".into(),
+                        ty: AbapType::String,
+                    },
+                ],
+            });
+            Some(AbapType::Table(Rc::new(TableType {
+                kind: TableKind::Standard,
+                row_type: AbapType::Struct(row_st),
+                key_fields: Vec::new(),
+                unique: false,
+                secondary_keys: Vec::new(),
+            })))
+        }
+        "CL_ABAP_ZIP=>T_FILE" => Some(AbapType::Struct(Rc::new(StructType {
+            name: Some("T_FILE".into()),
+            fields: vec![
+                StructField {
+                    name: "NAME".into(),
+                    ty: AbapType::String,
+                },
+                StructField {
+                    name: "DATE".into(),
+                    ty: AbapType::Date,
+                },
+                StructField {
+                    name: "TIME".into(),
+                    ty: AbapType::Time,
+                },
+                StructField {
+                    name: "SIZE".into(),
+                    ty: AbapType::Int4,
+                },
+            ],
+        }))),
+        "CL_ABAP_ZIP=>T_FILES" => {
+            let row_st = Rc::new(StructType {
+                name: Some("T_FILE".into()),
+                fields: vec![
+                    StructField {
+                        name: "NAME".into(),
+                        ty: AbapType::String,
+                    },
+                    StructField {
+                        name: "DATE".into(),
+                        ty: AbapType::Date,
+                    },
+                    StructField {
+                        name: "TIME".into(),
+                        ty: AbapType::Time,
+                    },
+                    StructField {
+                        name: "SIZE".into(),
+                        ty: AbapType::Int4,
+                    },
+                ],
+            });
+            Some(AbapType::Table(Rc::new(TableType {
+                kind: TableKind::Standard,
+                row_type: AbapType::Struct(row_st),
+                key_fields: Vec::new(),
+                unique: false,
+                secondary_keys: Vec::new(),
+            })))
+        }
+        "SUBMATCH_RESULT" => Some(submatch_result_type()),
+        "SUBMATCH_RESULT_TAB" => Some(AbapType::Table(Rc::new(TableType {
+            kind: TableKind::Standard,
+            row_type: submatch_result_type(),
+            key_fields: Vec::new(),
+            unique: false,
+            secondary_keys: Vec::new(),
+        }))),
+        "MATCH_RESULT" => Some(match_result_type()),
+        "MATCH_RESULT_TAB" => Some(AbapType::Table(Rc::new(TableType {
+            kind: TableKind::Standard,
+            row_type: match_result_type(),
+            key_fields: Vec::new(),
+            unique: false,
+            secondary_keys: Vec::new(),
+        }))),
+        "ABAP_PARMBIND" => Some(abap_parmbind_type()),
+        "ABAP_PARMBIND_TAB" => Some(AbapType::Table(Rc::new(TableType {
+            kind: TableKind::Hashed,
+            row_type: abap_parmbind_type(),
+            key_fields: vec!["NAME".into()],
+            unique: true,
+            secondary_keys: Vec::new(),
+        }))),
+        "ABAP_EXCPBIND" => Some(abap_excpbind_type()),
+        "ABAP_EXCPBIND_TAB" => Some(AbapType::Table(Rc::new(TableType {
+            kind: TableKind::Hashed,
+            row_type: abap_excpbind_type(),
+            key_fields: vec!["NAME".into()],
+            unique: true,
+            secondary_keys: Vec::new(),
+        }))),
         "ANY" | "DATA" | "NUMERIC" | "SIMPLE" | "INDEX TABLE" | "ANY TABLE" | "STANDARD TABLE" => {
             Some(AbapType::Any)
         }
         _ => None,
     }
+}
+
+#[must_use]
+pub fn submatch_result_type() -> AbapType {
+    AbapType::Struct(Rc::new(StructType {
+        name: Some("SUBMATCH_RESULT".into()),
+        fields: vec![
+            StructField {
+                name: "OFFSET".into(),
+                ty: AbapType::Int4,
+            },
+            StructField {
+                name: "LENGTH".into(),
+                ty: AbapType::Int4,
+            },
+        ],
+    }))
+}
+
+#[must_use]
+pub fn match_result_type() -> AbapType {
+    AbapType::Struct(Rc::new(StructType {
+        name: Some("MATCH_RESULT".into()),
+        fields: vec![
+            StructField {
+                name: "LINE".into(),
+                ty: AbapType::Int4,
+            },
+            StructField {
+                name: "OFFSET".into(),
+                ty: AbapType::Int4,
+            },
+            StructField {
+                name: "LENGTH".into(),
+                ty: AbapType::Int4,
+            },
+            StructField {
+                name: "SUBMATCHES".into(),
+                ty: AbapType::Table(Rc::new(TableType {
+                    kind: TableKind::Standard,
+                    row_type: submatch_result_type(),
+                    key_fields: Vec::new(),
+                    unique: false,
+                    secondary_keys: Vec::new(),
+                })),
+            },
+        ],
+    }))
+}
+
+fn abap_parmbind_type() -> AbapType {
+    AbapType::Struct(Rc::new(StructType {
+        name: Some("ABAP_PARMBIND".into()),
+        fields: vec![
+            StructField {
+                name: "NAME".into(),
+                ty: AbapType::String,
+            },
+            StructField {
+                name: "KIND".into(),
+                ty: AbapType::Char(1),
+            },
+            StructField {
+                name: "VALUE".into(),
+                ty: AbapType::DataRef(Box::new(AbapType::Any)),
+            },
+        ],
+    }))
+}
+
+fn abap_excpbind_type() -> AbapType {
+    AbapType::Struct(Rc::new(StructType {
+        name: Some("ABAP_EXCPBIND".into()),
+        fields: vec![
+            StructField {
+                name: "NAME".into(),
+                ty: AbapType::String,
+            },
+            StructField {
+                name: "VALUE".into(),
+                ty: AbapType::Int4,
+            },
+        ],
+    }))
 }
 
 /// Parses a `TYPE ...` clause starting *after* the `TYPE` keyword from `toks`.
@@ -210,57 +479,93 @@ pub fn parse_type_spec_tokens(
     }
 
     // RAP Derived Types:
-    // - `TABLE FOR (CREATE | UPDATE | DELETE | READ IMPORT | READ RESULT | READ CHANGES | ACTION IMPORT | ACTION RESULT | KEY OF) <Entity>[~<Action>]`
-    // - `STRUCTURE FOR (CREATE | UPDATE | READ RESULT | READ CHANGES | ...) <Entity>`
+    // - `TABLE FOR (CREATE | UPDATE | DELETE | READ IMPORT | READ RESULT | READ CHANGES | ACTION IMPORT | ACTION RESULT | KEY OF | EVENT | HIERARCHY | PERMISSIONS RESULT | INSTANCE FEATURES | INSTANCE AUTHORIZATION) <Entity>[~<Action|Event>]`
+    // - `STRUCTURE FOR (CREATE | UPDATE | READ RESULT | READ CHANGES | ACTION IMPORT | ACTION RESULT | EVENT | HIERARCHY | PERMISSIONS REQUEST | PERMISSIONS RESULT | GLOBAL AUTHORIZATION | ...) <Entity>`
     // - `RESPONSE FOR (MAPPED | FAILED | REPORTED) [EARLY | LATE] <RootEntity>`
     if (kw_at(toks, idx, "TABLE") || kw_at(toks, idx, "STRUCTURE")) && kw_at(toks, idx + 1, "FOR") {
         let is_table = kw_at(toks, idx, "TABLE");
         let mut cur = idx + 2;
         let prefix = if is_table { "TABLE_FOR" } else { "STRUCT_FOR" };
-        let op_key = if kw_at(toks, cur, "CREATE") {
+        let (op_key, fallback_key) = if kw_at(toks, cur, "CREATE") {
             cur += 1;
-            format!("{prefix}_CREATE")
+            (format!("{prefix}_CREATE"), None)
         } else if kw_at(toks, cur, "UPDATE") {
             cur += 1;
-            format!("{prefix}_UPDATE")
+            (format!("{prefix}_UPDATE"), None)
         } else if kw_at(toks, cur, "DELETE") {
             cur += 1;
-            "TABLE_FOR_DELETE".into()
+            (format!("{prefix}_DELETE"), Some(format!("{prefix}_KEY")))
         } else if kw_at(toks, cur, "READ") && kw_at(toks, cur + 1, "IMPORT") {
             cur += 2;
-            "TABLE_FOR_READ_IMPORT".into()
+            (
+                format!("{prefix}_READ_IMPORT"),
+                Some(format!("{prefix}_KEY")),
+            )
         } else if kw_at(toks, cur, "READ") && kw_at(toks, cur + 1, "CHANGES") {
             cur += 2;
-            format!("{prefix}_READ_CHANGES")
+            (format!("{prefix}_READ_CHANGES"), None)
         } else if kw_at(toks, cur, "READ") && kw_at(toks, cur + 1, "LINK") {
             cur += 2;
-            format!("{prefix}_READ_LINK")
+            (format!("{prefix}_READ_LINK"), None)
         } else if kw_at(toks, cur, "READ") && kw_at(toks, cur + 1, "RESULT") {
             cur += 2;
-            format!("{prefix}_READ_RESULT")
+            (format!("{prefix}_READ_RESULT"), None)
         } else if kw_at(toks, cur, "ACTION") && kw_at(toks, cur + 1, "IMPORT") {
             cur += 2;
-            "TABLE_FOR_KEY".into()
+            (
+                format!("{prefix}_ACTION_IMPORT"),
+                Some(format!("{prefix}_KEY")),
+            )
         } else if kw_at(toks, cur, "ACTION") && kw_at(toks, cur + 1, "RESULT") {
             cur += 2;
-            "TABLE_FOR_ACTION_RESULT".into()
+            (format!("{prefix}_ACTION_RESULT"), None)
+        } else if kw_at(toks, cur, "EVENT") {
+            cur += 1;
+            (format!("{prefix}_EVENT"), Some(format!("{prefix}_KEY")))
+        } else if kw_at(toks, cur, "HIERARCHY") {
+            cur += 1;
+            (format!("{prefix}_HIERARCHY"), None)
+        } else if kw_at(toks, cur, "PERMISSIONS") && kw_at(toks, cur + 1, "REQUEST") {
+            cur += 2;
+            ("STRUCT_FOR_PERMISSIONS_REQUEST".into(), None)
+        } else if kw_at(toks, cur, "PERMISSIONS") && kw_at(toks, cur + 1, "RESULT") {
+            cur += 2;
+            (format!("{prefix}_PERMISSIONS_RESULT"), None)
+        } else if kw_at(toks, cur, "INSTANCE") && kw_at(toks, cur + 1, "FEATURES") {
+            cur += 2;
+            ("TABLE_FOR_INSTANCE_FEATURES".into(), None)
+        } else if kw_at(toks, cur, "INSTANCE") && kw_at(toks, cur + 1, "AUTHORIZATION") {
+            cur += 2;
+            ("TABLE_FOR_INSTANCE_AUTHORIZATION".into(), None)
+        } else if kw_at(toks, cur, "GLOBAL") && kw_at(toks, cur + 1, "AUTHORIZATION") {
+            cur += 2;
+            ("STRUCT_FOR_GLOBAL_AUTHORIZATION".into(), None)
+        } else if kw_at(toks, cur, "REQUESTED") && kw_at(toks, cur + 1, "FEATURES") {
+            cur += 2;
+            ("STRUCT_FOR_REQUESTED_FEATURES".into(), None)
         } else if kw_at(toks, cur, "KEY") && kw_at(toks, cur + 1, "OF") {
             cur += 2;
-            "TABLE_FOR_KEY".into()
+            (format!("{prefix}_KEY"), None)
         } else {
-            "TABLE_FOR_READ_RESULT".into()
+            (format!("{prefix}_READ_RESULT"), None)
         };
 
         let (raw_ent, next_c) = read_qualified_name(toks, cur);
-        // Normalize `root\\alias` -> `root\alias` and strip optional `~actionName` suffix
+        // Normalize `root\\alias` -> `root\alias` and strip optional `~actionName` suffix for fallback
         let ent_up = raw_ent.replace("\\\\", "\\").to_ascii_uppercase();
         let base_ent = ent_up
             .split_once('~')
             .map_or(ent_up.as_str(), |(lhs, _)| lhs);
-        let lookup = format!("RAP::{op_key}::{base_ent}");
+        let lookup_exact = format!("RAP::{op_key}::{ent_up}");
+        let lookup_base = format!("RAP::{op_key}::{base_ent}");
         let resolved = scope
-            .resolve_named(&format!("RAP::{op_key}::{ent_up}"))
-            .or_else(|| scope.resolve_named(&lookup))
+            .resolve_named(&lookup_exact)
+            .or_else(|| scope.resolve_named(&lookup_base))
+            .or_else(|| {
+                fallback_key
+                    .as_deref()
+                    .and_then(|fk| scope.resolve_named(&format!("RAP::{fk}::{base_ent}")))
+            })
             .unwrap_or(AbapType::Any);
         return (resolved, next_c);
     }
@@ -773,19 +1078,26 @@ pub fn read_component_ident(toks: &[SyntaxToken], mut idx: usize) -> (String, us
 pub fn read_qualified_name(toks: &[SyntaxToken], mut idx: usize) -> (String, usize) {
     let (mut name, next_i) = read_component_ident(toks, idx);
     idx = next_i;
-    while idx + 1 < toks.len()
-        && (toks[idx].kind() == K::Selector
-            || toks[idx].text() == "\\"
-            || toks[idx].text() == "\\\\")
-    {
-        name.push_str(toks[idx].text());
-        if toks[idx].text() == "\\" && toks.get(idx + 1).is_some_and(|t| t.text() == "\\") {
+    while idx < toks.len() {
+        if idx + 1 < toks.len()
+            && (toks[idx].kind() == K::Selector
+                || toks[idx].text() == "\\"
+                || toks[idx].text() == "\\\\")
+        {
+            name.push_str(toks[idx].text());
+            if toks[idx].text() == "\\" && toks.get(idx + 1).is_some_and(|t| t.text() == "\\") {
+                idx += 1;
+                name.push('\\');
+            }
+            let (rhs, after) = read_component_ident(toks, idx + 1);
+            name.push_str(&rhs);
+            idx = after;
+        } else if toks[idx].text().starts_with('\\') && toks[idx].text().len() > 1 {
+            name.push_str(toks[idx].text());
             idx += 1;
-            name.push('\\');
+        } else {
+            break;
         }
-        let (rhs, after) = read_component_ident(toks, idx + 1);
-        name.push_str(&rhs);
-        idx = after;
     }
     (name, idx)
 }

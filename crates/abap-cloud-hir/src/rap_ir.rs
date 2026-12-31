@@ -14,8 +14,41 @@ pub struct RapActionDef {
     pub returns_self: bool,
     pub is_factory: bool,
     pub has_instance_features: bool,
+    pub has_precheck: bool,
     /// Optional uppercase abstract entity name from `parameter <AbstractEntity>`.
     pub param_entity: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct RapEventDef {
+    /// Uppercase event name (`TRAVELCREATED`).
+    pub name: String,
+    /// Optional uppercase abstract entity name from `parameter <AbstractEntity>`.
+    pub param_entity: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RapSideEffectSource {
+    Field(String),
+    Action(String),
+    DetermineAction(String),
+    Event(String),
+    Entity(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RapSideEffectTarget {
+    Field(String),
+    Entity(String),
+    SelfEntity,
+    Permissions(Option<String>),
+    Messages,
+}
+
+#[derive(Debug, Clone)]
+pub struct RapSideEffectDef {
+    pub sources: Vec<RapSideEffectSource>,
+    pub targets: Vec<RapSideEffectTarget>,
 }
 
 #[derive(Debug, Clone)]
@@ -65,6 +98,8 @@ pub struct RapDerivedTypes {
     pub action_result_row: Rc<StructType>,
     pub instance_features_row: Rc<StructType>,
     pub requested_features_struct: Rc<StructType>,
+    pub permissions_result_struct: Rc<StructType>,
+    pub hierarchy_struct: Rc<StructType>,
     pub mapped_row: Rc<StructType>,
     pub failed_row: Rc<StructType>,
     pub reported_row: Rc<StructType>,
@@ -81,10 +116,19 @@ pub struct RapEntityBehavior {
     pub persistent_table: Option<String>,
     pub draft_table: Option<String>,
     pub impl_class: Option<String>,
+    pub is_unmanaged: bool,
+    pub with_additional_save: bool,
+    pub with_unmanaged_save: bool,
     pub early_numbering: bool,
+    pub late_numbering: bool,
+    pub global_authorization: bool,
+    pub instance_authorization: bool,
     pub has_create: bool,
     pub has_update: bool,
     pub has_delete: bool,
+    pub create_precheck: bool,
+    pub update_precheck: bool,
+    pub delete_precheck: bool,
     pub update_instance_features: bool,
     pub delete_instance_features: bool,
     pub draft_edit_instance_features: bool,
@@ -92,6 +136,8 @@ pub struct RapEntityBehavior {
     pub mandatory_fields: Vec<String>,
     pub managed_numbering_fields: Vec<String>,
     pub actions: Vec<RapActionDef>,
+    pub events: Vec<RapEventDef>,
+    pub side_effects: Vec<RapSideEffectDef>,
     pub determinations: Vec<RapDeterminationDef>,
     pub validations: Vec<RapValidationDef>,
     pub prepare_validations: Vec<String>,
@@ -124,7 +170,12 @@ pub struct RapBdef {
     /// Root CDS View Entity name (`ZI_RAP_TRAVEL`), uppercase.
     pub root_entity: String,
     pub managed: bool,
+    pub is_unmanaged: bool,
     pub is_projection: bool,
+    pub is_abstract: bool,
+    pub is_extension: bool,
+    pub with_additional_save: bool,
+    pub with_unmanaged_save: bool,
     /// When `is_projection == true`, the underlying base root BDEF entity name.
     pub base_bdef_root: Option<String>,
     pub default_impl_class: Option<String>,
@@ -217,6 +268,54 @@ pub struct HirEmlRead {
 pub struct HirEmlCommit {
     pub root_bdef: Option<String>,
     pub simulation: bool,
+    pub failed_target: Option<HirPlace>,
+    pub reported_target: Option<HirPlace>,
+}
+
+#[derive(Debug, Clone)]
+pub struct EmlSetLockOp {
+    pub entity: String,
+    pub keys: HirExpr,
+}
+
+#[derive(Debug, Clone)]
+pub struct HirEmlSetLocks {
+    pub root_bdef: Option<String>,
+    pub in_local_mode: bool,
+    pub locks: Vec<EmlSetLockOp>,
+    pub failed_target: Option<HirPlace>,
+    pub reported_target: Option<HirPlace>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EmlPermissionsScope {
+    All,
+    OnlyGlobal,
+    OnlyInstance,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EmlPermissionsAspect {
+    All,
+    Features,
+    Authorization,
+}
+
+#[derive(Debug, Clone)]
+pub struct EmlGetPermissionsOp {
+    pub entity: String,
+    pub keys: Option<HirExpr>,
+    pub request: HirExpr,
+    pub result_target: Option<HirPlace>,
+}
+
+#[derive(Debug, Clone)]
+pub struct HirEmlGetPermissions {
+    pub scope: EmlPermissionsScope,
+    pub aspect: EmlPermissionsAspect,
+    pub root_bdef: Option<String>,
+    pub in_local_mode: bool,
+    pub operations: Vec<EmlGetPermissionsOp>,
     pub failed_target: Option<HirPlace>,
     pub reported_target: Option<HirPlace>,
 }

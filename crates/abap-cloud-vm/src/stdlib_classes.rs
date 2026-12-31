@@ -131,6 +131,31 @@ impl Vm<'_> {
             ("CL_ABAP_FORMAT", "E_URL") => Some(AbapValue::Int4(12)),
             ("CL_ABAP_FORMAT", "E_JSON_STRING") => Some(AbapValue::Int4(24)),
             ("CL_ABAP_FORMAT", "E_REGEX_EQ") => Some(AbapValue::Int4(32)),
+            // `CL_ABAP_OBJECTDESCR` dynamic PARAMETER-TABLE binding kinds
+            ("CL_ABAP_OBJECTDESCR" | "CL_ABAP_CLASSDESCR" | "CL_ABAP_INTFDESCR", "EXPORTING") => {
+                Some(AbapValue::Char {
+                    value: "E".into(),
+                    len: 1,
+                })
+            }
+            ("CL_ABAP_OBJECTDESCR" | "CL_ABAP_CLASSDESCR" | "CL_ABAP_INTFDESCR", "IMPORTING") => {
+                Some(AbapValue::Char {
+                    value: "I".into(),
+                    len: 1,
+                })
+            }
+            ("CL_ABAP_OBJECTDESCR" | "CL_ABAP_CLASSDESCR" | "CL_ABAP_INTFDESCR", "CHANGING") => {
+                Some(AbapValue::Char {
+                    value: "C".into(),
+                    len: 1,
+                })
+            }
+            ("CL_ABAP_OBJECTDESCR" | "CL_ABAP_CLASSDESCR" | "CL_ABAP_INTFDESCR", "RECEIVING") => {
+                Some(AbapValue::Char {
+                    value: "R".into(),
+                    len: 1,
+                })
+            }
             // `XCO_CP=>SY` fluent system helper
             ("XCO_CP", "SY") => {
                 let id = self.alloc_stdlib_object("XCO_CP_SY", HashMap::new());
@@ -139,6 +164,56 @@ impl Vm<'_> {
                     target: Some(id),
                 })
             }
+            ("XCO_CP_UUID", "FORMAT") => {
+                let mut attrs = HashMap::new();
+                attrs.insert("C32".into(), AbapValue::Str(Rc::from("C32")));
+                attrs.insert("C36".into(), AbapValue::Str(Rc::from("C36")));
+                attrs.insert("C22".into(), AbapValue::Str(Rc::from("C22")));
+                attrs.insert("X16".into(), AbapValue::Str(Rc::from("X16")));
+                let id = self.alloc_stdlib_object("XCO_CP_UUID_FORMAT", attrs);
+                Some(AbapValue::ObjRef {
+                    class_name: "XCO_CP_UUID_FORMAT".into(),
+                    target: Some(id),
+                })
+            }
+            ("XCO_CP_DATE", "FORMAT") => {
+                let mut attrs = HashMap::new();
+                attrs.insert(
+                    "ISO_8601_EXTENDED".into(),
+                    AbapValue::Str(Rc::from("ISO_8601_EXTENDED")),
+                );
+                attrs.insert(
+                    "ISO_8601_BASIC".into(),
+                    AbapValue::Str(Rc::from("ISO_8601_BASIC")),
+                );
+                let id = self.alloc_stdlib_object("XCO_CP_DATE_FORMAT", attrs);
+                Some(AbapValue::ObjRef {
+                    class_name: "XCO_CP_DATE_FORMAT".into(),
+                    target: Some(id),
+                })
+            }
+            ("XCO_CP_TIME", "FORMAT") => {
+                let mut attrs = HashMap::new();
+                attrs.insert(
+                    "ISO_8601_EXTENDED".into(),
+                    AbapValue::Str(Rc::from("ISO_8601_EXTENDED")),
+                );
+                attrs.insert(
+                    "ISO_8601_BASIC".into(),
+                    AbapValue::Str(Rc::from("ISO_8601_BASIC")),
+                );
+                let id = self.alloc_stdlib_object("XCO_CP_TIME_FORMAT", attrs);
+                Some(AbapValue::ObjRef {
+                    class_name: "XCO_CP_TIME_FORMAT".into(),
+                    target: Some(id),
+                })
+            }
+            // `CL_ABAP_CORRESPONDING=>MAPPING_*` constants
+            ("CL_ABAP_CORRESPONDING", "MAPPING_DEFAULT") => Some(AbapValue::Int4(0)),
+            ("CL_ABAP_CORRESPONDING", "MAPPING_COMPONENT") => Some(AbapValue::Int4(1)),
+            ("CL_ABAP_CORRESPONDING", "MAPPING_EXCEPT_COMPONENT") => Some(AbapValue::Int4(2)),
+            ("CL_ABAP_CORRESPONDING", "MAPPING_EXCEPT_ALL") => Some(AbapValue::Int4(3)),
+            ("CL_ABAP_CORRESPONDING", "MAPPING_DISCARDING_DUPLICATES") => Some(AbapValue::Int4(4)),
             ("XCO_CP_JSON", "DATA") => {
                 let id = self.alloc_stdlib_object("XCO_CP_JSON_DATA_FACTORY", HashMap::new());
                 Some(AbapValue::ObjRef {
@@ -317,6 +392,149 @@ impl Vm<'_> {
                     ],
                 })))
             }
+            ("IF_ABAP_BEHV", "AUTH") => {
+                let st = Rc::new(StructType {
+                    name: Some("IF_ABAP_BEHV_AUTH".into()),
+                    fields: vec![
+                        StructField {
+                            name: "ALLOWED".into(),
+                            ty: AbapType::Numc(2),
+                        },
+                        StructField {
+                            name: "UNAUTHORIZED".into(),
+                            ty: AbapType::Numc(2),
+                        },
+                    ],
+                });
+                Some(AbapValue::Struct(Box::new(StructValue {
+                    ty: st,
+                    fields: vec![
+                        AbapValue::Numc {
+                            digits: "00".into(),
+                            len: 2,
+                        },
+                        AbapValue::Numc {
+                            digits: "01".into(),
+                            len: 2,
+                        },
+                    ],
+                })))
+            }
+            ("IF_ABAP_BEHV", "CAUSE") => {
+                let names = [
+                    "UNSPECIFIC",
+                    "NOT_FOUND",
+                    "UNAUTHORIZED",
+                    "LOCKED",
+                    "CONFLICT",
+                    "FAIL",
+                    "DISABLED",
+                    "DEPENDENCY",
+                    "UNSUPPORTED",
+                ];
+                let st = Rc::new(StructType {
+                    name: Some("IF_ABAP_BEHV_CAUSE".into()),
+                    fields: names
+                        .iter()
+                        .map(|n| StructField {
+                            name: (*n).into(),
+                            ty: AbapType::String,
+                        })
+                        .collect(),
+                });
+                Some(AbapValue::Struct(Box::new(StructValue {
+                    ty: st,
+                    fields: names.iter().map(|n| AbapValue::Str(Rc::from(*n))).collect(),
+                })))
+            }
+            ("IF_ABAP_BEHV", "PERM") => {
+                let op_st = Rc::new(StructType {
+                    name: Some("IF_ABAP_BEHV_PERM_O".into()),
+                    fields: vec![
+                        StructField {
+                            name: "ENABLED".into(),
+                            ty: AbapType::Numc(2),
+                        },
+                        StructField {
+                            name: "DISABLED".into(),
+                            ty: AbapType::Numc(2),
+                        },
+                        StructField {
+                            name: "UNAUTHORIZED".into(),
+                            ty: AbapType::Numc(2),
+                        },
+                    ],
+                });
+                let fld_st = Rc::new(StructType {
+                    name: Some("IF_ABAP_BEHV_PERM_F".into()),
+                    fields: vec![
+                        StructField {
+                            name: "UNRESTRICTED".into(),
+                            ty: AbapType::Numc(2),
+                        },
+                        StructField {
+                            name: "READ_ONLY".into(),
+                            ty: AbapType::Numc(2),
+                        },
+                        StructField {
+                            name: "MANDATORY".into(),
+                            ty: AbapType::Numc(2),
+                        },
+                    ],
+                });
+                let perm_st = Rc::new(StructType {
+                    name: Some("IF_ABAP_BEHV_PERM".into()),
+                    fields: vec![
+                        StructField {
+                            name: "O".into(),
+                            ty: AbapType::Struct(Rc::clone(&op_st)),
+                        },
+                        StructField {
+                            name: "F".into(),
+                            ty: AbapType::Struct(Rc::clone(&fld_st)),
+                        },
+                    ],
+                });
+                Some(AbapValue::Struct(Box::new(StructValue {
+                    ty: perm_st,
+                    fields: vec![
+                        AbapValue::Struct(Box::new(StructValue {
+                            ty: op_st,
+                            fields: vec![
+                                AbapValue::Numc {
+                                    digits: "00".into(),
+                                    len: 2,
+                                },
+                                AbapValue::Numc {
+                                    digits: "01".into(),
+                                    len: 2,
+                                },
+                                AbapValue::Numc {
+                                    digits: "02".into(),
+                                    len: 2,
+                                },
+                            ],
+                        })),
+                        AbapValue::Struct(Box::new(StructValue {
+                            ty: fld_st,
+                            fields: vec![
+                                AbapValue::Numc {
+                                    digits: "00".into(),
+                                    len: 2,
+                                },
+                                AbapValue::Numc {
+                                    digits: "01".into(),
+                                    len: 2,
+                                },
+                                AbapValue::Numc {
+                                    digits: "02".into(),
+                                    len: 2,
+                                },
+                            ],
+                        })),
+                    ],
+                })))
+            }
             ("IF_ABAP_BEHV_MESSAGE", "SEVERITY") => {
                 let sev_st = Rc::new(StructType {
                     name: Some("IF_ABAP_BEHV_MESSAGE_SEVERITY".into()),
@@ -425,11 +643,162 @@ impl Vm<'_> {
                 Some(self.invoke_osql_test_env(me_id, m_up, args, loc))
             }
             "CL_NUMBERRANGE_RUNTIME" => Some(self.invoke_number_range_runtime(m_up, args, loc)),
-            "XCO_CP" | "XCO_CP_SY" | "XCO_CP_STRING" | "XCO_CP_DATE" => {
-                Some(self.invoke_xco_cp(me_id, dyn_up, m_up, args, loc))
-            }
+            "XCO_CP" | "XCO_CP_SY" | "XCO_CP_STRING" | "XCO_CP_DATE" | "XCO_CP_TIME"
+            | "XCO_CP_UUID" => Some(self.invoke_xco_cp(me_id, dyn_up, m_up, args, loc)),
             "CL_ABAP_STRING_UTILITIES" => Some(self.invoke_string_utilities(m_up, args, loc)),
+            "IF_RAP_QUERY_REQUEST" => Some(self.invoke_rap_query_request(me_id, m_up)),
+            "IF_RAP_QUERY_RESPONSE" => Some(self.invoke_rap_query_response(me_id, m_up, args, loc)),
+            "IF_RAP_QUERY_PAGING" => Some(self.invoke_rap_query_paging(me_id, m_up)),
+            "IF_RAP_QUERY_FILTER" => Some(self.invoke_rap_query_filter(m_up)),
+            "CL_WEB_HTTP_UTILITY" => Some(self.invoke_web_http_utility(m_up, args, loc)),
+            "CL_ABAP_MESSAGE_DIGEST" => Some(self.invoke_message_digest(m_up, args, loc)),
+            "CL_ABAP_HMAC" => Some(self.invoke_hmac(m_up, args, loc)),
+            "CL_ABAP_ZIP" => Some(self.invoke_zip(me_id, m_up, args, loc)),
+            "CL_ABAP_CORRESPONDING" => Some(self.invoke_corresponding(me_id, m_up, args, loc)),
             _ => None,
+        }
+    }
+
+    fn invoke_rap_query_request(
+        &mut self,
+        me_id: Option<HeapId>,
+        m_up: &str,
+    ) -> Result<AbapValue, VmSignal> {
+        let method = m_up.rsplit_once('~').map_or(m_up, |(_, tail)| tail);
+        match method {
+            "GET_PAGING" => {
+                let mut attrs = HashMap::new();
+                let page_size = me_id
+                    .and_then(|id| self.get_stdlib_attr(id, "__PAGE_SIZE"))
+                    .unwrap_or(AbapValue::Int8(1000));
+                let offset = me_id
+                    .and_then(|id| self.get_stdlib_attr(id, "__OFFSET"))
+                    .unwrap_or(AbapValue::Int8(0));
+                attrs.insert("__PAGE_SIZE".into(), page_size);
+                attrs.insert("__OFFSET".into(), offset);
+                let pid = self.alloc_stdlib_object("IF_RAP_QUERY_PAGING", attrs);
+                Ok(AbapValue::ObjRef {
+                    class_name: "IF_RAP_QUERY_PAGING".into(),
+                    target: Some(pid),
+                })
+            }
+            "GET_FILTER" => {
+                let fid = self.alloc_stdlib_object("IF_RAP_QUERY_FILTER", HashMap::new());
+                Ok(AbapValue::ObjRef {
+                    class_name: "IF_RAP_QUERY_FILTER".into(),
+                    target: Some(fid),
+                })
+            }
+            "IS_DATA_REQUESTED" | "IS_TOTAL_NUMB_OF_REC_REQUESTED" => Ok(AbapValue::Bool(true)),
+            "GET_ENTITY_ID" => {
+                let ent = me_id
+                    .and_then(|id| self.get_stdlib_attr(id, "__ENTITY"))
+                    .unwrap_or_else(|| AbapValue::Str(Rc::from("")));
+                Ok(ent)
+            }
+            "GET_PARAMETERS" => {
+                if let Some(id) = me_id
+                    && let Some(p) = self.get_stdlib_attr(id, "__PARAMS")
+                {
+                    return Ok(p);
+                }
+                let st = Rc::new(StructType {
+                    name: Some("RAP_QUERY_PARAM".into()),
+                    fields: vec![
+                        StructField {
+                            name: "PARAMETER_NAME".into(),
+                            ty: AbapType::String,
+                        },
+                        StructField {
+                            name: "VALUE".into(),
+                            ty: AbapType::String,
+                        },
+                    ],
+                });
+                let tt = Rc::new(TableType {
+                    kind: TableKind::Standard,
+                    row_type: AbapType::Struct(st),
+                    key_fields: Vec::new(),
+                    unique: false,
+                    secondary_keys: Vec::new(),
+                });
+                Ok(AbapValue::Table(Rc::new(ItabData::new(tt))))
+            }
+            "GET_SEARCH_EXPRESSION" => Ok(AbapValue::Str(Rc::from(""))),
+            _ => {
+                let tt = Rc::new(TableType {
+                    kind: TableKind::Standard,
+                    row_type: AbapType::String,
+                    key_fields: Vec::new(),
+                    unique: false,
+                    secondary_keys: Vec::new(),
+                });
+                Ok(AbapValue::Table(Rc::new(ItabData::new(tt))))
+            }
+        }
+    }
+
+    fn invoke_rap_query_paging(
+        &self,
+        me_id: Option<HeapId>,
+        m_up: &str,
+    ) -> Result<AbapValue, VmSignal> {
+        let method = m_up.rsplit_once('~').map_or(m_up, |(_, tail)| tail);
+        match method {
+            "GET_PAGE_SIZE" => Ok(me_id
+                .and_then(|id| self.get_stdlib_attr(id, "__PAGE_SIZE"))
+                .unwrap_or(AbapValue::Int8(1000))),
+            "GET_OFFSET" => Ok(me_id
+                .and_then(|id| self.get_stdlib_attr(id, "__OFFSET"))
+                .unwrap_or(AbapValue::Int8(0))),
+            _ => Ok(AbapValue::Int8(0)),
+        }
+    }
+
+    fn invoke_rap_query_filter(&self, m_up: &str) -> Result<AbapValue, VmSignal> {
+        let method = m_up.rsplit_once('~').map_or(m_up, |(_, tail)| tail);
+        match method {
+            "GET_AS_SQL_STRING" => Ok(AbapValue::Str(Rc::from(""))),
+            _ => {
+                let tt = Rc::new(TableType {
+                    kind: TableKind::Standard,
+                    row_type: AbapType::String,
+                    key_fields: Vec::new(),
+                    unique: false,
+                    secondary_keys: Vec::new(),
+                });
+                Ok(AbapValue::Table(Rc::new(ItabData::new(tt))))
+            }
+        }
+    }
+
+    fn invoke_rap_query_response(
+        &mut self,
+        me_id: Option<HeapId>,
+        m_up: &str,
+        args: &[HirCallArg],
+        loc: &SourceLoc,
+    ) -> Result<AbapValue, VmSignal> {
+        let method = m_up.rsplit_once('~').map_or(m_up, |(_, tail)| tail);
+        match method {
+            "SET_DATA" => {
+                if let Some(id) = me_id
+                    && let Some(val) = self.eval_first_or_named(args, &["IT_DATA"], loc)?
+                {
+                    self.set_stdlib_attr(id, "__DATA", val);
+                }
+                Ok(AbapValue::Int4(0))
+            }
+            "SET_TOTAL_NUMBER_OF_RECORDS" => {
+                if let Some(id) = me_id
+                    && let Some(val) =
+                        self.eval_first_or_named(args, &["IV_TOTAL_NUMBER_OF_RECORDS"], loc)?
+                {
+                    self.set_stdlib_attr(id, "__TOTAL_COUNT", val);
+                }
+                Ok(AbapValue::Int4(0))
+            }
+            _ => Ok(AbapValue::Int4(0)),
         }
     }
 
@@ -694,6 +1063,113 @@ impl Vm<'_> {
         loc: &SourceLoc,
     ) -> Result<AbapValue, VmSignal> {
         match m_up {
+            // `CL_ABAP_ELEMDESCR=>GET_*` dynamic elementary type factories
+            "GET_C" if dyn_up == "CL_ABAP_ELEMDESCR" => {
+                let len = self
+                    .eval_first_or_named(args, &["P_LENGTH"], loc)?
+                    .and_then(|v| v.to_i64().ok())
+                    .unwrap_or(1)
+                    .max(1) as usize;
+                Ok(self.alloc_rtti_for_type(&AbapType::Char(len)))
+            }
+            "GET_N" if dyn_up == "CL_ABAP_ELEMDESCR" => {
+                let len = self
+                    .eval_first_or_named(args, &["P_LENGTH"], loc)?
+                    .and_then(|v| v.to_i64().ok())
+                    .unwrap_or(1)
+                    .max(1) as usize;
+                Ok(self.alloc_rtti_for_type(&AbapType::Numc(len)))
+            }
+            "GET_X" if dyn_up == "CL_ABAP_ELEMDESCR" => {
+                let len = self
+                    .eval_first_or_named(args, &["P_LENGTH"], loc)?
+                    .and_then(|v| v.to_i64().ok())
+                    .unwrap_or(1)
+                    .max(1) as usize;
+                Ok(self.alloc_rtti_for_type(&AbapType::Hex(len)))
+            }
+            "GET_P" if dyn_up == "CL_ABAP_ELEMDESCR" => {
+                let len = self
+                    .eval_named_arg(args, &["P_LENGTH"], loc)?
+                    .and_then(|v| v.to_i64().ok())
+                    .unwrap_or(8)
+                    .clamp(1, 16) as u8;
+                let decimals = self
+                    .eval_named_arg(args, &["P_DECIMALS"], loc)?
+                    .and_then(|v| v.to_i64().ok())
+                    .unwrap_or(0)
+                    .clamp(0, 14) as u8;
+                Ok(self.alloc_rtti_for_type(&AbapType::Packed { len, decimals }))
+            }
+            "GET_I" if dyn_up == "CL_ABAP_ELEMDESCR" => {
+                Ok(self.alloc_rtti_for_type(&AbapType::Int4))
+            }
+            "GET_INT8" if dyn_up == "CL_ABAP_ELEMDESCR" => {
+                Ok(self.alloc_rtti_for_type(&AbapType::Int8))
+            }
+            "GET_INT1" if dyn_up == "CL_ABAP_ELEMDESCR" => {
+                Ok(self.alloc_rtti_for_type(&AbapType::Int1))
+            }
+            "GET_INT2" if dyn_up == "CL_ABAP_ELEMDESCR" => {
+                Ok(self.alloc_rtti_for_type(&AbapType::Int2))
+            }
+            "GET_F" if dyn_up == "CL_ABAP_ELEMDESCR" => {
+                Ok(self.alloc_rtti_for_type(&AbapType::Float))
+            }
+            "GET_D" if dyn_up == "CL_ABAP_ELEMDESCR" => {
+                Ok(self.alloc_rtti_for_type(&AbapType::Date))
+            }
+            "GET_T" if dyn_up == "CL_ABAP_ELEMDESCR" => {
+                Ok(self.alloc_rtti_for_type(&AbapType::Time))
+            }
+            "GET_STRING" if dyn_up == "CL_ABAP_ELEMDESCR" => {
+                Ok(self.alloc_rtti_for_type(&AbapType::String))
+            }
+            "GET_XSTRING" if dyn_up == "CL_ABAP_ELEMDESCR" => {
+                Ok(self.alloc_rtti_for_type(&AbapType::XString))
+            }
+            "GET_DECFLOAT16" if dyn_up == "CL_ABAP_ELEMDESCR" => {
+                Ok(self.alloc_rtti_for_type(&AbapType::DecFloat16))
+            }
+            "GET_DECFLOAT34" if dyn_up == "CL_ABAP_ELEMDESCR" => {
+                Ok(self.alloc_rtti_for_type(&AbapType::DecFloat34))
+            }
+            // `CL_ABAP_STRUCTDESCR=>CREATE( p_components = lt_comp )`
+            "CREATE" if dyn_up == "CL_ABAP_STRUCTDESCR" => {
+                let mut fields = Vec::new();
+                if let Some(AbapValue::Table(comp_tab)) =
+                    self.eval_first_or_named(args, &["P_COMPONENTS"], loc)?
+                {
+                    for row in &comp_tab.rows {
+                        let fname = row
+                            .field("NAME")
+                            .map(|v| v.to_abap_string().trim().to_ascii_uppercase())
+                            .unwrap_or_default();
+                        if fname.is_empty() {
+                            continue;
+                        }
+                        let fty = match row.field("TYPE") {
+                            Some(AbapValue::ObjRef {
+                                target: Some(tid), ..
+                            }) => self
+                                .rtti_types
+                                .get(tid)
+                                .cloned()
+                                .unwrap_or(AbapType::String),
+                            _ => AbapType::String,
+                        };
+                        fields.push(StructField {
+                            name: fname,
+                            ty: fty,
+                        });
+                    }
+                }
+                let st_ty = AbapType::Struct(Rc::new(StructType {
+                    name: Some("DYNAMIC_STRUCT".into()),
+                    fields,
+                }));
+                Ok(self.alloc_rtti_for_type(&st_ty))
+            }
             "CREATE" if dyn_up == "CL_ABAP_TABLEDESCR" => {
                 let mut line_ty = AbapType::String;
                 let mut kind = TableKind::Standard;
@@ -763,6 +1239,62 @@ impl Vm<'_> {
                 Ok(AbapValue::Str(Rc::from(rel)))
             }
             "GET_COMPONENTS" => {
+                if let Some(id) = me_id
+                    && let Some(AbapType::Struct(st) | AbapType::PolymorphicStruct(st)) =
+                        self.rtti_types.get(&id).cloned()
+                {
+                    let row_st = Rc::new(StructType {
+                        name: Some("ABAP_COMPONENTDESCR".into()),
+                        fields: vec![
+                            StructField {
+                                name: "NAME".into(),
+                                ty: AbapType::String,
+                            },
+                            StructField {
+                                name: "TYPE".into(),
+                                ty: AbapType::ObjRef("CL_ABAP_DATADESCR".into()),
+                            },
+                            StructField {
+                                name: "TYPE_KIND".into(),
+                                ty: AbapType::Char(1),
+                            },
+                            StructField {
+                                name: "LENGTH".into(),
+                                ty: AbapType::Int4,
+                            },
+                            StructField {
+                                name: "DECIMALS".into(),
+                                ty: AbapType::Int4,
+                            },
+                        ],
+                    });
+                    let tt = Rc::new(TableType {
+                        kind: TableKind::Standard,
+                        row_type: AbapType::Struct(Rc::clone(&row_st)),
+                        key_fields: vec!["NAME".into()],
+                        unique: false,
+                        secondary_keys: Vec::new(),
+                    });
+                    let mut itab = ItabData::new(tt);
+                    for f in &st.fields {
+                        let type_ref = self.alloc_rtti_for_type(&f.ty);
+                        let (tk, flen, fdec) = elem_type_kind_len_dec(&f.ty);
+                        itab.rows.push(AbapValue::Struct(Box::new(StructValue {
+                            ty: Rc::clone(&row_st),
+                            fields: vec![
+                                AbapValue::Str(Rc::from(f.name.as_str())),
+                                type_ref,
+                                AbapValue::Char {
+                                    value: tk.into(),
+                                    len: 1,
+                                },
+                                AbapValue::Int4(flen),
+                                AbapValue::Int4(fdec),
+                            ],
+                        })));
+                    }
+                    return Ok(AbapValue::Table(Rc::new(itab)));
+                }
                 let comps = me_id
                     .and_then(|id| self.get_stdlib_attr(id, "COMPONENTS"))
                     .unwrap_or_else(|| {
@@ -1041,6 +1573,64 @@ impl Vm<'_> {
                     .map_or_else(String::new, |v| v.to_abap_string());
                 Ok(make_xco_str(self, s))
             }
+            ("XCO_CP", "UUID") => {
+                let bytes = if let Some(v) = args
+                    .first()
+                    .map(|a| self.eval_expr(&a.expr, None, loc))
+                    .transpose()?
+                {
+                    parse_uuid_bytes_or_default(&v, || self.next_deterministic_uuid_bytes())
+                } else {
+                    self.next_deterministic_uuid_bytes()
+                };
+                let c32 = encode_hex_upper(&bytes);
+                let c36 = format_uuid_c36(&bytes);
+                let mut attrs = HashMap::new();
+                attrs.insert("VALUE".into(), AbapValue::Str(Rc::from(c32.as_str())));
+                attrs.insert("__C32".into(), AbapValue::Str(Rc::from(c32)));
+                attrs.insert("__C36".into(), AbapValue::Str(Rc::from(c36)));
+                attrs.insert("__X16".into(), AbapValue::XString(bytes.to_vec()));
+                let id = self.alloc_stdlib_object("XCO_CP_UUID", attrs);
+                Ok(AbapValue::ObjRef {
+                    class_name: "XCO_CP_UUID".into(),
+                    target: Some(id),
+                })
+            }
+            ("XCO_CP_UUID", "AS") => {
+                let fmt = args
+                    .first()
+                    .map(|a| self.eval_expr(&a.expr, None, loc))
+                    .transpose()?
+                    .map_or_else(
+                        || "C32".to_string(),
+                        |v| v.to_abap_string().trim().to_ascii_uppercase(),
+                    );
+                let formatted_val = match fmt.as_str() {
+                    "C36" => me_id
+                        .and_then(|id| self.get_stdlib_attr(id, "__C36"))
+                        .unwrap_or_else(|| AbapValue::Str(Rc::from(""))),
+                    "X16" => me_id
+                        .and_then(|id| self.get_stdlib_attr(id, "__X16"))
+                        .unwrap_or_else(|| AbapValue::XString(Vec::new())),
+                    "C22" => {
+                        let raw = match me_id.and_then(|id| self.get_stdlib_attr(id, "__X16")) {
+                            Some(AbapValue::XString(b)) => b,
+                            _ => Vec::new(),
+                        };
+                        AbapValue::Str(Rc::from(base64url_encode_nopad(&raw)))
+                    }
+                    _ => me_id
+                        .and_then(|id| self.get_stdlib_attr(id, "__C32"))
+                        .unwrap_or_else(|| AbapValue::Str(Rc::from(""))),
+                };
+                let mut attrs = HashMap::new();
+                attrs.insert("VALUE".into(), formatted_val);
+                let id = self.alloc_stdlib_object("XCO_CP_STRING", attrs);
+                Ok(AbapValue::ObjRef {
+                    class_name: "XCO_CP_STRING".into(),
+                    target: Some(id),
+                })
+            }
             ("XCO_CP_SY", "DATE") => {
                 let mut attrs = HashMap::new();
                 let d = self.sy.datum.clone();
@@ -1063,15 +1653,63 @@ impl Vm<'_> {
                     target: Some(id),
                 })
             }
-            ("XCO_CP_SY", "TIME") => Ok(AbapValue::Str(Rc::from(self.sy.uzeit.clone()))),
+            ("XCO_CP_SY", "TIME") => {
+                let mut attrs = HashMap::new();
+                let t = self.sy.uzeit.clone();
+                attrs.insert(
+                    "HOUR".into(),
+                    AbapValue::Str(Rc::from(&t[0..2.min(t.len())])),
+                );
+                attrs.insert(
+                    "MINUTE".into(),
+                    AbapValue::Str(Rc::from(&t[2.min(t.len())..4.min(t.len())])),
+                );
+                attrs.insert(
+                    "SECOND".into(),
+                    AbapValue::Str(Rc::from(&t[4.min(t.len())..6.min(t.len())])),
+                );
+                attrs.insert("VALUE".into(), AbapValue::Str(Rc::from(t)));
+                let id = self.alloc_stdlib_object("XCO_CP_TIME", attrs);
+                Ok(AbapValue::ObjRef {
+                    class_name: "XCO_CP_TIME".into(),
+                    target: Some(id),
+                })
+            }
             ("XCO_CP_DATE", "AS") => {
+                let fmt = args
+                    .first()
+                    .map(|a| self.eval_expr(&a.expr, None, loc))
+                    .transpose()?
+                    .map_or_else(String::new, |v| {
+                        v.to_abap_string().trim().to_ascii_uppercase()
+                    });
                 let raw = cur_str(self);
-                let iso = if raw.len() >= 8 {
+                let out = if fmt == "ISO_8601_BASIC" {
+                    raw
+                } else if raw.len() >= 8 {
                     format!("{}-{}-{}", &raw[0..4], &raw[4..6], &raw[6..8])
                 } else {
                     raw
                 };
-                Ok(AbapValue::Str(Rc::from(iso)))
+                Ok(AbapValue::Str(Rc::from(out)))
+            }
+            ("XCO_CP_TIME", "AS") => {
+                let fmt = args
+                    .first()
+                    .map(|a| self.eval_expr(&a.expr, None, loc))
+                    .transpose()?
+                    .map_or_else(String::new, |v| {
+                        v.to_abap_string().trim().to_ascii_uppercase()
+                    });
+                let raw = cur_str(self);
+                let out = if fmt == "ISO_8601_BASIC" {
+                    raw
+                } else if raw.len() >= 6 {
+                    format!("{}:{}:{}", &raw[0..2], &raw[2..4], &raw[4..6])
+                } else {
+                    raw
+                };
+                Ok(AbapValue::Str(Rc::from(out)))
             }
             ("XCO_CP_STRING", "TO_UPPER_CASE") => {
                 let s = cur_str(self).to_uppercase();
@@ -2082,6 +2720,502 @@ impl Vm<'_> {
         Ok(AbapValue::Int4(0))
     }
 
+    // ─── 10. `CL_WEB_HTTP_UTILITY` (Base64 / URL / HTML / JS) ────────────────
+
+    fn invoke_web_http_utility(
+        &mut self,
+        m_up: &str,
+        args: &[HirCallArg],
+        loc: &SourceLoc,
+    ) -> Result<AbapValue, VmSignal> {
+        match m_up {
+            "ENCODE_BASE64" => {
+                let s = self
+                    .eval_first_or_named(args, &["UNENCODED"], loc)?
+                    .map_or_else(String::new, |v| v.to_abap_string());
+                Ok(AbapValue::Str(Rc::from(base64_encode(s.as_bytes()))))
+            }
+            "DECODE_BASE64" => {
+                let s = self
+                    .eval_first_or_named(args, &["ENCODED"], loc)?
+                    .map_or_else(String::new, |v| v.to_abap_string());
+                let bytes = base64_decode(&s).map_err(|msg| {
+                    self.raise_system_exception("CX_SY_CONVERSION_ERROR", msg, loc)
+                })?;
+                let decoded = String::from_utf8_lossy(&bytes).into_owned();
+                Ok(AbapValue::Str(Rc::from(decoded)))
+            }
+            "ENCODE_X_BASE64" => {
+                let bytes = match self.eval_first_or_named(args, &["UNENCODED"], loc)? {
+                    Some(v) => value_to_raw_bytes(&v),
+                    None => Vec::new(),
+                };
+                Ok(AbapValue::Str(Rc::from(base64_encode(&bytes))))
+            }
+            "DECODE_X_BASE64" => {
+                let s = self
+                    .eval_first_or_named(args, &["ENCODED"], loc)?
+                    .map_or_else(String::new, |v| v.to_abap_string());
+                let bytes = base64_decode(&s).map_err(|msg| {
+                    self.raise_system_exception("CX_SY_CONVERSION_ERROR", msg, loc)
+                })?;
+                Ok(AbapValue::XString(bytes))
+            }
+            "ESCAPE_URL" => {
+                let s = self
+                    .eval_first_or_named(args, &["UNESCAPED"], loc)?
+                    .map_or_else(String::new, |v| v.to_abap_string());
+                Ok(AbapValue::Str(Rc::from(url_escape(&s))))
+            }
+            "UNESCAPE_URL" => {
+                let s = self
+                    .eval_first_or_named(args, &["ESCAPED"], loc)?
+                    .map_or_else(String::new, |v| v.to_abap_string());
+                Ok(AbapValue::Str(Rc::from(url_unescape(&s))))
+            }
+            "ESCAPE_HTML" => {
+                let s = self
+                    .eval_first_or_named(args, &["INPUT", "UNESCAPED"], loc)?
+                    .map_or_else(String::new, |v| v.to_abap_string());
+                Ok(AbapValue::Str(Rc::from(html_escape(&s))))
+            }
+            "ESCAPE_JAVASCRIPT" => {
+                let s = self
+                    .eval_first_or_named(args, &["INPUT", "UNESCAPED"], loc)?
+                    .map_or_else(String::new, |v| v.to_abap_string());
+                Ok(AbapValue::Str(Rc::from(js_escape(&s))))
+            }
+            _ => Ok(AbapValue::Str(Rc::from(""))),
+        }
+    }
+
+    // ─── 11. `CL_ABAP_MESSAGE_DIGEST` & `CL_ABAP_HMAC` ───────────────────────
+
+    fn invoke_message_digest(
+        &mut self,
+        m_up: &str,
+        args: &[HirCallArg],
+        loc: &SourceLoc,
+    ) -> Result<AbapValue, VmSignal> {
+        let is_raw = match m_up {
+            "CALCULATE_HASH_FOR_CHAR" => false,
+            "CALCULATE_HASH_FOR_RAW" => true,
+            _ => return Ok(AbapValue::Str(Rc::from(""))),
+        };
+        let mut algorithm = String::from("SHA1");
+        let mut data_bytes = Vec::new();
+        let mut length_limit: Option<usize> = None;
+
+        for a in args {
+            if a.target_place.is_some() {
+                continue;
+            }
+            match a.name.as_deref() {
+                Some("IF_ALGORITHM") => {
+                    algorithm = self.eval_expr(&a.expr, None, loc)?.to_abap_string();
+                }
+                Some("IF_DATA") => {
+                    let v = self.eval_expr(&a.expr, None, loc)?;
+                    data_bytes = if is_raw {
+                        value_to_raw_bytes(&v)
+                    } else {
+                        v.to_abap_string().into_bytes()
+                    };
+                }
+                Some("IF_LENGTH") => {
+                    let n = self.eval_expr(&a.expr, None, loc)?.to_i64().unwrap_or(0);
+                    if n > 0 {
+                        length_limit = Some(n as usize);
+                    }
+                }
+                _ => {}
+            }
+        }
+        if let Some(lim) = length_limit {
+            data_bytes.truncate(lim);
+        }
+
+        let digest = compute_hash(&algorithm, &data_bytes)
+            .map_err(|msg| self.raise_system_exception("CX_ABAP_MESSAGE_DIGEST", msg, loc))?;
+        let hex = encode_hex_upper(&digest);
+        let b64 = base64_encode(&digest);
+        let b64url = base64url_encode_nopad(&digest);
+
+        for a in args {
+            if let (Some(aname), Some(place)) = (&a.name, &a.target_place) {
+                match aname.as_str() {
+                    "EF_HASHSTRING" => {
+                        self.write_place(
+                            place,
+                            AssignOp::Assign,
+                            AbapValue::Str(Rc::from(hex.as_str())),
+                            loc,
+                        )?;
+                    }
+                    "EF_HASHXSTRING" => {
+                        self.write_place(
+                            place,
+                            AssignOp::Assign,
+                            AbapValue::XString(digest.clone()),
+                            loc,
+                        )?;
+                    }
+                    "EF_HASHB64STRING" => {
+                        self.write_place(
+                            place,
+                            AssignOp::Assign,
+                            AbapValue::Str(Rc::from(b64.as_str())),
+                            loc,
+                        )?;
+                    }
+                    "EF_HASHB64URLSTRING" => {
+                        self.write_place(
+                            place,
+                            AssignOp::Assign,
+                            AbapValue::Str(Rc::from(b64url.as_str())),
+                            loc,
+                        )?;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Ok(AbapValue::Str(Rc::from(hex)))
+    }
+
+    fn invoke_hmac(
+        &mut self,
+        m_up: &str,
+        args: &[HirCallArg],
+        loc: &SourceLoc,
+    ) -> Result<AbapValue, VmSignal> {
+        let is_raw = match m_up {
+            "CALCULATE_HMAC_FOR_CHAR" => false,
+            "CALCULATE_HMAC_FOR_RAW" => true,
+            _ => return Ok(AbapValue::Str(Rc::from(""))),
+        };
+        let mut algorithm = String::from("SHA1");
+        let mut key_bytes = Vec::new();
+        let mut data_bytes = Vec::new();
+        let mut length_limit: Option<usize> = None;
+
+        for a in args {
+            if a.target_place.is_some() {
+                continue;
+            }
+            match a.name.as_deref() {
+                Some("IF_ALGORITHM") => {
+                    algorithm = self.eval_expr(&a.expr, None, loc)?.to_abap_string();
+                }
+                Some("IF_KEY") => {
+                    let v = self.eval_expr(&a.expr, None, loc)?;
+                    key_bytes = match v {
+                        AbapValue::XString(b) => b,
+                        other => other.to_abap_string().into_bytes(),
+                    };
+                }
+                Some("IF_DATA") => {
+                    let v = self.eval_expr(&a.expr, None, loc)?;
+                    data_bytes = if is_raw {
+                        value_to_raw_bytes(&v)
+                    } else {
+                        v.to_abap_string().into_bytes()
+                    };
+                }
+                Some("IF_LENGTH") => {
+                    let n = self.eval_expr(&a.expr, None, loc)?.to_i64().unwrap_or(0);
+                    if n > 0 {
+                        length_limit = Some(n as usize);
+                    }
+                }
+                _ => {}
+            }
+        }
+        if let Some(lim) = length_limit {
+            data_bytes.truncate(lim);
+        }
+
+        let mac = compute_hmac(&algorithm, &key_bytes, &data_bytes)
+            .map_err(|msg| self.raise_system_exception("CX_ABAP_MESSAGE_DIGEST", msg, loc))?;
+        let hex = encode_hex_upper(&mac);
+        let b64 = base64_encode(&mac);
+        let b64url = base64url_encode_nopad(&mac);
+
+        for a in args {
+            if let (Some(aname), Some(place)) = (&a.name, &a.target_place) {
+                match aname.as_str() {
+                    "EF_HMACSTRING" => {
+                        self.write_place(
+                            place,
+                            AssignOp::Assign,
+                            AbapValue::Str(Rc::from(hex.as_str())),
+                            loc,
+                        )?;
+                    }
+                    "EF_HMACXSTRING" => {
+                        self.write_place(
+                            place,
+                            AssignOp::Assign,
+                            AbapValue::XString(mac.clone()),
+                            loc,
+                        )?;
+                    }
+                    "EF_HMACB64STRING" => {
+                        self.write_place(
+                            place,
+                            AssignOp::Assign,
+                            AbapValue::Str(Rc::from(b64.as_str())),
+                            loc,
+                        )?;
+                    }
+                    "EF_HMACB64URLSTRING" => {
+                        self.write_place(
+                            place,
+                            AssignOp::Assign,
+                            AbapValue::Str(Rc::from(b64url.as_str())),
+                            loc,
+                        )?;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Ok(AbapValue::Str(Rc::from(hex)))
+    }
+
+    // ─── 12. `CL_ABAP_ZIP` (Pure-Rust Stored PKZIP) ──────────────────────────
+
+    fn invoke_zip(
+        &mut self,
+        me_id: Option<HeapId>,
+        m_up: &str,
+        args: &[HirCallArg],
+        loc: &SourceLoc,
+    ) -> Result<AbapValue, VmSignal> {
+        let Some(id) = me_id else {
+            return Ok(AbapValue::Int4(0));
+        };
+        match m_up {
+            "ADD" => {
+                let mut name = String::new();
+                let mut content = Vec::new();
+                for a in args {
+                    if a.target_place.is_some() {
+                        continue;
+                    }
+                    match a.name.as_deref() {
+                        Some("NAME") => {
+                            name = self.eval_expr(&a.expr, None, loc)?.to_abap_string();
+                        }
+                        Some("CONTENT") => {
+                            let v = self.eval_expr(&a.expr, None, loc)?;
+                            content = value_to_raw_bytes(&v);
+                        }
+                        _ => {}
+                    }
+                }
+                let mut entries = self.read_zip_entries(id);
+                if let Some(existing) = entries.iter_mut().find(|(n, _)| n == &name) {
+                    existing.1 = content;
+                } else {
+                    entries.push((name, content));
+                }
+                self.write_zip_entries(id, entries);
+                self.sy.subrc = 0;
+                Ok(AbapValue::Int4(0))
+            }
+            "DELETE" => {
+                let name = self
+                    .eval_first_or_named(args, &["NAME"], loc)?
+                    .map_or_else(String::new, |v| v.to_abap_string());
+                let mut entries = self.read_zip_entries(id);
+                let before = entries.len();
+                entries.retain(|(n, _)| n != &name);
+                self.sy.subrc = if entries.len() < before { 0 } else { 4 };
+                self.write_zip_entries(id, entries);
+                Ok(AbapValue::Int4(0))
+            }
+            "SAVE" => {
+                let entries = self.read_zip_entries(id);
+                let archive = build_pkzip(&entries);
+                self.sy.subrc = 0;
+                Ok(AbapValue::XString(archive))
+            }
+            "LOAD" => {
+                let raw_zip = match self.eval_first_or_named(args, &["ZIP"], loc)? {
+                    Some(v) => value_to_raw_bytes(&v),
+                    None => Vec::new(),
+                };
+                match parse_pkzip(&raw_zip) {
+                    Ok(entries) => {
+                        self.write_zip_entries(id, entries);
+                        self.sy.subrc = 0;
+                    }
+                    Err(_) => {
+                        self.sy.subrc = 4;
+                    }
+                }
+                Ok(AbapValue::Int4(0))
+            }
+            "GET" => {
+                let mut name = String::new();
+                let mut content_place: Option<HirPlace> = None;
+                for a in args {
+                    if let Some(tp) = &a.target_place {
+                        if a.name.as_deref().is_none_or(|n| n == "CONTENT") {
+                            content_place = Some(tp.clone());
+                        }
+                        continue;
+                    }
+                    if a.name.as_deref().is_none_or(|n| n == "NAME") {
+                        name = self.eval_expr(&a.expr, None, loc)?.to_abap_string();
+                    }
+                }
+                let entries = self.read_zip_entries(id);
+                if let Some((_, data)) = entries.into_iter().find(|(n, _)| n == &name) {
+                    self.sy.subrc = 0;
+                    if let Some(place) = content_place {
+                        self.write_place(
+                            &place,
+                            AssignOp::Assign,
+                            AbapValue::XString(data.clone()),
+                            loc,
+                        )?;
+                    }
+                    Ok(AbapValue::XString(data))
+                } else {
+                    self.sy.subrc = 4;
+                    if let Some(place) = content_place {
+                        self.write_place(
+                            &place,
+                            AssignOp::Assign,
+                            AbapValue::XString(Vec::new()),
+                            loc,
+                        )?;
+                    }
+                    Ok(AbapValue::XString(Vec::new()))
+                }
+            }
+            _ => Ok(AbapValue::Int4(0)),
+        }
+    }
+
+    fn read_zip_entries(&self, id: HeapId) -> Vec<(String, Vec<u8>)> {
+        let mut out = Vec::new();
+        let Some(AbapValue::Table(files_tab)) = self.get_stdlib_attr(id, "FILES") else {
+            return out;
+        };
+        for row in &files_tab.rows {
+            if let Some(name) = row.field("NAME").map(AbapValue::to_abap_string) {
+                let data = match self.get_stdlib_attr(id, &format!("__ZIP_DATA:{name}")) {
+                    Some(AbapValue::XString(b)) => b,
+                    _ => Vec::new(),
+                };
+                out.push((name, data));
+            }
+        }
+        out
+    }
+
+    fn write_zip_entries(&mut self, id: HeapId, entries: Vec<(String, Vec<u8>)>) {
+        self.retain_stdlib_attrs(id, |k, _| !k.starts_with("__ZIP_DATA:"));
+        let tt = zip_files_table_type();
+        let AbapType::Struct(row_st) = &tt.row_type else {
+            unreachable!();
+        };
+        let mut itab = ItabData::new(Rc::clone(&tt));
+        let cur_date = self.sy.get_field("DATUM");
+        let cur_time = self.sy.get_field("UZEIT");
+        for (name, data) in entries {
+            let sz = data.len() as i32;
+            self.set_stdlib_attr(id, &format!("__ZIP_DATA:{name}"), AbapValue::XString(data));
+            itab.rows.push(AbapValue::Struct(Box::new(StructValue {
+                ty: Rc::clone(row_st),
+                fields: vec![
+                    AbapValue::Str(Rc::from(name)),
+                    cur_date.clone(),
+                    cur_time.clone(),
+                    AbapValue::Int4(sz),
+                ],
+            })));
+        }
+        self.set_stdlib_attr(id, "FILES", AbapValue::Table(Rc::new(itab)));
+    }
+
+    // ─── 13. `CL_ABAP_CORRESPONDING` (Dynamic Field Mapping) ─────────────────
+
+    fn invoke_corresponding(
+        &mut self,
+        me_id: Option<HeapId>,
+        m_up: &str,
+        args: &[HirCallArg],
+        loc: &SourceLoc,
+    ) -> Result<AbapValue, VmSignal> {
+        match m_up {
+            "CREATE" | "CREATE_WITH_VALUE" => {
+                let mut mapping_val = AbapValue::Int4(0);
+                for a in args {
+                    if a.target_place.is_some() {
+                        continue;
+                    }
+                    if a.name
+                        .as_deref()
+                        .is_some_and(|n| n.eq_ignore_ascii_case("MAPPING"))
+                    {
+                        mapping_val = self.eval_expr(&a.expr, None, loc)?;
+                    }
+                }
+                let mut attrs = HashMap::new();
+                attrs.insert("__MAPPING".into(), mapping_val);
+                let id = self.alloc_stdlib_object("CL_ABAP_CORRESPONDING", attrs);
+                Ok(AbapValue::ObjRef {
+                    class_name: "CL_ABAP_CORRESPONDING".into(),
+                    target: Some(id),
+                })
+            }
+            "EXECUTE" => {
+                let Some(id) = me_id else {
+                    return Ok(AbapValue::Int4(0));
+                };
+                let mut src_val = AbapValue::Int4(0);
+                let mut dst_place: Option<HirPlace> = None;
+                for a in args {
+                    if let Some(tp) = &a.target_place {
+                        if a.name.as_deref().is_none_or(|n| n == "DESTINATION") {
+                            dst_place = Some(tp.clone());
+                        }
+                        continue;
+                    }
+                    match a.name.as_deref() {
+                        Some("SOURCE") | None => {
+                            src_val = self.eval_expr(&a.expr, None, loc)?;
+                        }
+                        Some("DESTINATION") => {
+                            if let HirExpr::Var(vname) = &a.expr {
+                                dst_place = Some(HirPlace::Ident {
+                                    name: vname.clone(),
+                                    inline_decl: false,
+                                    is_final: false,
+                                });
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                let Some(place) = dst_place else {
+                    return Ok(AbapValue::Int4(0));
+                };
+                let existing_dst = self.read_place(&place, loc)?;
+                let mapping_rules =
+                    parse_corresponding_mapping(self.get_stdlib_attr(id, "__MAPPING").as_ref());
+                let result = apply_dynamic_corresponding(&src_val, &existing_dst, &mapping_rules);
+                self.write_place(&place, AssignOp::Assign, result, loc)?;
+                Ok(AbapValue::Int4(0))
+            }
+            _ => Ok(AbapValue::Int4(0)),
+        }
+    }
+
     // ─── 8. `CALL TRANSFORMATION id` with `OPTIONS name_handling` (2611/2027) ─
 
     #[allow(clippy::too_many_arguments)]
@@ -2733,5 +3867,975 @@ fn abap_to_trafo_xml(
                 format!("<{tag}>{esc}</{tag}>")
             }
         }
+    }
+}
+
+// ─── Pure-Rust Encoding, Crypto (SHA-1/256/512 + HMAC), PKZIP, and Mapping Helpers ──
+
+fn value_to_raw_bytes(v: &AbapValue) -> Vec<u8> {
+    match v {
+        AbapValue::XString(b) => b.clone(),
+        other => other.to_abap_string().into_bytes(),
+    }
+}
+
+fn encode_hex_upper(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{b:02X}");
+    }
+    out
+}
+
+fn format_uuid_c36(bytes: &[u8; 16]) -> String {
+    format!(
+        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        bytes[0],
+        bytes[1],
+        bytes[2],
+        bytes[3],
+        bytes[4],
+        bytes[5],
+        bytes[6],
+        bytes[7],
+        bytes[8],
+        bytes[9],
+        bytes[10],
+        bytes[11],
+        bytes[12],
+        bytes[13],
+        bytes[14],
+        bytes[15]
+    )
+}
+
+fn parse_uuid_bytes_or_default<F: FnOnce() -> [u8; 16]>(v: &AbapValue, fallback: F) -> [u8; 16] {
+    if let AbapValue::XString(b) = v
+        && b.len() == 16
+    {
+        let mut out = [0u8; 16];
+        out.copy_from_slice(b);
+        return out;
+    }
+    let hex_only: String = v
+        .to_abap_string()
+        .chars()
+        .filter(char::is_ascii_hexdigit)
+        .collect();
+    if hex_only.len() == 32 {
+        let mut out = [0u8; 16];
+        let mut ok = true;
+        for i in 0..16 {
+            if let Ok(byte) = u8::from_str_radix(&hex_only[i * 2..i * 2 + 2], 16) {
+                out[i] = byte;
+            } else {
+                ok = false;
+                break;
+            }
+        }
+        if ok {
+            return out;
+        }
+    }
+    fallback()
+}
+
+// ── RFC 4648 Base64 & Base64URL ──────────────────────────────────────────────
+
+const B64_STD: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+const B64_URL: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+
+fn base64_encode_with(input: &[u8], alphabet: &[u8; 64], pad: bool) -> String {
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = u32::from(chunk[0]);
+        let b1 = if chunk.len() > 1 {
+            u32::from(chunk[1])
+        } else {
+            0
+        };
+        let b2 = if chunk.len() > 2 {
+            u32::from(chunk[2])
+        } else {
+            0
+        };
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(alphabet[((triple >> 18) & 0x3F) as usize] as char);
+        out.push(alphabet[((triple >> 12) & 0x3F) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(alphabet[((triple >> 6) & 0x3F) as usize] as char);
+        } else if pad {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(alphabet[(triple & 0x3F) as usize] as char);
+        } else if pad {
+            out.push('=');
+        }
+    }
+    out
+}
+
+fn base64_encode(input: &[u8]) -> String {
+    base64_encode_with(input, B64_STD, true)
+}
+
+fn base64url_encode_nopad(input: &[u8]) -> String {
+    base64_encode_with(input, B64_URL, false)
+}
+
+fn base64_decode(input: &str) -> Result<Vec<u8>, String> {
+    let mut vals = Vec::with_capacity(input.len());
+    for b in input.bytes() {
+        if b.is_ascii_whitespace() || b == b'=' {
+            continue;
+        }
+        let v = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' | b'-' => 62,
+            b'/' | b'_' => 63,
+            _ => return Err(format!("Invalid Base64 character `{}`", b as char)),
+        };
+        vals.push(v);
+    }
+    let mut out = Vec::with_capacity((vals.len() * 3) / 4);
+    let mut i = 0;
+    while i + 4 <= vals.len() {
+        let t = (u32::from(vals[i]) << 18)
+            | (u32::from(vals[i + 1]) << 12)
+            | (u32::from(vals[i + 2]) << 6)
+            | u32::from(vals[i + 3]);
+        out.push(((t >> 16) & 0xFF) as u8);
+        out.push(((t >> 8) & 0xFF) as u8);
+        out.push((t & 0xFF) as u8);
+        i += 4;
+    }
+    let rem = vals.len() - i;
+    if rem == 2 {
+        let t = (u32::from(vals[i]) << 18) | (u32::from(vals[i + 1]) << 12);
+        out.push(((t >> 16) & 0xFF) as u8);
+    } else if rem == 3 {
+        let t = (u32::from(vals[i]) << 18)
+            | (u32::from(vals[i + 1]) << 12)
+            | (u32::from(vals[i + 2]) << 6);
+        out.push(((t >> 16) & 0xFF) as u8);
+        out.push(((t >> 8) & 0xFF) as u8);
+    } else if rem == 1 {
+        return Err("Invalid Base64 input length".into());
+    }
+    Ok(out)
+}
+
+// ── URL / HTML / JavaScript Escaping ─────────────────────────────────────────
+
+fn url_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            use std::fmt::Write as _;
+            let _ = write!(&mut out, "%{b:02X}");
+        }
+    }
+    out
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        _ => None,
+    }
+}
+
+fn url_unescape(s: &str) -> String {
+    let raw = s.as_bytes();
+    let mut bytes = Vec::with_capacity(raw.len());
+    let mut i = 0;
+    while i < raw.len() {
+        if raw[i] == b'%'
+            && i + 2 < raw.len()
+            && let (Some(hi), Some(lo)) = (hex_nibble(raw[i + 1]), hex_nibble(raw[i + 2]))
+        {
+            bytes.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
+        bytes.push(raw[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
+fn html_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+fn js_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\'' => out.push_str("\\'"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+// ── FIPS 180-4 SHA-1 / SHA-256 / SHA-512 & RFC 2104 HMAC ─────────────────────
+
+#[derive(Clone, Copy)]
+enum HashAlg {
+    Sha1,
+    Sha256,
+    Sha512,
+}
+
+impl HashAlg {
+    fn parse(raw: &str) -> Result<Self, String> {
+        let norm: String = raw
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric())
+            .map(|c| c.to_ascii_uppercase())
+            .collect();
+        match norm.as_str() {
+            "SHA1" => Ok(Self::Sha1),
+            "SHA256" => Ok(Self::Sha256),
+            "SHA512" => Ok(Self::Sha512),
+            _ => Err(format!(
+                "Unsupported hash algorithm `{raw}` (supported: SHA1, SHA256, SHA512)"
+            )),
+        }
+    }
+
+    const fn block_size(self) -> usize {
+        match self {
+            Self::Sha1 | Self::Sha256 => 64,
+            Self::Sha512 => 128,
+        }
+    }
+
+    fn digest(self, data: &[u8]) -> Vec<u8> {
+        match self {
+            Self::Sha1 => sha1(data).to_vec(),
+            Self::Sha256 => sha256(data).to_vec(),
+            Self::Sha512 => sha512(data).to_vec(),
+        }
+    }
+}
+
+fn compute_hash(algorithm: &str, data: &[u8]) -> Result<Vec<u8>, String> {
+    Ok(HashAlg::parse(algorithm)?.digest(data))
+}
+
+fn compute_hmac(algorithm: &str, key: &[u8], data: &[u8]) -> Result<Vec<u8>, String> {
+    let alg = HashAlg::parse(algorithm)?;
+    let block_len = alg.block_size();
+    let mut k_block = vec![0u8; block_len];
+    if key.len() > block_len {
+        let hk = alg.digest(key);
+        k_block[..hk.len()].copy_from_slice(&hk);
+    } else {
+        k_block[..key.len()].copy_from_slice(key);
+    }
+    let mut inner = Vec::with_capacity(block_len + data.len());
+    let mut outer = Vec::with_capacity(block_len + 64);
+    for &b in &k_block {
+        inner.push(b ^ 0x36);
+        outer.push(b ^ 0x5C);
+    }
+    inner.extend_from_slice(data);
+    let inner_hash = alg.digest(&inner);
+    outer.extend_from_slice(&inner_hash);
+    Ok(alg.digest(&outer))
+}
+
+fn sha1(data: &[u8]) -> [u8; 20] {
+    let mut h: [u32; 5] = [
+        0x6745_2301,
+        0xEFCD_AB89,
+        0x98BA_DCFE,
+        0x1032_5476,
+        0xC3D2_E1F0,
+    ];
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    let mut msg = Vec::with_capacity(data.len() + 72);
+    msg.extend_from_slice(data);
+    msg.push(0x80);
+    while (msg.len() % 64) != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&bit_len.to_be_bytes());
+
+    let mut w = [0u32; 80];
+    for chunk in msg.as_chunks::<64>().0 {
+        for (i, word) in w.iter_mut().take(16).enumerate() {
+            let j = i * 4;
+            *word = u32::from_be_bytes([chunk[j], chunk[j + 1], chunk[j + 2], chunk[j + 3]]);
+        }
+        for i in 16..80 {
+            w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e] = h;
+        for (i, &wi) in w.iter().enumerate() {
+            let (f, k) = match i {
+                0..=19 => ((b & c) | ((!b) & d), 0x5A82_7999u32),
+                20..=39 => (b ^ c ^ d, 0x6ED9_EBA1u32),
+                40..=59 => ((b & c) | (b & d) | (c & d), 0x8F1B_BCDC_u32),
+                _ => (b ^ c ^ d, 0xCA62_C1D6u32),
+            };
+            let temp = a
+                .rotate_left(5)
+                .wrapping_add(f)
+                .wrapping_add(e)
+                .wrapping_add(k)
+                .wrapping_add(wi);
+            e = d;
+            d = c;
+            c = b.rotate_left(30);
+            b = a;
+            a = temp;
+        }
+        h[0] = h[0].wrapping_add(a);
+        h[1] = h[1].wrapping_add(b);
+        h[2] = h[2].wrapping_add(c);
+        h[3] = h[3].wrapping_add(d);
+        h[4] = h[4].wrapping_add(e);
+    }
+
+    let mut out = [0u8; 20];
+    for (i, word) in h.iter().enumerate() {
+        out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
+    }
+    out
+}
+
+fn sha256(data: &[u8]) -> [u8; 32] {
+    const K: [u32; 64] = [
+        0x428a_2f98,
+        0x7137_4491,
+        0xb5c0_fbcf,
+        0xe9b5_dba5,
+        0x3956_c25b,
+        0x59f1_11f1,
+        0x923f_82a4,
+        0xab1c_5ed5,
+        0xd807_aa98,
+        0x1283_5b01,
+        0x2431_85be,
+        0x550c_7dc3,
+        0x72be_5d74,
+        0x80de_b1fe,
+        0x9bdc_06a7,
+        0xc19b_f174,
+        0xe49b_69c1,
+        0xefbe_4786,
+        0x0fc1_9dc6,
+        0x240c_a1cc,
+        0x2de9_2c6f,
+        0x4a74_84aa,
+        0x5cb0_a9dc,
+        0x76f9_88da,
+        0x983e_5152,
+        0xa831_c66d,
+        0xb003_27c8,
+        0xbf59_7fc7,
+        0xc6e0_0bf3,
+        0xd5a7_9147,
+        0x06ca_6351,
+        0x1429_2967,
+        0x27b7_0a85,
+        0x2e1b_2138,
+        0x4d2c_6dfc,
+        0x5338_0d13,
+        0x650a_7354,
+        0x766a_0abb,
+        0x81c2_c92e,
+        0x9272_2c85,
+        0xa2bf_e8a1,
+        0xa81a_664b,
+        0xc24b_8b70,
+        0xc76c_51a3,
+        0xd192_e819,
+        0xd699_0624,
+        0xf40e_3585,
+        0x106a_a070,
+        0x19a4_c116,
+        0x1e37_6c08,
+        0x2748_774c,
+        0x34b0_bcb5,
+        0x391c_0cb3,
+        0x4ed8_aa4a,
+        0x5b9c_ca4f,
+        0x682e_6ff3,
+        0x748f_82ee,
+        0x78a5_636f,
+        0x84c8_7814,
+        0x8cc7_0208,
+        0x90be_fffa,
+        0xa450_6ceb,
+        0xbef9_a3f7,
+        0xc671_78f2,
+    ];
+    let mut h: [u32; 8] = [
+        0x6a09_e667,
+        0xbb67_ae85,
+        0x3c6e_f372,
+        0xa54f_f53a,
+        0x510e_527f,
+        0x9b05_688c,
+        0x1f83_d9ab,
+        0x5be0_cd19,
+    ];
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    let mut msg = Vec::with_capacity(data.len() + 72);
+    msg.extend_from_slice(data);
+    msg.push(0x80);
+    while (msg.len() % 64) != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&bit_len.to_be_bytes());
+
+    let mut w = [0u32; 64];
+    for chunk in msg.as_chunks::<64>().0 {
+        for (i, word) in w.iter_mut().take(16).enumerate() {
+            let j = i * 4;
+            *word = u32::from_be_bytes([chunk[j], chunk[j + 1], chunk[j + 2], chunk[j + 3]]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let temp1 = hh
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let temp2 = s0.wrapping_add(maj);
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(temp1);
+            d = c;
+            c = b;
+            b = a;
+            a = temp1.wrapping_add(temp2);
+        }
+        h[0] = h[0].wrapping_add(a);
+        h[1] = h[1].wrapping_add(b);
+        h[2] = h[2].wrapping_add(c);
+        h[3] = h[3].wrapping_add(d);
+        h[4] = h[4].wrapping_add(e);
+        h[5] = h[5].wrapping_add(f);
+        h[6] = h[6].wrapping_add(g);
+        h[7] = h[7].wrapping_add(hh);
+    }
+
+    let mut out = [0u8; 32];
+    for (i, word) in h.iter().enumerate() {
+        out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
+    }
+    out
+}
+
+fn sha512(data: &[u8]) -> [u8; 64] {
+    const K: [u64; 80] = [
+        0x428a_2f98_d728_ae22,
+        0x7137_4491_23ef_65cd,
+        0xb5c0_fbcf_ec4d_3b2f,
+        0xe9b5_dba5_8189_dbbc,
+        0x3956_c25b_f348_b538,
+        0x59f1_11f1_b605_d019,
+        0x923f_82a4_af19_4f9b,
+        0xab1c_5ed5_da6d_8118,
+        0xd807_aa98_a303_0242,
+        0x1283_5b01_4570_6fbe,
+        0x2431_85be_4ee4_b28c,
+        0x550c_7dc3_d5ff_b4e2,
+        0x72be_5d74_f27b_896f,
+        0x80de_b1fe_3b16_96b1,
+        0x9bdc_06a7_25c7_1235,
+        0xc19b_f174_cf69_2694,
+        0xe49b_69c1_9ef1_4ad2,
+        0xefbe_4786_384f_25e3,
+        0x0fc1_9dc6_8b8c_d5b5,
+        0x240c_a1cc_77ac_9c65,
+        0x2de9_2c6f_592b_0275,
+        0x4a74_84aa_6ea6_e483,
+        0x5cb0_a9dc_bd41_fbd4,
+        0x76f9_88da_8311_53b5,
+        0x983e_5152_ee66_dfab,
+        0xa831_c66d_2db4_3210,
+        0xb003_27c8_98fb_213f,
+        0xbf59_7fc7_beef_0ee4,
+        0xc6e0_0bf3_3da8_8fc2,
+        0xd5a7_9147_930a_a725,
+        0x06ca_6351_e003_826f,
+        0x1429_2967_0a0e_6e70,
+        0x27b7_0a85_46d2_2ffc,
+        0x2e1b_2138_5c26_c926,
+        0x4d2c_6dfc_5ac4_2aed,
+        0x5338_0d13_9d95_b3df,
+        0x650a_7354_8baf_63de,
+        0x766a_0abb_3c77_b2a8,
+        0x81c2_c92e_47ed_aee6,
+        0x9272_2c85_1482_353b,
+        0xa2bf_e8a1_4cf1_0364,
+        0xa81a_664b_bc42_3001,
+        0xc24b_8b70_d0f8_9791,
+        0xc76c_51a3_0654_be30,
+        0xd192_e819_d6ef_5218,
+        0xd699_0624_5565_a910,
+        0xf40e_3585_5771_202a,
+        0x106a_a070_32bb_d1b8,
+        0x19a4_c116_b8d2_d0c8,
+        0x1e37_6c08_5141_ab53,
+        0x2748_774c_df8e_eb99,
+        0x34b0_bcb5_e19b_48a8,
+        0x391c_0cb3_c5c9_5a63,
+        0x4ed8_aa4a_e341_8acb,
+        0x5b9c_ca4f_7763_e373,
+        0x682e_6ff3_d6b2_b8a3,
+        0x748f_82ee_5def_b2fc,
+        0x78a5_636f_4317_2f60,
+        0x84c8_7814_a1f0_ab72,
+        0x8cc7_0208_1a64_39ec,
+        0x90be_fffa_2363_1e28,
+        0xa450_6ceb_de82_bde9,
+        0xbef9_a3f7_b2c6_7915,
+        0xc671_78f2_e372_532b,
+        0xca27_3ece_ea26_619c,
+        0xd186_b8c7_21c0_c207,
+        0xeada_7dd6_cde0_eb1e,
+        0xf57d_4f7f_ee6e_d178,
+        0x06f0_67aa_7217_6fba,
+        0x0a63_7dc5_a2c8_98a6,
+        0x113f_9804_bef9_0dae,
+        0x1b71_0b35_131c_471b,
+        0x28db_77f5_2304_7d84,
+        0x32ca_ab7b_40c7_2493,
+        0x3c9e_be0a_15c9_bebc,
+        0x431d_67c4_9c10_0d4c,
+        0x4cc5_d4be_cb3e_42b6,
+        0x597f_299c_fc65_7e2a,
+        0x5fcb_6fab_3ad6_faec,
+        0x6c44_198c_4a47_5817,
+    ];
+    let mut h: [u64; 8] = [
+        0x6a09_e667_f3bc_c908,
+        0xbb67_ae85_84ca_a73b,
+        0x3c6e_f372_fe94_f82b,
+        0xa54f_f53a_5f1d_36f1,
+        0x510e_527f_ade6_82d1,
+        0x9b05_688c_2b3e_6c1f,
+        0x1f83_d9ab_fb41_bd6b,
+        0x5be0_cd19_137e_2179,
+    ];
+    let bit_len = (data.len() as u128).wrapping_mul(8);
+    let mut msg = Vec::with_capacity(data.len() + 144);
+    msg.extend_from_slice(data);
+    msg.push(0x80);
+    while (msg.len() % 128) != 112 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&bit_len.to_be_bytes());
+
+    let mut w = [0u64; 80];
+    for chunk in msg.as_chunks::<128>().0 {
+        for (i, word) in w.iter_mut().take(16).enumerate() {
+            let j = i * 8;
+            *word = u64::from_be_bytes([
+                chunk[j],
+                chunk[j + 1],
+                chunk[j + 2],
+                chunk[j + 3],
+                chunk[j + 4],
+                chunk[j + 5],
+                chunk[j + 6],
+                chunk[j + 7],
+            ]);
+        }
+        for i in 16..80 {
+            let s0 = w[i - 15].rotate_right(1) ^ w[i - 15].rotate_right(8) ^ (w[i - 15] >> 7);
+            let s1 = w[i - 2].rotate_right(19) ^ w[i - 2].rotate_right(61) ^ (w[i - 2] >> 6);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
+        for i in 0..80 {
+            let s1 = e.rotate_right(14) ^ e.rotate_right(18) ^ e.rotate_right(41);
+            let ch = (e & f) ^ ((!e) & g);
+            let temp1 = hh
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(28) ^ a.rotate_right(34) ^ a.rotate_right(39);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let temp2 = s0.wrapping_add(maj);
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(temp1);
+            d = c;
+            c = b;
+            b = a;
+            a = temp1.wrapping_add(temp2);
+        }
+        h[0] = h[0].wrapping_add(a);
+        h[1] = h[1].wrapping_add(b);
+        h[2] = h[2].wrapping_add(c);
+        h[3] = h[3].wrapping_add(d);
+        h[4] = h[4].wrapping_add(e);
+        h[5] = h[5].wrapping_add(f);
+        h[6] = h[6].wrapping_add(g);
+        h[7] = h[7].wrapping_add(hh);
+    }
+
+    let mut out = [0u8; 64];
+    for (i, word) in h.iter().enumerate() {
+        out[i * 8..i * 8 + 8].copy_from_slice(&word.to_be_bytes());
+    }
+    out
+}
+
+// ── Pure-Rust Stored PKZIP Builder / Parser + IEEE CRC-32 (`CL_ABAP_ZIP`) ────
+
+fn zip_files_table_type() -> Rc<TableType> {
+    let row_st = Rc::new(StructType {
+        name: Some("T_FILE".into()),
+        fields: vec![
+            StructField {
+                name: "NAME".into(),
+                ty: AbapType::String,
+            },
+            StructField {
+                name: "DATE".into(),
+                ty: AbapType::Date,
+            },
+            StructField {
+                name: "TIME".into(),
+                ty: AbapType::Time,
+            },
+            StructField {
+                name: "SIZE".into(),
+                ty: AbapType::Int4,
+            },
+        ],
+    });
+    Rc::new(TableType {
+        kind: TableKind::Standard,
+        row_type: AbapType::Struct(row_st),
+        key_fields: vec!["NAME".into()],
+        unique: false,
+        secondary_keys: Vec::new(),
+    })
+}
+
+pub(crate) fn empty_zip_files_table() -> AbapValue {
+    AbapValue::Table(Rc::new(ItabData::new(zip_files_table_type())))
+}
+
+fn crc32_ieee(data: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFFu32;
+    for &b in data {
+        crc ^= u32::from(b);
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xEDB8_8320u32 & mask);
+        }
+    }
+    !crc
+}
+
+fn build_pkzip(entries: &[(String, Vec<u8>)]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut central = Vec::new();
+
+    for (name, data) in entries {
+        let local_offset = out.len() as u32;
+        let name_bytes = name.as_bytes();
+        let crc = crc32_ieee(data);
+        let size = data.len() as u32;
+        let name_len = name_bytes.len().min(u16::MAX as usize) as u16;
+
+        // Local File Header (`PK\x03\x04`)
+        out.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+        out.extend_from_slice(&20u16.to_le_bytes()); // version needed: 2.0
+        out.extend_from_slice(&0x0800u16.to_le_bytes()); // UTF-8 filename flag
+        out.extend_from_slice(&0u16.to_le_bytes()); // compression method: 0 (stored)
+        out.extend_from_slice(&0u16.to_le_bytes()); // mod time
+        out.extend_from_slice(&0u16.to_le_bytes()); // mod date
+        out.extend_from_slice(&crc.to_le_bytes());
+        out.extend_from_slice(&size.to_le_bytes()); // compressed size
+        out.extend_from_slice(&size.to_le_bytes()); // uncompressed size
+        out.extend_from_slice(&name_len.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes()); // extra len
+        out.extend_from_slice(&name_bytes[..name_len as usize]);
+        out.extend_from_slice(data);
+
+        // Central Directory Header (`PK\x01\x02`)
+        central.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+        central.extend_from_slice(&20u16.to_le_bytes()); // version made by
+        central.extend_from_slice(&20u16.to_le_bytes()); // version needed
+        central.extend_from_slice(&0x0800u16.to_le_bytes()); // flags
+        central.extend_from_slice(&0u16.to_le_bytes()); // compression: stored
+        central.extend_from_slice(&0u16.to_le_bytes()); // mod time
+        central.extend_from_slice(&0u16.to_le_bytes()); // mod date
+        central.extend_from_slice(&crc.to_le_bytes());
+        central.extend_from_slice(&size.to_le_bytes());
+        central.extend_from_slice(&size.to_le_bytes());
+        central.extend_from_slice(&name_len.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes()); // extra len
+        central.extend_from_slice(&0u16.to_le_bytes()); // comment len
+        central.extend_from_slice(&0u16.to_le_bytes()); // disk number start
+        central.extend_from_slice(&0u16.to_le_bytes()); // internal attrs
+        central.extend_from_slice(&0u32.to_le_bytes()); // external attrs
+        central.extend_from_slice(&local_offset.to_le_bytes());
+        central.extend_from_slice(&name_bytes[..name_len as usize]);
+    }
+
+    let cd_offset = out.len() as u32;
+    let cd_size = central.len() as u32;
+    let count = entries.len().min(u16::MAX as usize) as u16;
+    out.extend_from_slice(&central);
+
+    // End of Central Directory Record (`PK\x05\x06`)
+    out.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes()); // disk number
+    out.extend_from_slice(&0u16.to_le_bytes()); // cd start disk
+    out.extend_from_slice(&count.to_le_bytes());
+    out.extend_from_slice(&count.to_le_bytes());
+    out.extend_from_slice(&cd_size.to_le_bytes());
+    out.extend_from_slice(&cd_offset.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes()); // comment len
+    out
+}
+
+fn read_u16_le(buf: &[u8], off: usize) -> Result<u16, String> {
+    let slice = buf
+        .get(off..off + 2)
+        .ok_or_else(|| "Unexpected EOF reading ZIP u16".to_string())?;
+    Ok(u16::from_le_bytes([slice[0], slice[1]]))
+}
+
+fn read_u32_le(buf: &[u8], off: usize) -> Result<u32, String> {
+    let slice = buf
+        .get(off..off + 4)
+        .ok_or_else(|| "Unexpected EOF reading ZIP u32".to_string())?;
+    Ok(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
+}
+
+fn parse_pkzip(buf: &[u8]) -> Result<Vec<(String, Vec<u8>)>, String> {
+    if buf.len() < 22 {
+        return Err("ZIP archive too short".into());
+    }
+    // Locate End of Central Directory (`PK\x05\x06`) scanning backwards
+    let search_start = buf.len().saturating_sub(65_557);
+    let mut eocd_pos = None;
+    for i in (search_start..=buf.len() - 22).rev() {
+        if read_u32_le(buf, i)? == 0x0605_4b50 {
+            eocd_pos = Some(i);
+            break;
+        }
+    }
+    let eocd = eocd_pos.ok_or_else(|| "Missing ZIP End-of-Central-Directory record".to_string())?;
+    let entry_count = read_u16_le(buf, eocd + 10)? as usize;
+    let cd_offset = read_u32_le(buf, eocd + 16)? as usize;
+
+    let mut entries = Vec::with_capacity(entry_count);
+    let mut pos = cd_offset;
+    for _ in 0..entry_count {
+        if read_u32_le(buf, pos)? != 0x0201_4b50 {
+            return Err("Invalid ZIP Central Directory signature".into());
+        }
+        let method = read_u16_le(buf, pos + 10)?;
+        if method != 0 {
+            return Err(format!("Unsupported ZIP compression method `{method}`"));
+        }
+        let expected_crc = read_u32_le(buf, pos + 16)?;
+        let comp_size = read_u32_le(buf, pos + 20)? as usize;
+        let name_len = read_u16_le(buf, pos + 28)? as usize;
+        let extra_len = read_u16_le(buf, pos + 30)? as usize;
+        let comment_len = read_u16_le(buf, pos + 32)? as usize;
+        let local_off = read_u32_le(buf, pos + 42)? as usize;
+
+        let name_slice = buf
+            .get(pos + 46..pos + 46 + name_len)
+            .ok_or_else(|| "Truncated ZIP filename".to_string())?;
+        let name = String::from_utf8_lossy(name_slice).into_owned();
+
+        // Read payload from Local File Header (`PK\x03\x04`)
+        if read_u32_le(buf, local_off)? != 0x0403_4b50 {
+            return Err("Invalid ZIP Local File Header signature".into());
+        }
+        let l_name_len = read_u16_le(buf, local_off + 26)? as usize;
+        let l_extra_len = read_u16_le(buf, local_off + 28)? as usize;
+        let data_start = local_off + 30 + l_name_len + l_extra_len;
+        let data_slice = buf
+            .get(data_start..data_start + comp_size)
+            .ok_or_else(|| "Truncated ZIP entry payload".to_string())?;
+        if crc32_ieee(data_slice) != expected_crc {
+            return Err(format!("ZIP CRC-32 mismatch for `{name}`"));
+        }
+        entries.push((name, data_slice.to_vec()));
+        pos += 46 + name_len + extra_len + comment_len;
+    }
+    Ok(entries)
+}
+
+// ── `CL_ABAP_CORRESPONDING` Dynamic Mapping Helpers ──────────────────────────
+
+struct DynamicMappingRules {
+    /// Maps `DSTNAME` (uppercase) -> `SRCNAME` (uppercase)
+    dst_to_src: HashMap<String, String>,
+    /// Source fields explicitly remapped to a different destination field
+    remapped_srcs: std::collections::HashSet<String>,
+    /// Excluded component names (uppercase)
+    except_fields: std::collections::HashSet<String>,
+    except_all: bool,
+}
+
+fn parse_corresponding_mapping(val: Option<&AbapValue>) -> DynamicMappingRules {
+    let mut rules = DynamicMappingRules {
+        dst_to_src: HashMap::new(),
+        remapped_srcs: std::collections::HashSet::new(),
+        except_fields: std::collections::HashSet::new(),
+        except_all: false,
+    };
+    let Some(AbapValue::Table(tab)) = val else {
+        return rules;
+    };
+    for row in &tab.rows {
+        let kind = row.field("KIND").and_then(|v| v.to_i64().ok()).unwrap_or(0);
+        let src = row
+            .field("SRCNAME")
+            .map(|v| v.to_abap_string().trim().to_ascii_uppercase())
+            .unwrap_or_default();
+        let dst = row
+            .field("DSTNAME")
+            .map(|v| v.to_abap_string().trim().to_ascii_uppercase())
+            .unwrap_or_default();
+        match kind {
+            3 => rules.except_all = true, // MAPPING_EXCEPT_ALL
+            2 => {
+                // MAPPING_EXCEPT_COMPONENT
+                if !src.is_empty() {
+                    rules.except_fields.insert(src);
+                }
+                if !dst.is_empty() {
+                    rules.except_fields.insert(dst);
+                }
+            }
+            1 | 0 if !src.is_empty() && !dst.is_empty() => {
+                if src != dst {
+                    rules.remapped_srcs.insert(src.clone());
+                }
+                rules.dst_to_src.insert(dst, src);
+            }
+            _ => {}
+        }
+    }
+    rules
+}
+
+fn apply_dynamic_corresponding_struct(
+    src: &StructValue,
+    dst_existing: &StructValue,
+    rules: &DynamicMappingRules,
+) -> StructValue {
+    let mut out = dst_existing.clone();
+    for (df, slot) in out.ty.fields.iter().zip(&mut out.fields) {
+        let dst_up = df.name.to_ascii_uppercase();
+        let src_field_name = if let Some(explicit_src) = rules.dst_to_src.get(&dst_up) {
+            Some(explicit_src.as_str())
+        } else if !rules.except_all
+            && !rules.except_fields.contains(&dst_up)
+            && !rules.remapped_srcs.contains(&dst_up)
+        {
+            Some(dst_up.as_str())
+        } else {
+            None
+        };
+        if let Some(sf_name) = src_field_name
+            && let Some(sv) = src.get(sf_name)
+        {
+            let converted = match (sv, &df.ty) {
+                (AbapValue::Struct(ss), AbapType::Struct(_)) => {
+                    let cur_sub = match slot {
+                        AbapValue::Struct(ds) => ds.as_ref().clone(),
+                        _ => match AbapValue::initial_for(&df.ty) {
+                            AbapValue::Struct(ds) => *ds,
+                            _ => continue,
+                        },
+                    };
+                    AbapValue::Struct(Box::new(apply_dynamic_corresponding_struct(
+                        ss, &cur_sub, rules,
+                    )))
+                }
+                _ => sv
+                    .convert_to(&df.ty)
+                    .unwrap_or_else(|_| AbapValue::initial_for(&df.ty)),
+            };
+            *slot = converted;
+        }
+    }
+    out
+}
+
+fn apply_dynamic_corresponding(
+    src: &AbapValue,
+    dst_existing: &AbapValue,
+    rules: &DynamicMappingRules,
+) -> AbapValue {
+    match (src, dst_existing) {
+        (AbapValue::Struct(ss), AbapValue::Struct(ds)) => {
+            AbapValue::Struct(Box::new(apply_dynamic_corresponding_struct(ss, ds, rules)))
+        }
+        (AbapValue::Table(st), AbapValue::Table(dt)) => {
+            let mut out_tab = ItabData::new(Rc::clone(&dt.ty));
+            let row_init = AbapValue::initial_for(&dt.ty.row_type);
+            for srow in &st.rows {
+                let mapped_row = apply_dynamic_corresponding(srow, &row_init, rules);
+                let _ = out_tab.append(mapped_row);
+            }
+            AbapValue::Table(Rc::new(out_tab))
+        }
+        _ => src
+            .convert_to(&dst_existing.abap_type())
+            .unwrap_or_else(|_| dst_existing.clone()),
     }
 }

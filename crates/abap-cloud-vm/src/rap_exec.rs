@@ -7,15 +7,28 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use abap_cloud_hir::{
-    AssignOp, EmlModifyOp, HirCallArg, HirEmlCommit, HirEmlModify, HirEmlRead, HirExpr, HirPlace,
-    QueryPlan, RapAssocDef, RapBdef, RapEntityBehavior, RapHandlerKind, SelectItem, SourceLoc,
+    AssignOp, EmlModifyOp, EmlPermissionsAspect, EmlPermissionsScope, HirCallArg, HirEmlCommit,
+    HirEmlGetPermissions, HirEmlModify, HirEmlRead, HirEmlSetLocks, HirExpr, HirPlace, QueryPlan,
+    RapAssocDef, RapBdef, RapEntityBehavior, RapHandlerKind, RapPrecheckOp, SelectItem, SourceLoc,
     SqlSource, SqlSourceKind,
 };
 use abap_cloud_value::{
-    AbapType, AbapValue, ItabData, StructType, StructValue, TableKind, TableType,
+    AbapType, AbapValue, HeapId, ItabData, StructField, StructType, StructValue, TableKind,
+    TableType,
 };
 
+use crate::stdlib_classes::abap_to_json_value;
 use crate::vm::{Vm, VmSignal};
+
+/// A RAP Business Event raised via `RAISE ENTITY EVENT <Entity>~<Event> FROM <lt_events>`.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RapRaisedEvent {
+    pub entity: String,
+    pub event: String,
+    pub payloads: Vec<serde_json::Value>,
+    pub committed: bool,
+}
 
 /// Dynamic per-instance feature control enablement flags evaluated via `FOR INSTANCE FEATURES`.
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
@@ -32,6 +45,8 @@ type TouchedInstance = (KeyPairs, bool);
 #[derive(Debug, Clone)]
 pub struct BufferedEntityInstance {
     pub cid: String,
+    /// Preliminary ID (`%PID`) allocated for `late numbering` entities before `adjust_numbers`.
+    pub pid: String,
     pub key_pairs: KeyPairs,
     /// Row structured according to the CDS View Entity's `row_type`.
     pub cds_row: StructValue,
@@ -57,12 +72,19 @@ pub struct EntityTxBuffer {
 pub struct RapTransactionalBuffer {
     /// Keyed by uppercase CDS entity name (`ZI_RAP_TRAVEL`).
     pub entities: HashMap<String, EntityTxBuffer>,
+    /// Entity instances locked in the current LUW via `SET LOCKS OF`.
+    pub locked_keys: HashMap<String, Vec<KeyPairs>>,
+    /// Per-LUW cached behavior handler instances (so unmanaged handlers using instance attrs work too).
+    pub handler_instances: HashMap<String, HeapId>,
+    pub next_pid: u64,
     pub reentrancy_depth: usize,
 }
 
 impl RapTransactionalBuffer {
     pub fn clear(&mut self) {
         self.entities.clear();
+        self.locked_keys.clear();
+        self.handler_instances.clear();
     }
 
     #[must_use]
@@ -174,7 +196,69 @@ impl Vm<'_> {
                     let buf_key = eb.entity_name.clone();
                     let expected_tab = std_tab_ty(&eb.derived.create_row);
                     let rows_val = self.eval_expr(rows, Some(&expected_tab), loc)?;
-                    let incoming = extract_input_rows(&rows_val);
+                    let mut incoming = extract_input_rows(&rows_val);
+
+                    // 1. Global authorization check (external EML only)
+                    if !eml.in_local_mode
+                        && !self.check_global_authorization(
+                            bdef, &eb, "%CREATE", None, failed, reported, loc,
+                        )?
+                    {
+                        for in_row in &incoming {
+                            let cid = in_row
+                                .field("%CID")
+                                .map(AbapValue::to_abap_string)
+                                .unwrap_or_default();
+                            let kps = extract_keys_from_input(in_row, &eb);
+                            let is_d = bdef.with_draft && extract_is_draft(in_row);
+                            append_failed_entry(failed, &eb, &cid, &kps, is_d, "UNAUTHORIZED");
+                        }
+                        continue;
+                    }
+
+                    // 2. Precheck for CREATE (external EML only)
+                    if !eml.in_local_mode && !incoming.is_empty() {
+                        incoming = self.run_precheck_filter(
+                            bdef,
+                            &eb,
+                            RapPrecheckOp::Create,
+                            incoming,
+                            fields.as_deref(),
+                            false,
+                            *auto_fill_cid,
+                            failed,
+                            reported,
+                            loc,
+                        )?;
+                        if incoming.is_empty() {
+                            continue;
+                        }
+                    }
+
+                    // 3. Unmanaged RAP CREATE dispatch directly to `FOR MODIFY ... FOR CREATE`
+                    if eb.is_unmanaged || bdef.is_unmanaged {
+                        let norm_tab = normalize_modify_rows_table(
+                            &incoming,
+                            &eb,
+                            &eb.derived.create_row,
+                            fields.as_deref(),
+                            false,
+                            *auto_fill_cid,
+                            bdef.with_draft,
+                        );
+                        self.invoke_unmanaged_modify_handler(
+                            &eb.alias,
+                            &buf_key,
+                            UnmanagedModifyKind::Create,
+                            norm_tab,
+                            mapped,
+                            failed,
+                            reported,
+                            loc,
+                        )?;
+                        continue;
+                    }
+
                     let cds_row_ty = self.resolve_cds_struct(&eb);
 
                     // Unmanaged Early Numbering (`early numbering` + `FOR NUMBERING` handler)!
@@ -274,21 +358,36 @@ impl Vm<'_> {
                         }
 
                         // Managed early/auto numbering (`field ( numbering : managed ) TravelId;`)!
-                        for mfield in &eb.managed_numbering_fields {
-                            if new_cds.get(mfield).is_none_or(AbapValue::is_initial) {
-                                let next_val = self.allocate_managed_key(&eb, mfield, loc)?;
-                                if let Some(slot) = new_cds.get_mut(mfield) {
-                                    *slot = next_val;
+                        if !eb.late_numbering {
+                            for mfield in &eb.managed_numbering_fields {
+                                if new_cds.get(mfield).is_none_or(AbapValue::is_initial) {
+                                    let next_val = self.allocate_managed_key(&eb, mfield, loc)?;
+                                    if let Some(slot) = new_cds.get_mut(mfield) {
+                                        *slot = next_val;
+                                    }
                                 }
+                                changed_fields.insert(mfield.clone());
                             }
-                            changed_fields.insert(mfield.clone());
                         }
+
+                        // Allocate preliminary ID (`%PID`) for `late numbering` entities
+                        let pid = if eb.late_numbering {
+                            self.rap_buffer.next_pid += 1;
+                            if !cid.is_empty() {
+                                cid.clone()
+                            } else {
+                                format!("PID_{}", self.rap_buffer.next_pid)
+                            }
+                        } else {
+                            String::new()
+                        };
 
                         let key_pairs = extract_keys_from_struct(&new_cds, &eb);
 
                         let ent_buf = self.rap_buffer.entities.entry(buf_key.clone()).or_default();
                         let inst = BufferedEntityInstance {
                             cid: cid.clone(),
+                            pid: pid.clone(),
                             key_pairs: key_pairs.clone(),
                             cds_row: new_cds,
                             changed_fields,
@@ -303,7 +402,7 @@ impl Vm<'_> {
                             ent_buf.created.push(inst);
                         }
 
-                        append_mapped_entry(mapped, &eb, &cid, &key_pairs, is_draft);
+                        append_mapped_entry_with_pid(mapped, &eb, &cid, &pid, &key_pairs, is_draft);
                         touched_create
                             .entry(eb.alias.clone())
                             .or_default()
@@ -329,6 +428,22 @@ impl Vm<'_> {
 
                     let expected_tab = std_tab_ty(&assoc_def.create_by_assoc_row);
                     let rows_val = self.eval_expr(rows, Some(&expected_tab), loc)?;
+
+                    // Unmanaged `CREATE BY \_Assoc` dispatch directly to `FOR MODIFY ... FOR CREATE <Parent>\<Assoc>`
+                    if parent_eb.is_unmanaged || child_eb.is_unmanaged || bdef.is_unmanaged {
+                        self.invoke_unmanaged_modify_handler(
+                            &parent_eb.alias,
+                            &parent_eb.entity_name,
+                            UnmanagedModifyKind::CreateByAssoc(assoc_def.name.clone()),
+                            rows_val,
+                            mapped,
+                            failed,
+                            reported,
+                            loc,
+                        )?;
+                        continue;
+                    }
+
                     let parent_wrappers = extract_input_rows(&rows_val);
                     let child_cds_ty = self.resolve_cds_struct(&child_eb);
 
@@ -428,6 +543,7 @@ impl Vm<'_> {
                                 .or_default();
                             let inst = BufferedEntityInstance {
                                 cid: child_cid.clone(),
+                                pid: String::new(),
                                 key_pairs: child_keys.clone(),
                                 cds_row: new_child,
                                 changed_fields,
@@ -468,7 +584,74 @@ impl Vm<'_> {
                     let buf_key = eb.entity_name.clone();
                     let expected_tab = std_tab_ty(&eb.derived.update_row);
                     let rows_val = self.eval_expr(rows, Some(&expected_tab), loc)?;
-                    let incoming = extract_input_rows(&rows_val);
+                    let mut incoming = extract_input_rows(&rows_val);
+
+                    // 1. Global authorization check (external EML only)
+                    if !eml.in_local_mode
+                        && !self.check_global_authorization(
+                            bdef, &eb, "%UPDATE", None, failed, reported, loc,
+                        )?
+                    {
+                        for in_row in &incoming {
+                            let kps = extract_keys_from_input(in_row, &eb);
+                            let is_d = bdef.with_draft && extract_is_draft(in_row);
+                            append_failed_entry(failed, &eb, "", &kps, is_d, "UNAUTHORIZED");
+                        }
+                        continue;
+                    }
+
+                    // 2. Instance authorization check (external EML only)
+                    if !eml.in_local_mode && !incoming.is_empty() {
+                        incoming = self.filter_by_instance_authorization(
+                            bdef, &eb, incoming, "%UPDATE", None, failed, reported, loc,
+                        )?;
+                        if incoming.is_empty() {
+                            continue;
+                        }
+                    }
+
+                    // 3. Precheck for UPDATE (external EML only)
+                    if !eml.in_local_mode && !incoming.is_empty() {
+                        incoming = self.run_precheck_filter(
+                            bdef,
+                            &eb,
+                            RapPrecheckOp::Update,
+                            incoming,
+                            fields.as_deref(),
+                            *set_fields,
+                            false,
+                            failed,
+                            reported,
+                            loc,
+                        )?;
+                        if incoming.is_empty() {
+                            continue;
+                        }
+                    }
+
+                    // 4. Unmanaged RAP UPDATE dispatch
+                    if eb.is_unmanaged || bdef.is_unmanaged {
+                        let norm_tab = normalize_modify_rows_table(
+                            &incoming,
+                            &eb,
+                            &eb.derived.update_row,
+                            fields.as_deref(),
+                            *set_fields,
+                            false,
+                            bdef.with_draft,
+                        );
+                        self.invoke_unmanaged_modify_handler(
+                            &eb.alias,
+                            &buf_key,
+                            UnmanagedModifyKind::Update,
+                            norm_tab,
+                            mapped,
+                            failed,
+                            reported,
+                            loc,
+                        )?;
+                        continue;
+                    }
 
                     for in_row in incoming {
                         self.consume_fuel(loc)?;
@@ -556,6 +739,7 @@ impl Vm<'_> {
                         } else {
                             ent_buf.updated.push(BufferedEntityInstance {
                                 cid: String::new(),
+                                pid: String::new(),
                                 key_pairs: key_pairs.clone(),
                                 cds_row: target_cds,
                                 changed_fields: non_key_filter.into_iter().collect(),
@@ -569,16 +753,75 @@ impl Vm<'_> {
                     }
                 }
                 EmlModifyOp::Delete { entity, keys } => {
-                    let Some(eb) = bdef.find_entity(entity).cloned() else {
+                    let Some(proj_eb) = bdef.find_entity(entity).cloned() else {
                         continue;
                     };
-                    let buf_key = eb
-                        .base_entity_name
-                        .clone()
-                        .unwrap_or_else(|| eb.entity_name.clone());
+                    let eb = self.resolve_handler_eb(&proj_eb);
+                    let buf_key = eb.entity_name.clone();
                     let expected_tab = std_tab_ty(&eb.derived.key_row);
                     let keys_val = self.eval_expr(keys, Some(&expected_tab), loc)?;
-                    for krow in extract_input_rows(&keys_val) {
+                    let mut incoming = extract_input_rows(&keys_val);
+
+                    // 1. Global authorization check (external EML only)
+                    if !eml.in_local_mode
+                        && !self.check_global_authorization(
+                            bdef, &eb, "%DELETE", None, failed, reported, loc,
+                        )?
+                    {
+                        for krow in &incoming {
+                            let kps = extract_keys_from_input(krow, &eb);
+                            let is_d = bdef.with_draft && extract_is_draft(krow);
+                            append_failed_entry(failed, &eb, "", &kps, is_d, "UNAUTHORIZED");
+                        }
+                        continue;
+                    }
+
+                    // 2. Instance authorization check (external EML only)
+                    if !eml.in_local_mode && !incoming.is_empty() {
+                        incoming = self.filter_by_instance_authorization(
+                            bdef, &eb, incoming, "%DELETE", None, failed, reported, loc,
+                        )?;
+                        if incoming.is_empty() {
+                            continue;
+                        }
+                    }
+
+                    // 3. Precheck for DELETE (external EML only)
+                    if !eml.in_local_mode && !incoming.is_empty() {
+                        incoming = self.run_precheck_filter(
+                            bdef,
+                            &eb,
+                            RapPrecheckOp::Delete,
+                            incoming,
+                            None,
+                            false,
+                            false,
+                            failed,
+                            reported,
+                            loc,
+                        )?;
+                        if incoming.is_empty() {
+                            continue;
+                        }
+                    }
+
+                    // 4. Unmanaged RAP DELETE dispatch
+                    if eb.is_unmanaged || bdef.is_unmanaged {
+                        let norm_tab = build_normalized_keys_table(&incoming, &eb, bdef.with_draft);
+                        self.invoke_unmanaged_modify_handler(
+                            &eb.alias,
+                            &buf_key,
+                            UnmanagedModifyKind::Delete,
+                            norm_tab,
+                            mapped,
+                            failed,
+                            reported,
+                            loc,
+                        )?;
+                        continue;
+                    }
+
+                    for krow in incoming {
                         let is_draft = bdef.with_draft && extract_is_draft(&krow);
                         let key_pairs = extract_keys_from_input(&krow, &eb);
                         let ent_buf = self.rap_buffer.entities.entry(buf_key.clone()).or_default();
@@ -649,23 +892,84 @@ impl Vm<'_> {
                             bdef, &eb, &act_up, &keys_val, mapped, failed, reported, loc,
                         )?
                     } else {
-                        let normalized_keys = self.normalize_action_keys_table(
-                            &keys_val,
-                            &eb,
-                            &buf_key,
-                            &expected_tab,
-                            bdef.with_draft,
-                        );
-                        self.invoke_rap_action_handler(
-                            bdef,
-                            &eb,
-                            action,
-                            normalized_keys,
-                            mapped,
-                            failed,
-                            reported,
-                            loc,
-                        )?
+                        let mut incoming = extract_input_rows(&keys_val);
+                        if !eml.in_local_mode
+                            && !self.check_global_authorization(
+                                bdef,
+                                &eb,
+                                "%ACTION",
+                                Some(&act_up),
+                                failed,
+                                reported,
+                                loc,
+                            )?
+                        {
+                            for krow in &incoming {
+                                let kps = extract_keys_from_input(krow, &eb);
+                                let is_d = bdef.with_draft && extract_is_draft(krow);
+                                append_failed_entry(failed, &eb, "", &kps, is_d, "UNAUTHORIZED");
+                            }
+                            incoming.clear();
+                        }
+                        if !eml.in_local_mode && !incoming.is_empty() {
+                            incoming = self.filter_by_instance_authorization(
+                                bdef,
+                                &eb,
+                                incoming,
+                                "%ACTION",
+                                Some(&act_up),
+                                failed,
+                                reported,
+                                loc,
+                            )?;
+                        }
+                        if !eml.in_local_mode && !incoming.is_empty() {
+                            incoming = self.run_precheck_filter(
+                                bdef,
+                                &eb,
+                                RapPrecheckOp::Action(act_up.clone()),
+                                incoming,
+                                None,
+                                false,
+                                false,
+                                failed,
+                                reported,
+                                loc,
+                            )?;
+                        }
+                        if incoming.is_empty() {
+                            AbapValue::initial_for(&std_tab_ty(&eb.derived.action_result_row))
+                        } else {
+                            let tab_ty = match &expected_tab {
+                                AbapType::Table(tt) => Rc::clone(tt),
+                                _ => Rc::new(TableType {
+                                    kind: TableKind::Standard,
+                                    row_type: AbapType::Struct(Rc::clone(&eb.derived.key_row)),
+                                    key_fields: Vec::new(),
+                                    unique: false,
+                                    secondary_keys: Vec::new(),
+                                }),
+                            };
+                            let filtered_tab =
+                                AbapValue::Table(Rc::new(ItabData::from_rows(tab_ty, incoming)));
+                            let normalized_keys = self.normalize_action_keys_table(
+                                &filtered_tab,
+                                &eb,
+                                &buf_key,
+                                &expected_tab,
+                                bdef.with_draft,
+                            );
+                            self.invoke_rap_action_handler(
+                                bdef,
+                                &eb,
+                                action,
+                                normalized_keys,
+                                mapped,
+                                failed,
+                                reported,
+                                loc,
+                            )?
+                        }
                     };
                     if let Some(rt) = result_target {
                         self.write_place(rt, AssignOp::Assign, act_result, loc)?;
@@ -738,22 +1042,51 @@ impl Vm<'_> {
 
         let mut failed =
             AbapValue::initial_for(&AbapType::Struct(Rc::clone(&bdef.failed_response_type)));
-        let reported =
+        let mut reported =
             AbapValue::initial_for(&AbapType::Struct(Rc::clone(&bdef.reported_response_type)));
 
         for rd in &eml.reads {
-            let Some(eb) = bdef.find_entity(&rd.entity).cloned() else {
+            let Some(proj_eb) = bdef.find_entity(&rd.entity).cloned() else {
                 continue;
             };
+            let eb = self.resolve_handler_eb(&proj_eb);
 
             if let Some(assoc_raw) = &rd.by_assoc {
-                self.exec_eml_read_by_assoc(&bdef, &eb, assoc_raw, rd, &mut failed, loc)?;
+                if eb.is_unmanaged || bdef.is_unmanaged {
+                    self.exec_unmanaged_read_by_assoc(
+                        &bdef,
+                        &eb,
+                        assoc_raw,
+                        rd,
+                        &mut failed,
+                        &mut reported,
+                        loc,
+                    )?;
+                } else {
+                    self.exec_eml_read_by_assoc(&bdef, &eb, assoc_raw, rd, &mut failed, loc)?;
+                }
                 continue;
             }
 
             let expected_keys_ty = std_tab_ty(&eb.derived.key_row);
             let keys_val = self.eval_expr(&rd.keys, Some(&expected_keys_ty), loc)?;
             let req_rows = extract_input_rows(&keys_val);
+
+            // Unmanaged RAP READ dispatch directly to `FOR READ` handler
+            if eb.is_unmanaged || bdef.is_unmanaged {
+                let norm_keys = build_normalized_keys_table(&req_rows, &eb, bdef.with_draft);
+                let out_res = self.invoke_unmanaged_read_handler(
+                    &eb,
+                    norm_keys,
+                    &mut failed,
+                    &mut reported,
+                    loc,
+                )?;
+                if let Some(rt) = &rd.result_target {
+                    self.write_place(rt, AssignOp::Assign, out_res, loc)?;
+                }
+                continue;
+            }
             let tx_rows = self.read_transactional_entity_rows(&eb, loc)?;
             let with_changes = rd.with_changes || eml.with_changes;
 
@@ -1077,6 +1410,7 @@ impl Vm<'_> {
                             .retain(|d| !keys_eq(&d.key_pairs, &key_pairs));
                         ent_buf.drafts.push(BufferedEntityInstance {
                             cid: cid_ref.clone(),
+                            pid: String::new(),
                             key_pairs: key_pairs.clone(),
                             cds_row: active_cds.clone(),
                             changed_fields: HashSet::new(),
@@ -1117,6 +1451,7 @@ impl Vm<'_> {
                             child_buf.drafts.retain(|d| !keys_eq(&d.key_pairs, &ckeys));
                             child_buf.drafts.push(BufferedEntityInstance {
                                 cid: String::new(),
+                                pid: String::new(),
                                 key_pairs: ckeys.clone(),
                                 cds_row: cr,
                                 changed_fields: HashSet::new(),
@@ -1441,8 +1776,33 @@ impl Vm<'_> {
             AbapValue::initial_for(&AbapType::Struct(Rc::clone(&b.reported_response_type)))
         });
 
-        // 1. Save Sequence Phase 1: Run `ON SAVE` determinations & `ON SAVE` validations on active changes!
+        // Pre-instantiate one saver object per BDEF (if a `CL_ABAP_BEHAVIOR_SAVER` subclass exists)
+        let mut saver_objs: Vec<Option<(String, HeapId)>> = Vec::with_capacity(bdefs.len());
         for bdef in &bdefs {
+            if let Some(scls) = self.find_saver_class_for_bdef(bdef) {
+                let sid = self.instantiate_object(&scls, &[], loc)?;
+                saver_objs.push(Some((scls, sid)));
+            } else {
+                saver_objs.push(None);
+            }
+        }
+
+        // 1. Save Sequence Phase 1: `finalize`, `ON SAVE` determinations & validations, `check_before_save`!
+        for (b_idx, bdef) in bdefs.iter().enumerate() {
+            if let Some((scls, sid)) = &saver_objs[b_idx]
+                && self.saver_has_method(scls, "FINALIZE")
+            {
+                self.invoke_saver_method(
+                    *sid,
+                    scls,
+                    "FINALIZE",
+                    Vec::new(),
+                    None,
+                    &mut failed,
+                    &mut reported,
+                    loc,
+                )?;
+            }
             for eb in &bdef.entities {
                 let target_ent = eb.base_entity_name.as_deref().unwrap_or(&eb.entity_name);
                 let touched_keys = self.collect_buffer_touched_keys(target_ent);
@@ -1482,12 +1842,166 @@ impl Vm<'_> {
                     )?;
                 }
             }
+            if let Some((scls, sid)) = &saver_objs[b_idx]
+                && self.saver_has_method(scls, "CHECK_BEFORE_SAVE")
+            {
+                self.invoke_saver_method(
+                    *sid,
+                    scls,
+                    "CHECK_BEFORE_SAVE",
+                    Vec::new(),
+                    None,
+                    &mut failed,
+                    &mut reported,
+                    loc,
+                )?;
+            }
         }
 
         ensure_failed_default_cause(&mut failed);
         normalize_reported_state_messages(&mut reported);
 
         let has_failures = response_struct_has_entries(&failed);
+
+        if has_failures {
+            if let Some(fp) = &eml.failed_target {
+                self.write_place(fp, AssignOp::Assign, failed, loc)?;
+            }
+            if let Some(rp) = &eml.reported_target {
+                self.write_place(rp, AssignOp::Assign, reported, loc)?;
+            }
+            // Save aborted by validation failure (`sy-subrc = 4`); persistent table & events untouched!
+            self.sy.subrc = 4;
+            return Ok(());
+        }
+
+        if eml.simulation {
+            if let Some(fp) = &eml.failed_target {
+                self.write_place(fp, AssignOp::Assign, failed, loc)?;
+            }
+            if let Some(rp) = &eml.reported_target {
+                self.write_place(rp, AssignOp::Assign, reported, loc)?;
+            }
+            self.sy.subrc = 0;
+            return Ok(());
+        }
+
+        // 2. Save Sequence Phase 2: Late Numbering (`adjust_numbers`) BEFORE persisting to DB!
+        for (b_idx, bdef) in bdefs.iter().enumerate() {
+            let has_late_num = bdef.entities.iter().any(|e| e.late_numbering);
+            if let Some((scls, sid)) = &saver_objs[b_idx]
+                && (has_late_num || self.saver_has_method(scls, "ADJUST_NUMBERS"))
+                && self.saver_has_method(scls, "ADJUST_NUMBERS")
+            {
+                let mut adj_mapped = self.build_late_numbering_mapped(bdef);
+                self.invoke_saver_method(
+                    *sid,
+                    scls,
+                    "ADJUST_NUMBERS",
+                    Vec::new(),
+                    Some(&mut adj_mapped),
+                    &mut failed,
+                    &mut reported,
+                    loc,
+                )?;
+                self.apply_late_numbering_mapped(bdef, &adj_mapped);
+            }
+        }
+
+        // 3. Save Sequence Phase 3: Persistence, Additional/Unmanaged Save (`save_modified`),
+        //    Unmanaged RAP (`save`), and `cleanup`!
+        for (b_idx, bdef) in bdefs.iter().enumerate() {
+            let has_save_mod = saver_objs[b_idx]
+                .as_ref()
+                .is_some_and(|(scls, _)| self.saver_has_method(scls, "SAVE_MODIFIED"));
+            let want_save_mod =
+                (bdef.with_additional_save || bdef.with_unmanaged_save || has_save_mod)
+                    && has_save_mod;
+
+            let deltas = if want_save_mod {
+                Some(self.build_save_modified_deltas(bdef))
+            } else {
+                None
+            };
+
+            for eb in &bdef.entities {
+                if !eb.is_unmanaged && !eb.with_unmanaged_save {
+                    self.flush_entity_buffer_to_db(eb);
+                } else if eb.with_unmanaged_save {
+                    self.drain_entity_active_buffer(eb);
+                }
+            }
+
+            if let Some((scls, sid)) = &saver_objs[b_idx] {
+                if let Some((create_d, update_d, delete_d)) = deltas {
+                    let extra = vec![
+                        HirCallArg {
+                            name: Some("CREATE".into()),
+                            expr: HirExpr::Literal(create_d),
+                            target_place: None,
+                        },
+                        HirCallArg {
+                            name: Some("UPDATE".into()),
+                            expr: HirExpr::Literal(update_d),
+                            target_place: None,
+                        },
+                        HirCallArg {
+                            name: Some("DELETE".into()),
+                            expr: HirExpr::Literal(delete_d),
+                            target_place: None,
+                        },
+                    ];
+                    self.invoke_saver_method(
+                        *sid,
+                        scls,
+                        "SAVE_MODIFIED",
+                        extra,
+                        None,
+                        &mut failed,
+                        &mut reported,
+                        loc,
+                    )?;
+                }
+                if (bdef.is_unmanaged || self.saver_has_method(scls, "SAVE"))
+                    && self.saver_has_method(scls, "SAVE")
+                {
+                    self.invoke_saver_method(
+                        *sid,
+                        scls,
+                        "SAVE",
+                        Vec::new(),
+                        None,
+                        &mut failed,
+                        &mut reported,
+                        loc,
+                    )?;
+                }
+                if self.saver_has_method(scls, "CLEANUP") {
+                    self.invoke_saver_method(
+                        *sid,
+                        scls,
+                        "CLEANUP",
+                        Vec::new(),
+                        None,
+                        &mut failed,
+                        &mut reported,
+                        loc,
+                    )?;
+                }
+            }
+        }
+
+        // 4. Flush pending RAP business events into committed `self.rap_events`!
+        for mut ev in self.rap_pending_events.drain(..) {
+            ev.committed = true;
+            self.rap_events.push(ev);
+        }
+        self.rap_buffer.locked_keys.clear();
+        self.rap_buffer.handler_instances.clear();
+
+        ensure_failed_default_cause(&mut failed);
+        normalize_reported_state_messages(&mut reported);
+        let post_save_failed = response_struct_has_entries(&failed);
 
         if let Some(fp) = &eml.failed_target {
             self.write_place(fp, AssignOp::Assign, failed, loc)?;
@@ -1496,29 +2010,296 @@ impl Vm<'_> {
             self.write_place(rp, AssignOp::Assign, reported, loc)?;
         }
 
-        if has_failures {
-            // Save aborted by validation failure (`sy-subrc = 4`); persistent table untouched!
-            self.sy.subrc = 4;
-            return Ok(());
-        }
-
-        // 2. Save Sequence Phase 2: Flush buffered active creates/updates/deletes into `self.db`
-        // while keeping unactivated `drafts` persisted in the draft buffer!
-        if !eml.simulation {
-            for bdef in &bdefs {
-                for eb in &bdef.entities {
-                    self.flush_entity_buffer_to_db(eb);
-                }
-            }
-        }
-
-        self.sy.subrc = 0;
+        self.sy.subrc = if post_save_failed { 4 } else { 0 };
         Ok(())
     }
 
     pub(crate) fn exec_eml_rollback(&mut self) {
         self.rap_buffer.clear();
+        self.rap_pending_events.clear();
         self.sy.subrc = 0;
+    }
+
+    pub(crate) fn exec_raise_entity_event(
+        &mut self,
+        entity: &str,
+        event: &str,
+        from_expr: &HirExpr,
+        loc: &SourceLoc,
+    ) -> Result<(), VmSignal> {
+        let ent_up = entity.to_ascii_uppercase();
+        let ev_up = event.to_ascii_uppercase();
+        let expected_ty = self
+            .program
+            .global_types
+            .get(&format!("RAP::TABLE_FOR_EVENT::{ent_up}~{ev_up}"))
+            .cloned();
+        let val = self.eval_expr(from_expr, expected_ty.as_ref(), loc)?;
+        let payloads: Vec<serde_json::Value> = extract_input_rows(&val)
+            .iter()
+            .map(|r| abap_to_json_value(r, "N", false))
+            .collect();
+        self.rap_pending_events.push(RapRaisedEvent {
+            entity: ent_up,
+            event: ev_up,
+            payloads,
+            committed: false,
+        });
+        Ok(())
+    }
+
+    pub(crate) fn exec_eml_set_locks(
+        &mut self,
+        eml: &HirEmlSetLocks,
+        loc: &SourceLoc,
+    ) -> Result<(), VmSignal> {
+        let Some(bdef) = self.find_bdef_for(eml.root_bdef.as_deref()) else {
+            return Err(self.raise_system_exception(
+                "CX_RAP_BDEF_NOT_FOUND",
+                format!(
+                    "Behavior definition `{}` not found",
+                    eml.root_bdef.as_deref().unwrap_or("?")
+                ),
+                loc,
+            ));
+        };
+
+        let mut failed =
+            AbapValue::initial_for(&AbapType::Struct(Rc::clone(&bdef.failed_response_type)));
+        let mut reported =
+            AbapValue::initial_for(&AbapType::Struct(Rc::clone(&bdef.reported_response_type)));
+
+        for lk in &eml.locks {
+            let Some(proj_eb) = bdef.find_entity(&lk.entity).cloned() else {
+                continue;
+            };
+            let eb = self.resolve_handler_eb(&proj_eb);
+            let expected_ty = std_tab_ty(&eb.derived.key_row);
+            let keys_val = self.eval_expr(&lk.keys, Some(&expected_ty), loc)?;
+            let incoming = extract_input_rows(&keys_val);
+
+            if self.find_lock_handler(&eb.alias, &eb.entity_name).is_some() {
+                let norm_keys = build_normalized_keys_table(&incoming, &eb, bdef.with_draft);
+                self.invoke_lock_handler(
+                    &eb.alias,
+                    &eb.entity_name,
+                    norm_keys,
+                    &mut failed,
+                    &mut reported,
+                    loc,
+                )?;
+            } else {
+                for k_in in incoming {
+                    let is_draft = bdef.with_draft && extract_is_draft(&k_in);
+                    let key_pairs = extract_keys_from_input(&k_in, &eb);
+                    if !self.entity_instance_exists(&eb, &key_pairs, is_draft, loc)? {
+                        append_failed_entry(
+                            &mut failed,
+                            &eb,
+                            "",
+                            &key_pairs,
+                            is_draft,
+                            "NOT_FOUND",
+                        );
+                    } else {
+                        let locks = self
+                            .rap_buffer
+                            .locked_keys
+                            .entry(eb.entity_name.clone())
+                            .or_default();
+                        if !locks.iter().any(|ex| keys_eq(ex, &key_pairs)) {
+                            locks.push(key_pairs);
+                        }
+                    }
+                }
+            }
+        }
+
+        ensure_failed_default_cause(&mut failed);
+        normalize_reported_state_messages(&mut reported);
+
+        if let Some(fp) = &eml.failed_target {
+            self.write_place(fp, AssignOp::Assign, failed.clone(), loc)?;
+        }
+        if let Some(rp) = &eml.reported_target {
+            self.write_place(rp, AssignOp::Assign, reported, loc)?;
+        }
+        self.sy.subrc = if response_struct_has_entries(&failed) {
+            4
+        } else {
+            0
+        };
+        Ok(())
+    }
+
+    pub(crate) fn exec_eml_get_permissions(
+        &mut self,
+        eml: &HirEmlGetPermissions,
+        loc: &SourceLoc,
+    ) -> Result<(), VmSignal> {
+        let Some(bdef) = self.find_bdef_for(eml.root_bdef.as_deref()) else {
+            return Err(self.raise_system_exception(
+                "CX_RAP_BDEF_NOT_FOUND",
+                format!(
+                    "Behavior definition `{}` not found",
+                    eml.root_bdef.as_deref().unwrap_or("?")
+                ),
+                loc,
+            ));
+        };
+
+        let mut failed =
+            AbapValue::initial_for(&AbapType::Struct(Rc::clone(&bdef.failed_response_type)));
+        let mut reported =
+            AbapValue::initial_for(&AbapType::Struct(Rc::clone(&bdef.reported_response_type)));
+
+        for op in &eml.operations {
+            let Some(proj_eb) = bdef.find_entity(&op.entity).cloned() else {
+                continue;
+            };
+            let eb = self.resolve_handler_eb(&proj_eb);
+            let req_ty = AbapType::Struct(Rc::clone(&eb.derived.requested_features_struct));
+            let req_val = self.eval_expr(&op.request, Some(&req_ty), loc)?;
+
+            let mut res_struct = initial_struct_value(&eb.derived.permissions_result_struct);
+
+            // 1. Global Permissions (static BDEF capabilities + `get_global_authorizations`)
+            let mut global_struct = build_static_permissions_global(&eb);
+            if eml.scope != EmlPermissionsScope::OnlyInstance
+                && eml.aspect != EmlPermissionsAspect::Features
+                && !eml.in_local_mode
+                && let Some(g_auth) = self.invoke_global_auth_handler(
+                    &bdef,
+                    &eb,
+                    req_val.clone(),
+                    &mut failed,
+                    &mut reported,
+                    loc,
+                )?
+            {
+                merge_permissions_flags_struct(&mut global_struct, &g_auth);
+            }
+
+            // Mirror `GLOBAL` onto top-level `%CREATE`/`%UPDATE`/`%DELETE`/`%ACTION`/`%FIELD`
+            if let Some(gslot) = res_struct.get_mut("GLOBAL") {
+                *gslot = AbapValue::Struct(Box::new(global_struct.clone()));
+            }
+            for fname in ["%CREATE", "%UPDATE", "%DELETE", "%ACTION", "%FIELD"] {
+                if let (Some(v), Some(slot)) = (global_struct.get(fname), res_struct.get_mut(fname))
+                {
+                    *slot = v.clone();
+                }
+            }
+
+            // 2. Instance Permissions (static BDEF defaults + `get_instance_features` + `get_instance_authorizations`)
+            if eml.scope != EmlPermissionsScope::OnlyGlobal
+                && let Some(keys_expr) = &op.keys
+            {
+                let expected_keys_ty = std_tab_ty(&eb.derived.key_row);
+                let keys_val = self.eval_expr(keys_expr, Some(&expected_keys_ty), loc)?;
+                let req_rows = extract_input_rows(&keys_val);
+                let instances: Vec<TouchedInstance> = req_rows
+                    .iter()
+                    .map(|r| {
+                        (
+                            extract_keys_from_input(r, &eb),
+                            bdef.with_draft && extract_is_draft(r),
+                        )
+                    })
+                    .collect();
+
+                let mut inst_rows: Vec<StructValue> = instances
+                    .iter()
+                    .map(|(kps, is_d)| {
+                        let mut irow = initial_struct_value(&eb.derived.instance_features_row);
+                        populate_tky_and_keys(&mut irow, &eb, kps, *is_d);
+                        merge_permissions_flags_into_instance_row(&mut irow, &global_struct);
+                        irow
+                    })
+                    .collect();
+
+                if eml.aspect != EmlPermissionsAspect::Authorization
+                    && let Some(feat_res) = self.invoke_instance_features_raw(
+                        &bdef,
+                        &eb,
+                        &instances,
+                        req_val.clone(),
+                        &mut failed,
+                        &mut reported,
+                        loc,
+                    )?
+                {
+                    apply_instance_result_table(
+                        &mut inst_rows,
+                        &instances,
+                        &feat_res,
+                        &eb,
+                        bdef.with_draft,
+                    );
+                }
+
+                if eml.aspect != EmlPermissionsAspect::Features
+                    && !eml.in_local_mode
+                    && let Some(auth_res) = self.invoke_instance_auth_raw(
+                        &bdef,
+                        &eb,
+                        &instances,
+                        req_val,
+                        &mut failed,
+                        &mut reported,
+                        loc,
+                    )?
+                {
+                    apply_instance_result_table(
+                        &mut inst_rows,
+                        &instances,
+                        &auth_res,
+                        &eb,
+                        bdef.with_draft,
+                    );
+                }
+
+                let inst_tt = Rc::new(TableType {
+                    kind: TableKind::Standard,
+                    row_type: AbapType::Struct(Rc::clone(&eb.derived.instance_features_row)),
+                    key_fields: Vec::new(),
+                    unique: false,
+                    secondary_keys: Vec::new(),
+                });
+                let mut inst_itab = ItabData::new(inst_tt);
+                for ir in inst_rows {
+                    inst_itab.rows.push(AbapValue::Struct(Box::new(ir)));
+                }
+                if let Some(islot) = res_struct.get_mut("INSTANCES") {
+                    *islot = AbapValue::Table(Rc::new(inst_itab));
+                }
+            }
+
+            if let Some(rt) = &op.result_target {
+                self.write_place(
+                    rt,
+                    AssignOp::Assign,
+                    AbapValue::Struct(Box::new(res_struct)),
+                    loc,
+                )?;
+            }
+        }
+
+        ensure_failed_default_cause(&mut failed);
+        normalize_reported_state_messages(&mut reported);
+
+        if let Some(fp) = &eml.failed_target {
+            self.write_place(fp, AssignOp::Assign, failed.clone(), loc)?;
+        }
+        if let Some(rp) = &eml.reported_target {
+            self.write_place(rp, AssignOp::Assign, reported, loc)?;
+        }
+        self.sy.subrc = if response_struct_has_entries(&failed) {
+            4
+        } else {
+            0
+        };
+        Ok(())
     }
 
     // ─── Transactional View, Handler Dispatch & Persistence Mapping ───────────
@@ -1607,9 +2388,11 @@ impl Vm<'_> {
             projections: vec![SelectItem::AllColumns],
             where_clause: None,
             group_by: Vec::new(),
+            grouping_sets: Vec::new(),
             having: None,
             order_by: Vec::new(),
             up_to_rows: None,
+            offset: None,
             unions: Vec::new(),
         };
         let mut rows = self.eval_query_plan(&plan, &HashMap::new(), loc, 0)?.rows;
@@ -2211,6 +2994,7 @@ impl Vm<'_> {
             let key_pairs = extract_keys_from_struct(&cds_row, &resolved);
             ent_buf.drafts.push(BufferedEntityInstance {
                 cid: String::new(),
+                pid: String::new(),
                 key_pairs,
                 cds_row,
                 changed_fields: HashSet::new(),
@@ -2432,6 +3216,1328 @@ impl Vm<'_> {
             store.rows.push(db_row);
         }
     }
+
+    fn drain_entity_active_buffer(&mut self, eb: &RapEntityBehavior) {
+        let buf_key = eb
+            .base_entity_name
+            .clone()
+            .unwrap_or_else(|| eb.entity_name.clone());
+        let Some(ent_buf) = self.rap_buffer.entities.get_mut(&buf_key) else {
+            return;
+        };
+        ent_buf.deleted_keys.clear();
+        ent_buf.updated.clear();
+        ent_buf.created.clear();
+        if ent_buf.drafts.is_empty() && ent_buf.discarded_draft_keys.is_empty() {
+            self.rap_buffer.entities.remove(&buf_key);
+        }
+    }
+
+    // ─── Unmanaged Handlers, Saver, Auth, Precheck & Permissions Dispatch ────
+
+    fn get_or_create_handler_instance(
+        &mut self,
+        handler_cls: &str,
+        loc: &SourceLoc,
+    ) -> Result<HeapId, VmSignal> {
+        if let Some(&id) = self.rap_buffer.handler_instances.get(handler_cls) {
+            return Ok(id);
+        }
+        let id = self.instantiate_object(handler_cls, &[], loc)?;
+        self.rap_buffer
+            .handler_instances
+            .insert(handler_cls.to_string(), id);
+        Ok(id)
+    }
+
+    fn find_unmanaged_modify_handler(
+        &self,
+        alias: &str,
+        entity_name: &str,
+        kind: &UnmanagedModifyKind,
+    ) -> Option<(String, String)> {
+        for cname in &self.program.class_order {
+            let cls = self.program.classes.get(cname)?;
+            for mname in &cls.method_order {
+                let m = cls.methods.get(mname)?;
+                let matched = match (&m.sig.rap_handler, kind) {
+                    (Some(RapHandlerKind::Create { entity }), UnmanagedModifyKind::Create) => {
+                        entity == alias || entity == entity_name
+                    }
+                    (Some(RapHandlerKind::Update { entity }), UnmanagedModifyKind::Update) => {
+                        entity == alias || entity == entity_name
+                    }
+                    (Some(RapHandlerKind::Delete { entity }), UnmanagedModifyKind::Delete) => {
+                        entity == alias || entity == entity_name
+                    }
+                    (
+                        Some(RapHandlerKind::CreateByAssoc { entity, assoc }),
+                        UnmanagedModifyKind::CreateByAssoc(want_assoc),
+                    ) => {
+                        (entity == alias || entity == entity_name)
+                            && (assoc == want_assoc
+                                || assoc.trim_start_matches('_')
+                                    == want_assoc.trim_start_matches('_'))
+                    }
+                    _ => false,
+                };
+                if matched {
+                    return Some((cname.clone(), mname.clone()));
+                }
+            }
+        }
+        None
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn invoke_unmanaged_modify_handler(
+        &mut self,
+        alias: &str,
+        entity_name: &str,
+        kind: UnmanagedModifyKind,
+        input_table: AbapValue,
+        mapped: &mut AbapValue,
+        failed: &mut AbapValue,
+        reported: &mut AbapValue,
+        loc: &SourceLoc,
+    ) -> Result<(), VmSignal> {
+        let Some((handler_cls, handler_method)) =
+            self.find_unmanaged_modify_handler(alias, entity_name, &kind)
+        else {
+            return Ok(());
+        };
+        let inst_id = self.get_or_create_handler_instance(&handler_cls, loc)?;
+        let imp_name = self.first_importing_name(&handler_cls, &handler_method);
+
+        let tmp_prefix = format!("__RAP_UMOD_{}", self.frames.len());
+        let map_slot = format!("{tmp_prefix}_MAP");
+        let fail_slot = format!("{tmp_prefix}_FAIL");
+        let rep_slot = format!("{tmp_prefix}_REP");
+        {
+            let frame = self.frames.last_mut().unwrap();
+            frame.set_local(&map_slot, mapped.clone());
+            frame.set_local(&fail_slot, failed.clone());
+            frame.set_local(&rep_slot, reported.clone());
+        }
+        let call_args = vec![
+            HirCallArg {
+                name: Some(imp_name),
+                expr: HirExpr::Literal(input_table),
+                target_place: None,
+            },
+            changing_arg("MAPPED", &map_slot),
+            changing_arg("FAILED", &fail_slot),
+            changing_arg("REPORTED", &rep_slot),
+        ];
+        self.rap_buffer.reentrancy_depth += 1;
+        let res = self.invoke_method(
+            Some(inst_id),
+            &handler_cls,
+            &handler_cls,
+            &handler_method,
+            &call_args,
+            loc,
+        );
+        self.rap_buffer.reentrancy_depth = self.rap_buffer.reentrancy_depth.saturating_sub(1);
+        res?;
+        {
+            let frame = self.frames.last_mut().unwrap();
+            if let Some(v) = frame.remove_local(&map_slot) {
+                *mapped = v;
+            }
+            if let Some(v) = frame.remove_local(&fail_slot) {
+                *failed = v;
+            }
+            if let Some(v) = frame.remove_local(&rep_slot) {
+                *reported = v;
+            }
+        }
+        Ok(())
+    }
+
+    fn find_unmanaged_read_handler(
+        &self,
+        alias: &str,
+        entity_name: &str,
+    ) -> Option<(String, String, Option<String>)> {
+        for cname in &self.program.class_order {
+            let cls = self.program.classes.get(cname)?;
+            for mname in &cls.method_order {
+                let m = cls.methods.get(mname)?;
+                if let Some(RapHandlerKind::Read { entity }) = &m.sig.rap_handler
+                    && (entity == alias || entity == entity_name)
+                {
+                    let res_p = m
+                        .sig
+                        .params
+                        .iter()
+                        .find(|p| {
+                            p.kind == abap_cloud_hir::ParamKind::Changing
+                                && !matches!(p.name.as_str(), "MAPPED" | "FAILED" | "REPORTED")
+                        })
+                        .map(|p| p.name.clone());
+                    return Some((cname.clone(), mname.clone(), res_p));
+                }
+            }
+        }
+        None
+    }
+
+    fn invoke_unmanaged_read_handler(
+        &mut self,
+        eb: &RapEntityBehavior,
+        keys_table: AbapValue,
+        failed: &mut AbapValue,
+        reported: &mut AbapValue,
+        loc: &SourceLoc,
+    ) -> Result<AbapValue, VmSignal> {
+        let res_ty = std_tab_ty(&eb.derived.read_result_row);
+        let mut result_val = AbapValue::initial_for(&res_ty);
+        let Some((handler_cls, handler_method, res_param)) =
+            self.find_unmanaged_read_handler(&eb.alias, &eb.entity_name)
+        else {
+            return Ok(result_val);
+        };
+        let inst_id = self.get_or_create_handler_instance(&handler_cls, loc)?;
+        let imp_name = self.first_importing_name(&handler_cls, &handler_method);
+
+        let tmp_prefix = format!("__RAP_URD_{}", self.frames.len());
+        let res_slot = format!("{tmp_prefix}_RES");
+        let fail_slot = format!("{tmp_prefix}_FAIL");
+        let rep_slot = format!("{tmp_prefix}_REP");
+        {
+            let frame = self.frames.last_mut().unwrap();
+            frame.set_local(&res_slot, result_val.clone());
+            frame.set_local(&fail_slot, failed.clone());
+            frame.set_local(&rep_slot, reported.clone());
+        }
+        let mut call_args = vec![HirCallArg {
+            name: Some(imp_name),
+            expr: HirExpr::Literal(keys_table),
+            target_place: None,
+        }];
+        if let Some(rp) = res_param {
+            call_args.push(changing_arg(&rp, &res_slot));
+        }
+        call_args.push(changing_arg("FAILED", &fail_slot));
+        call_args.push(changing_arg("REPORTED", &rep_slot));
+
+        self.rap_buffer.reentrancy_depth += 1;
+        let res = self.invoke_method(
+            Some(inst_id),
+            &handler_cls,
+            &handler_cls,
+            &handler_method,
+            &call_args,
+            loc,
+        );
+        self.rap_buffer.reentrancy_depth = self.rap_buffer.reentrancy_depth.saturating_sub(1);
+        res?;
+        {
+            let frame = self.frames.last_mut().unwrap();
+            if let Some(v) = frame.remove_local(&res_slot) {
+                result_val = v;
+            }
+            if let Some(v) = frame.remove_local(&fail_slot) {
+                *failed = v;
+            }
+            if let Some(v) = frame.remove_local(&rep_slot) {
+                *reported = v;
+            }
+        }
+        Ok(result_val)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn exec_unmanaged_read_by_assoc(
+        &mut self,
+        bdef: &RapBdef,
+        parent_eb: &RapEntityBehavior,
+        assoc_raw: &str,
+        rd: &abap_cloud_hir::EmlReadOp,
+        failed: &mut AbapValue,
+        reported: &mut AbapValue,
+        loc: &SourceLoc,
+    ) -> Result<(), VmSignal> {
+        let Some(assoc_def) = parent_eb.find_assoc(assoc_raw).cloned() else {
+            return Ok(());
+        };
+        let Some(target_eb) = bdef.find_entity(&assoc_def.target_entity).cloned() else {
+            return Ok(());
+        };
+        let expected_keys_ty = std_tab_ty(&parent_eb.derived.key_row);
+        let keys_val = self.eval_expr(&rd.keys, Some(&expected_keys_ty), loc)?;
+        let req_rows = extract_input_rows(&keys_val);
+        let norm_keys = build_normalized_keys_table(&req_rows, parent_eb, bdef.with_draft);
+
+        let mut res_val = AbapValue::initial_for(&std_tab_ty(&target_eb.derived.read_result_row));
+        let mut link_val = AbapValue::initial_for(&std_tab_ty(&assoc_def.read_link_row));
+
+        let found = self.program.class_order.iter().find_map(|cname| {
+            let cls = self.program.classes.get(cname)?;
+            for mname in &cls.method_order {
+                let m = cls.methods.get(mname)?;
+                if let Some(RapHandlerKind::ReadByAssoc { entity, assoc }) = &m.sig.rap_handler
+                    && (entity == &parent_eb.alias || entity == &parent_eb.entity_name)
+                    && (assoc == &assoc_def.name
+                        || assoc.trim_start_matches('_') == assoc_def.name.trim_start_matches('_'))
+                {
+                    let full_p = m
+                        .sig
+                        .params
+                        .iter()
+                        .filter(|p| p.kind == abap_cloud_hir::ParamKind::Importing)
+                        .nth(1)
+                        .map(|p| p.name.clone());
+                    let changing_non_std: Vec<String> = m
+                        .sig
+                        .params
+                        .iter()
+                        .filter(|p| {
+                            p.kind == abap_cloud_hir::ParamKind::Changing
+                                && !matches!(p.name.as_str(), "MAPPED" | "FAILED" | "REPORTED")
+                        })
+                        .map(|p| p.name.clone())
+                        .collect();
+                    let res_p = changing_non_std.first().cloned();
+                    let link_p = changing_non_std.get(1).cloned();
+                    return Some((cname.clone(), mname.clone(), full_p, res_p, link_p));
+                }
+            }
+            None
+        });
+
+        if let Some((handler_cls, handler_method, full_p, res_p, link_p)) = found {
+            let inst_id = self.get_or_create_handler_instance(&handler_cls, loc)?;
+            let imp_name = self.first_importing_name(&handler_cls, &handler_method);
+
+            let tmp_prefix = format!("__RAP_URBA_{}", self.frames.len());
+            let res_slot = format!("{tmp_prefix}_RES");
+            let link_slot = format!("{tmp_prefix}_LINK");
+            let fail_slot = format!("{tmp_prefix}_FAIL");
+            let rep_slot = format!("{tmp_prefix}_REP");
+            {
+                let frame = self.frames.last_mut().unwrap();
+                frame.set_local(&res_slot, res_val.clone());
+                frame.set_local(&link_slot, link_val.clone());
+                frame.set_local(&fail_slot, failed.clone());
+                frame.set_local(&rep_slot, reported.clone());
+            }
+            let mut call_args = vec![HirCallArg {
+                name: Some(imp_name),
+                expr: HirExpr::Literal(norm_keys),
+                target_place: None,
+            }];
+            if let Some(fp) = full_p {
+                call_args.push(HirCallArg {
+                    name: Some(fp),
+                    expr: HirExpr::Literal(AbapValue::Char {
+                        value: if rd.result_target.is_some() {
+                            "X".into()
+                        } else {
+                            String::new()
+                        },
+                        len: 1,
+                    }),
+                    target_place: None,
+                });
+            }
+            if let Some(rp) = res_p {
+                call_args.push(changing_arg(&rp, &res_slot));
+            }
+            if let Some(lp) = link_p {
+                call_args.push(changing_arg(&lp, &link_slot));
+            }
+            call_args.push(changing_arg("FAILED", &fail_slot));
+            call_args.push(changing_arg("REPORTED", &rep_slot));
+
+            self.rap_buffer.reentrancy_depth += 1;
+            let r = self.invoke_method(
+                Some(inst_id),
+                &handler_cls,
+                &handler_cls,
+                &handler_method,
+                &call_args,
+                loc,
+            );
+            self.rap_buffer.reentrancy_depth = self.rap_buffer.reentrancy_depth.saturating_sub(1);
+            r?;
+            {
+                let frame = self.frames.last_mut().unwrap();
+                if let Some(v) = frame.remove_local(&res_slot) {
+                    res_val = v;
+                }
+                if let Some(v) = frame.remove_local(&link_slot) {
+                    link_val = v;
+                }
+                if let Some(v) = frame.remove_local(&fail_slot) {
+                    *failed = v;
+                }
+                if let Some(v) = frame.remove_local(&rep_slot) {
+                    *reported = v;
+                }
+            }
+        }
+
+        if let Some(rt) = &rd.result_target {
+            self.write_place(rt, AssignOp::Assign, res_val, loc)?;
+        }
+        if let Some(lt) = &rd.link_target {
+            self.write_place(lt, AssignOp::Assign, link_val, loc)?;
+        }
+        Ok(())
+    }
+
+    fn find_lock_handler(&self, alias: &str, entity_name: &str) -> Option<(String, String)> {
+        for cname in &self.program.class_order {
+            let cls = self.program.classes.get(cname)?;
+            for mname in &cls.method_order {
+                let m = cls.methods.get(mname)?;
+                if let Some(RapHandlerKind::Lock { entity }) = &m.sig.rap_handler
+                    && (entity == alias || entity == entity_name)
+                {
+                    return Some((cname.clone(), mname.clone()));
+                }
+            }
+        }
+        None
+    }
+
+    fn invoke_lock_handler(
+        &mut self,
+        alias: &str,
+        entity_name: &str,
+        keys_table: AbapValue,
+        failed: &mut AbapValue,
+        reported: &mut AbapValue,
+        loc: &SourceLoc,
+    ) -> Result<(), VmSignal> {
+        let Some((handler_cls, handler_method)) = self.find_lock_handler(alias, entity_name) else {
+            return Ok(());
+        };
+        let inst_id = self.get_or_create_handler_instance(&handler_cls, loc)?;
+        let imp_name = self.first_importing_name(&handler_cls, &handler_method);
+
+        let tmp_prefix = format!("__RAP_LCK_{}", self.frames.len());
+        let fail_slot = format!("{tmp_prefix}_FAIL");
+        let rep_slot = format!("{tmp_prefix}_REP");
+        {
+            let frame = self.frames.last_mut().unwrap();
+            frame.set_local(&fail_slot, failed.clone());
+            frame.set_local(&rep_slot, reported.clone());
+        }
+        let call_args = vec![
+            HirCallArg {
+                name: Some(imp_name),
+                expr: HirExpr::Literal(keys_table),
+                target_place: None,
+            },
+            changing_arg("FAILED", &fail_slot),
+            changing_arg("REPORTED", &rep_slot),
+        ];
+        self.rap_buffer.reentrancy_depth += 1;
+        let res = self.invoke_method(
+            Some(inst_id),
+            &handler_cls,
+            &handler_cls,
+            &handler_method,
+            &call_args,
+            loc,
+        );
+        self.rap_buffer.reentrancy_depth = self.rap_buffer.reentrancy_depth.saturating_sub(1);
+        res?;
+        {
+            let frame = self.frames.last_mut().unwrap();
+            if let Some(v) = frame.remove_local(&fail_slot) {
+                *failed = v;
+            }
+            if let Some(v) = frame.remove_local(&rep_slot) {
+                *reported = v;
+            }
+        }
+        Ok(())
+    }
+
+    fn find_global_auth_handler(
+        &self,
+        alias: &str,
+        entity_name: &str,
+    ) -> Option<(String, String, Option<String>, Option<String>)> {
+        for cname in &self.program.class_order {
+            let cls = self.program.classes.get(cname)?;
+            for mname in &cls.method_order {
+                let m = cls.methods.get(mname)?;
+                if let Some(RapHandlerKind::GlobalAuthorization { entity }) = &m.sig.rap_handler
+                    && (entity == alias || entity == entity_name)
+                {
+                    let req_p = m
+                        .sig
+                        .params
+                        .iter()
+                        .find(|p| p.kind == abap_cloud_hir::ParamKind::Importing)
+                        .map(|p| p.name.clone());
+                    let res_p = m
+                        .sig
+                        .params
+                        .iter()
+                        .find(|p| {
+                            p.kind == abap_cloud_hir::ParamKind::Changing
+                                && !matches!(p.name.as_str(), "MAPPED" | "FAILED" | "REPORTED")
+                        })
+                        .map(|p| p.name.clone());
+                    return Some((cname.clone(), mname.clone(), req_p, res_p));
+                }
+            }
+        }
+        None
+    }
+
+    fn invoke_global_auth_handler(
+        &mut self,
+        _bdef: &RapBdef,
+        eb: &RapEntityBehavior,
+        req_val: AbapValue,
+        failed: &mut AbapValue,
+        reported: &mut AbapValue,
+        loc: &SourceLoc,
+    ) -> Result<Option<AbapValue>, VmSignal> {
+        let Some((handler_cls, handler_method, req_param, res_param)) =
+            self.find_global_auth_handler(&eb.alias, &eb.entity_name)
+        else {
+            return Ok(None);
+        };
+        let inst_id = self.get_or_create_handler_instance(&handler_cls, loc)?;
+        let res_ty = AbapType::Struct(Rc::clone(&eb.derived.requested_features_struct));
+        let mut res_val = AbapValue::initial_for(&res_ty);
+
+        let tmp_prefix = format!("__RAP_GAUTH_{}", self.frames.len());
+        let res_slot = format!("{tmp_prefix}_RES");
+        let fail_slot = format!("{tmp_prefix}_FAIL");
+        let rep_slot = format!("{tmp_prefix}_REP");
+        {
+            let frame = self.frames.last_mut().unwrap();
+            frame.set_local(&res_slot, res_val.clone());
+            frame.set_local(&fail_slot, failed.clone());
+            frame.set_local(&rep_slot, reported.clone());
+        }
+        let mut call_args = Vec::new();
+        if let Some(rp) = req_param {
+            call_args.push(HirCallArg {
+                name: Some(rp),
+                expr: HirExpr::Literal(req_val),
+                target_place: None,
+            });
+        }
+        if let Some(rsp) = res_param {
+            call_args.push(changing_arg(&rsp, &res_slot));
+        }
+        call_args.push(changing_arg("FAILED", &fail_slot));
+        call_args.push(changing_arg("REPORTED", &rep_slot));
+
+        self.rap_buffer.reentrancy_depth += 1;
+        let invoke_res = self.invoke_method(
+            Some(inst_id),
+            &handler_cls,
+            &handler_cls,
+            &handler_method,
+            &call_args,
+            loc,
+        );
+        self.rap_buffer.reentrancy_depth = self.rap_buffer.reentrancy_depth.saturating_sub(1);
+        invoke_res?;
+
+        {
+            let frame = self.frames.last_mut().unwrap();
+            if let Some(v) = frame.remove_local(&res_slot) {
+                res_val = v;
+            }
+            if let Some(v) = frame.remove_local(&fail_slot) {
+                *failed = v;
+            }
+            if let Some(v) = frame.remove_local(&rep_slot) {
+                *reported = v;
+            }
+        }
+        Ok(Some(res_val))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn check_global_authorization(
+        &mut self,
+        bdef: &RapBdef,
+        eb: &RapEntityBehavior,
+        op_field: &str,
+        action_name: Option<&str>,
+        failed: &mut AbapValue,
+        reported: &mut AbapValue,
+        loc: &SourceLoc,
+    ) -> Result<bool, VmSignal> {
+        let mut req_s = initial_struct_value(&eb.derived.requested_features_struct);
+        set_requested_op_flag(&mut req_s, op_field, action_name);
+        let before_fail_len = count_failed_rows(failed, &eb.alias);
+        let Some(res_val) = self.invoke_global_auth_handler(
+            bdef,
+            eb,
+            AbapValue::Struct(Box::new(req_s)),
+            failed,
+            reported,
+            loc,
+        )?
+        else {
+            return Ok(true);
+        };
+        if count_failed_rows(failed, &eb.alias) > before_fail_len {
+            return Ok(false);
+        }
+        let denied = extract_flag_disabled(&res_val, op_field, action_name);
+        Ok(!denied)
+    }
+
+    fn find_instance_auth_handler(
+        &self,
+        alias: &str,
+        entity_name: &str,
+    ) -> Option<(String, String, Option<String>, Option<String>)> {
+        for cname in &self.program.class_order {
+            let cls = self.program.classes.get(cname)?;
+            for mname in &cls.method_order {
+                let m = cls.methods.get(mname)?;
+                if let Some(RapHandlerKind::InstanceAuthorization { entity }) = &m.sig.rap_handler
+                    && (entity == alias || entity == entity_name)
+                {
+                    let req_p = m
+                        .sig
+                        .params
+                        .iter()
+                        .filter(|p| p.kind == abap_cloud_hir::ParamKind::Importing)
+                        .nth(1)
+                        .map(|p| p.name.clone());
+                    let res_p = m
+                        .sig
+                        .params
+                        .iter()
+                        .find(|p| {
+                            p.kind == abap_cloud_hir::ParamKind::Changing
+                                && !matches!(p.name.as_str(), "MAPPED" | "FAILED" | "REPORTED")
+                        })
+                        .map(|p| p.name.clone());
+                    return Some((cname.clone(), mname.clone(), req_p, res_p));
+                }
+            }
+        }
+        None
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn invoke_instance_auth_raw(
+        &mut self,
+        _bdef: &RapBdef,
+        eb: &RapEntityBehavior,
+        instances: &[TouchedInstance],
+        req_val: AbapValue,
+        failed: &mut AbapValue,
+        reported: &mut AbapValue,
+        loc: &SourceLoc,
+    ) -> Result<Option<AbapValue>, VmSignal> {
+        let Some((handler_cls, handler_method, req_param, res_param)) =
+            self.find_instance_auth_handler(&eb.alias, &eb.entity_name)
+        else {
+            return Ok(None);
+        };
+        let keys_table = build_keys_table_from_instances(eb, instances);
+        let inst_id = self.get_or_create_handler_instance(&handler_cls, loc)?;
+        let imp_name = self.first_importing_name(&handler_cls, &handler_method);
+        let res_ty = std_tab_ty(&eb.derived.instance_features_row);
+        let mut res_val = AbapValue::initial_for(&res_ty);
+
+        let tmp_prefix = format!("__RAP_IAUTH_{}", self.frames.len());
+        let res_slot = format!("{tmp_prefix}_RES");
+        let fail_slot = format!("{tmp_prefix}_FAIL");
+        let rep_slot = format!("{tmp_prefix}_REP");
+        {
+            let frame = self.frames.last_mut().unwrap();
+            frame.set_local(&res_slot, res_val.clone());
+            frame.set_local(&fail_slot, failed.clone());
+            frame.set_local(&rep_slot, reported.clone());
+        }
+        let mut call_args = vec![HirCallArg {
+            name: Some(imp_name),
+            expr: HirExpr::Literal(keys_table),
+            target_place: None,
+        }];
+        if let Some(rp) = req_param {
+            call_args.push(HirCallArg {
+                name: Some(rp),
+                expr: HirExpr::Literal(req_val),
+                target_place: None,
+            });
+        }
+        if let Some(rsp) = res_param {
+            call_args.push(changing_arg(&rsp, &res_slot));
+        }
+        call_args.push(changing_arg("FAILED", &fail_slot));
+        call_args.push(changing_arg("REPORTED", &rep_slot));
+
+        self.rap_buffer.reentrancy_depth += 1;
+        let invoke_res = self.invoke_method(
+            Some(inst_id),
+            &handler_cls,
+            &handler_cls,
+            &handler_method,
+            &call_args,
+            loc,
+        );
+        self.rap_buffer.reentrancy_depth = self.rap_buffer.reentrancy_depth.saturating_sub(1);
+        invoke_res?;
+
+        {
+            let frame = self.frames.last_mut().unwrap();
+            if let Some(v) = frame.remove_local(&res_slot) {
+                res_val = v;
+            }
+            if let Some(v) = frame.remove_local(&fail_slot) {
+                *failed = v;
+            }
+            if let Some(v) = frame.remove_local(&rep_slot) {
+                *reported = v;
+            }
+        }
+        Ok(Some(res_val))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn invoke_instance_features_raw(
+        &mut self,
+        _bdef: &RapBdef,
+        eb: &RapEntityBehavior,
+        instances: &[TouchedInstance],
+        req_val: AbapValue,
+        failed: &mut AbapValue,
+        reported: &mut AbapValue,
+        loc: &SourceLoc,
+    ) -> Result<Option<AbapValue>, VmSignal> {
+        let target_ent = eb.base_entity_name.as_deref().unwrap_or(&eb.entity_name);
+        let Some((handler_cls, handler_method, req_param, res_param)) =
+            self.find_instance_features_handler(&eb.alias, target_ent)
+        else {
+            return Ok(None);
+        };
+        let keys_table = build_keys_table_from_instances(eb, instances);
+        let inst_id = self.get_or_create_handler_instance(&handler_cls, loc)?;
+        let imp_name = self.first_importing_name(&handler_cls, &handler_method);
+        let res_ty = std_tab_ty(&eb.derived.instance_features_row);
+        let mut res_val = AbapValue::initial_for(&res_ty);
+
+        let tmp_prefix = format!("__RAP_IFEAT_{}", self.frames.len());
+        let res_slot = format!("{tmp_prefix}_RES");
+        let fail_slot = format!("{tmp_prefix}_FAIL");
+        let rep_slot = format!("{tmp_prefix}_REP");
+        {
+            let frame = self.frames.last_mut().unwrap();
+            frame.set_local(&res_slot, res_val.clone());
+            frame.set_local(&fail_slot, failed.clone());
+            frame.set_local(&rep_slot, reported.clone());
+        }
+        let mut call_args = vec![HirCallArg {
+            name: Some(imp_name),
+            expr: HirExpr::Literal(keys_table),
+            target_place: None,
+        }];
+        if let Some(rp) = req_param {
+            call_args.push(HirCallArg {
+                name: Some(rp),
+                expr: HirExpr::Literal(req_val),
+                target_place: None,
+            });
+        }
+        if let Some(rsp) = res_param {
+            call_args.push(changing_arg(&rsp, &res_slot));
+        }
+        call_args.push(changing_arg("FAILED", &fail_slot));
+        call_args.push(changing_arg("REPORTED", &rep_slot));
+
+        self.rap_buffer.reentrancy_depth += 1;
+        let invoke_res = self.invoke_method(
+            Some(inst_id),
+            &handler_cls,
+            &handler_cls,
+            &handler_method,
+            &call_args,
+            loc,
+        );
+        self.rap_buffer.reentrancy_depth = self.rap_buffer.reentrancy_depth.saturating_sub(1);
+        invoke_res?;
+
+        {
+            let frame = self.frames.last_mut().unwrap();
+            if let Some(v) = frame.remove_local(&res_slot) {
+                res_val = v;
+            }
+            if let Some(v) = frame.remove_local(&fail_slot) {
+                *failed = v;
+            }
+            if let Some(v) = frame.remove_local(&rep_slot) {
+                *reported = v;
+            }
+        }
+        Ok(Some(res_val))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn filter_by_instance_authorization(
+        &mut self,
+        bdef: &RapBdef,
+        eb: &RapEntityBehavior,
+        incoming: Vec<AbapValue>,
+        op_field: &str,
+        action_name: Option<&str>,
+        failed: &mut AbapValue,
+        reported: &mut AbapValue,
+        loc: &SourceLoc,
+    ) -> Result<Vec<AbapValue>, VmSignal> {
+        let instances: Vec<TouchedInstance> = incoming
+            .iter()
+            .map(|r| {
+                (
+                    extract_keys_from_input(r, eb),
+                    bdef.with_draft && extract_is_draft(r),
+                )
+            })
+            .collect();
+        let mut req_s = initial_struct_value(&eb.derived.requested_features_struct);
+        set_requested_op_flag(&mut req_s, op_field, action_name);
+
+        let Some(res_val) = self.invoke_instance_auth_raw(
+            bdef,
+            eb,
+            &instances,
+            AbapValue::Struct(Box::new(req_s)),
+            failed,
+            reported,
+            loc,
+        )?
+        else {
+            return Ok(incoming);
+        };
+
+        let mut allowed = vec![true; incoming.len()];
+        if let AbapValue::Table(res_tab) = res_val {
+            for rrow in &res_tab.rows {
+                let rkeys = extract_keys_from_input(rrow, eb);
+                let rdraft = bdef.with_draft && extract_is_draft(rrow);
+                let denied = extract_flag_disabled(rrow, op_field, action_name);
+                if denied {
+                    for (idx, (ik, id)) in instances.iter().enumerate() {
+                        if *id == rdraft && keys_eq(ik, &rkeys) {
+                            allowed[idx] = false;
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut kept = Vec::with_capacity(incoming.len());
+        for (idx, row) in incoming.into_iter().enumerate() {
+            let (kps, is_d) = &instances[idx];
+            if !allowed[idx] {
+                if !response_entity_has_key(failed, &eb.alias, kps) {
+                    append_failed_entry(failed, eb, "", kps, *is_d, "UNAUTHORIZED");
+                }
+            } else if !response_entity_has_key(failed, &eb.alias, kps) {
+                kept.push(row);
+            }
+        }
+        Ok(kept)
+    }
+
+    fn find_precheck_handler(
+        &self,
+        alias: &str,
+        entity_name: &str,
+        op: &RapPrecheckOp,
+    ) -> Option<(String, String)> {
+        for cname in &self.program.class_order {
+            let cls = self.program.classes.get(cname)?;
+            for mname in &cls.method_order {
+                let m = cls.methods.get(mname)?;
+                if let Some(RapHandlerKind::Precheck {
+                    entity,
+                    op: handler_op,
+                }) = &m.sig.rap_handler
+                    && (entity == alias || entity == entity_name)
+                    && handler_op == op
+                {
+                    return Some((cname.clone(), mname.clone()));
+                }
+            }
+        }
+        None
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_precheck_filter(
+        &mut self,
+        bdef: &RapBdef,
+        eb: &RapEntityBehavior,
+        op: RapPrecheckOp,
+        incoming: Vec<AbapValue>,
+        fields: Option<&[String]>,
+        set_fields: bool,
+        auto_fill_cid: bool,
+        failed: &mut AbapValue,
+        reported: &mut AbapValue,
+        loc: &SourceLoc,
+    ) -> Result<Vec<AbapValue>, VmSignal> {
+        let Some((handler_cls, handler_method)) =
+            self.find_precheck_handler(&eb.alias, &eb.entity_name, &op)
+        else {
+            return Ok(incoming);
+        };
+
+        let input_tab = match &op {
+            RapPrecheckOp::Create => normalize_modify_rows_table(
+                &incoming,
+                eb,
+                &eb.derived.create_row,
+                fields,
+                false,
+                auto_fill_cid,
+                bdef.with_draft,
+            ),
+            RapPrecheckOp::Update => normalize_modify_rows_table(
+                &incoming,
+                eb,
+                &eb.derived.update_row,
+                fields,
+                set_fields,
+                false,
+                bdef.with_draft,
+            ),
+            RapPrecheckOp::Delete | RapPrecheckOp::Action(_) => {
+                build_normalized_keys_table(&incoming, eb, bdef.with_draft)
+            }
+        };
+
+        let before_fail_len = count_failed_rows(failed, &eb.alias);
+        let inst_id = self.get_or_create_handler_instance(&handler_cls, loc)?;
+        let imp_name = self.first_importing_name(&handler_cls, &handler_method);
+
+        let tmp_prefix = format!("__RAP_PRE_{}", self.frames.len());
+        let fail_slot = format!("{tmp_prefix}_FAIL");
+        let rep_slot = format!("{tmp_prefix}_REP");
+        {
+            let frame = self.frames.last_mut().unwrap();
+            frame.set_local(&fail_slot, failed.clone());
+            frame.set_local(&rep_slot, reported.clone());
+        }
+        let call_args = vec![
+            HirCallArg {
+                name: Some(imp_name),
+                expr: HirExpr::Literal(input_tab),
+                target_place: None,
+            },
+            changing_arg("FAILED", &fail_slot),
+            changing_arg("REPORTED", &rep_slot),
+        ];
+
+        self.rap_buffer.reentrancy_depth += 1;
+        let res = self.invoke_method(
+            Some(inst_id),
+            &handler_cls,
+            &handler_cls,
+            &handler_method,
+            &call_args,
+            loc,
+        );
+        self.rap_buffer.reentrancy_depth = self.rap_buffer.reentrancy_depth.saturating_sub(1);
+        res?;
+        {
+            let frame = self.frames.last_mut().unwrap();
+            if let Some(v) = frame.remove_local(&fail_slot) {
+                *failed = v;
+            }
+            if let Some(v) = frame.remove_local(&rep_slot) {
+                *reported = v;
+            }
+        }
+
+        let after_fail_len = count_failed_rows(failed, &eb.alias);
+        if after_fail_len == before_fail_len {
+            return Ok(incoming);
+        }
+
+        // Collect newly appended failed rows (`%CID` and key pairs) and filter them out!
+        let mut failed_cids: HashSet<String> = HashSet::new();
+        let mut failed_keys: Vec<KeyPairs> = Vec::new();
+        if let Some(AbapValue::Table(ft)) = failed.field(&eb.alias) {
+            for frow in ft.rows.iter().skip(before_fail_len) {
+                let fcid = frow
+                    .field("%CID")
+                    .map(AbapValue::to_abap_string)
+                    .unwrap_or_default();
+                if !fcid.is_empty() {
+                    failed_cids.insert(fcid);
+                }
+                let fk = extract_keys_from_input(frow, eb);
+                if fk.iter().any(|(_, v)| !v.is_initial()) {
+                    failed_keys.push(fk);
+                }
+            }
+        }
+
+        let mut kept = Vec::new();
+        for (idx, row) in incoming.into_iter().enumerate() {
+            let mut cid = row
+                .field("%CID")
+                .map(AbapValue::to_abap_string)
+                .unwrap_or_default();
+            if cid.is_empty() && auto_fill_cid {
+                cid = format!("__AUTO_CID_{}", idx + 1);
+            }
+            let kps = extract_keys_from_input(&row, eb);
+            let rejected = (!cid.is_empty() && failed_cids.contains(&cid))
+                || (kps.iter().any(|(_, v)| !v.is_initial())
+                    && failed_keys.iter().any(|fk| keys_eq(fk, &kps)))
+                || (failed_cids.is_empty() && failed_keys.is_empty());
+            if !rejected {
+                kept.push(row);
+            }
+        }
+        Ok(kept)
+    }
+
+    fn find_saver_class_for_bdef(&self, bdef: &RapBdef) -> Option<String> {
+        let mut fallback = None;
+        for cname in &self.program.class_order {
+            let cls = self.program.classes.get(cname)?;
+            if !matches!(
+                cls.superclass.as_deref(),
+                Some("CL_ABAP_BEHAVIOR_SAVER" | "CL_ABAP_BEHAVIOR_SAVER_FAILED")
+            ) {
+                continue;
+            }
+            let matches_bdef = cls.behavior_pool_for.as_deref().is_some_and(|pool| {
+                pool == bdef.root_entity
+                    || bdef.default_impl_class.as_deref() == Some(pool)
+                    || bdef
+                        .entities
+                        .iter()
+                        .any(|e| e.impl_class.as_deref() == Some(pool) || e.entity_name == pool)
+            });
+            if matches_bdef {
+                return Some(cname.clone());
+            }
+            if fallback.is_none() {
+                fallback = Some(cname.clone());
+            }
+        }
+        fallback
+    }
+
+    fn saver_has_method(&self, saver_cls: &str, method_name: &str) -> bool {
+        self.program
+            .classes
+            .get(saver_cls)
+            .is_some_and(|c| c.methods.contains_key(method_name))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn invoke_saver_method(
+        &mut self,
+        saver_inst: HeapId,
+        saver_cls: &str,
+        method_name: &str,
+        mut extra_args: Vec<HirCallArg>,
+        mapped_opt: Option<&mut AbapValue>,
+        failed: &mut AbapValue,
+        reported: &mut AbapValue,
+        loc: &SourceLoc,
+    ) -> Result<(), VmSignal> {
+        let tmp_prefix = format!("__RAP_SAV_{method_name}_{}", self.frames.len());
+        let map_slot = format!("{tmp_prefix}_MAP");
+        let fail_slot = format!("{tmp_prefix}_FAIL");
+        let rep_slot = format!("{tmp_prefix}_REP");
+
+        {
+            let frame = self.frames.last_mut().unwrap();
+            if let Some(m) = mapped_opt.as_ref() {
+                frame.set_local(&map_slot, (*m).clone());
+            }
+            frame.set_local(&fail_slot, failed.clone());
+            frame.set_local(&rep_slot, reported.clone());
+        }
+
+        if mapped_opt.is_some() {
+            extra_args.push(changing_arg("MAPPED", &map_slot));
+        }
+        extra_args.push(changing_arg("FAILED", &fail_slot));
+        extra_args.push(changing_arg("REPORTED", &rep_slot));
+
+        self.rap_buffer.reentrancy_depth += 1;
+        let res = self.invoke_method(
+            Some(saver_inst),
+            saver_cls,
+            saver_cls,
+            method_name,
+            &extra_args,
+            loc,
+        );
+        self.rap_buffer.reentrancy_depth = self.rap_buffer.reentrancy_depth.saturating_sub(1);
+        res?;
+
+        {
+            let frame = self.frames.last_mut().unwrap();
+            if let Some(m_out) = mapped_opt
+                && let Some(v) = frame.remove_local(&map_slot)
+            {
+                *m_out = v;
+            }
+            if let Some(v) = frame.remove_local(&fail_slot) {
+                *failed = v;
+            }
+            if let Some(v) = frame.remove_local(&rep_slot) {
+                *reported = v;
+            }
+        }
+        Ok(())
+    }
+
+    fn build_late_numbering_mapped(&self, bdef: &RapBdef) -> AbapValue {
+        let mut adj_mapped =
+            AbapValue::initial_for(&AbapType::Struct(Rc::clone(&bdef.mapped_response_type)));
+        for eb in &bdef.entities {
+            let buf_key = eb.base_entity_name.as_deref().unwrap_or(&eb.entity_name);
+            let Some(ent_buf) = self.rap_buffer.entities.get(buf_key) else {
+                continue;
+            };
+            for cr in &ent_buf.created {
+                append_mapped_entry_with_pid(
+                    &mut adj_mapped,
+                    eb,
+                    &cr.cid,
+                    &cr.pid,
+                    &cr.key_pairs,
+                    false,
+                );
+            }
+        }
+        adj_mapped
+    }
+
+    fn apply_late_numbering_mapped(&mut self, bdef: &RapBdef, adj_mapped: &AbapValue) {
+        // Track `(entity_name, old_key_pairs, new_key_pairs)` to cascade parent key updates to child creates!
+        let mut reassigned_keys: Vec<(String, KeyPairs, KeyPairs)> = Vec::new();
+
+        for eb in &bdef.entities {
+            let Some(AbapValue::Table(mtab)) = adj_mapped.field(&eb.alias) else {
+                continue;
+            };
+            if mtab.rows.is_empty() {
+                continue;
+            }
+            let buf_key = eb
+                .base_entity_name
+                .clone()
+                .unwrap_or_else(|| eb.entity_name.clone());
+            let Some(ent_buf) = self.rap_buffer.entities.get_mut(&buf_key) else {
+                continue;
+            };
+
+            for (m_idx, mrow) in mtab.rows.iter().enumerate() {
+                let mpid = mrow
+                    .field("%PID")
+                    .map(AbapValue::to_abap_string)
+                    .unwrap_or_default();
+                let mcid = mrow
+                    .field("%CID")
+                    .map(AbapValue::to_abap_string)
+                    .unwrap_or_default();
+                let new_keys = extract_keys_from_input(mrow, eb);
+                if new_keys.iter().all(|(_, v)| v.is_initial()) {
+                    continue;
+                }
+
+                let target_idx = if !mpid.is_empty() {
+                    ent_buf.created.iter().position(|c| c.pid == mpid)
+                } else if !mcid.is_empty() {
+                    ent_buf.created.iter().position(|c| c.cid == mcid)
+                } else {
+                    None
+                }
+                .or_else(|| (m_idx < ent_buf.created.len()).then_some(m_idx));
+
+                if let Some(inst) = target_idx.and_then(|idx| ent_buf.created.get_mut(idx)) {
+                    let old_keys = inst.key_pairs.clone();
+                    for (kf, kv) in &new_keys {
+                        if !kv.is_initial()
+                            && let Some(slot) = inst.cds_row.get_mut(kf)
+                            && let Ok(c) = kv.convert_to(&slot.abap_type())
+                        {
+                            *slot = c;
+                        }
+                    }
+                    inst.key_pairs = extract_keys_from_struct(&inst.cds_row, eb);
+                    reassigned_keys.push((buf_key.clone(), old_keys, inst.key_pairs.clone()));
+                }
+            }
+        }
+
+        // Cascade reassigned parent keys to composed child buffered creates!
+        for eb in &bdef.entities {
+            for assoc in &eb.associations {
+                let Some((_, old_pk, new_pk)) = reassigned_keys
+                    .iter()
+                    .find(|(en, _, _)| en == &eb.entity_name)
+                else {
+                    continue;
+                };
+                let Some(child_eb) = bdef.find_entity(&assoc.target_entity) else {
+                    continue;
+                };
+                let Some(child_buf) = self.rap_buffer.entities.get_mut(&child_eb.entity_name)
+                else {
+                    continue;
+                };
+                for c_inst in &mut child_buf.created {
+                    let matches_old = assoc.join_keys.iter().all(|(p_col, c_col)| {
+                        old_pk
+                            .iter()
+                            .find(|(k, _)| k == p_col)
+                            .is_some_and(|(_, ov)| {
+                                c_inst.cds_row.get(c_col).is_some_and(|cv| cv.abap_eq(ov))
+                            })
+                    });
+                    if matches_old {
+                        for (p_col, c_col) in &assoc.join_keys {
+                            if let Some((_, nv)) = new_pk.iter().find(|(k, _)| k == p_col)
+                                && let Some(slot) = c_inst.cds_row.get_mut(c_col)
+                                && let Ok(c) = nv.convert_to(&slot.abap_type())
+                            {
+                                *slot = c;
+                            }
+                        }
+                        c_inst.key_pairs = extract_keys_from_struct(&c_inst.cds_row, child_eb);
+                    }
+                }
+            }
+        }
+    }
+
+    fn build_save_modified_deltas(&self, bdef: &RapBdef) -> (AbapValue, AbapValue, AbapValue) {
+        let mut create_fields = Vec::with_capacity(bdef.entities.len());
+        let mut update_fields = Vec::with_capacity(bdef.entities.len());
+        let mut delete_fields = Vec::with_capacity(bdef.entities.len());
+        let mut create_vals = Vec::with_capacity(bdef.entities.len());
+        let mut update_vals = Vec::with_capacity(bdef.entities.len());
+        let mut delete_vals = Vec::with_capacity(bdef.entities.len());
+
+        for eb in &bdef.entities {
+            let buf_key = eb.base_entity_name.as_deref().unwrap_or(&eb.entity_name);
+            let ent_buf = self.rap_buffer.entities.get(buf_key);
+
+            let c_tt = Rc::new(TableType {
+                kind: TableKind::Standard,
+                row_type: AbapType::Struct(Rc::clone(&eb.derived.create_row)),
+                key_fields: Vec::new(),
+                unique: false,
+                secondary_keys: Vec::new(),
+            });
+            let mut c_itab = ItabData::new(Rc::clone(&c_tt));
+            if let Some(buf) = ent_buf {
+                for cr in &buf.created {
+                    let mut row = initial_struct_value(&eb.derived.create_row);
+                    if let Some(cs) = row.get_mut("%CID") {
+                        *cs = AbapValue::Str(Rc::from(cr.cid.as_str()));
+                    }
+                    populate_tky_and_keys(&mut row, eb, &cr.key_pairs, false);
+                    let cds_val = AbapValue::Struct(Box::new(cr.cds_row.clone()));
+                    copy_matching_entity_fields(&mut row, &cds_val, None);
+                    populate_data_and_control(&mut row, eb, &cr.cds_row, &cr.changed_fields);
+                    c_itab.rows.push(AbapValue::Struct(Box::new(row)));
+                }
+            }
+            create_fields.push(StructField {
+                name: eb.alias.clone(),
+                ty: AbapType::Table(c_tt),
+            });
+            create_vals.push(AbapValue::Table(Rc::new(c_itab)));
+
+            let u_tt = Rc::new(TableType {
+                kind: TableKind::Standard,
+                row_type: AbapType::Struct(Rc::clone(&eb.derived.update_row)),
+                key_fields: Vec::new(),
+                unique: false,
+                secondary_keys: Vec::new(),
+            });
+            let mut u_itab = ItabData::new(Rc::clone(&u_tt));
+            if let Some(buf) = ent_buf {
+                for up in &buf.updated {
+                    let mut row = initial_struct_value(&eb.derived.update_row);
+                    populate_tky_and_keys(&mut row, eb, &up.key_pairs, false);
+                    let cds_val = AbapValue::Struct(Box::new(up.cds_row.clone()));
+                    copy_matching_entity_fields(&mut row, &cds_val, None);
+                    populate_data_and_control(&mut row, eb, &up.cds_row, &up.changed_fields);
+                    u_itab.rows.push(AbapValue::Struct(Box::new(row)));
+                }
+            }
+            update_fields.push(StructField {
+                name: eb.alias.clone(),
+                ty: AbapType::Table(u_tt),
+            });
+            update_vals.push(AbapValue::Table(Rc::new(u_itab)));
+
+            let d_tt = Rc::new(TableType {
+                kind: TableKind::Standard,
+                row_type: AbapType::Struct(Rc::clone(&eb.derived.key_row)),
+                key_fields: Vec::new(),
+                unique: false,
+                secondary_keys: Vec::new(),
+            });
+            let mut d_itab = ItabData::new(Rc::clone(&d_tt));
+            if let Some(buf) = ent_buf {
+                for dk in &buf.deleted_keys {
+                    let mut row = initial_struct_value(&eb.derived.key_row);
+                    populate_tky_and_keys(&mut row, eb, dk, false);
+                    d_itab.rows.push(AbapValue::Struct(Box::new(row)));
+                }
+            }
+            delete_fields.push(StructField {
+                name: eb.alias.clone(),
+                ty: AbapType::Table(d_tt),
+            });
+            delete_vals.push(AbapValue::Table(Rc::new(d_itab)));
+        }
+
+        let create_s = AbapValue::Struct(Box::new(StructValue {
+            ty: Rc::new(StructType {
+                name: Some(format!("SAVE_MODIFIED_CREATE_{}", bdef.root_entity)),
+                fields: create_fields,
+            }),
+            fields: create_vals,
+        }));
+        let update_s = AbapValue::Struct(Box::new(StructValue {
+            ty: Rc::new(StructType {
+                name: Some(format!("SAVE_MODIFIED_UPDATE_{}", bdef.root_entity)),
+                fields: update_fields,
+            }),
+            fields: update_vals,
+        }));
+        let delete_s = AbapValue::Struct(Box::new(StructValue {
+            ty: Rc::new(StructType {
+                name: Some(format!("SAVE_MODIFIED_DELETE_{}", bdef.root_entity)),
+                fields: delete_fields,
+            }),
+            fields: delete_vals,
+        }));
+        (create_s, update_s, delete_s)
+    }
+}
+
+enum UnmanagedModifyKind {
+    Create,
+    Update,
+    Delete,
+    CreateByAssoc(String),
 }
 
 // ─── Pure Helper Functions ────────────────────────────────────────────────────
@@ -2898,5 +5004,358 @@ fn changing_arg(param_name: &str, local_var_name: &str) -> HirCallArg {
             inline_decl: false,
             is_final: false,
         }),
+    }
+}
+
+fn append_mapped_entry_with_pid(
+    mapped: &mut AbapValue,
+    eb: &RapEntityBehavior,
+    cid: &str,
+    pid: &str,
+    keys: &[(String, AbapValue)],
+    is_draft: bool,
+) {
+    let Some(AbapValue::Table(rc_t)) = mapped.field_mut(&eb.alias) else {
+        return;
+    };
+    let mut mrow = initial_struct_value(&eb.derived.mapped_row);
+    if let Some(cslot) = mrow.get_mut("%CID") {
+        *cslot = AbapValue::Str(Rc::from(cid));
+    }
+    if let Some(pslot) = mrow.get_mut("%PID") {
+        *pslot = AbapValue::Str(Rc::from(pid));
+    }
+    let mut tmp_val = initial_struct_value(&eb.derived.key_struct);
+    for (k, v) in keys {
+        if let Some(ts) = tmp_val.get_mut(k)
+            && let Ok(c) = v.convert_to(&ts.abap_type())
+        {
+            *ts = c;
+        }
+    }
+    if let Some(tmpslot) = mrow.get_mut("%TMP") {
+        *tmpslot = AbapValue::Struct(Box::new(tmp_val));
+    }
+    populate_tky_and_keys(&mut mrow, eb, keys, is_draft);
+    Rc::make_mut(rc_t)
+        .rows
+        .push(AbapValue::Struct(Box::new(mrow)));
+}
+
+fn populate_data_and_control(
+    row: &mut StructValue,
+    eb: &RapEntityBehavior,
+    cds_row: &StructValue,
+    changed_fields: &HashSet<String>,
+) {
+    let mut data_val = initial_struct_value(&eb.derived.data_struct);
+    for (fname, fty) in &eb.all_fields {
+        if let Some(v) = cds_row.get(fname)
+            && let Ok(c) = v.convert_to(fty)
+            && let Some(ds) = data_val.get_mut(fname)
+        {
+            *ds = c;
+        }
+    }
+    if let Some(dslot) = row.get_mut("%DATA") {
+        *dslot = AbapValue::Struct(Box::new(data_val));
+    }
+    if let Some(AbapValue::Struct(ctrl)) = row.get_mut("%CONTROL") {
+        for (fname, _) in &eb.all_fields {
+            if changed_fields.contains(fname)
+                && let Some(cslot) = ctrl.get_mut(fname)
+            {
+                *cslot = AbapValue::Numc {
+                    digits: "01".into(),
+                    len: 2,
+                };
+            }
+        }
+    }
+}
+
+fn normalize_modify_rows_table(
+    incoming: &[AbapValue],
+    eb: &RapEntityBehavior,
+    row_ty: &Rc<StructType>,
+    fields: Option<&[String]>,
+    set_fields: bool,
+    auto_fill_cid: bool,
+    with_draft: bool,
+) -> AbapValue {
+    let tt = Rc::new(TableType {
+        kind: TableKind::Standard,
+        row_type: AbapType::Struct(Rc::clone(row_ty)),
+        key_fields: Vec::new(),
+        unique: false,
+        secondary_keys: Vec::new(),
+    });
+    let mut itab = ItabData::new(tt);
+    for (idx, in_row) in incoming.iter().enumerate() {
+        let mut out_row = initial_struct_value(row_ty);
+        let is_d = with_draft && extract_is_draft(in_row);
+        let mut cid = in_row
+            .field("%CID")
+            .map(AbapValue::to_abap_string)
+            .unwrap_or_default();
+        if cid.is_empty() && auto_fill_cid {
+            cid = format!("__AUTO_CID_{}", idx + 1);
+        }
+        let cid_ref = in_row
+            .field("%CID_REF")
+            .map(AbapValue::to_abap_string)
+            .unwrap_or_default();
+        let kps = extract_keys_from_input(in_row, eb);
+        copy_matching_entity_fields(&mut out_row, in_row, None);
+        populate_tky_and_keys(&mut out_row, eb, &kps, is_d);
+        if let Some(cs) = out_row.get_mut("%CID") {
+            *cs = AbapValue::Str(Rc::from(cid));
+        }
+        if let Some(crs) = out_row.get_mut("%CID_REF") {
+            *crs = AbapValue::Str(Rc::from(cid_ref));
+        }
+        // Populate `%DATA`
+        let mut data_val = initial_struct_value(&eb.derived.data_struct);
+        for (fname, fty) in &eb.all_fields {
+            if let Some(v) = out_row.get(fname)
+                && let Ok(c) = v.convert_to(fty)
+                && let Some(ds) = data_val.get_mut(fname)
+            {
+                *ds = c;
+            }
+        }
+        if let Some(dslot) = out_row.get_mut("%DATA") {
+            *dslot = AbapValue::Struct(Box::new(data_val));
+        }
+        // Copy explicit `%CONTROL` if provided, else mark requested/non-initial fields `'01'`
+        if let (Some(src_ctrl), Some(dst_ctrl)) =
+            (in_row.field("%CONTROL"), out_row.get_mut("%CONTROL"))
+            && !src_ctrl.is_initial()
+        {
+            let _ = dst_ctrl.move_corresponding_from(src_ctrl, &[]);
+        } else if let Some(AbapValue::Struct(ctrl)) = out_row.get_mut("%CONTROL") {
+            for (fname, _) in &eb.all_fields {
+                let enabled = match fields {
+                    Some(explicit) => explicit.iter().any(|e| e.eq_ignore_ascii_case(fname)),
+                    None if set_fields => in_row.field(fname).is_some_and(|v| !v.is_initial()),
+                    None => in_row.field(fname).is_some_and(|v| !v.is_initial()),
+                };
+                if enabled && let Some(cslot) = ctrl.get_mut(fname) {
+                    *cslot = AbapValue::Numc {
+                        digits: "01".into(),
+                        len: 2,
+                    };
+                }
+            }
+        }
+        itab.rows.push(AbapValue::Struct(Box::new(out_row)));
+    }
+    AbapValue::Table(Rc::new(itab))
+}
+
+fn build_normalized_keys_table(
+    incoming: &[AbapValue],
+    eb: &RapEntityBehavior,
+    with_draft: bool,
+) -> AbapValue {
+    let tt = Rc::new(TableType {
+        kind: TableKind::Standard,
+        row_type: AbapType::Struct(Rc::clone(&eb.derived.key_row)),
+        key_fields: Vec::new(),
+        unique: false,
+        secondary_keys: Vec::new(),
+    });
+    let mut itab = ItabData::new(tt);
+    for in_row in incoming {
+        let mut krow = initial_struct_value(&eb.derived.key_row);
+        let is_d = with_draft && extract_is_draft(in_row);
+        let kps = extract_keys_from_input(in_row, eb);
+        populate_tky_and_keys(&mut krow, eb, &kps, is_d);
+        if let Some(cid) = in_row.field("%CID")
+            && let Some(cs) = krow.get_mut("%CID")
+        {
+            *cs = cid.clone();
+        }
+        if let Some(cid_ref) = in_row.field("%CID_REF")
+            && let Some(crs) = krow.get_mut("%CID_REF")
+        {
+            *crs = cid_ref.clone();
+        }
+        itab.rows.push(AbapValue::Struct(Box::new(krow)));
+    }
+    AbapValue::Table(Rc::new(itab))
+}
+
+fn count_failed_rows(failed: &AbapValue, alias: &str) -> usize {
+    match failed.field(alias) {
+        Some(AbapValue::Table(t)) => t.rows.len(),
+        _ => 0,
+    }
+}
+
+fn set_requested_op_flag(req_s: &mut StructValue, op_field: &str, action_name: Option<&str>) {
+    let mk_on = AbapValue::Numc {
+        digits: "01".into(),
+        len: 2,
+    };
+    if let Some(act) = action_name {
+        if let Some(AbapValue::Struct(act_s)) = req_s.get_mut("%ACTION")
+            && let Some(aslot) = act_s.get_mut(act)
+        {
+            *aslot = mk_on;
+        }
+    } else if let Some(slot) = req_s.get_mut(op_field) {
+        *slot = mk_on;
+    }
+}
+
+fn is_flag_denied(v: &AbapValue) -> bool {
+    matches!(v.to_abap_string().trim(), "01" | "1" | "02" | "2")
+}
+
+fn extract_flag_disabled(val: &AbapValue, op_field: &str, action_name: Option<&str>) -> bool {
+    let feat = val.field("%FEATURES");
+    if let Some(act) = action_name {
+        let av = feat
+            .and_then(|f| f.field("%ACTION"))
+            .and_then(|a| a.field(act))
+            .filter(|v| !v.is_initial())
+            .or_else(|| {
+                val.field("%ACTION")
+                    .and_then(|a| a.field(act))
+                    .filter(|v| !v.is_initial())
+            });
+        av.is_some_and(is_flag_denied)
+    } else {
+        let ov = feat
+            .and_then(|f| f.field(op_field))
+            .filter(|v| !v.is_initial())
+            .or_else(|| val.field(op_field).filter(|v| !v.is_initial()));
+        ov.is_some_and(is_flag_denied)
+    }
+}
+
+fn build_static_permissions_global(eb: &RapEntityBehavior) -> StructValue {
+    let mut g = initial_struct_value(&eb.derived.requested_features_struct);
+    let enabled = AbapValue::Numc {
+        digits: "00".into(),
+        len: 2,
+    };
+    let disabled = AbapValue::Numc {
+        digits: "01".into(),
+        len: 2,
+    };
+    let mandatory = AbapValue::Numc {
+        digits: "02".into(),
+        len: 2,
+    };
+    if let Some(s) = g.get_mut("%CREATE") {
+        *s = if eb.has_create {
+            enabled.clone()
+        } else {
+            disabled.clone()
+        };
+    }
+    if let Some(s) = g.get_mut("%UPDATE") {
+        *s = if eb.has_update {
+            enabled.clone()
+        } else {
+            disabled.clone()
+        };
+    }
+    if let Some(s) = g.get_mut("%DELETE") {
+        *s = if eb.has_delete {
+            enabled.clone()
+        } else {
+            disabled.clone()
+        };
+    }
+    if let Some(AbapValue::Struct(fs)) = g.get_mut("%FIELD") {
+        for ro in &eb.readonly_fields {
+            if let Some(slot) = fs.get_mut(ro) {
+                *slot = disabled.clone();
+            }
+        }
+        for mand in &eb.mandatory_fields {
+            if let Some(slot) = fs.get_mut(mand)
+                && slot.is_initial()
+            {
+                *slot = mandatory.clone();
+            }
+        }
+    }
+    g
+}
+
+fn merge_permissions_flags_struct(dst: &mut StructValue, src: &AbapValue) {
+    for op in ["%CREATE", "%UPDATE", "%DELETE"] {
+        if let Some(sv) = src.field(op).filter(|v| !v.is_initial())
+            && let Some(dslot) = dst.get_mut(op)
+        {
+            *dslot = sv.clone();
+        }
+    }
+    if let (Some(AbapValue::Struct(s_act)), Some(AbapValue::Struct(d_act))) =
+        (src.field("%ACTION"), dst.get_mut("%ACTION"))
+    {
+        for (sf, sv) in s_act.ty.fields.iter().zip(&s_act.fields) {
+            if !sv.is_initial()
+                && let Some(dslot) = d_act.get_mut(&sf.name)
+            {
+                *dslot = sv.clone();
+            }
+        }
+    }
+    if let (Some(AbapValue::Struct(s_fld)), Some(AbapValue::Struct(d_fld))) =
+        (src.field("%FIELD"), dst.get_mut("%FIELD"))
+    {
+        for (sf, sv) in s_fld.ty.fields.iter().zip(&s_fld.fields) {
+            if !sv.is_initial()
+                && let Some(dslot) = d_fld.get_mut(&sf.name)
+            {
+                *dslot = sv.clone();
+            }
+        }
+    }
+}
+
+fn merge_permissions_flags_into_instance_row(irow: &mut StructValue, src: &StructValue) {
+    let src_val = AbapValue::Struct(Box::new(src.clone()));
+    merge_permissions_flags_struct(irow, &src_val);
+    if let Some(AbapValue::Struct(feat)) = irow.get_mut("%FEATURES") {
+        merge_permissions_flags_struct(feat, &src_val);
+    }
+}
+
+fn apply_instance_result_table(
+    inst_rows: &mut [StructValue],
+    instances: &[TouchedInstance],
+    res_val: &AbapValue,
+    eb: &RapEntityBehavior,
+    with_draft: bool,
+) {
+    let AbapValue::Table(rtab) = res_val else {
+        return;
+    };
+    for rrow in &rtab.rows {
+        let rkeys = extract_keys_from_input(rrow, eb);
+        let rdraft = with_draft && extract_is_draft(rrow);
+        for (idx, (ik, id)) in instances.iter().enumerate() {
+            if *id == rdraft && keys_eq(ik, &rkeys) {
+                let dst = &mut inst_rows[idx];
+                if let Some(feat_sub) = rrow.field("%FEATURES") {
+                    merge_permissions_flags_struct(dst, feat_sub);
+                }
+                merge_permissions_flags_struct(dst, rrow);
+                // Keep `dst-%FEATURES` synchronized with top-level flags
+                let sync_snapshot = dst.clone();
+                if let Some(AbapValue::Struct(feat_dst)) = dst.get_mut("%FEATURES") {
+                    merge_permissions_flags_struct(
+                        feat_dst,
+                        &AbapValue::Struct(Box::new(sync_snapshot)),
+                    );
+                }
+            }
+        }
     }
 }

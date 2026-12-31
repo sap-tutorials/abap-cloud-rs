@@ -4,7 +4,7 @@
 use std::collections::{BTreeSet, HashMap};
 use std::fmt::Write as _;
 
-use abap_cloud_hir::sql_ir::{OrderByItem, SetOpKind, SqlWindowFn};
+use abap_cloud_hir::sql_ir::{OrderByItem, SetOpKind, SqlWindowFn, WindowFrameBound};
 use abap_cloud_hir::{
     BinOp, DbDmlKind, DdicTableSchema, HirExpr, HirStmtKind, JoinKind, QueryPlan, SelectItem,
     SqlAggFn, SqlCond, SqlExpr, SqlSource, SqlSourceKind,
@@ -426,11 +426,14 @@ impl<'a> SqlBuilder<'a> {
                 JoinKind::Inner => " INNER JOIN ",
                 JoinKind::LeftOuter => " LEFT OUTER JOIN ",
                 JoinKind::RightOuter => " RIGHT OUTER JOIN ",
+                JoinKind::Cross => " CROSS JOIN ",
             };
             self.out.push_str(kw);
             self.emit_source(&j.source)?;
-            self.out.push_str(" ON ");
-            self.emit_cond(&j.on)?;
+            if j.kind != JoinKind::Cross {
+                self.out.push_str(" ON ");
+                self.emit_cond(&j.on)?;
+            }
         }
 
         if let Some(wc) = &plan.where_clause {
@@ -438,7 +441,23 @@ impl<'a> SqlBuilder<'a> {
             self.emit_cond(wc)?;
         }
 
-        if !plan.group_by.is_empty() {
+        if !plan.grouping_sets.is_empty() {
+            self.out.push_str(" GROUP BY GROUPING SETS (");
+            for (si, set) in plan.grouping_sets.iter().enumerate() {
+                if si > 0 {
+                    self.out.push_str(", ");
+                }
+                self.out.push('(');
+                for (ei, e) in set.iter().enumerate() {
+                    if ei > 0 {
+                        self.out.push_str(", ");
+                    }
+                    self.emit_expr(e)?;
+                }
+                self.out.push(')');
+            }
+            self.out.push(')');
+        } else if !plan.group_by.is_empty() {
             self.out.push_str(" GROUP BY ");
             for (i, g) in plan.group_by.iter().enumerate() {
                 if i > 0 {
@@ -474,9 +493,26 @@ impl<'a> SqlBuilder<'a> {
             }
         }
 
-        if let Some(lim) = &plan.up_to_rows {
-            self.out.push_str(" LIMIT ");
-            self.emit_expr(lim)?;
+        match (&plan.up_to_rows, &plan.offset) {
+            (Some(lim), Some(off)) => {
+                self.out.push_str(" LIMIT ");
+                self.emit_expr(lim)?;
+                self.out.push_str(" OFFSET ");
+                self.emit_expr(off)?;
+            }
+            (Some(lim), None) => {
+                self.out.push_str(" LIMIT ");
+                self.emit_expr(lim)?;
+            }
+            (None, Some(off)) => {
+                match self.dialect {
+                    SqlDialect::Sqlite => self.out.push_str(" LIMIT -1 OFFSET "),
+                    SqlDialect::Hana => self.out.push_str(" LIMIT 2147483647 OFFSET "),
+                    SqlDialect::Postgres => self.out.push_str(" OFFSET "),
+                }
+                self.emit_expr(off)?;
+            }
+            (None, None) => {}
         }
 
         Ok(())
@@ -761,16 +797,47 @@ impl<'a> SqlBuilder<'a> {
             SqlExpr::Window {
                 func,
                 arg,
+                extra_args,
                 partition_by,
                 order_by,
+                frame,
             } => {
                 match func {
                     SqlWindowFn::RowNumber => self.out.push_str("ROW_NUMBER()"),
                     SqlWindowFn::Rank => self.out.push_str("RANK()"),
                     SqlWindowFn::DenseRank => self.out.push_str("DENSE_RANK()"),
+                    SqlWindowFn::Lead
+                    | SqlWindowFn::Lag
+                    | SqlWindowFn::FirstValue
+                    | SqlWindowFn::LastValue
+                    | SqlWindowFn::Ntile => {
+                        let fname = match func {
+                            SqlWindowFn::Lead => "LEAD(",
+                            SqlWindowFn::Lag => "LAG(",
+                            SqlWindowFn::FirstValue => "FIRST_VALUE(",
+                            SqlWindowFn::LastValue => "LAST_VALUE(",
+                            SqlWindowFn::Ntile => "NTILE(",
+                            _ => unreachable!(),
+                        };
+                        self.out.push_str(fname);
+                        let mut emitted = false;
+                        if let Some(a) = arg {
+                            self.emit_expr(a)?;
+                            emitted = true;
+                        }
+                        for ea in extra_args {
+                            if emitted {
+                                self.out.push_str(", ");
+                            }
+                            self.emit_expr(ea)?;
+                            emitted = true;
+                        }
+                        self.out.push(')');
+                    }
                     SqlWindowFn::Agg(a) => self.emit_agg(*a, arg.as_deref())?,
                 }
                 self.out.push_str(" OVER (");
+                let mut need_space = false;
                 if !partition_by.is_empty() {
                     self.out.push_str("PARTITION BY ");
                     for (i, p) in partition_by.iter().enumerate() {
@@ -779,11 +846,12 @@ impl<'a> SqlBuilder<'a> {
                         }
                         self.emit_expr(p)?;
                     }
-                    if !order_by.is_empty() {
-                        self.out.push(' ');
-                    }
+                    need_space = true;
                 }
                 if !order_by.is_empty() {
+                    if need_space {
+                        self.out.push(' ');
+                    }
                     self.out.push_str("ORDER BY ");
                     for (i, ob) in order_by.iter().enumerate() {
                         if i > 0 {
@@ -791,6 +859,16 @@ impl<'a> SqlBuilder<'a> {
                         }
                         self.emit_order_item(ob)?;
                     }
+                    need_space = true;
+                }
+                if let Some(fr) = frame {
+                    if need_space {
+                        self.out.push(' ');
+                    }
+                    self.out.push_str("ROWS BETWEEN ");
+                    self.emit_frame_bound(fr.start);
+                    self.out.push_str(" AND ");
+                    self.emit_frame_bound(fr.end);
                 }
                 self.out.push(')');
                 Ok(())
@@ -861,12 +939,13 @@ impl<'a> SqlBuilder<'a> {
                 self.out.push(')');
                 Ok(())
             }
-            SqlAggFn::Sum | SqlAggFn::Avg | SqlAggFn::Min | SqlAggFn::Max => {
+            SqlAggFn::Sum | SqlAggFn::Avg | SqlAggFn::Min | SqlAggFn::Max | SqlAggFn::Grouping => {
                 let name = match func {
                     SqlAggFn::Sum => "SUM(",
                     SqlAggFn::Avg => "AVG(",
                     SqlAggFn::Min => "MIN(",
                     SqlAggFn::Max => "MAX(",
+                    SqlAggFn::Grouping => "GROUPING(",
                     _ => unreachable!(),
                 };
                 self.out.push_str(name);
@@ -876,6 +955,20 @@ impl<'a> SqlBuilder<'a> {
                 self.out.push(')');
                 Ok(())
             }
+        }
+    }
+
+    fn emit_frame_bound(&mut self, b: WindowFrameBound) {
+        match b {
+            WindowFrameBound::UnboundedPreceding => self.out.push_str("UNBOUNDED PRECEDING"),
+            WindowFrameBound::Preceding(n) => {
+                let _ = write!(&mut self.out, "{n} PRECEDING");
+            }
+            WindowFrameBound::CurrentRow => self.out.push_str("CURRENT ROW"),
+            WindowFrameBound::Following(n) => {
+                let _ = write!(&mut self.out, "{n} FOLLOWING");
+            }
+            WindowFrameBound::UnboundedFollowing => self.out.push_str("UNBOUNDED FOLLOWING"),
         }
     }
 }

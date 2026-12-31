@@ -269,6 +269,8 @@ impl<'a> CdsParser<'a> {
             }
             if self.at_kw("define") {
                 self.parse_ddls_definition();
+            } else if self.at_kw("extend") {
+                self.parse_extend_view_def();
             } else if self.at_kw("annotate") {
                 self.parse_annotate_def();
             } else {
@@ -297,6 +299,73 @@ impl<'a> CdsParser<'a> {
                     self.parse_param_list();
                 }
                 self.parse_abstract_entity_block();
+                let _ = self.eat_punct(";");
+            }
+            SyntaxKind::CustomEntityDef => {
+                let _ = self.eat_kw("entity");
+                self.parse_name_node();
+                if self.at_kw("with") && self.at_kw_n(1, "parameters") {
+                    self.parse_param_list();
+                }
+                self.parse_abstract_entity_block();
+                let _ = self.eat_punct(";");
+            }
+            SyntaxKind::HierarchyDef => {
+                let _ = self.eat_kw("hierarchy");
+                self.parse_name_node();
+                if self.at_kw("with") && self.at_kw_n(1, "parameters") {
+                    self.parse_param_list();
+                }
+                self.parse_hierarchy_header();
+                if self.at_punct("{") {
+                    self.parse_element_block();
+                }
+                let _ = self.eat_punct(";");
+            }
+            SyntaxKind::TableFunctionDef => {
+                let _ = self.eat_kw("table");
+                let _ = self.eat_kw("function");
+                self.parse_name_node();
+                if self.at_kw("with") && self.at_kw_n(1, "parameters") {
+                    self.parse_param_list();
+                }
+                let _ = self.eat_kw("returns");
+                self.parse_abstract_entity_block();
+                if self.at_kw("implemented") {
+                    self.eat_kw("implemented");
+                    let _ = self.eat_kw("by");
+                    let _ = self.eat_kw("method");
+                    while !self.is_eof() && !self.at_punct(";") {
+                        self.bump();
+                    }
+                }
+                let _ = self.eat_punct(";");
+            }
+            SyntaxKind::ScalarFunctionDef => {
+                let _ = self.eat_kw("scalar");
+                let _ = self.eat_kw("function");
+                self.parse_name_node();
+                if self.at_kw("with") && self.at_kw_n(1, "parameters") {
+                    self.parse_param_list();
+                }
+                if self.eat_kw("returns") {
+                    if self.at_kw("type") && self.at_kw_n(1, "of") {
+                        self.eat_kw("type");
+                        self.eat_kw("of");
+                        if self.at_kind(SyntaxKind::Ident) {
+                            self.bump();
+                        }
+                    } else {
+                        self.parse_type_ref();
+                    }
+                }
+                if self.at_kw("implemented") {
+                    self.eat_kw("implemented");
+                    let _ = self.eat_kw("by");
+                    while !self.is_eof() && !self.at_punct(";") {
+                        self.bump();
+                    }
+                }
                 let _ = self.eat_punct(";");
             }
             SyntaxKind::ViewEntityDef | SyntaxKind::ViewDef => {
@@ -361,13 +430,125 @@ impl<'a> CdsParser<'a> {
         self.builder.finish_node();
     }
 
+    fn parse_extend_view_def(&mut self) {
+        self.emit_trivia();
+        self.builder.start_node(SyntaxKind::ExtendViewDef.into());
+        self.eat_kw("extend");
+        let _ = self.eat_kw("view");
+        let _ = self.eat_kw("entity");
+        self.parse_name_node();
+        let _ = self.eat_kw("with");
+        // Optional classic extension name (`extend view ZV with ZV_EXT { ... }`)
+        if self.at_kind(SyntaxKind::Ident)
+            && !self.at_kw("association")
+            && !self.at_kw("composition")
+            && !self.at_join_start()
+        {
+            self.bump();
+        }
+        self.parse_joins_and_associations();
+        if self.at_punct("{") {
+            self.parse_element_block();
+        }
+        let _ = self.eat_punct(";");
+        self.builder.finish_node();
+    }
+
+    fn parse_hierarchy_header(&mut self) {
+        let _ = self.eat_kw("as");
+        let _ = self.eat_kw("parent");
+        let _ = self.eat_kw("child");
+        let _ = self.eat_kw("hierarchy");
+        if !self.at_punct("(") {
+            return;
+        }
+        self.emit_trivia();
+        self.builder.start_node(SyntaxKind::Group.into());
+        self.bump(); // `(`
+        while !self.is_eof() && !self.at_punct(")") {
+            if self.at_kw("source") {
+                self.emit_trivia();
+                self.builder.start_node(SyntaxKind::SelectSource.into());
+                self.eat_kw("source");
+                self.parse_data_source();
+                self.builder.finish_node();
+            } else if self.at_kw("child")
+                && self.at_kw_n(1, "to")
+                && self.at_kw_n(2, "parent")
+                && self.at_kw_n(3, "association")
+            {
+                self.emit_trivia();
+                self.builder.start_node(SyntaxKind::AssociationDef.into());
+                self.eat_kw("child");
+                self.eat_kw("to");
+                self.eat_kw("parent");
+                self.eat_kw("association");
+                self.parse_data_source();
+                self.builder.finish_node();
+            } else if self.at_kw("start") && self.at_kw_n(1, "where") {
+                self.emit_trivia();
+                self.builder.start_node(SyntaxKind::WhereClause.into());
+                self.eat_kw("start");
+                self.eat_kw("where");
+                self.parse_cond();
+                self.builder.finish_node();
+            } else if self.at_kw("siblings") && self.at_kw_n(1, "order") && self.at_kw_n(2, "by") {
+                self.emit_trivia();
+                self.builder.start_node(SyntaxKind::GroupByClause.into());
+                self.eat_kw("siblings");
+                self.eat_kw("order");
+                self.eat_kw("by");
+                while !self.is_eof() && !self.at_punct(")") {
+                    self.parse_expr();
+                    let _ = self.eat_kw("ascending") || self.eat_kw("descending");
+                    if !self.eat_punct(",") {
+                        break;
+                    }
+                }
+                self.builder.finish_node();
+            } else if self.at_kw("directory")
+                || self.at_kw("filter")
+                || self.at_kw("by")
+                || self.at_kw("depth")
+                || self.at_kw("multiple")
+                || self.at_kw("parents")
+                || self.at_kw("not")
+                || self.at_kw("allowed")
+                || self.at_kw("orphans")
+                || self.at_kw("ignore")
+                || self.at_kw("root")
+                || self.at_kw("error")
+                || self.at_kw("cycles")
+                || self.at_kw("breakup")
+                || self.at_kw("generate")
+                || self.at_kw("spantree")
+                || self.at_kw("cache")
+                || self.at_kw("on")
+                || self.at_kw("off")
+                || self.at_kw("force")
+            {
+                self.bump_as(SyntaxKind::Keyword);
+            } else {
+                self.bump();
+            }
+        }
+        self.expect_punct(")");
+        self.builder.finish_node();
+    }
+
     fn classify_define_kind(&self) -> SyntaxKind {
         let mut i = 1; // after `define`
         while let Some(w) = self.peek_text(i) {
             let low = w.to_ascii_lowercase();
             match low.as_str() {
-                "root" | "custom" | "transient" | "external" => i += 1,
+                "root" | "transient" | "external" => i += 1,
+                "custom" => return SyntaxKind::CustomEntityDef,
                 "abstract" => return SyntaxKind::AbstractEntityDef,
+                "hierarchy" => return SyntaxKind::HierarchyDef,
+                "table" if self.at_kw_n(i + 1, "function") => return SyntaxKind::TableFunctionDef,
+                "scalar" if self.at_kw_n(i + 1, "function") => {
+                    return SyntaxKind::ScalarFunctionDef;
+                }
                 "view" => {
                     return if self.at_kw_n(i + 1, "entity") {
                         SyntaxKind::ViewEntityDef
@@ -417,6 +598,7 @@ impl<'a> CdsParser<'a> {
             if !self.at_kind(SyntaxKind::Ident)
                 || self.at_kw("as")
                 || self.at_kw("select")
+                || self.at_kw("returns")
                 || self.at_punct("{")
             {
                 break;
@@ -602,20 +784,34 @@ impl<'a> CdsParser<'a> {
         self.builder.start_node(SyntaxKind::Block.into());
         self.bump(); // `{`
         while !self.is_eof() && !self.at_punct("}") {
+            let before = self.pos;
             self.emit_trivia();
             self.builder.start_node(SyntaxKind::Element.into());
             while self.at_kind(SyntaxKind::At) || self.at_kind(SyntaxKind::AtLt) {
                 self.parse_annotation();
             }
-            let _ = self.eat_kw("key");
-            if self.at_kind(SyntaxKind::Ident) {
+            if !self.is_eof() && !self.at_punct("}") {
+                let _ = self.eat_kw("key");
+                let _ = self.eat_kw("virtual");
+                if self.at_kind(SyntaxKind::Ident) {
+                    self.bump();
+                }
+                if self.eat_punct(":") {
+                    if self.at_kw("association") || self.at_kw("composition") {
+                        self.parse_association_def();
+                    } else {
+                        self.parse_type_ref();
+                    }
+                }
+                while self.at_kind(SyntaxKind::AtLt) {
+                    self.parse_annotation();
+                }
+                let _ = self.eat_punct(";") || self.eat_punct(",");
+            }
+            self.builder.finish_node();
+            if self.pos == before && !self.is_eof() && !self.at_punct("}") {
                 self.bump();
             }
-            if self.eat_punct(":") {
-                self.parse_type_ref();
-            }
-            let _ = self.eat_punct(";") || self.eat_punct(",");
-            self.builder.finish_node();
         }
         self.expect_punct("}");
         self.builder.finish_node();
@@ -1010,22 +1206,14 @@ impl<'a> CdsParser<'a> {
             return;
         }
 
-        // Typed CDS literal `abap.<type>'...'` (e.g. `abap.dats'20261227'`, `abap.cuky'EUR'`)
-        if self.at_kw("abap")
-            && self.peek_text(1) == Some(".")
-            && self
-                .peek_sig(2)
-                .is_some_and(|t| t.kind == SyntaxKind::Ident)
-            && self
-                .peek_sig(3)
-                .is_some_and(|t| t.kind == SyntaxKind::String)
-        {
+        // Typed CDS literal `abap.<type>'...'` or `abap.<type>(len[,dec])'...'`
+        // (e.g. `abap.dats'20261231'`, `abap.dec(10,2)'12.34'`, `abap.char'X'`, `abap.curr'EUR'`)
+        if let Some(tok_count) = self.typed_cds_literal_len() {
             self.emit_trivia();
             self.builder.start_node(SyntaxKind::Literal.into());
-            self.bump();
-            self.bump();
-            self.bump();
-            self.bump();
+            for _ in 0..tok_count {
+                self.bump();
+            }
             self.builder.finish_node();
             return;
         }
@@ -1065,6 +1253,47 @@ impl<'a> CdsParser<'a> {
         // Wildcard `*` or fallback token
         if !self.is_eof() {
             self.bump();
+        }
+    }
+
+    fn typed_cds_literal_len(&self) -> Option<usize> {
+        if !self.at_kw("abap")
+            || self.peek_text(1) != Some(".")
+            || !self
+                .peek_sig(2)
+                .is_some_and(|t| t.kind == SyntaxKind::Ident)
+        {
+            return None;
+        }
+        let mut i = 3;
+        if self.peek_text(i) == Some("(") {
+            i += 1;
+            let mut depth = 1i32;
+            while let Some(tok) = self.peek_sig(i) {
+                let txt = tok.text(self.src);
+                if tok.kind == SyntaxKind::Punct && txt == "(" {
+                    depth += 1;
+                } else if tok.kind == SyntaxKind::Punct && txt == ")" {
+                    depth -= 1;
+                    i += 1;
+                    if depth == 0 {
+                        break;
+                    }
+                    continue;
+                }
+                i += 1;
+            }
+            if depth != 0 {
+                return None;
+            }
+        }
+        if self
+            .peek_sig(i)
+            .is_some_and(|t| t.kind == SyntaxKind::String)
+        {
+            Some(i + 1)
+        } else {
+            None
         }
     }
 
@@ -1232,7 +1461,7 @@ impl<'a> CdsParser<'a> {
             if self.is_eof() {
                 break;
             }
-            if self.at_kw("define") && self.at_kw_n(1, "behavior") {
+            if (self.at_kw("define") || self.at_kw("extend")) && self.at_kw_n(1, "behavior") {
                 self.parse_behavior_def();
             } else {
                 self.parse_bdef_stmt();
@@ -1243,13 +1472,15 @@ impl<'a> CdsParser<'a> {
     fn parse_behavior_def(&mut self) {
         self.emit_trivia();
         self.builder.start_node(SyntaxKind::BehaviorDef.into());
-        self.eat_kw("define");
+        if !self.eat_kw("define") {
+            let _ = self.eat_kw("extend");
+        }
         self.eat_kw("behavior");
         let _ = self.eat_kw("for");
         self.parse_name_node();
 
-        // Header clauses until `{`
-        while !self.is_eof() && !self.at_punct("{") {
+        // Header clauses until `{` or `;` (abstract BDEFs may terminate with `;`)
+        while !self.is_eof() && !self.at_punct("{") && !self.at_punct(";") {
             if self.at_kw("alias") {
                 self.parse_alias_node();
             } else if self.at_kind(SyntaxKind::Ident)
@@ -1263,6 +1494,8 @@ impl<'a> CdsParser<'a> {
 
         if self.at_punct("{") {
             self.parse_bdef_block();
+        } else {
+            let _ = self.eat_punct(";");
         }
 
         self.builder.finish_node();
@@ -1297,8 +1530,8 @@ impl<'a> CdsParser<'a> {
                 self.parse_bdef_group();
                 continue;
             }
-            // Stop before a top-level `define behavior` if a header statement omitted `;`
-            if self.at_kw("define") && self.at_kw_n(1, "behavior") {
+            // Stop before a top-level `define behavior` / `extend behavior` if a header statement omitted `;`
+            if (self.at_kw("define") || self.at_kw("extend")) && self.at_kw_n(1, "behavior") {
                 break;
             }
             if self.at_kind(SyntaxKind::Ident) && is_bdef_keyword(self.peek_text(0).unwrap_or("")) {
@@ -1501,5 +1734,16 @@ fn is_bdef_keyword(word: &str) -> bool {
             | "total"
             | "external"
             | "deep"
+            | "additional"
+            | "full"
+            | "data"
+            | "precheck"
+            | "extend"
+            | "extension"
+            | "affects"
+            | "permissions"
+            | "entity"
+            | "hierarchy"
+            | "messages"
     )
 }

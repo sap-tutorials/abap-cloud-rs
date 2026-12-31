@@ -4,7 +4,10 @@
 //! - `CREATE PRIVATE` / `CREATE PROTECTED` and `ABSTRACT` class instantiation
 //! - Unimplemented `ABSTRACT` & workspace `INTERFACE` methods on concrete classes
 //! - `READ-ONLY` / `CONSTANTS` / `FINAL(...)` / `IMPORTING` write protection
-//! - Missing mandatory `IMPORTING` parameters on user class method calls
+//! - Missing mandatory `IMPORTING` parameters & unknown named parameters on user class method calls
+//! - Unknown structure component accesses (`SEMANTIC_UNKNOWN_COMPONENT`)
+//! - Incompatible assignment types (`SEMANTIC_TYPE_MISMATCH`)
+//! - Unhandled `CX_STATIC_CHECK` exceptions (`SEMANTIC_UNHANDLED_STATIC_CHECK`)
 
 use std::collections::{HashMap, HashSet};
 
@@ -12,9 +15,15 @@ use abap_cloud_value::AbapType;
 
 use crate::diagnostics::{CloudDiagnostic, Severity, SourceLoc};
 use crate::model::{
-    CallReceiver, HirAttrDecl, HirCallArg, HirClass, HirExpr, HirInterface, HirMethod,
-    HirMethodSig, HirPlace, HirStmt, HirStmtKind, ParamKind, Visibility,
+    AssignOp, BinOp, CallReceiver, HirAttrDecl, HirCallArg, HirClass, HirExpr, HirInterface,
+    HirMethod, HirMethodSig, HirPlace, HirStmt, HirStmtKind, ParamKind, UnaryOp, Visibility,
 };
+
+struct CheckerCtx<'a> {
+    classes: &'a HashMap<&'a str, &'a HirClass>,
+    interfaces: &'a HashMap<&'a str, &'a HirInterface>,
+    global_types: &'a HashMap<String, AbapType>,
+}
 
 struct MethodCheckEnv {
     types: HashMap<String, AbapType>,
@@ -22,18 +31,28 @@ struct MethodCheckEnv {
     declared: HashSet<String>,
     /// Uppercase variable names that cannot be reassigned (`FINAL(...)`, `CONSTANTS`, `IMPORTING` params).
     readonly_vars: HashSet<String>,
+    /// Exception classes declared in the current method's `RAISING` clause.
+    method_raising: Vec<String>,
+    /// Exception classes actively caught by enclosing `TRY ... CATCH` blocks.
+    active_catches: Vec<String>,
 }
 
 /// Inspect all lowered classes and emit static OO visibility & semantic diagnostics.
 pub fn check_oo_visibility(
     classes: &[HirClass],
     interfaces: &[HirInterface],
+    global_types: &HashMap<String, AbapType>,
     diagnostics: &mut Vec<CloudDiagnostic>,
 ) {
     let class_map: HashMap<&str, &HirClass> =
         classes.iter().map(|c| (c.name.as_str(), c)).collect();
     let intf_map: HashMap<&str, &HirInterface> =
         interfaces.iter().map(|i| (i.name.as_str(), i)).collect();
+    let ctx = CheckerCtx {
+        classes: &class_map,
+        interfaces: &intf_map,
+        global_types,
+    };
 
     // 1. Class inheritance / FINAL / REDEFINITION / ABSTRACT / INTERFACE completeness checks
     for cls in classes {
@@ -46,11 +65,12 @@ pub fn check_oo_visibility(
         }
     }
 
-    // 2. Per-method visibility, FINAL/READ-ONLY/IMPORTING write, ABSTRACT instantiation, & mandatory-param checks
+    // 2. Per-method visibility, FINAL/READ-ONLY/IMPORTING write, ABSTRACT instantiation,
+    //    parameter, struct component, assignment type, & CX_STATIC_CHECK checks
     for cls in classes {
         for method in &cls.methods {
             let mut env = build_method_check_env(cls, method, &class_map);
-            check_stmts(&cls.name, &method.body, &mut env, &class_map, diagnostics);
+            check_stmts(&cls.name, &method.body, &mut env, &ctx, diagnostics);
         }
     }
 }
@@ -231,6 +251,101 @@ fn can_write_readonly(
         || is_friend_of(caller_cls, declaring_cls, classes)
 }
 
+fn std_class_superclass(cls_upper: &str) -> Option<&'static str> {
+    match cls_upper {
+        "CX_ROOT" => None,
+        "CX_STATIC_CHECK" | "CX_DYNAMIC_CHECK" | "CX_NO_CHECK" => Some("CX_ROOT"),
+        "CX_WEB_HTTP_CLIENT_ERROR"
+        | "CX_HTTP_DEST_PROVIDER_ERROR"
+        | "CX_NUMBER_RANGES"
+        | "/DMO/CM_FLIGHT_MESSAGES" => Some("CX_STATIC_CHECK"),
+        s if s.starts_with("CX_SY_") => Some("CX_DYNAMIC_CHECK"),
+        s if s.starts_with("CX_") => Some("CX_ROOT"),
+        "CL_ABAP_ELEMDESCR" | "CL_ABAP_STRUCTDESCR" | "CL_ABAP_TABLEDESCR" => {
+            Some("CL_ABAP_DATADESCR")
+        }
+        "CL_ABAP_CLASSDESCR" | "CL_ABAP_INTFDESCR" => Some("CL_ABAP_OBJECTDESCR"),
+        "CL_ABAP_DATADESCR" | "CL_ABAP_OBJECTDESCR" => Some("CL_ABAP_TYPEDESCR"),
+        _ => None,
+    }
+}
+
+fn std_class_implements(cls_upper: &str, intf_upper: &str) -> bool {
+    matches!(
+        (cls_upper, intf_upper),
+        ("CL_CSV_WRITER", "IF_CSV_WRITER")
+            | ("/DMO/CM_FLIGHT_MESSAGES", "IF_ABAP_BEHV_MESSAGE")
+            | ("CL_CDS_TEST_ENVIRONMENT", "IF_CDS_TEST_ENVIRONMENT")
+            | ("CL_OSQL_TEST_ENVIRONMENT", "IF_OSQL_TEST_ENVIRONMENT")
+    )
+}
+
+fn is_known_stdlib_nominal(name_upper: &str) -> bool {
+    matches!(
+        name_upper,
+        "OBJECT"
+            | "IF_OO_ADT_CLASSRUN"
+            | "IF_OO_ADT_CLASSRUN_OUT"
+            | "IF_HTTP_SERVICE_EXTENSION"
+            | "IF_WEB_HTTP_REQUEST"
+            | "IF_WEB_HTTP_RESPONSE"
+            | "CL_HTTP_DESTINATION_PROVIDER"
+            | "IF_HTTP_DESTINATION"
+            | "CL_WEB_HTTP_CLIENT_MANAGER"
+            | "IF_WEB_HTTP_CLIENT"
+            | "CX_WEB_HTTP_CLIENT_ERROR"
+            | "CX_HTTP_DEST_PROVIDER_ERROR"
+            | "CL_ABAP_UNIT_ASSERT"
+            | "CX_ROOT"
+            | "CX_STATIC_CHECK"
+            | "CX_DYNAMIC_CHECK"
+            | "CX_NO_CHECK"
+            | "CL_ABAP_BEHAVIOR_HANDLER"
+            | "CL_ABAP_BEHAVIOR_SAVER"
+            | "IF_ABAP_BEHV_MESSAGE"
+            | "IF_ABAP_BEHV"
+            | "CL_CSV_WRITER"
+            | "CL_CSV_FACTORY"
+            | "IF_CSV_WRITER"
+            | "/UI2/CL_JSON"
+            | "XCO_CP_JSON"
+            | "CL_SYSTEM_UUID"
+            | "CL_ABAP_CONTEXT_INFO"
+            | "CL_ABAP_TYPEDESCR"
+            | "CL_ABAP_DATADESCR"
+            | "CL_ABAP_OBJECTDESCR"
+            | "CL_ABAP_ELEMDESCR"
+            | "CL_ABAP_STRUCTDESCR"
+            | "CL_ABAP_TABLEDESCR"
+            | "CL_ABAP_CLASSDESCR"
+            | "CL_ABAP_INTFDESCR"
+            | "CL_ABAP_REGEX"
+            | "CL_ABAP_MATCHER"
+            | "CL_ABAP_RANDOM_INT"
+            | "CL_ABAP_CONV_CODEPAGE"
+            | "CL_ABAP_CHAR_UTILITIES"
+            | "CL_ABAP_TSTMP"
+            | "/DMO/CM_FLIGHT_MESSAGES"
+            | "CL_CDS_TEST_ENVIRONMENT"
+            | "IF_CDS_TEST_ENVIRONMENT"
+            | "CL_OSQL_TEST_ENVIRONMENT"
+            | "IF_OSQL_TEST_ENVIRONMENT"
+            | "CL_NUMBERRANGE_RUNTIME"
+            | "CX_NUMBER_RANGES"
+            | "CL_ABAP_MATH"
+            | "CL_ABAP_FORMAT"
+            | "XCO_CP"
+            | "CL_ABAP_STRING_UTILITIES"
+    ) || name_upper.starts_with("CX_SY_")
+}
+
+fn is_known_nominal(name: &str, ctx: &CheckerCtx<'_>) -> bool {
+    let up = name.to_ascii_uppercase();
+    ctx.classes.contains_key(up.as_str())
+        || ctx.interfaces.contains_key(up.as_str())
+        || is_known_stdlib_nominal(&up)
+}
+
 fn is_subclass_of(sub: &str, ancestor: &str, classes: &HashMap<&str, &HirClass>) -> bool {
     let mut cur = classes.get(sub).and_then(|c| c.superclass.as_deref());
     let mut seen = HashSet::new();
@@ -244,6 +359,112 @@ fn is_subclass_of(sub: &str, ancestor: &str, classes: &HashMap<&str, &HirClass>)
         cur = classes.get(c).and_then(|cd| cd.superclass.as_deref());
     }
     false
+}
+
+fn is_subclass_of_with_stdlib(
+    sub: &str,
+    ancestor: &str,
+    classes: &HashMap<&str, &HirClass>,
+) -> bool {
+    let sub_up = sub.to_ascii_uppercase();
+    let mut cur: Option<String> = classes
+        .get(sub_up.as_str())
+        .and_then(|c| c.superclass.clone())
+        .or_else(|| std_class_superclass(&sub_up).map(str::to_string));
+    let mut seen = HashSet::new();
+    seen.insert(sub_up);
+    while let Some(c) = cur {
+        let cup = c.to_ascii_uppercase();
+        if cup.eq_ignore_ascii_case(ancestor) {
+            return true;
+        }
+        if !seen.insert(cup.clone()) {
+            break;
+        }
+        cur = classes
+            .get(cup.as_str())
+            .and_then(|cd| cd.superclass.clone())
+            .or_else(|| std_class_superclass(&cup).map(str::to_string));
+    }
+    false
+}
+
+fn implements_interface(
+    cls_name: &str,
+    intf_name: &str,
+    classes: &HashMap<&str, &HirClass>,
+) -> bool {
+    let intf_up = intf_name.to_ascii_uppercase();
+    let mut cur: Option<String> = Some(cls_name.to_ascii_uppercase());
+    let mut seen = HashSet::new();
+    while let Some(c) = cur {
+        let cup = c.to_ascii_uppercase();
+        if !seen.insert(cup.clone()) {
+            break;
+        }
+        if std_class_implements(&cup, &intf_up) {
+            return true;
+        }
+        if let Some(cd) = classes.get(cup.as_str()) {
+            if cd
+                .interfaces
+                .iter()
+                .any(|i| i.eq_ignore_ascii_case(&intf_up))
+            {
+                return true;
+            }
+            cur = cd
+                .superclass
+                .clone()
+                .or_else(|| std_class_superclass(&cup).map(str::to_string));
+        } else {
+            cur = std_class_superclass(&cup).map(str::to_string);
+        }
+    }
+    false
+}
+
+fn is_obj_assignable(src: &str, target: &str, ctx: &CheckerCtx<'_>) -> bool {
+    target.eq_ignore_ascii_case("OBJECT")
+        || src.eq_ignore_ascii_case(target)
+        || is_subclass_of_with_stdlib(src, target, ctx.classes)
+        || implements_interface(src, target, ctx.classes)
+}
+
+fn is_static_check_exception(cx: &str, classes: &HashMap<&str, &HirClass>) -> bool {
+    cx.eq_ignore_ascii_case("CX_STATIC_CHECK")
+        || is_subclass_of_with_stdlib(cx, "CX_STATIC_CHECK", classes)
+}
+
+fn is_exception_handled(
+    cx: &str,
+    env: &MethodCheckEnv,
+    classes: &HashMap<&str, &HirClass>,
+) -> bool {
+    env.active_catches
+        .iter()
+        .chain(env.method_raising.iter())
+        .any(|h| cx.eq_ignore_ascii_case(h) || is_subclass_of_with_stdlib(cx, h, classes))
+}
+
+fn check_raised_exception(
+    caller_cls: &str,
+    cx: &str,
+    loc: &SourceLoc,
+    env: &MethodCheckEnv,
+    ctx: &CheckerCtx<'_>,
+    diagnostics: &mut Vec<CloudDiagnostic>,
+) {
+    if is_static_check_exception(cx, ctx.classes) && !is_exception_handled(cx, env, ctx.classes) {
+        report_diag(
+            diagnostics,
+            "SEMANTIC_UNHANDLED_STATIC_CHECK",
+            loc,
+            format!(
+                "Unhandled CX_STATIC_CHECK exception `{cx}` in `{caller_cls}`: catch it in `TRY ... CATCH` or declare `RAISING {cx}`."
+            ),
+        );
+    }
 }
 
 /// In ABAP, friendship declared by `target` (or a superclass of `target`) grants access to:
@@ -317,6 +538,11 @@ fn build_method_check_env(
     if let Some(sup) = &cls.superclass {
         types.insert("SUPER".into(), AbapType::ObjRef(sup.clone()));
     }
+    types.insert("ABAP_TRUE".into(), AbapType::Bool);
+    types.insert("ABAP_FALSE".into(), AbapType::Bool);
+    types.insert("TRUE".into(), AbapType::Bool);
+    types.insert("FALSE".into(), AbapType::Bool);
+    types.insert("SPACE".into(), AbapType::Char(1));
     let mut cur = Some(cls.name.as_str());
     let mut seen = HashSet::new();
     while let Some(cname) = cur {
@@ -351,50 +577,557 @@ fn build_method_check_env(
         types,
         declared,
         readonly_vars,
+        method_raising: method.sig.raising.clone(),
+        active_catches: Vec::new(),
     }
+}
+
+fn lookup_named_type<'a>(
+    name_upper: &str,
+    caller_cls: &str,
+    ctx: &'a CheckerCtx<'a>,
+) -> Option<&'a AbapType> {
+    if let Some((owner, tname)) = name_upper.split_once("=>") {
+        if let Some(cd) = ctx.classes.get(owner)
+            && let Some(t) = cd.types.get(tname)
+        {
+            return Some(t);
+        }
+        if let Some(idef) = ctx.interfaces.get(owner)
+            && let Some(t) = idef.types.get(tname)
+        {
+            return Some(t);
+        }
+    }
+    let mut cur = Some(caller_cls);
+    let mut seen = HashSet::new();
+    while let Some(cname) = cur {
+        if !seen.insert(cname) {
+            break;
+        }
+        if let Some(cd) = ctx.classes.get(cname) {
+            if let Some(t) = cd.types.get(name_upper) {
+                return Some(t);
+            }
+            for iname in &cd.interfaces {
+                if let Some(idef) = ctx.interfaces.get(iname.as_str())
+                    && let Some(t) = idef.types.get(name_upper)
+                {
+                    return Some(t);
+                }
+            }
+            cur = cd.superclass.as_deref();
+        } else {
+            break;
+        }
+    }
+    ctx.global_types.get(name_upper)
+}
+
+fn resolve_type(ty: &AbapType, caller_cls: &str, ctx: &CheckerCtx<'_>) -> AbapType {
+    let mut cur = ty.clone();
+    let mut seen = HashSet::new();
+    while let AbapType::NamedDataType(name) = cur {
+        let up = name.to_ascii_uppercase();
+        if !seen.insert(up.clone()) {
+            return AbapType::NamedDataType(name);
+        }
+        if let Some(resolved) = lookup_named_type(&up, caller_cls, ctx) {
+            cur = resolved.clone();
+        } else {
+            return AbapType::NamedDataType(name);
+        }
+    }
+    cur
+}
+
+fn builtin_scalar_type(name_upper: &str) -> Option<AbapType> {
+    match name_upper {
+        "INT1" => Some(AbapType::Int1),
+        "INT2" => Some(AbapType::Int2),
+        "I" | "INT4" => Some(AbapType::Int4),
+        "INT8" => Some(AbapType::Int8),
+        "F" => Some(AbapType::Float),
+        "DECFLOAT16" => Some(AbapType::DecFloat16),
+        "DECFLOAT34" => Some(AbapType::DecFloat34),
+        "P" => Some(AbapType::Packed {
+            len: 8,
+            decimals: 0,
+        }),
+        "STRING" => Some(AbapType::String),
+        "C" => Some(AbapType::Char(1)),
+        "N" => Some(AbapType::Numc(1)),
+        "D" => Some(AbapType::Date),
+        "T" => Some(AbapType::Time),
+        "ABAP_BOOL" | "B" => Some(AbapType::Bool),
+        "XSTRING" => Some(AbapType::XString),
+        "X" => Some(AbapType::Hex(1)),
+        _ => None,
+    }
+}
+
+fn resolve_ctor_type(
+    type_spec: Option<&AbapType>,
+    type_name: Option<&str>,
+    caller_cls: &str,
+    ctx: &CheckerCtx<'_>,
+) -> Option<AbapType> {
+    if let Some(ts) = type_spec {
+        return Some(resolve_type(ts, caller_cls, ctx));
+    }
+    let name = type_name?;
+    let up = name.to_ascii_uppercase();
+    if let Some(b) = builtin_scalar_type(&up) {
+        return Some(b);
+    }
+    if let Some(t) = lookup_named_type(&up, caller_cls, ctx) {
+        return Some(resolve_type(t, caller_cls, ctx));
+    }
+    None
 }
 
 fn infer_obj_ref_class(
     expr: &HirExpr,
     env: &MethodCheckEnv,
     caller_cls: &str,
-    classes: &HashMap<&str, &HirClass>,
+    ctx: &CheckerCtx<'_>,
 ) -> Option<String> {
+    match infer_expr_type(expr, env, caller_cls, ctx) {
+        AbapType::ObjRef(cls) => Some(cls),
+        _ => None,
+    }
+}
+
+fn infer_expr_type(
+    expr: &HirExpr,
+    env: &MethodCheckEnv,
+    caller_cls: &str,
+    ctx: &CheckerCtx<'_>,
+) -> AbapType {
     match expr {
-        HirExpr::Var(name) => match env.types.get(name) {
-            Some(AbapType::ObjRef(cls)) => Some(cls.clone()),
-            _ => None,
-        },
+        HirExpr::Literal(v) => v.abap_type(),
+        HirExpr::Template(_) => AbapType::String,
+        HirExpr::Var(name) => env.types.get(name).cloned().unwrap_or(AbapType::Any),
+        HirExpr::Substring { base, .. } => {
+            match resolve_type(
+                &infer_expr_type(base, env, caller_cls, ctx),
+                caller_cls,
+                ctx,
+            ) {
+                AbapType::XString | AbapType::Hex(_) => AbapType::XString,
+                _ => AbapType::String,
+            }
+        }
+        HirExpr::Field { base, field } => {
+            let base_ty = resolve_type(
+                &infer_expr_type(base, env, caller_cls, ctx),
+                caller_cls,
+                ctx,
+            );
+            if field == "*" {
+                return match base_ty {
+                    AbapType::DataRef(inner) => resolve_type(&inner, caller_cls, ctx),
+                    _ => AbapType::Any,
+                };
+            }
+            match base_ty {
+                AbapType::Struct(st) | AbapType::PolymorphicStruct(st) => st
+                    .field_type(field)
+                    .map(|t| resolve_type(t, caller_cls, ctx))
+                    .unwrap_or(AbapType::Any),
+                AbapType::DataRef(inner) => match resolve_type(&inner, caller_cls, ctx) {
+                    AbapType::Struct(st) | AbapType::PolymorphicStruct(st) => st
+                        .field_type(field)
+                        .map(|t| resolve_type(t, caller_cls, ctx))
+                        .unwrap_or(AbapType::Any),
+                    _ => AbapType::Any,
+                },
+                AbapType::ObjRef(cls) => resolve_attr_decl(&cls, field, ctx.classes)
+                    .map(|(_, a)| resolve_type(&a.ty, caller_cls, ctx))
+                    .unwrap_or(AbapType::Any),
+                _ => AbapType::Any,
+            }
+        }
+        HirExpr::StaticMember { class_name, member } => {
+            resolve_attr_decl(class_name, member, ctx.classes)
+                .map(|(_, a)| resolve_type(&a.ty, caller_cls, ctx))
+                .unwrap_or(AbapType::Any)
+        }
+        HirExpr::TableExpr { table, .. } => {
+            match resolve_type(
+                &infer_expr_type(table, env, caller_cls, ctx),
+                caller_cls,
+                ctx,
+            ) {
+                AbapType::Table(t) => resolve_type(&t.row_type, caller_cls, ctx),
+                _ => AbapType::Any,
+            }
+        }
         HirExpr::ConstructorNew {
-            type_name: Some(cls),
+            type_name: Some(tname),
+            ..
+        } => {
+            let up = tname.to_ascii_uppercase();
+            if up == "/DMO/CM_FLIGHT_MESSAGES" {
+                AbapType::Any
+            } else if ctx.classes.contains_key(up.as_str()) || is_known_stdlib_nominal(&up) {
+                AbapType::ObjRef(up)
+            } else if let Some(b) = builtin_scalar_type(&up) {
+                AbapType::DataRef(Box::new(b))
+            } else if lookup_named_type(&up, caller_cls, ctx).is_some() {
+                AbapType::DataRef(Box::new(AbapType::NamedDataType(up)))
+            } else {
+                AbapType::ObjRef(up)
+            }
+        }
+        HirExpr::ConstructorNew {
+            type_name: None, ..
+        } => AbapType::Any,
+        HirExpr::Cast { type_name, .. } => AbapType::ObjRef(type_name.clone()),
+        HirExpr::ConstructorRef {
+            type_spec,
+            type_name,
+            expr: inner,
+        } => {
+            let inner_ty =
+                resolve_ctor_type(type_spec.as_ref(), type_name.as_deref(), caller_cls, ctx)
+                    .unwrap_or_else(|| infer_expr_type(inner, env, caller_cls, ctx));
+            AbapType::DataRef(Box::new(inner_ty))
+        }
+        HirExpr::ConstructorValue {
+            type_spec,
+            type_name,
+            base,
             ..
         }
-        | HirExpr::Cast { type_name: cls, .. } => Some(cls.clone()),
-        HirExpr::ConstructorConv {
-            type_spec: Some(AbapType::ObjRef(cls)),
+        | HirExpr::ConstructorCorresponding {
+            type_spec,
+            type_name,
+            base,
             ..
-        } => Some(cls.clone()),
+        } => resolve_ctor_type(type_spec.as_ref(), type_name.as_deref(), caller_cls, ctx)
+            .or_else(|| {
+                base.as_ref()
+                    .map(|b| infer_expr_type(b, env, caller_cls, ctx))
+            })
+            .unwrap_or(AbapType::Any),
+        HirExpr::ConstructorConv {
+            type_spec,
+            type_name,
+            ..
+        }
+        | HirExpr::ConstructorExact {
+            type_spec,
+            type_name,
+            ..
+        }
+        | HirExpr::ConstructorCond {
+            type_spec,
+            type_name,
+            ..
+        }
+        | HirExpr::ConstructorSwitch {
+            type_spec,
+            type_name,
+            ..
+        }
+        | HirExpr::ConstructorReduce {
+            type_spec,
+            type_name,
+            ..
+        } => resolve_ctor_type(type_spec.as_ref(), type_name.as_deref(), caller_cls, ctx)
+            .unwrap_or(AbapType::Any),
+        HirExpr::ConstructorFilter {
+            type_spec,
+            type_name,
+            table,
+            ..
+        } => resolve_ctor_type(type_spec.as_ref(), type_name.as_deref(), caller_cls, ctx)
+            .unwrap_or_else(|| infer_expr_type(table, env, caller_cls, ctx)),
         HirExpr::MethodCall {
             receiver, method, ..
         } => {
             let recv_cls = match receiver {
                 CallReceiver::ImplicitMe => Some(caller_cls.to_string()),
-                CallReceiver::Super => classes.get(caller_cls).and_then(|c| c.superclass.clone()),
+                CallReceiver::Super => ctx
+                    .classes
+                    .get(caller_cls)
+                    .and_then(|c| c.superclass.clone()),
                 CallReceiver::Static(c) => Some(c.clone()),
-                CallReceiver::Expr(inner) => infer_obj_ref_class(inner, env, caller_cls, classes),
-            }?;
-            let (_, sig) = resolve_method_sig(&recv_cls, method, classes)?;
-            sig.params.iter().find_map(|p| {
-                if p.kind == ParamKind::Returning
-                    && let AbapType::ObjRef(ret_cls) = &p.ty
-                {
-                    Some(ret_cls.clone())
-                } else {
-                    None
-                }
-            })
+                CallReceiver::Expr(inner) => infer_obj_ref_class(inner, env, caller_cls, ctx),
+            };
+            let Some(rcls) = recv_cls else {
+                return AbapType::Any;
+            };
+            let Some((_, sig)) = resolve_method_sig_or_intf(&rcls, method, ctx) else {
+                return AbapType::Any;
+            };
+            sig.params
+                .iter()
+                .find(|p| p.kind == ParamKind::Returning)
+                .map(|p| resolve_type(&p.ty, caller_cls, ctx))
+                .unwrap_or(AbapType::Any)
         }
+        HirExpr::Binary { op, lhs, .. } => match op {
+            BinOp::Concat => AbapType::String,
+            BinOp::Eq
+            | BinOp::Ne
+            | BinOp::Lt
+            | BinOp::Le
+            | BinOp::Gt
+            | BinOp::Ge
+            | BinOp::Cs
+            | BinOp::Cp
+            | BinOp::InRange
+            | BinOp::NotInRange
+            | BinOp::And
+            | BinOp::Or => AbapType::Bool,
+            BinOp::Add
+            | BinOp::Sub
+            | BinOp::Mul
+            | BinOp::Div
+            | BinOp::IntDiv
+            | BinOp::Mod
+            | BinOp::Pow
+            | BinOp::BitAnd
+            | BinOp::BitOr
+            | BinOp::BitXor => {
+                let lt = infer_expr_type(lhs, env, caller_cls, ctx);
+                if is_scalar_type(&lt) {
+                    lt
+                } else {
+                    AbapType::Int4
+                }
+            }
+        },
+        HirExpr::Unary { op, expr: inner } => match op {
+            UnaryOp::Not => AbapType::Bool,
+            UnaryOp::Neg | UnaryOp::BitNot => {
+                let it = infer_expr_type(inner, env, caller_cls, ctx);
+                if is_scalar_type(&it) {
+                    it
+                } else {
+                    AbapType::Int4
+                }
+            }
+        },
+        HirExpr::IsInitial { .. }
+        | HirExpr::IsBound { .. }
+        | HirExpr::IsAssigned { .. }
+        | HirExpr::IsSupplied { .. }
+        | HirExpr::IsInstanceOf { .. }
+        | HirExpr::Between { .. }
+        | HirExpr::IsCompatibleWith { .. } => AbapType::Bool,
+        HirExpr::BuiltinCall { name, .. } => match name.to_ascii_uppercase().as_str() {
+            "LINES" | "STRLEN" | "FIND" | "COUNT" | "CHARLEN" | "NUMOFCHAR" | "ABS" | "SIGN"
+            | "CEIL" | "FLOOR" | "TRUNC" | "FRAC" | "ROUND" | "IPOW" | "LINE_INDEX" => {
+                AbapType::Int4
+            }
+            "TO_UPPER" | "TO_LOWER" | "TO_MIXED" | "FROM_MIXED" | "CONDENSE"
+            | "CONCAT_LINES_OF" | "SUBSTRING" | "SUBSTRING_AFTER" | "SUBSTRING_BEFORE"
+            | "SUBSTRING_FROM" | "SUBSTRING_TO" | "REPLACE" | "REVERSE" | "REPEAT"
+            | "SHIFT_LEFT" | "SHIFT_RIGHT" | "SEGMENT" | "ESCAPE" | "MATCH" => AbapType::String,
+            "LINE_EXISTS" | "CONTAINS" | "MATCHES" | "BOOLC" | "XSDBOOL" => AbapType::Bool,
+            _ => AbapType::Any,
+        },
+        HirExpr::Let { body, .. } => infer_expr_type(body, env, caller_cls, ctx),
+        HirExpr::Throw { .. } => AbapType::Any,
+    }
+}
+
+fn infer_place_type(
+    place: &HirPlace,
+    env: &MethodCheckEnv,
+    caller_cls: &str,
+    ctx: &CheckerCtx<'_>,
+) -> AbapType {
+    match place {
+        HirPlace::Ident { name, .. } => env.types.get(name).cloned().unwrap_or(AbapType::Any),
+        HirPlace::Field { base, field } => {
+            let base_ty = resolve_type(
+                &infer_place_type(base, env, caller_cls, ctx),
+                caller_cls,
+                ctx,
+            );
+            if field == "*" {
+                return match base_ty {
+                    AbapType::DataRef(inner) => resolve_type(&inner, caller_cls, ctx),
+                    _ => AbapType::Any,
+                };
+            }
+            match base_ty {
+                AbapType::Struct(st) | AbapType::PolymorphicStruct(st) => st
+                    .field_type(field)
+                    .map(|t| resolve_type(t, caller_cls, ctx))
+                    .unwrap_or(AbapType::Any),
+                AbapType::DataRef(inner) => match resolve_type(&inner, caller_cls, ctx) {
+                    AbapType::Struct(st) | AbapType::PolymorphicStruct(st) => st
+                        .field_type(field)
+                        .map(|t| resolve_type(t, caller_cls, ctx))
+                        .unwrap_or(AbapType::Any),
+                    _ => AbapType::Any,
+                },
+                _ => AbapType::Any,
+            }
+        }
+        HirPlace::Attr { receiver, attr } => {
+            let recv_ty = resolve_type(
+                &infer_expr_type(receiver, env, caller_cls, ctx),
+                caller_cls,
+                ctx,
+            );
+            if attr == "*" {
+                return match recv_ty {
+                    AbapType::DataRef(inner) => resolve_type(&inner, caller_cls, ctx),
+                    _ => AbapType::Any,
+                };
+            }
+            match recv_ty {
+                AbapType::ObjRef(cls) => resolve_attr_decl(&cls, attr, ctx.classes)
+                    .map(|(_, a)| resolve_type(&a.ty, caller_cls, ctx))
+                    .unwrap_or(AbapType::Any),
+                AbapType::DataRef(inner) => match resolve_type(&inner, caller_cls, ctx) {
+                    AbapType::Struct(st) | AbapType::PolymorphicStruct(st) => st
+                        .field_type(attr)
+                        .map(|t| resolve_type(t, caller_cls, ctx))
+                        .unwrap_or(AbapType::Any),
+                    _ => AbapType::Any,
+                },
+                _ => AbapType::Any,
+            }
+        }
+        HirPlace::StaticAttr { class_name, attr } => {
+            resolve_attr_decl(class_name, attr, ctx.classes)
+                .map(|(_, a)| resolve_type(&a.ty, caller_cls, ctx))
+                .unwrap_or(AbapType::Any)
+        }
+        HirPlace::TableRow { table, .. } => {
+            match resolve_type(
+                &infer_place_type(table, env, caller_cls, ctx),
+                caller_cls,
+                ctx,
+            ) {
+                AbapType::Table(t) => resolve_type(&t.row_type, caller_cls, ctx),
+                _ => AbapType::Any,
+            }
+        }
+    }
+}
+
+const fn is_scalar_type(ty: &AbapType) -> bool {
+    matches!(
+        ty,
+        AbapType::Int1
+            | AbapType::Int2
+            | AbapType::Int4
+            | AbapType::Int8
+            | AbapType::Float
+            | AbapType::Packed { .. }
+            | AbapType::DecFloat16
+            | AbapType::DecFloat34
+            | AbapType::Char(_)
+            | AbapType::Numc(_)
+            | AbapType::String
+            | AbapType::XString
+            | AbapType::Hex(_)
+            | AbapType::Date
+            | AbapType::Time
+            | AbapType::Bool
+    )
+}
+
+const fn is_struct_type(ty: &AbapType) -> bool {
+    matches!(ty, AbapType::Struct(_) | AbapType::PolymorphicStruct(_))
+}
+
+fn check_assign_type_compat(
+    caller_cls: &str,
+    lhs_ty: &AbapType,
+    value: &HirExpr,
+    loc: &SourceLoc,
+    env: &MethodCheckEnv,
+    ctx: &CheckerCtx<'_>,
+    diagnostics: &mut Vec<CloudDiagnostic>,
+) {
+    let lhs = resolve_type(lhs_ty, caller_cls, ctx);
+    if lhs == AbapType::Any {
+        return;
+    }
+    let rhs = resolve_type(
+        &infer_expr_type(value, env, caller_cls, ctx),
+        caller_cls,
+        ctx,
+    );
+    if rhs == AbapType::Any {
+        return;
+    }
+
+    let mismatch = match (&lhs, &rhs) {
+        (AbapType::ObjRef(_), r)
+            if is_scalar_type(r) || is_struct_type(r) || matches!(r, AbapType::Table(_)) =>
+        {
+            true
+        }
+        (l, AbapType::ObjRef(_))
+            if is_scalar_type(l) || is_struct_type(l) || matches!(l, AbapType::Table(_)) =>
+        {
+            true
+        }
+        (AbapType::Table(_), r) if is_scalar_type(r) || is_struct_type(r) => true,
+        (l, AbapType::Table(_)) if is_scalar_type(l) || is_struct_type(l) => true,
+        (AbapType::ObjRef(target_cls), AbapType::ObjRef(src_cls)) => {
+            is_known_nominal(target_cls, ctx)
+                && is_known_nominal(src_cls, ctx)
+                && !is_obj_assignable(src_cls, target_cls, ctx)
+        }
+        _ => false,
+    };
+
+    if mismatch {
+        report_diag(
+            diagnostics,
+            "SEMANTIC_TYPE_MISMATCH",
+            loc,
+            format!(
+                "Incompatible assignment in `{caller_cls}`: cannot assign `{}` to `{}`.",
+                rhs.label(),
+                lhs.label()
+            ),
+        );
+    }
+}
+
+fn check_struct_component(
+    caller_cls: &str,
+    base_ty: &AbapType,
+    field: &str,
+    loc: &SourceLoc,
+    ctx: &CheckerCtx<'_>,
+    diagnostics: &mut Vec<CloudDiagnostic>,
+) {
+    if field.starts_with('%') || field == "*" {
+        return;
+    }
+    let resolved = resolve_type(base_ty, caller_cls, ctx);
+    let maybe_struct = match &resolved {
+        AbapType::Struct(st) => Some(st.clone()),
+        AbapType::DataRef(inner) => match resolve_type(inner, caller_cls, ctx) {
+            AbapType::Struct(st) => Some(st),
+            _ => None,
+        },
         _ => None,
+    };
+    if let Some(st) = maybe_struct
+        && !st.fields.is_empty()
+        && st.field_index(field).is_none()
+    {
+        let sname = st.name.as_deref().unwrap_or("structure");
+        report_diag(
+            diagnostics,
+            "SEMANTIC_UNKNOWN_COMPONENT",
+            loc,
+            format!("Unknown component `{field}` on structure `{sname}` in `{caller_cls}`."),
+        );
     }
 }
 
@@ -422,6 +1155,33 @@ fn resolve_method_sig<'a>(
             return Some((cd.name.as_str(), &m.sig));
         }
         cur = cd.superclass.as_deref();
+    }
+    None
+}
+
+fn resolve_method_sig_or_intf<'a>(
+    target_cls: &str,
+    method_name: &str,
+    ctx: &'a CheckerCtx<'a>,
+) -> Option<(&'a str, &'a HirMethodSig)> {
+    if let Some(found) = resolve_method_sig(target_cls, method_name, ctx.classes) {
+        return Some(found);
+    }
+    if let Some(idef) = ctx.interfaces.get(target_cls) {
+        let short = method_name
+            .split_once('~')
+            .map_or(method_name, |(_, rhs)| rhs);
+        let lookup = idef
+            .aliases
+            .get(&short.to_ascii_uppercase())
+            .map_or(short, String::as_str);
+        if let Some(sig) = idef
+            .methods
+            .iter()
+            .find(|m| m.name.eq_ignore_ascii_case(lookup))
+        {
+            return Some((idef.name.as_str(), sig));
+        }
     }
     None
 }
@@ -483,7 +1243,7 @@ fn check_stmts(
     caller_cls: &str,
     stmts: &[HirStmt],
     env: &mut MethodCheckEnv,
-    classes: &HashMap<&str, &HirClass>,
+    ctx: &CheckerCtx<'_>,
     diagnostics: &mut Vec<CloudDiagnostic>,
 ) {
     for stmt in stmts {
@@ -502,7 +1262,7 @@ fn check_stmts(
                     env.readonly_vars.insert(name.clone());
                 }
                 if let Some(e) = init {
-                    check_expr(caller_cls, e, Some(ty), loc, env, classes, diagnostics);
+                    check_expr(caller_cls, e, Some(ty), loc, env, ctx, diagnostics);
                 }
             }
             HirStmtKind::DeclareFieldSymbol { name, ty } => {
@@ -511,9 +1271,9 @@ fn check_stmts(
             }
             HirStmtKind::AssignFieldSymbol { fs_name, target } => {
                 env.declared.insert(fs_name.clone());
-                check_place(caller_cls, target, false, loc, env, classes, diagnostics);
+                check_place(caller_cls, target, false, loc, env, ctx, diagnostics);
             }
-            HirStmtKind::Assign { target, value, .. } => {
+            HirStmtKind::Assign { target, op, value } => {
                 if let HirPlace::Ident {
                     name,
                     inline_decl: true,
@@ -521,28 +1281,35 @@ fn check_stmts(
                 } = target
                 {
                     env.declared.insert(name.clone());
-                    if let Some(cls) = infer_obj_ref_class(value, env, caller_cls, classes) {
-                        env.types.insert(name.clone(), AbapType::ObjRef(cls));
+                    let inferred = infer_expr_type(value, env, caller_cls, ctx);
+                    if inferred != AbapType::Any {
+                        env.types.insert(name.clone(), inferred);
                     }
                     if *is_final {
                         env.readonly_vars.insert(name.clone());
                     }
+                    check_expr(caller_cls, value, None, loc, env, ctx, diagnostics);
                 } else {
-                    check_place(caller_cls, target, true, loc, env, classes, diagnostics);
+                    check_place(caller_cls, target, true, loc, env, ctx, diagnostics);
+                    let target_ty = infer_place_type(target, env, caller_cls, ctx);
+                    let expected = if target_ty == AbapType::Any {
+                        None
+                    } else {
+                        Some(&target_ty)
+                    };
+                    check_expr(caller_cls, value, expected, loc, env, ctx, diagnostics);
+                    if *op == AssignOp::Assign && !matches!(value, HirExpr::Cast { .. }) {
+                        check_assign_type_compat(
+                            caller_cls,
+                            &target_ty,
+                            value,
+                            loc,
+                            env,
+                            ctx,
+                            diagnostics,
+                        );
+                    }
                 }
-                let target_ty = match target {
-                    HirPlace::Ident { name, .. } => env.types.get(name).cloned(),
-                    _ => None,
-                };
-                check_expr(
-                    caller_cls,
-                    value,
-                    target_ty.as_ref(),
-                    loc,
-                    env,
-                    classes,
-                    diagnostics,
-                );
             }
             HirStmtKind::AssignComponent {
                 component,
@@ -550,48 +1317,129 @@ fn check_stmts(
                 fs_name,
             } => {
                 env.declared.insert(fs_name.clone());
-                check_expr(caller_cls, component, None, loc, env, classes, diagnostics);
-                check_place(caller_cls, structure, false, loc, env, classes, diagnostics);
+                check_expr(caller_cls, component, None, loc, env, ctx, diagnostics);
+                check_place(caller_cls, structure, false, loc, env, ctx, diagnostics);
+            }
+            HirStmtKind::AssignDynamic {
+                receiver,
+                name_expr,
+                fs_name,
+                ..
+            } => {
+                env.declared.insert(fs_name.clone());
+                if let Some(r) = receiver {
+                    check_expr(caller_cls, r, None, loc, env, ctx, diagnostics);
+                }
+                check_expr(caller_cls, name_expr, None, loc, env, ctx, diagnostics);
+            }
+            HirStmtKind::DynamicCallMethod {
+                target,
+                args,
+                param_table,
+                exception_table,
+            } => {
+                match target {
+                    crate::model::DynamicCallTarget::Instance { receiver, method } => {
+                        check_expr(caller_cls, receiver, None, loc, env, ctx, diagnostics);
+                        if let crate::model::DynamicName::Dynamic(me) = method {
+                            check_expr(caller_cls, me, None, loc, env, ctx, diagnostics);
+                        }
+                    }
+                    crate::model::DynamicCallTarget::Static { class_name, method } => {
+                        if let crate::model::DynamicName::Dynamic(ce) = class_name {
+                            check_expr(caller_cls, ce, None, loc, env, ctx, diagnostics);
+                        }
+                        if let crate::model::DynamicName::Dynamic(me) = method {
+                            check_expr(caller_cls, me, None, loc, env, ctx, diagnostics);
+                        }
+                    }
+                    crate::model::DynamicCallTarget::ImplicitMe { method } => {
+                        if let crate::model::DynamicName::Dynamic(me) = method {
+                            check_expr(caller_cls, me, None, loc, env, ctx, diagnostics);
+                        }
+                    }
+                }
+                for a in args {
+                    if let Some(tp) = &a.target_place {
+                        record_place_decls(tp, env);
+                        check_place(caller_cls, tp, true, loc, env, ctx, diagnostics);
+                    } else {
+                        check_expr(caller_cls, &a.expr, None, loc, env, ctx, diagnostics);
+                    }
+                }
+                if let Some(pt) = param_table {
+                    check_expr(caller_cls, pt, None, loc, env, ctx, diagnostics);
+                }
+                if let Some(et) = exception_table {
+                    check_expr(caller_cls, et, None, loc, env, ctx, diagnostics);
+                }
+            }
+            HirStmtKind::CreateObjectDynamic {
+                target,
+                class_name,
+                args,
+                param_table,
+                exception_table,
+            } => {
+                record_place_decls(target, env);
+                check_place(caller_cls, target, true, loc, env, ctx, diagnostics);
+                if let crate::model::DynamicName::Dynamic(ce) = class_name {
+                    check_expr(caller_cls, ce, None, loc, env, ctx, diagnostics);
+                }
+                for a in args {
+                    if let Some(tp) = &a.target_place {
+                        record_place_decls(tp, env);
+                        check_place(caller_cls, tp, true, loc, env, ctx, diagnostics);
+                    } else {
+                        check_expr(caller_cls, &a.expr, None, loc, env, ctx, diagnostics);
+                    }
+                }
+                if let Some(pt) = param_table {
+                    check_expr(caller_cls, pt, None, loc, env, ctx, diagnostics);
+                }
+                if let Some(et) = exception_table {
+                    check_expr(caller_cls, et, None, loc, env, ctx, diagnostics);
+                }
             }
             HirStmtKind::Expr(e) | HirStmtKind::Check(e) | HirStmtKind::Assert(e) => {
-                check_expr(caller_cls, e, None, loc, env, classes, diagnostics);
+                check_expr(caller_cls, e, None, loc, env, ctx, diagnostics);
             }
             HirStmtKind::Return(Some(e)) => {
-                check_expr(caller_cls, e, None, loc, env, classes, diagnostics);
+                check_expr(caller_cls, e, None, loc, env, ctx, diagnostics);
             }
             HirStmtKind::Clear(p) => {
-                check_place(caller_cls, p, true, loc, env, classes, diagnostics);
+                check_place(caller_cls, p, true, loc, env, ctx, diagnostics);
             }
             HirStmtKind::If {
                 branches,
                 else_body,
             } => {
                 for (cond, body) in branches {
-                    check_expr(caller_cls, cond, None, loc, env, classes, diagnostics);
-                    check_stmts(caller_cls, body, env, classes, diagnostics);
+                    check_expr(caller_cls, cond, None, loc, env, ctx, diagnostics);
+                    check_stmts(caller_cls, body, env, ctx, diagnostics);
                 }
-                check_stmts(caller_cls, else_body, env, classes, diagnostics);
+                check_stmts(caller_cls, else_body, env, ctx, diagnostics);
             }
             HirStmtKind::Case {
                 operand,
                 arms,
                 others_body,
             } => {
-                check_expr(caller_cls, operand, None, loc, env, classes, diagnostics);
+                check_expr(caller_cls, operand, None, loc, env, ctx, diagnostics);
                 for (vals, body) in arms {
                     for v in vals {
-                        check_expr(caller_cls, v, None, loc, env, classes, diagnostics);
+                        check_expr(caller_cls, v, None, loc, env, ctx, diagnostics);
                     }
-                    check_stmts(caller_cls, body, env, classes, diagnostics);
+                    check_stmts(caller_cls, body, env, ctx, diagnostics);
                 }
-                check_stmts(caller_cls, others_body, env, classes, diagnostics);
+                check_stmts(caller_cls, others_body, env, ctx, diagnostics);
             }
             HirStmtKind::CaseTypeOf {
                 operand,
                 arms,
                 others_body,
             } => {
-                check_expr(caller_cls, operand, None, loc, env, classes, diagnostics);
+                check_expr(caller_cls, operand, None, loc, env, ctx, diagnostics);
                 for arm in arms {
                     if let Some((vname, is_final)) = &arm.into_var {
                         env.declared.insert(vname.clone());
@@ -601,42 +1449,65 @@ fn check_stmts(
                             env.readonly_vars.insert(vname.clone());
                         }
                     }
-                    check_stmts(caller_cls, &arm.body, env, classes, diagnostics);
+                    check_stmts(caller_cls, &arm.body, env, ctx, diagnostics);
                 }
-                check_stmts(caller_cls, others_body, env, classes, diagnostics);
+                check_stmts(caller_cls, others_body, env, ctx, diagnostics);
             }
             HirStmtKind::CaseDataTypeOf {
                 operand,
                 arms,
                 others_body,
             } => {
-                check_expr(caller_cls, operand, None, loc, env, classes, diagnostics);
+                check_expr(caller_cls, operand, None, loc, env, ctx, diagnostics);
                 for (_, fs_opt, body) in arms {
                     if let Some(fs) = fs_opt {
                         env.declared.insert(fs.clone());
                     }
-                    check_stmts(caller_cls, body, env, classes, diagnostics);
+                    check_stmts(caller_cls, body, env, ctx, diagnostics);
                 }
-                check_stmts(caller_cls, others_body, env, classes, diagnostics);
+                check_stmts(caller_cls, others_body, env, ctx, diagnostics);
             }
             HirStmtKind::Do { times, body } => {
                 if let Some(t) = times {
-                    check_expr(caller_cls, t, None, loc, env, classes, diagnostics);
+                    check_expr(caller_cls, t, None, loc, env, ctx, diagnostics);
                 }
-                check_stmts(caller_cls, body, env, classes, diagnostics);
+                check_stmts(caller_cls, body, env, ctx, diagnostics);
             }
             HirStmtKind::While { cond, body } => {
-                check_expr(caller_cls, cond, None, loc, env, classes, diagnostics);
-                check_stmts(caller_cls, body, env, classes, diagnostics);
+                check_expr(caller_cls, cond, None, loc, env, ctx, diagnostics);
+                check_stmts(caller_cls, body, env, ctx, diagnostics);
             }
             HirStmtKind::LoopAt(lp) => {
-                check_expr(caller_cls, &lp.table, None, loc, env, classes, diagnostics);
+                check_expr(caller_cls, &lp.table, None, loc, env, ctx, diagnostics);
+                let row_ty = match resolve_type(
+                    &infer_expr_type(&lp.table, env, caller_cls, ctx),
+                    caller_cls,
+                    ctx,
+                ) {
+                    AbapType::Table(t) if t.row_type != AbapType::Any => Some(t.row_type.clone()),
+                    _ => None,
+                };
                 match &lp.target {
-                    crate::model::LoopTarget::Into { place, .. } => {
+                    crate::model::LoopTarget::Into { place, .. }
+                    | crate::model::LoopTarget::ReferenceInto { place, .. } => {
                         record_place_decls(place, env);
+                        if let Some(rt) = &row_ty
+                            && let HirPlace::Ident {
+                                name,
+                                inline_decl: true,
+                                ..
+                            } = place
+                        {
+                            env.types.insert(name.clone(), rt.clone());
+                        }
                     }
                     crate::model::LoopTarget::Assigning { fs_name } => {
                         env.declared.insert(fs_name.clone());
+                        if let Some(rt) = &row_ty {
+                            env.types
+                                .entry(fs_name.clone())
+                                .or_insert_with(|| rt.clone());
+                        }
                     }
                     crate::model::LoopTarget::TransportingNoFields => {}
                 }
@@ -648,14 +1519,54 @@ fn check_stmts(
                         env.declared.insert(fs.clone());
                     }
                 }
-                check_stmts(caller_cls, &lp.body, env, classes, diagnostics);
+                check_stmts(caller_cls, &lp.body, env, ctx, diagnostics);
+            }
+            HirStmtKind::AtBreak { body, .. } => {
+                check_stmts(caller_cls, body, env, ctx, diagnostics);
             }
             HirStmtKind::ReadTable { table, target, .. } => {
-                check_expr(caller_cls, table, None, loc, env, classes, diagnostics);
+                check_expr(caller_cls, table, None, loc, env, ctx, diagnostics);
+                let row_ty = match resolve_type(
+                    &infer_expr_type(table, env, caller_cls, ctx),
+                    caller_cls,
+                    ctx,
+                ) {
+                    AbapType::Table(t) if t.row_type != AbapType::Any => Some(t.row_type.clone()),
+                    _ => None,
+                };
                 match target {
-                    crate::model::ReadTarget::Into { place, .. } => record_place_decls(place, env),
+                    crate::model::ReadTarget::Into { place, .. } => {
+                        record_place_decls(place, env);
+                        if let Some(rt) = &row_ty
+                            && let HirPlace::Ident {
+                                name,
+                                inline_decl: true,
+                                ..
+                            } = place
+                        {
+                            env.types.insert(name.clone(), rt.clone());
+                        }
+                    }
+                    crate::model::ReadTarget::ReferenceInto { place, .. } => {
+                        record_place_decls(place, env);
+                        if let Some(rt) = &row_ty
+                            && let HirPlace::Ident {
+                                name,
+                                inline_decl: true,
+                                ..
+                            } = place
+                        {
+                            env.types
+                                .insert(name.clone(), AbapType::DataRef(Box::new(rt.clone())));
+                        }
+                    }
                     crate::model::ReadTarget::Assigning { fs_name } => {
                         env.declared.insert(fs_name.clone());
+                        if let Some(rt) = &row_ty {
+                            env.types
+                                .entry(fs_name.clone())
+                                .or_insert_with(|| rt.clone());
+                        }
                     }
                     crate::model::ReadTarget::TransportingNoFields => {}
                 }
@@ -665,43 +1576,150 @@ fn check_stmts(
                 catches,
                 cleanup,
             } => {
-                check_stmts(caller_cls, body, env, classes, diagnostics);
+                let prev_len = env.active_catches.len();
                 for c in catches {
-                    if let Some((vname, _)) = &c.into_var {
-                        env.declared.insert(vname.clone());
-                    }
-                    check_stmts(caller_cls, &c.body, env, classes, diagnostics);
+                    env.active_catches
+                        .extend(c.exception_classes.iter().cloned());
                 }
-                check_stmts(caller_cls, cleanup, env, classes, diagnostics);
+                check_stmts(caller_cls, body, env, ctx, diagnostics);
+                env.active_catches.truncate(prev_len);
+
+                for c in catches {
+                    if let Some((vname, is_inline)) = &c.into_var {
+                        env.declared.insert(vname.clone());
+                        if *is_inline {
+                            let caught_ty = if c.exception_classes.len() == 1 {
+                                AbapType::ObjRef(c.exception_classes[0].clone())
+                            } else {
+                                AbapType::ObjRef("CX_ROOT".into())
+                            };
+                            env.types.insert(vname.clone(), caught_ty);
+                        }
+                    }
+                    check_stmts(caller_cls, &c.body, env, ctx, diagnostics);
+                }
+                check_stmts(caller_cls, cleanup, env, ctx, diagnostics);
             }
             HirStmtKind::RaiseException {
                 class_name,
                 args,
                 instance,
+                message,
                 ..
             } => {
                 if let Some(c) = class_name {
-                    check_instantiation(caller_cls, c, loc, classes, diagnostics);
+                    check_instantiation(caller_cls, c, loc, ctx.classes, diagnostics);
                 }
                 if let Some(e) = instance {
-                    check_expr(caller_cls, e, None, loc, env, classes, diagnostics);
+                    check_expr(caller_cls, e, None, loc, env, ctx, diagnostics);
                 }
                 for a in args {
-                    check_expr(caller_cls, &a.expr, None, loc, env, classes, diagnostics);
+                    check_expr(caller_cls, &a.expr, None, loc, env, ctx, diagnostics);
+                }
+                let raised_cx = class_name.clone().or_else(|| {
+                    instance
+                        .as_ref()
+                        .and_then(|e| infer_obj_ref_class(e, env, caller_cls, ctx))
+                });
+                if let Some(cx) = raised_cx {
+                    check_raised_exception(caller_cls, &cx, loc, env, ctx, diagnostics);
+                }
+                if let Some(msg) = message.as_deref()
+                    && let crate::model::RaiseMessageSpec::Explicit {
+                        msg_id,
+                        msg_ty,
+                        msg_no,
+                        with_args,
+                    } = msg
+                {
+                    check_expr(caller_cls, msg_id, None, loc, env, ctx, diagnostics);
+                    check_expr(caller_cls, msg_ty, None, loc, env, ctx, diagnostics);
+                    check_expr(caller_cls, msg_no, None, loc, env, ctx, diagnostics);
+                    for w in with_args {
+                        check_expr(caller_cls, w, None, loc, env, ctx, diagnostics);
+                    }
                 }
             }
             HirStmtKind::Append {
                 value,
                 table,
                 assigning_fs,
+                reference_into,
             } => {
                 if let Some(v) = value {
-                    check_expr(caller_cls, v, None, loc, env, classes, diagnostics);
+                    check_expr(caller_cls, v, None, loc, env, ctx, diagnostics);
                 }
                 if let Some(fs) = assigning_fs {
                     env.declared.insert(fs.clone());
                 }
-                check_place(caller_cls, table, true, loc, env, classes, diagnostics);
+                if let Some(p) = reference_into {
+                    record_place_decls(p, env);
+                }
+                check_place(caller_cls, table, true, loc, env, ctx, diagnostics);
+            }
+            HirStmtKind::InsertTable {
+                source,
+                table,
+                index,
+                assigning_fs,
+                reference_into,
+            } => {
+                match source {
+                    crate::model::InsertSource::Row(v) => {
+                        check_expr(caller_cls, v, None, loc, env, ctx, diagnostics);
+                    }
+                    crate::model::InsertSource::InitialLine => {}
+                    crate::model::InsertSource::LinesOf {
+                        source: src,
+                        from_idx,
+                        to_idx,
+                    } => {
+                        check_expr(caller_cls, src, None, loc, env, ctx, diagnostics);
+                        if let Some(f) = from_idx {
+                            check_expr(caller_cls, f, None, loc, env, ctx, diagnostics);
+                        }
+                        if let Some(t) = to_idx {
+                            check_expr(caller_cls, t, None, loc, env, ctx, diagnostics);
+                        }
+                    }
+                }
+                if let Some(i) = index {
+                    check_expr(caller_cls, i, None, loc, env, ctx, diagnostics);
+                }
+                if let Some(fs) = assigning_fs {
+                    env.declared.insert(fs.clone());
+                }
+                if let Some(p) = reference_into {
+                    record_place_decls(p, env);
+                }
+                check_place(caller_cls, table, true, loc, env, ctx, diagnostics);
+            }
+            HirStmtKind::ModifyTable {
+                table,
+                index,
+                value,
+                ..
+            } => {
+                check_expr(caller_cls, value, None, loc, env, ctx, diagnostics);
+                if let Some(i) = index {
+                    check_expr(caller_cls, i, None, loc, env, ctx, diagnostics);
+                }
+                check_place(caller_cls, table, true, loc, env, ctx, diagnostics);
+            }
+            HirStmtKind::Collect {
+                value,
+                table,
+                assigning_fs,
+                reference_into,
+            } => {
+                check_expr(caller_cls, value, None, loc, env, ctx, diagnostics);
+                if let Some(fs) = assigning_fs {
+                    env.declared.insert(fs.clone());
+                }
+                if let Some(p) = reference_into {
+                    record_place_decls(p, env);
+                }
+                check_place(caller_cls, table, true, loc, env, ctx, diagnostics);
             }
             HirStmtKind::Select(sel) => {
                 match &sel.target {
@@ -715,7 +1733,7 @@ fn check_stmts(
                         }
                     }
                 }
-                check_stmts(caller_cls, &sel.loop_body, env, classes, diagnostics);
+                check_stmts(caller_cls, &sel.loop_body, env, ctx, diagnostics);
             }
             HirStmtKind::EmlModify(m) => {
                 for p in [&m.mapped_target, &m.failed_target, &m.reported_target]
@@ -752,6 +1770,37 @@ fn check_stmts(
                     record_place_decls(p, env);
                 }
             }
+            HirStmtKind::EmlSetLocks(sl) => {
+                for lk in &sl.locks {
+                    check_expr(caller_cls, &lk.keys, None, loc, env, ctx, diagnostics);
+                }
+                for p in [&sl.failed_target, &sl.reported_target]
+                    .into_iter()
+                    .flatten()
+                {
+                    record_place_decls(p, env);
+                }
+            }
+            HirStmtKind::EmlGetPermissions(gp) => {
+                for op in &gp.operations {
+                    if let Some(k) = &op.keys {
+                        check_expr(caller_cls, k, None, loc, env, ctx, diagnostics);
+                    }
+                    check_expr(caller_cls, &op.request, None, loc, env, ctx, diagnostics);
+                    if let Some(rt) = &op.result_target {
+                        record_place_decls(rt, env);
+                    }
+                }
+                for p in [&gp.failed_target, &gp.reported_target]
+                    .into_iter()
+                    .flatten()
+                {
+                    record_place_decls(p, env);
+                }
+            }
+            HirStmtKind::RaiseEntityEvent { from_expr, .. } => {
+                check_expr(caller_cls, from_expr, None, loc, env, ctx, diagnostics);
+            }
             HirStmtKind::Split {
                 into_table,
                 into_vars,
@@ -765,14 +1814,45 @@ fn check_stmts(
                 }
             }
             HirStmtKind::Find {
+                results,
+                submatches,
+                match_line,
                 match_offset,
                 match_length,
                 match_count,
                 ..
             } => {
-                for p in [match_offset, match_length, match_count]
+                for p in [results, match_line, match_offset, match_length, match_count]
                     .into_iter()
                     .flatten()
+                {
+                    record_place_decls(p, env);
+                }
+                for p in submatches {
+                    record_place_decls(p, env);
+                }
+            }
+            HirStmtKind::ReplaceIn {
+                pattern,
+                with,
+                target,
+                replacement_count,
+                replacement_offset,
+                replacement_length,
+                replacement_line,
+                ..
+            } => {
+                check_expr(caller_cls, pattern, None, loc, env, ctx, diagnostics);
+                check_expr(caller_cls, with, None, loc, env, ctx, diagnostics);
+                check_place(caller_cls, target, true, loc, env, ctx, diagnostics);
+                for p in [
+                    replacement_count,
+                    replacement_offset,
+                    replacement_length,
+                    replacement_line,
+                ]
+                .into_iter()
+                .flatten()
                 {
                     record_place_decls(p, env);
                 }
@@ -819,16 +1899,19 @@ fn check_method_call(
     args: &[HirCallArg],
     loc: &SourceLoc,
     env: &mut MethodCheckEnv,
-    classes: &HashMap<&str, &HirClass>,
+    ctx: &CheckerCtx<'_>,
     diagnostics: &mut Vec<CloudDiagnostic>,
 ) {
     let target_cls = match receiver {
         CallReceiver::ImplicitMe => Some(caller_cls.to_string()),
-        CallReceiver::Super => classes.get(caller_cls).and_then(|c| c.superclass.clone()),
+        CallReceiver::Super => ctx
+            .classes
+            .get(caller_cls)
+            .and_then(|c| c.superclass.clone()),
         CallReceiver::Static(cls) => Some(cls.clone()),
         CallReceiver::Expr(e) => {
-            check_expr(caller_cls, e, None, loc, env, classes, diagnostics);
-            infer_obj_ref_class(e, env, caller_cls, classes)
+            check_expr(caller_cls, e, None, loc, env, ctx, diagnostics);
+            infer_obj_ref_class(e, env, caller_cls, ctx)
         }
     };
 
@@ -836,8 +1919,10 @@ fn check_method_call(
         && !method.eq_ignore_ascii_case("CONSTRUCTOR")
         && !method.eq_ignore_ascii_case("CLASS_CONSTRUCTOR")
     {
-        if let Some((decl_cls, sig)) = resolve_method_sig(&tcls, method, classes) {
-            if !is_member_accessible(caller_cls, decl_cls, sig.visibility, classes) {
+        if let Some((decl_cls, sig)) = resolve_method_sig_or_intf(&tcls, method, ctx) {
+            if ctx.classes.contains_key(decl_cls)
+                && !is_member_accessible(caller_cls, decl_cls, sig.visibility, ctx.classes)
+            {
                 let label = match sig.visibility {
                     Visibility::Private => "private",
                     Visibility::Protected => "protected",
@@ -853,8 +1938,17 @@ fn check_method_call(
                 );
             }
 
-            // Check mandatory IMPORTING parameters on resolved user class methods
+            // Check mandatory IMPORTING parameters & unknown named parameters on resolved user methods
             if sig.rap_handler.is_none() {
+                let is_external_intf_stub = sig.params.is_empty()
+                    && sig.name.split_once('~').is_some_and(|(iname, _)| {
+                        !ctx.interfaces.contains_key(iname)
+                            && !matches!(
+                                iname,
+                                "IF_OO_ADT_CLASSRUN" | "IF_HTTP_SERVICE_EXTENSION" | "IF_MESSAGE"
+                            )
+                    });
+
                 let mandatory_imp: Vec<&str> = sig
                     .params
                     .iter()
@@ -883,8 +1977,41 @@ fn check_method_call(
                         }
                     }
                 }
+
+                if !is_external_intf_stub {
+                    for a in args {
+                        if let Some(pname) = &a.name {
+                            let up = pname.to_ascii_uppercase();
+                            if matches!(
+                                up.as_str(),
+                                "RECEIVING" | "EXPORTING" | "IMPORTING" | "CHANGING"
+                            ) {
+                                continue;
+                            }
+                            let exists = sig
+                                .params
+                                .iter()
+                                .any(|p| p.name.eq_ignore_ascii_case(pname));
+                            if !exists {
+                                report_diag(
+                                    diagnostics,
+                                    "OO_UNKNOWN_PARAM",
+                                    loc,
+                                    format!(
+                                        "Unknown parameter `{pname}` in call to `{decl_cls}=>{method}`."
+                                    ),
+                                );
+                            }
+                        }
+                    }
+                }
             }
-        } else if let Some(cd) = classes.get(tcls.as_str()) {
+
+            // Check unhandled CX_STATIC_CHECK exceptions declared in callee's `RAISING` clause
+            for cx in &sig.raising {
+                check_raised_exception(caller_cls, cx, loc, env, ctx, diagnostics);
+            }
+        } else if let Some(cd) = ctx.classes.get(tcls.as_str()) {
             let suffix = format!("~{}", method.to_ascii_uppercase());
             let on_intf = cd.methods.iter().any(|m| m.sig.name.ends_with(&suffix));
             let is_framework_builtin = matches!(
@@ -894,7 +2021,7 @@ fn check_method_call(
             let has_external_super = cd
                 .superclass
                 .as_deref()
-                .is_some_and(|s| !classes.contains_key(s));
+                .is_some_and(|s| !ctx.classes.contains_key(s));
             if !on_intf && !is_framework_builtin && !has_external_super {
                 report_diag(
                     diagnostics,
@@ -948,7 +2075,7 @@ fn check_place(
     is_write: bool,
     loc: &SourceLoc,
     env: &mut MethodCheckEnv,
-    classes: &HashMap<&str, &HirClass>,
+    ctx: &CheckerCtx<'_>,
     diagnostics: &mut Vec<CloudDiagnostic>,
 ) {
     match place {
@@ -957,7 +2084,7 @@ fn check_place(
             inline_decl: false,
             ..
         } if is_write => {
-            if !env.declared.contains(name) && !classes.contains_key(name.as_str()) {
+            if !env.declared.contains(name) && !ctx.classes.contains_key(name.as_str()) {
                 report_diag(
                     diagnostics,
                     "SEMANTIC_UNDECLARED_VAR",
@@ -976,9 +2103,24 @@ fn check_place(
             }
         }
         HirPlace::Attr { receiver, attr } => {
-            check_expr(caller_cls, receiver, None, loc, env, classes, diagnostics);
-            if let Some(tcls) = infer_obj_ref_class(receiver, env, caller_cls, classes) {
-                check_attr_access(caller_cls, &tcls, attr, is_write, loc, classes, diagnostics);
+            check_expr(caller_cls, receiver, None, loc, env, ctx, diagnostics);
+            let recv_ty = resolve_type(
+                &infer_expr_type(receiver, env, caller_cls, ctx),
+                caller_cls,
+                ctx,
+            );
+            if let AbapType::ObjRef(tcls) = &recv_ty {
+                check_attr_access(
+                    caller_cls,
+                    tcls,
+                    attr,
+                    is_write,
+                    loc,
+                    ctx.classes,
+                    diagnostics,
+                );
+            } else {
+                check_struct_component(caller_cls, &recv_ty, attr, loc, ctx, diagnostics);
             }
         }
         HirPlace::StaticAttr { class_name, attr } => {
@@ -988,15 +2130,17 @@ fn check_place(
                 attr,
                 is_write,
                 loc,
-                classes,
+                ctx.classes,
                 diagnostics,
             );
         }
-        HirPlace::Field { base, .. } => {
-            check_place(caller_cls, base, is_write, loc, env, classes, diagnostics);
+        HirPlace::Field { base, field } => {
+            check_place(caller_cls, base, is_write, loc, env, ctx, diagnostics);
+            let base_ty = infer_place_type(base, env, caller_cls, ctx);
+            check_struct_component(caller_cls, &base_ty, field, loc, ctx, diagnostics);
         }
         HirPlace::TableRow { table, .. } => {
-            check_place(caller_cls, table, is_write, loc, env, classes, diagnostics);
+            check_place(caller_cls, table, is_write, loc, env, ctx, diagnostics);
         }
         HirPlace::Ident { .. } => {}
     }
@@ -1052,12 +2196,12 @@ fn check_expr(
     expected_ty: Option<&AbapType>,
     loc: &SourceLoc,
     env: &mut MethodCheckEnv,
-    classes: &HashMap<&str, &HirClass>,
+    ctx: &CheckerCtx<'_>,
     diagnostics: &mut Vec<CloudDiagnostic>,
 ) {
     match expr {
         HirExpr::Var(name) => {
-            if !env.declared.contains(name) && !classes.contains_key(name.as_str()) {
+            if !env.declared.contains(name) && !ctx.classes.contains_key(name.as_str()) {
                 report_diag(
                     diagnostics,
                     "SEMANTIC_UNDECLARED_VAR",
@@ -1078,22 +2222,37 @@ fn check_expr(
                 args,
                 loc,
                 env,
-                classes,
+                ctx,
                 diagnostics,
             );
             for a in args {
                 if let Some(tp) = &a.target_place {
                     record_place_decls(tp, env);
-                    check_place(caller_cls, tp, true, loc, env, classes, diagnostics);
+                    check_place(caller_cls, tp, true, loc, env, ctx, diagnostics);
                 } else {
-                    check_expr(caller_cls, &a.expr, None, loc, env, classes, diagnostics);
+                    check_expr(caller_cls, &a.expr, None, loc, env, ctx, diagnostics);
                 }
             }
         }
         HirExpr::Field { base, field } => {
-            check_expr(caller_cls, base, None, loc, env, classes, diagnostics);
-            if let Some(tcls) = infer_obj_ref_class(base, env, caller_cls, classes) {
-                check_attr_access(caller_cls, &tcls, field, false, loc, classes, diagnostics);
+            check_expr(caller_cls, base, None, loc, env, ctx, diagnostics);
+            let base_ty = resolve_type(
+                &infer_expr_type(base, env, caller_cls, ctx),
+                caller_cls,
+                ctx,
+            );
+            if let AbapType::ObjRef(tcls) = &base_ty {
+                check_attr_access(
+                    caller_cls,
+                    tcls,
+                    field,
+                    false,
+                    loc,
+                    ctx.classes,
+                    diagnostics,
+                );
+            } else {
+                check_struct_component(caller_cls, &base_ty, field, loc, ctx, diagnostics);
             }
         }
         HirExpr::Substring {
@@ -1101,12 +2260,12 @@ fn check_expr(
             offset,
             length,
         } => {
-            check_expr(caller_cls, base, None, loc, env, classes, diagnostics);
+            check_expr(caller_cls, base, None, loc, env, ctx, diagnostics);
             if let Some(o) = offset {
-                check_expr(caller_cls, o, None, loc, env, classes, diagnostics);
+                check_expr(caller_cls, o, None, loc, env, ctx, diagnostics);
             }
             if let Some(l) = length {
-                check_expr(caller_cls, l, None, loc, env, classes, diagnostics);
+                check_expr(caller_cls, l, None, loc, env, ctx, diagnostics);
             }
         }
         HirExpr::StaticMember { class_name, member } => {
@@ -1116,7 +2275,7 @@ fn check_expr(
                 member,
                 false,
                 loc,
-                classes,
+                ctx.classes,
                 diagnostics,
             );
         }
@@ -1126,15 +2285,15 @@ fn check_expr(
                 _ => None,
             });
             if let Some(c) = inferred {
-                check_instantiation(caller_cls, c, loc, classes, diagnostics);
+                check_instantiation(caller_cls, c, loc, ctx.classes, diagnostics);
             }
             for a in args {
-                check_expr(caller_cls, &a.expr, None, loc, env, classes, diagnostics);
+                check_expr(caller_cls, &a.expr, None, loc, env, ctx, diagnostics);
             }
         }
         HirExpr::Binary { lhs, rhs, .. } => {
-            check_expr(caller_cls, lhs, None, loc, env, classes, diagnostics);
-            check_expr(caller_cls, rhs, None, loc, env, classes, diagnostics);
+            check_expr(caller_cls, lhs, None, loc, env, ctx, diagnostics);
+            check_expr(caller_cls, rhs, None, loc, env, ctx, diagnostics);
         }
         HirExpr::Unary { expr: inner, .. }
         | HirExpr::ConstructorConv { expr: inner, .. }
@@ -1145,24 +2304,24 @@ fn check_expr(
         | HirExpr::IsBound { expr: inner, .. }
         | HirExpr::IsInstanceOf { expr: inner, .. }
         | HirExpr::IsCompatibleWith { expr: inner, .. } => {
-            check_expr(caller_cls, inner, None, loc, env, classes, diagnostics);
+            check_expr(caller_cls, inner, None, loc, env, ctx, diagnostics);
         }
         HirExpr::Between {
             expr, low, high, ..
         } => {
-            check_expr(caller_cls, expr, None, loc, env, classes, diagnostics);
-            check_expr(caller_cls, low, None, loc, env, classes, diagnostics);
-            check_expr(caller_cls, high, None, loc, env, classes, diagnostics);
+            check_expr(caller_cls, expr, None, loc, env, ctx, diagnostics);
+            check_expr(caller_cls, low, None, loc, env, ctx, diagnostics);
+            check_expr(caller_cls, high, None, loc, env, ctx, diagnostics);
         }
         HirExpr::BuiltinCall { args, .. } => {
             for a in args {
-                check_expr(caller_cls, &a.expr, None, loc, env, classes, diagnostics);
+                check_expr(caller_cls, &a.expr, None, loc, env, ctx, diagnostics);
             }
         }
         HirExpr::Template(parts) => {
             for p in parts {
                 if let crate::model::HirTemplatePart::Embed { expr, .. } = p {
-                    check_expr(caller_cls, expr, None, loc, env, classes, diagnostics);
+                    check_expr(caller_cls, expr, None, loc, env, ctx, diagnostics);
                 }
             }
         }
@@ -1172,11 +2331,11 @@ fn check_expr(
             ..
         } => {
             for (c, e) in branches {
-                check_expr(caller_cls, c, None, loc, env, classes, diagnostics);
-                check_expr(caller_cls, e, None, loc, env, classes, diagnostics);
+                check_expr(caller_cls, c, None, loc, env, ctx, diagnostics);
+                check_expr(caller_cls, e, None, loc, env, ctx, diagnostics);
             }
             if let Some(el) = else_expr {
-                check_expr(caller_cls, el, None, loc, env, classes, diagnostics);
+                check_expr(caller_cls, el, None, loc, env, ctx, diagnostics);
             }
         }
         HirExpr::ConstructorSwitch {
@@ -1185,38 +2344,56 @@ fn check_expr(
             else_expr,
             ..
         } => {
-            check_expr(caller_cls, operand, None, loc, env, classes, diagnostics);
+            check_expr(caller_cls, operand, None, loc, env, ctx, diagnostics);
             for (v, e) in branches {
-                check_expr(caller_cls, v, None, loc, env, classes, diagnostics);
-                check_expr(caller_cls, e, None, loc, env, classes, diagnostics);
+                check_expr(caller_cls, v, None, loc, env, ctx, diagnostics);
+                check_expr(caller_cls, e, None, loc, env, ctx, diagnostics);
             }
             if let Some(el) = else_expr {
-                check_expr(caller_cls, el, None, loc, env, classes, diagnostics);
+                check_expr(caller_cls, el, None, loc, env, ctx, diagnostics);
             }
         }
         HirExpr::TableExpr { table, default, .. } => {
-            check_expr(caller_cls, table, None, loc, env, classes, diagnostics);
+            check_expr(caller_cls, table, None, loc, env, ctx, diagnostics);
             if let Some(d) = default {
-                check_expr(caller_cls, d, None, loc, env, classes, diagnostics);
+                check_expr(caller_cls, d, None, loc, env, ctx, diagnostics);
+            }
+        }
+        HirExpr::Throw {
+            class_name,
+            args,
+            message,
+            ..
+        } => {
+            check_instantiation(caller_cls, class_name, loc, ctx.classes, diagnostics);
+            for a in args {
+                check_expr(caller_cls, &a.expr, None, loc, env, ctx, diagnostics);
+            }
+            if let Some(msg) = message.as_deref()
+                && let crate::model::RaiseMessageSpec::Explicit {
+                    msg_id,
+                    msg_ty,
+                    msg_no,
+                    with_args,
+                } = msg
+            {
+                check_expr(caller_cls, msg_id, None, loc, env, ctx, diagnostics);
+                check_expr(caller_cls, msg_ty, None, loc, env, ctx, diagnostics);
+                check_expr(caller_cls, msg_no, None, loc, env, ctx, diagnostics);
+                for w in with_args {
+                    check_expr(caller_cls, w, None, loc, env, ctx, diagnostics);
+                }
             }
         }
         HirExpr::Let { bindings, body } => {
             let mut added = Vec::new();
             for (bname, e) in bindings {
-                check_expr(caller_cls, e, None, loc, env, classes, diagnostics);
+                check_expr(caller_cls, e, None, loc, env, ctx, diagnostics);
                 if env.declared.insert(bname.clone()) {
                     added.push(bname.clone());
                 }
             }
-            check_expr(
-                caller_cls,
-                body,
-                expected_ty,
-                loc,
-                env,
-                classes,
-                diagnostics,
-            );
+            check_expr(caller_cls, body, expected_ty, loc, env, ctx, diagnostics);
             for bname in added {
                 env.declared.remove(&bname);
             }

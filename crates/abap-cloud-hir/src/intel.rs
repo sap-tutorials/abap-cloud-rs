@@ -926,6 +926,55 @@ fn infer_stmts_symbols(stmts: &[HirStmt], ws: &HirWorkspace, env: &mut MethodEnv
                     env,
                 );
             }
+            HirStmtKind::EmlSetLocks(eml) => {
+                let root = eml.root_bdef.as_deref().unwrap_or("");
+                register_inline_eml_response(&eml.failed_target, "RESPONSE_FAILED", root, ws, env);
+                register_inline_eml_response(
+                    &eml.reported_target,
+                    "RESPONSE_REPORTED",
+                    root,
+                    ws,
+                    env,
+                );
+            }
+            HirStmtKind::EmlGetPermissions(eml) => {
+                let root = eml.root_bdef.as_deref().unwrap_or("");
+                register_inline_eml_response(&eml.failed_target, "RESPONSE_FAILED", root, ws, env);
+                register_inline_eml_response(
+                    &eml.reported_target,
+                    "RESPONSE_REPORTED",
+                    root,
+                    ws,
+                    env,
+                );
+                for op in &eml.operations {
+                    if let Some(HirPlace::Ident {
+                        name,
+                        inline_decl: true,
+                        ..
+                    }) = &op.result_target
+                        && let Some(ty) = ws
+                            .global_types
+                            .get(&format!(
+                                "RAP::STRUCT_FOR_PERMISSIONS_RESULT::{}",
+                                op.entity
+                            ))
+                            .cloned()
+                    {
+                        env.symbols.insert(
+                            name.clone(),
+                            SymbolEntry {
+                                name: name.to_ascii_lowercase(),
+                                category: "RAP permissions result",
+                                ty,
+                                doc: Some(
+                                    "Inferred from RAP EML `GET PERMISSIONS ... RESULT`.".into(),
+                                ),
+                            },
+                        );
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -1155,15 +1204,19 @@ fn infer_expr_type(expr: &HirExpr, ws: &HirWorkspace, env: &MethodEnv) -> AbapTy
                 .unwrap_or(AbapType::Any)
         }
         HirExpr::BuiltinCall { name, .. } => match name.as_str() {
-            "LINES" | "STRLEN" | "NUMOFCHAR" | "FIND" | "COUNT" | "LINE_INDEX" | "SIGN"
-            | "DISTANCE" | "XSTRLEN" => AbapType::Int4,
+            "LINES" | "STRLEN" | "NUMOFCHAR" | "CHARLEN" | "DBMAXLEN" | "FIND" | "FIND_ANY_OF"
+            | "FIND_ANY_NOT_OF" | "FIND_END" | "COUNT" | "COUNT_ANY_OF" | "COUNT_ANY_NOT_OF"
+            | "CHAR_OFF" | "LINE_INDEX" | "SIGN" | "DISTANCE" | "XSTRLEN" => AbapType::Int4,
             "XSDBOOL"
             | "CONTAINS"
             | "LINE_EXISTS"
             | "MATCHES"
             | "CONTAINS_ANY_OF"
             | "CONTAINS_ANY_NOT_OF" => AbapType::Bool,
-            "UTCLONG_DIFF" => AbapType::Float,
+            "SIN" | "COS" | "TAN" | "ASIN" | "ACOS" | "ATAN" | "EXP" | "LOG" | "LOG10" | "COSH"
+            | "SINH" | "TANH" | "SQRT" | "UTCLONG_DIFF" => AbapType::Float,
+            "RESCALE" => AbapType::DecFloat34,
+            "BIT-SET" | "BIT_SET" => AbapType::XString,
             _ => AbapType::String,
         },
         HirExpr::Binary { op, lhs, .. } => match op {
@@ -1212,6 +1265,7 @@ fn infer_expr_type(expr: &HirExpr, ws: &HirWorkspace, env: &MethodEnv) -> AbapTy
             crate::model::UnaryOp::BitNot => AbapType::XString,
             crate::model::UnaryOp::Neg => infer_expr_type(inner, ws, env),
         },
+        HirExpr::Throw { .. } => AbapType::Any,
         HirExpr::Let { body, .. } => infer_expr_type(body, ws, env),
     }
 }

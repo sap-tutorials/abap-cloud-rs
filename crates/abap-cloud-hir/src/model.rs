@@ -8,7 +8,9 @@ use serde::{Deserialize, Serialize};
 use crate::ddlx_lower::EntityUiMetadata;
 use crate::diagnostics::{CloudDiagnostic, SourceLoc};
 use crate::dmo_schema::DdicTableSchema;
-use crate::rap_ir::{HirEmlCommit, HirEmlModify, HirEmlRead, RapBdef};
+use crate::rap_ir::{
+    HirEmlCommit, HirEmlGetPermissions, HirEmlModify, HirEmlRead, HirEmlSetLocks, RapBdef,
+};
 use crate::sql_ir::{CdsViewDef, DbDmlKind, HirSelect};
 use crate::srvd_dcl_lower::{DclRoleDef, ServiceDefinition};
 
@@ -84,6 +86,8 @@ pub struct HirClass {
     pub attributes: Vec<HirAttrDecl>,
     pub methods: Vec<HirMethod>,
     pub types: HashMap<String, AbapType>,
+    /// Optional uppercase BDEF root entity or behavior pool class name associating this class with a RAP BDEF.
+    pub behavior_pool_for: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -115,7 +119,38 @@ pub struct HirParam {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RapPrecheckOp {
+    Create,
+    Update,
+    Delete,
+    Action(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RapHandlerKind {
+    Create {
+        entity: String,
+    },
+    Update {
+        entity: String,
+    },
+    Delete {
+        entity: String,
+    },
+    CreateByAssoc {
+        entity: String,
+        assoc: String,
+    },
+    Read {
+        entity: String,
+    },
+    ReadByAssoc {
+        entity: String,
+        assoc: String,
+    },
+    Lock {
+        entity: String,
+    },
     Action {
         entity: String,
         action: String,
@@ -137,6 +172,13 @@ pub enum RapHandlerKind {
     },
     GlobalAuthorization {
         entity: String,
+    },
+    InstanceAuthorization {
+        entity: String,
+    },
+    Precheck {
+        entity: String,
+        op: RapPrecheckOp,
     },
 }
 
@@ -221,6 +263,25 @@ pub enum HirStmtKind {
         structure: HirPlace,
         fs_name: String,
     },
+    AssignDynamic {
+        receiver: Option<HirExpr>,
+        is_static: bool,
+        name_expr: HirExpr,
+        fs_name: String,
+    },
+    DynamicCallMethod {
+        target: DynamicCallTarget,
+        args: Vec<HirCallArg>,
+        param_table: Option<HirExpr>,
+        exception_table: Option<HirExpr>,
+    },
+    CreateObjectDynamic {
+        target: HirPlace,
+        class_name: DynamicName,
+        args: Vec<HirCallArg>,
+        param_table: Option<HirExpr>,
+        exception_table: Option<HirExpr>,
+    },
     UnassignFieldSymbol {
         fs_name: String,
     },
@@ -268,6 +329,10 @@ pub enum HirStmtKind {
         body: Vec<HirStmt>,
     },
     LoopAt(Box<HirLoopAt>),
+    AtBreak {
+        kind: AtBreakKind,
+        body: Vec<HirStmt>,
+    },
     Exit,
     Continue,
     Check(HirExpr),
@@ -282,6 +347,8 @@ pub enum HirStmtKind {
         args: Vec<HirCallArg>,
         instance: Option<HirExpr>,
         is_resumable: bool,
+        is_shortdump: bool,
+        message: Option<Box<RaiseMessageSpec>>,
     },
     Retry,
     Resume,
@@ -312,8 +379,12 @@ pub enum HirStmtKind {
         all_occurrences: bool,
         is_regex: bool,
         ignoring_case: bool,
+        in_table: bool,
         pattern: HirExpr,
         source: HirExpr,
+        results: Option<HirPlace>,
+        submatches: Vec<HirPlace>,
+        match_line: Option<HirPlace>,
         match_offset: Option<HirPlace>,
         match_length: Option<HirPlace>,
         match_count: Option<HirPlace>,
@@ -337,11 +408,14 @@ pub enum HirStmtKind {
         value: Option<HirExpr>,
         table: HirPlace,
         assigning_fs: Option<String>,
+        reference_into: Option<HirPlace>,
     },
     InsertTable {
-        value: HirExpr,
+        source: InsertSource,
         table: HirPlace,
         index: Option<HirExpr>,
+        assigning_fs: Option<String>,
+        reference_into: Option<HirPlace>,
     },
     ReadTable {
         table: HirExpr,
@@ -352,6 +426,15 @@ pub enum HirStmtKind {
         table: HirPlace,
         index: Option<HirExpr>,
         value: HirExpr,
+        transporting: Vec<String>,
+        where_cond: Option<HirExpr>,
+        is_table_key: bool,
+    },
+    Collect {
+        value: HirExpr,
+        table: HirPlace,
+        assigning_fs: Option<String>,
+        reference_into: Option<HirPlace>,
     },
     DeleteTable {
         table: HirPlace,
@@ -382,6 +465,13 @@ pub enum HirStmtKind {
         with: HirExpr,
         target: HirPlace,
         all: bool,
+        is_regex: bool,
+        ignoring_case: bool,
+        in_table: bool,
+        replacement_count: Option<HirPlace>,
+        replacement_offset: Option<HirPlace>,
+        replacement_length: Option<HirPlace>,
+        replacement_line: Option<HirPlace>,
     },
     Assert(HirExpr),
     Select(Box<HirSelect>),
@@ -390,6 +480,13 @@ pub enum HirStmtKind {
     EmlRead(Box<HirEmlRead>),
     EmlCommit(Box<HirEmlCommit>),
     EmlRollback,
+    EmlSetLocks(Box<HirEmlSetLocks>),
+    EmlGetPermissions(Box<HirEmlGetPermissions>),
+    RaiseEntityEvent {
+        entity: String,
+        event: String,
+        from_expr: HirExpr,
+    },
     BreakPoint,
 }
 
@@ -416,10 +513,62 @@ pub struct HirLoopAt {
     pub body: Vec<HirStmt>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AtBreakKind {
+    First,
+    Last,
+    New(String),
+    EndOf(String),
+}
+
+#[derive(Debug, Clone)]
+pub enum InsertSource {
+    Row(HirExpr),
+    InitialLine,
+    LinesOf {
+        source: Box<HirExpr>,
+        from_idx: Option<Box<HirExpr>>,
+        to_idx: Option<Box<HirExpr>>,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub enum DynamicName {
+    Static(String),
+    Dynamic(HirExpr),
+}
+
+#[derive(Debug, Clone)]
+pub enum DynamicCallTarget {
+    Instance {
+        receiver: HirExpr,
+        method: DynamicName,
+    },
+    Static {
+        class_name: DynamicName,
+        method: DynamicName,
+    },
+    ImplicitMe {
+        method: DynamicName,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub enum RaiseMessageSpec {
+    Explicit {
+        msg_id: Box<HirExpr>,
+        msg_ty: Box<HirExpr>,
+        msg_no: Box<HirExpr>,
+        with_args: Vec<HirExpr>,
+    },
+    UsingMessage,
+}
+
 #[derive(Debug, Clone)]
 pub struct HirCatch {
     pub exception_classes: Vec<String>,
     pub into_var: Option<(String, bool)>, // (var_name, is_inline_decl)
+    pub before_unwind: bool,
     pub body: Vec<HirStmt>,
 }
 
@@ -427,6 +576,7 @@ pub struct HirCatch {
 pub enum LoopTarget {
     Into { place: HirPlace, inline_decl: bool },
     Assigning { fs_name: String },
+    ReferenceInto { place: HirPlace, inline_decl: bool },
     TransportingNoFields,
 }
 
@@ -434,6 +584,7 @@ pub enum LoopTarget {
 pub enum ReadTarget {
     Into { place: HirPlace, inline_decl: bool },
     Assigning { fs_name: String },
+    ReferenceInto { place: HirPlace, inline_decl: bool },
     TransportingNoFields,
 }
 
@@ -606,6 +757,11 @@ pub enum CallReceiver {
 pub enum HirValueRow {
     Expr(HirExpr),
     Fields(Vec<(String, HirExpr)>),
+    LinesOf {
+        source: Box<HirExpr>,
+        from_idx: Option<Box<HirExpr>>,
+        to_idx: Option<Box<HirExpr>>,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -622,6 +778,15 @@ pub enum HirForClause {
         step_expr: Option<HirExpr>,
         until: bool, // true = UNTIL cond, false = WHILE cond
         cond_expr: HirExpr,
+    },
+    Groups {
+        group_var: String,
+        row_var: String,
+        table_expr: HirExpr,
+        index_into: Option<String>,
+        where_cond: Option<HirExpr>,
+        key_fields: Vec<(String, HirExpr)>,
+        without_members: bool,
     },
 }
 
@@ -722,10 +887,13 @@ pub enum HirExpr {
         type_name: Option<String>,
         base: Option<Box<HirExpr>>,
         source: Box<HirExpr>,
+        lookup_from: Option<Box<HirExpr>>,
+        using_keys: Vec<(String, String)>,
         mappings: Vec<(String, String)>,
         except_all: bool,
         except_fields: Vec<String>,
         discarding_duplicates: bool,
+        is_deep: bool,
     },
     ConstructorCond {
         type_spec: Option<AbapType>,
@@ -752,7 +920,15 @@ pub enum HirExpr {
         type_name: Option<String>,
         table: Box<HirExpr>,
         except: bool,
+        filter_table: Option<Box<HirExpr>>,
         where_cond: Box<HirExpr>,
+    },
+    Throw {
+        class_name: String,
+        args: Vec<HirCallArg>,
+        is_shortdump: bool,
+        is_resumable: bool,
+        message: Option<Box<RaiseMessageSpec>>,
     },
     Cast {
         type_name: String,
