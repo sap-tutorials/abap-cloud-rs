@@ -10,9 +10,10 @@ use abap_cloud_value::{
 };
 
 use crate::model::{
-    BinOp, CallReceiver, CompatibleTarget, HirCallArg, HirExpr, HirForClause, HirPlace,
-    HirTemplatePart, HirValueRow, RaiseMessageSpec, TableLookup, TemplateAlign, TemplateCase,
-    TemplateDateFormat, TemplateNumberFormat, TemplateTimeFormat, TemplateTimestampFormat, UnaryOp,
+    BinOp, CallReceiver, CompatibleTarget, CorrespondingMapping, HirCallArg, HirExpr, HirForClause,
+    HirPlace, HirTemplatePart, HirValueRow, RaiseMessageSpec, TableLookup, TemplateAlign,
+    TemplateCase, TemplateDateFormat, TemplateNumberFormat, TemplateTimeFormat,
+    TemplateTimestampFormat, UnaryOp,
 };
 use crate::types_lower::{TypeScope, kw_at, parse_type_spec_tokens, read_qualified_name};
 
@@ -485,12 +486,98 @@ impl<'a, 's> ExprParser<'a, 's> {
             "<=" | "LE" => BinOp::Le,
             ">" | "GT" => BinOp::Gt,
             ">=" | "GE" => BinOp::Ge,
+            "CO" => BinOp::Co,
+            "CN" => BinOp::Cn,
+            "CA" => BinOp::Ca,
+            "NA" => BinOp::Na,
             "CS" => BinOp::Cs,
+            "NS" => BinOp::Ns,
             "CP" => BinOp::Cp,
+            "NP" => BinOp::Np,
+            "BYTE-CO" => BinOp::ByteCo,
+            "BYTE-CN" => BinOp::ByteCn,
+            "BYTE-CA" => BinOp::ByteCa,
+            "BYTE-NA" => BinOp::ByteNa,
+            "BYTE-CS" => BinOp::ByteCs,
+            "BYTE-NS" => BinOp::ByteNs,
+            "O" | "Z" | "M" if self.looks_like_bit_cmp_rhs() => {
+                match txt.to_ascii_uppercase().as_str() {
+                    "O" => BinOp::BitO,
+                    "Z" => BinOp::BitZ,
+                    "M" => BinOp::BitM,
+                    _ => unreachable!(),
+                }
+            }
             _ => return None,
         };
         self.pos += 1;
         Some(op)
+    }
+
+    /// Guard single-letter bit comparison operators `O` / `Z` / `M` so identifiers named `o`/`z`/`m`
+    /// in named-argument lists, VALUE/LET bindings, or statement clauses are never mistaken for operators.
+    fn looks_like_bit_cmp_rhs(&self) -> bool {
+        let Some(next) = self.peek_n(1) else {
+            return false;
+        };
+        if matches!(
+            next.kind(),
+            K::RParen | K::RBracket | K::Comma | K::Period | K::Colon | K::Selector | K::Dash
+        ) {
+            return false;
+        }
+        let next_txt = next.text();
+        if matches!(
+            next_txt,
+            "=" | "+=" | "-=" | "*=" | "/=" | "&&=" | "?=" | "<>" | "<" | "<=" | ">" | ">="
+        ) {
+            return false;
+        }
+        let next_up = next_txt.to_ascii_uppercase();
+        if matches!(
+            next_up.as_str(),
+            "THEN"
+                | "ELSE"
+                | "WHEN"
+                | "AND"
+                | "OR"
+                | "IN"
+                | "INTO"
+                | "TO"
+                | "FROM"
+                | "WHERE"
+                | "WITH"
+                | "END"
+                | "OF"
+                | "BY"
+                | "ON"
+                | "UP"
+                | "USING"
+                | "EXCEPT"
+                | "MAPPING"
+                | "DISCARDING"
+                | "DEFAULT"
+                | "OPTIONAL"
+                | "NEXT"
+                | "FOR"
+                | "GROUP"
+                | "GROUPS"
+                | "INDEX"
+                | "EXPORTING"
+                | "IMPORTING"
+                | "CHANGING"
+                | "RECEIVING"
+                | "RETURNING"
+                | "RAISING"
+                | "SECONDS"
+        ) {
+            return false;
+        }
+        // Reject `a = 1 o = 2` where `next` is the RHS variable of a subsequent named assignment
+        if self.peek_n(2).is_some_and(|t| t.text() == "=") {
+            return false;
+        }
+        true
     }
 
     /// Parse general ABAP 2611/2702 value expression (supports `LET ... IN`, first-class Boolean
@@ -730,6 +817,45 @@ impl<'a, 's> ExprParser<'a, 's> {
                 continue;
             }
 
+            // ABAP Mesh path step: `ls_mesh-node1\_to_n2[ ls_row [k = v ...] ]`
+            if let Some((assoc_name, consume_count)) = self.peek_mesh_assoc()
+                && self
+                    .peek_n(consume_count)
+                    .is_some_and(|t| t.kind() == K::LBracket)
+            {
+                self.pos += consume_count + 1; // consume `\assoc` and `[`
+                let mut source_row = None;
+                let mut extra_keys = Vec::new();
+                if !self.is_eof()
+                    && !self.at_kind(K::RBracket)
+                    && !self.looks_like_named_field_assign()
+                {
+                    source_row = Some(Box::new(self.parse_expr()?));
+                }
+                while !self.is_eof() && !self.at_kind(K::RBracket) {
+                    let _ = self.eat_kw("AND");
+                    if self.looks_like_named_field_assign() {
+                        let k = self.read_field_lhs()?;
+                        let v = self.parse_expr()?;
+                        extra_keys.push((k, v));
+                    } else {
+                        break;
+                    }
+                }
+                if !self.eat_kind(K::RBracket) {
+                    return Err("expected `]` closing mesh path expression".into());
+                }
+                expr = HirExpr::MeshPath {
+                    base: Box::new(expr),
+                    assoc: assoc_name,
+                    source_row,
+                    extra_keys,
+                    optional: false,
+                    default: None,
+                };
+                continue;
+            }
+
             // Table expression `itab[ ... ]` (must have `LBracket`)
             if self.at_kind(K::LBracket) {
                 self.pos += 1;
@@ -802,6 +928,21 @@ impl<'a, 's> ExprParser<'a, 's> {
         }
 
         Ok(expr)
+    }
+
+    fn peek_mesh_assoc(&self) -> Option<(String, usize)> {
+        let tok = self.peek()?;
+        if tok.text() == "\\" {
+            let next = self.peek_n(1)?;
+            if matches!(next.kind(), K::Ident | K::Keyword | K::Word) {
+                return Some((next.text().to_ascii_uppercase(), 2));
+            }
+            return None;
+        }
+        if tok.text().starts_with('\\') && tok.text().len() > 1 {
+            return Some((tok.text()[1..].to_ascii_uppercase(), 1));
+        }
+        None
     }
 
     fn parse_primary(&mut self) -> Result<HirExpr, String> {
@@ -1180,6 +1321,7 @@ impl<'a, 's> ExprParser<'a, 's> {
                 && !self.is_eof()
                 && !self.at_kind(K::RParen)
                 && !self.at_kw("EXPORTING")
+                && !self.at_kw("INTO")
             {
                 with_args.push(self.parse_expr()?);
             }
@@ -1294,6 +1436,11 @@ impl<'a, 's> ExprParser<'a, 's> {
                 wrap_optional_let(opt_let, c)
             }
             "SWITCH" => {
+                let opt_let = if self.at_kw("LET") {
+                    Some(self.parse_let_bindings_head()?)
+                } else {
+                    None
+                };
                 let operand = self.parse_expr()?;
                 let mut branches = Vec::new();
                 while self.eat_kw("WHEN") {
@@ -1309,13 +1456,14 @@ impl<'a, 's> ExprParser<'a, 's> {
                 } else {
                     None
                 };
-                HirExpr::ConstructorSwitch {
+                let sw = HirExpr::ConstructorSwitch {
                     type_spec,
                     type_name,
                     operand: Box::new(operand),
                     branches,
                     else_expr,
-                }
+                };
+                wrap_optional_let(opt_let, sw)
             }
             "CORRESPONDING" => {
                 // Optional `DEEP` modifier (`CORRESPONDING #( DEEP update_reported )`)
@@ -1380,26 +1528,11 @@ impl<'a, 's> ExprParser<'a, 's> {
                 } else {
                     false
                 };
-                let mut mappings = Vec::new();
-                if self.eat_kw("MAPPING") {
-                    while !self.is_eof() && !self.at_kind(K::RParen) && !self.at_kw("EXCEPT") {
-                        let dst = self
-                            .bump()
-                            .ok_or("expected target field in MAPPING")?
-                            .text()
-                            .to_ascii_uppercase();
-                        if !self.peek().is_some_and(|t| t.text() == "=") {
-                            return Err("expected `=` in MAPPING".into());
-                        }
-                        self.pos += 1;
-                        let src_f = self
-                            .bump()
-                            .ok_or("expected source field in MAPPING")?
-                            .text()
-                            .to_ascii_uppercase();
-                        mappings.push((dst, src_f));
-                    }
-                }
+                let mappings = if self.eat_kw("MAPPING") {
+                    self.parse_corresponding_mappings()?
+                } else {
+                    Vec::new()
+                };
                 let mut except_all = false;
                 let mut except_fields = Vec::new();
                 if self.eat_kw("EXCEPT") {
@@ -1571,6 +1704,126 @@ impl<'a, 's> ExprParser<'a, 's> {
         Ok(bindings)
     }
 
+    fn parse_corresponding_mappings(&mut self) -> Result<Vec<CorrespondingMapping>, String> {
+        let mut mappings = Vec::new();
+        while !self.is_eof() && !self.at_kind(K::RParen) && !self.at_kw("EXCEPT") {
+            if self.eat_kind(K::LParen) {
+                let inner = self.parse_corresponding_mappings()?;
+                if !self.eat_kind(K::RParen) {
+                    return Err("expected `)` closing nested MAPPING group".into());
+                }
+                mappings.extend(inner);
+                continue;
+            }
+            let dst = self
+                .bump()
+                .ok_or("expected target field in MAPPING")?
+                .text()
+                .to_ascii_uppercase();
+            if !self.peek().is_some_and(|t| t.text() == "=") {
+                return Err(format!("expected `=` after `{dst}` in MAPPING"));
+            }
+            self.pos += 1;
+
+            // Form 1: `sub = ( a = b [DEFAULT ...] ... )`
+            if self.eat_kind(K::LParen) {
+                let nested = self.parse_corresponding_mappings()?;
+                let mut nested_except_all = false;
+                let mut nested_except_fields = Vec::new();
+                if self.eat_kw("EXCEPT") {
+                    while !self.is_eof() && !self.at_kind(K::RParen) {
+                        if let Some(tok) = self.bump() {
+                            let t = tok.text().trim();
+                            if t == "*" {
+                                nested_except_all = true;
+                            } else if !t.is_empty() && t != "," {
+                                nested_except_fields.push(t.to_ascii_uppercase());
+                            }
+                        }
+                    }
+                }
+                if !self.eat_kind(K::RParen) {
+                    return Err(format!("expected `)` closing sub-mapping for `{dst}`"));
+                }
+                mappings.push(CorrespondingMapping {
+                    target_field: dst.clone(),
+                    source_field: Some(dst),
+                    default_expr: None,
+                    nested,
+                    nested_except_all,
+                    nested_except_fields,
+                });
+                continue;
+            }
+
+            // Form 2: `dst = DEFAULT <expr>`
+            if self.eat_kw("DEFAULT") {
+                let def = self.parse_concat()?;
+                mappings.push(CorrespondingMapping {
+                    target_field: dst,
+                    source_field: None,
+                    default_expr: Some(def),
+                    nested: Vec::new(),
+                    nested_except_all: false,
+                    nested_except_fields: Vec::new(),
+                });
+                continue;
+            }
+
+            // Form 3: `dst = src [DEFAULT <expr> | MAPPING ...]`
+            let src_f = self
+                .bump()
+                .ok_or("expected source field in MAPPING")?
+                .text()
+                .to_ascii_uppercase();
+            if self.eat_kw("DEFAULT") {
+                let def = self.parse_concat()?;
+                mappings.push(CorrespondingMapping {
+                    target_field: dst,
+                    source_field: Some(src_f),
+                    default_expr: Some(def),
+                    nested: Vec::new(),
+                    nested_except_all: false,
+                    nested_except_fields: Vec::new(),
+                });
+            } else if self.eat_kw("MAPPING") {
+                let nested = self.parse_corresponding_mappings()?;
+                let mut nested_except_all = false;
+                let mut nested_except_fields = Vec::new();
+                if self.eat_kw("EXCEPT") {
+                    while !self.is_eof() && !self.at_kind(K::RParen) {
+                        if let Some(tok) = self.bump() {
+                            let t = tok.text().trim();
+                            if t == "*" {
+                                nested_except_all = true;
+                            } else if !t.is_empty() && t != "," {
+                                nested_except_fields.push(t.to_ascii_uppercase());
+                            }
+                        }
+                    }
+                }
+                mappings.push(CorrespondingMapping {
+                    target_field: dst,
+                    source_field: Some(src_f),
+                    default_expr: None,
+                    nested,
+                    nested_except_all,
+                    nested_except_fields,
+                });
+            } else {
+                mappings.push(CorrespondingMapping {
+                    target_field: dst,
+                    source_field: Some(src_f),
+                    default_expr: None,
+                    nested: Vec::new(),
+                    nested_except_all: false,
+                    nested_except_fields: Vec::new(),
+                });
+            }
+        }
+        Ok(mappings)
+    }
+
     fn parse_value_body(
         &mut self,
         type_name: Option<String>,
@@ -1625,18 +1878,50 @@ impl<'a, 's> ExprParser<'a, 's> {
                 } else {
                     None
                 };
-                return Ok(HirExpr::TableExpr {
-                    table,
-                    lookup,
-                    optional,
-                    default,
-                });
+                return Ok(wrap_optional_let(
+                    opt_let,
+                    HirExpr::TableExpr {
+                        table,
+                        lookup,
+                        optional,
+                        default,
+                    },
+                ));
             }
-            return Ok(HirExpr::ConstructorConv {
-                type_spec,
-                type_name,
-                expr: Box::new(inner),
-            });
+            if let HirExpr::MeshPath {
+                base,
+                assoc,
+                source_row,
+                extra_keys,
+                ..
+            } = inner
+            {
+                let optional = self.eat_kw("OPTIONAL");
+                let default = if self.eat_kw("DEFAULT") {
+                    Some(Box::new(self.parse_expr()?))
+                } else {
+                    None
+                };
+                return Ok(wrap_optional_let(
+                    opt_let,
+                    HirExpr::MeshPath {
+                        base,
+                        assoc,
+                        source_row,
+                        extra_keys,
+                        optional,
+                        default,
+                    },
+                ));
+            }
+            return Ok(wrap_optional_let(
+                opt_let,
+                HirExpr::ConstructorConv {
+                    type_spec,
+                    type_name,
+                    expr: Box::new(inner),
+                },
+            ));
         }
 
         // Table rows `( ... ) ( ... )` vs flat structure `comp1 = v1 comp2 = v2`
@@ -2217,38 +2502,67 @@ impl<'a, 's> ExprParser<'a, 's> {
             });
         }
 
-        let first = self
+        let mut first = self
             .bump()
             .ok_or("expected target variable")?
             .text()
             .to_ascii_uppercase();
 
-        // `cls=>attr`
+        // `cls=>attr[~member]`
         if let Some(sel) = self.peek()
             && sel.kind() == K::Selector
             && sel.text() == "=>"
             && let Some(rhs) = self.peek_n(1)
         {
-            let attr = rhs.text().to_ascii_uppercase();
+            let mut attr = rhs.text().to_ascii_uppercase();
             self.pos += 2;
+            if let Some(tilde) = self.peek()
+                && tilde.kind() == K::Selector
+                && tilde.text() == "~"
+                && let Some(trhs) = self.peek_n(1)
+            {
+                attr.push('~');
+                attr.push_str(&trhs.text().to_ascii_uppercase());
+                self.pos += 2;
+            }
             return self.parse_place_suffix(HirPlace::StaticAttr {
                 class_name: first,
                 attr,
             });
         }
 
-        // `obj->attr`
+        // `obj->attr[~member]`
         if let Some(sel) = self.peek()
             && sel.kind() == K::Selector
             && sel.text() == "->"
             && let Some(rhs) = self.peek_n(1)
         {
-            let attr = rhs.text().to_ascii_uppercase();
+            let mut attr = rhs.text().to_ascii_uppercase();
             self.pos += 2;
+            if let Some(tilde) = self.peek()
+                && tilde.kind() == K::Selector
+                && tilde.text() == "~"
+                && let Some(trhs) = self.peek_n(1)
+            {
+                attr.push('~');
+                attr.push_str(&trhs.text().to_ascii_uppercase());
+                self.pos += 2;
+            }
             return self.parse_place_suffix(HirPlace::Attr {
                 receiver: Box::new(HirExpr::Var(first)),
                 attr,
             });
+        }
+
+        // Interface-qualified local attribute `zif_x~mv_attr` / `zif_x~sv_attr`
+        if let Some(tilde) = self.peek()
+            && tilde.kind() == K::Selector
+            && tilde.text() == "~"
+            && let Some(trhs) = self.peek_n(1)
+        {
+            first.push('~');
+            first.push_str(&trhs.text().to_ascii_uppercase());
+            self.pos += 2;
         }
 
         let base = HirPlace::Ident {
@@ -2279,8 +2593,17 @@ impl<'a, 's> ExprParser<'a, 's> {
                 && sel.text() == "->"
                 && let Some(rhs) = self.peek_n(1)
             {
-                let attr = rhs.text().to_ascii_uppercase();
+                let mut attr = rhs.text().to_ascii_uppercase();
                 self.pos += 2;
+                if let Some(tilde) = self.peek()
+                    && tilde.kind() == K::Selector
+                    && tilde.text() == "~"
+                    && let Some(trhs) = self.peek_n(1)
+                {
+                    attr.push('~');
+                    attr.push_str(&trhs.text().to_ascii_uppercase());
+                    self.pos += 2;
+                }
                 let recv_expr = place_to_expr(&place);
                 place = HirPlace::Attr {
                     receiver: Box::new(recv_expr),

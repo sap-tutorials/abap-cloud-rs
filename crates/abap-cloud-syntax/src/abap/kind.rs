@@ -257,6 +257,13 @@ pub enum SyntaxKind {
     TestInjectionStmt,
     EndTestInjectionStmt,
 
+    // Bit, Message, Wait & Checkpoint statements
+    GetBitStmt,
+    SetBitStmt,
+    MessageStmt,
+    WaitStmt,
+    LogPointStmt,
+
     #[doc(hidden)]
     __Last,
 }
@@ -561,6 +568,11 @@ const fn kind_from_u16(v: u16) -> SyntaxKind {
         222 => SyntaxKind::EndTestSeamStmt,
         223 => SyntaxKind::TestInjectionStmt,
         224 => SyntaxKind::EndTestInjectionStmt,
+        225 => SyntaxKind::GetBitStmt,
+        226 => SyntaxKind::SetBitStmt,
+        227 => SyntaxKind::MessageStmt,
+        228 => SyntaxKind::WaitStmt,
+        229 => SyntaxKind::LogPointStmt,
         _ => SyntaxKind::UnknownToken,
     }
 }

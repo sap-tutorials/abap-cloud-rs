@@ -22,6 +22,12 @@ const HYPHENATED_KEYWORDS: &[&str] = &[
     "BIT-XOR",
     "BREAK-POINT",
     "BYPASSING-BUFFER",
+    "BYTE-CA",
+    "BYTE-CN",
+    "BYTE-CO",
+    "BYTE-CS",
+    "BYTE-NA",
+    "BYTE-NS",
     "CLASS-DATA",
     "CLASS-EVENTS",
     "CLASS-METHODS",
@@ -39,6 +45,7 @@ const HYPHENATED_KEYWORDS: &[&str] = &[
     "LINE-COUNT",
     "LINE-SIZE",
     "LIST-PROCESSING",
+    "LOG-POINT",
     "MOVE-CORRESPONDING",
     "NEW-LINE",
     "NEW-PAGE",
@@ -504,6 +511,9 @@ fn classify_statement(src: &str, sig: &[RawToken]) -> SyntaxKind {
         "END-TEST-SEAM" => SyntaxKind::EndTestSeamStmt,
         "TEST-INJECTION" => SyntaxKind::TestInjectionStmt,
         "END-TEST-INJECTION" => SyntaxKind::EndTestInjectionStmt,
+        "LOG-POINT" => SyntaxKind::LogPointStmt,
+        "MESSAGE" => SyntaxKind::MessageStmt,
+        "WAIT" => SyntaxKind::WaitStmt,
 
         // OO, dynamic & memory
         "CALL" => match w1.as_deref() {
@@ -522,6 +532,7 @@ fn classify_statement(src: &str, sig: &[RawToken]) -> SyntaxKind {
         "GET" if w1.as_deref() == Some("REFERENCE") => SyntaxKind::GetReferenceStmt,
         "GET" if w1.as_deref() == Some("TIME") => SyntaxKind::GetTimeStampStmt,
         "GET" if w1.as_deref() == Some("PERMISSIONS") => SyntaxKind::GetPermissionsStmt,
+        "GET" if w1.as_deref() == Some("BIT") => SyntaxKind::GetBitStmt,
         "ASSIGN" => SyntaxKind::AssignStmt,
         "UNASSIGN" => SyntaxKind::UnassignStmt,
         "CLEAR" => SyntaxKind::ClearStmt,
@@ -592,6 +603,7 @@ fn classify_statement(src: &str, sig: &[RawToken]) -> SyntaxKind {
         "SET" => match w1.as_deref() {
             Some("HANDLER") => SyntaxKind::SetHandlerStmt,
             Some("LOCKS") => SyntaxKind::SetLocksStmt,
+            Some("BIT") => SyntaxKind::SetBitStmt,
             Some("SCREEN") => SyntaxKind::SetScreenStmt,
             Some("PF-STATUS") => SyntaxKind::SetPfStatusStmt,
             Some("TITLEBAR") => SyntaxKind::SetTitlebarStmt,
@@ -1858,9 +1870,11 @@ fn is_contextual_keyword(
             | "DO" | "TIMES" | "ENDDO" | "WHILE" | "ENDWHILE" | "LOOP" | "AT" | "ENDLOOP"
             | "ENDAT" | "GROUP" | "GROUPS" | "BY" | "ASCENDING" | "DESCENDING" | "MEMBERS" | "TRY"
             | "CATCH" | "BEFORE" | "UNWIND" | "CLEANUP" | "ENDTRY" | "CHECK" | "EXIT" | "CONTINUE" | "RETURN"
-            | "RAISE" | "EXCEPTION" | "SHORTDUMP" | "THROW" | "RESUME" | "RETRY" | "MESSAGE" | "ASSERT" | "BREAK-POINT"
+            | "RAISE" | "EXCEPTION" | "SHORTDUMP" | "THROW" | "RESUME" | "RETRY" | "MESSAGE" | "ASSERT" | "BREAK-POINT" | "LOG-POINT" | "WAIT" | "SECONDS" | "CONDITION"
             | "AND" | "OR" | "EQUIV" | "EQ" | "NE" | "LT" | "LE" | "GT" | "GE" | "BETWEEN"
-            | "IN" | "CS" | "NS" | "CP" | "NP" | "CA" | "NA" | "CO" | "CN" | "DIV" | "MOD"
+            | "IN" | "CS" | "NS" | "CP" | "NP" | "CA" | "NA" | "CO" | "CN"
+            | "BYTE-CS" | "BYTE-NS" | "BYTE-CA" | "BYTE-NA" | "BYTE-CO" | "BYTE-CN"
+            | "DIV" | "MOD" | "BIT" | "MESH" | "ASSOCIATION"
             | "BIT-AND" | "BIT-OR" | "BIT-XOR" | "BIT-NOT"
         // Expressions & comprehensions
             | "LET" | "THEN" | "INIT" | "NEXT" | "UNTIL" | "WHERE" | "EXCEPT" | "MAPPING"
@@ -1883,7 +1897,7 @@ fn is_contextual_keyword(
             | "ACCEPTING" | "CLIENT" | "SPECIFIED" | "PRIVILEGED" | "ACCESS"
             | "OPEN" | "FETCH" | "CLOSE" | "CURSOR" | "HOLD" | "PACKAGE" | "SIZE"
             | "HIERARCHY" | "SIBLINGS" | "ORPHANS" | "ROOT" | "CHILD" | "PARENT"
-            | "ASSOCIATION" | "START"
+            | "START"
         // RAP EML & Behavior handlers
             | "ENTITIES" | "ENTITY" | "COMMIT" | "ROLLBACK" | "EXECUTE" | "MAPPED" | "FAILED"
             | "REPORTED" | "LINK" | "FULL" | "REQUEST" | "RESPONSE" | "LOCK"

@@ -16,8 +16,9 @@ use abap_cloud_value::AbapType;
 
 use crate::diagnostics::{CloudDiagnostic, QuickFix, Severity, SourceLoc, Utf16Map};
 use crate::model::{
-    AssignOp, BinOp, CallReceiver, HirAttrDecl, HirCallArg, HirClass, HirExpr, HirInterface,
-    HirMethod, HirMethodSig, HirPlace, HirStmt, HirStmtKind, ParamKind, UnaryOp, Visibility,
+    AssignCast, AssignOp, BinOp, CallReceiver, CorrespondingMapping, HirAttrDecl, HirCallArg,
+    HirClass, HirExpr, HirInterface, HirMethod, HirMethodSig, HirPlace, HirStmt, HirStmtKind,
+    MeshAssociation, MethodDefault, ParamKind, UnaryOp, Visibility,
 };
 
 struct CheckerCtx<'a> {
@@ -25,6 +26,7 @@ struct CheckerCtx<'a> {
     interfaces: &'a HashMap<&'a str, &'a HirInterface>,
     global_types: &'a HashMap<String, AbapType>,
     sources: &'a HashMap<&'a str, &'a SourceText>,
+    mesh_associations: &'a HashMap<String, Vec<MeshAssociation>>,
 }
 
 struct MethodCheckEnv {
@@ -47,6 +49,7 @@ pub fn check_oo_visibility(
     interfaces: &[HirInterface],
     global_types: &HashMap<String, AbapType>,
     sources: &HashMap<&str, &SourceText>,
+    mesh_associations: &HashMap<String, Vec<MeshAssociation>>,
     diagnostics: &mut Vec<CloudDiagnostic>,
 ) {
     let class_map: HashMap<&str, &HirClass> =
@@ -58,6 +61,7 @@ pub fn check_oo_visibility(
         interfaces: &intf_map,
         global_types,
         sources,
+        mesh_associations,
     };
 
     // 1. Class inheritance / FINAL / REDEFINITION / ABSTRACT / INTERFACE completeness checks
@@ -75,10 +79,46 @@ pub fn check_oo_visibility(
     //    parameter, struct component, assignment type, & CX_STATIC_CHECK checks
     for cls in classes {
         for method in &cls.methods {
-            let mut env = build_method_check_env(cls, method, &class_map);
+            let mut env = build_method_check_env(cls, method, &class_map, &intf_map);
             check_stmts(&cls.name, &method.body, &mut env, &ctx, diagnostics);
         }
     }
+}
+
+fn expand_transitive_interfaces(
+    direct: &[String],
+    interfaces: &HashMap<&str, &HirInterface>,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    let mut stack: Vec<String> = direct.iter().rev().cloned().collect();
+    while let Some(iname) = stack.pop() {
+        let up = iname.to_ascii_uppercase();
+        if !seen.insert(up.clone()) {
+            continue;
+        }
+        out.push(up.clone());
+        if let Some(idef) = interfaces.get(up.as_str()) {
+            for parent in idef.interfaces.iter().rev() {
+                let pup = parent.to_ascii_uppercase();
+                if !seen.contains(&pup) {
+                    stack.push(pup);
+                }
+            }
+        }
+    }
+    out
+}
+
+fn interface_includes(
+    intf_name: &str,
+    target_intf: &str,
+    interfaces: &HashMap<&str, &HirInterface>,
+) -> bool {
+    let target_up = target_intf.to_ascii_uppercase();
+    expand_transitive_interfaces(&[intf_name.to_ascii_uppercase()], interfaces)
+        .iter()
+        .any(|i| i == &target_up)
 }
 
 fn check_class_inheritance_rules(
@@ -206,10 +246,14 @@ fn check_concrete_class_completeness(
         }
     }
 
-    // Check workspace-declared interfaces implemented by `cls`
-    for iname in &cls.interfaces {
+    // Check workspace-declared interfaces implemented by `cls` (including transitively composed parent interfaces!)
+    for iname in expand_transitive_interfaces(&cls.interfaces, interfaces) {
         if let Some(idef) = interfaces.get(iname.as_str()) {
             for im in &idef.methods {
+                // `DEFAULT IGNORE` and `DEFAULT FAIL` interface methods are optional to implement!
+                if im.default_behavior != MethodDefault::None {
+                    continue;
+                }
                 let qual = format!("{iname}~{}", im.name);
                 if !implemented.contains(&qual) && !implemented.contains(&im.name) {
                     diagnostics.push(CloudDiagnostic {
@@ -412,9 +456,15 @@ fn implements_interface(
     cls_name: &str,
     intf_name: &str,
     classes: &HashMap<&str, &HirClass>,
+    interfaces: &HashMap<&str, &HirInterface>,
 ) -> bool {
+    let cls_up = cls_name.to_ascii_uppercase();
     let intf_up = intf_name.to_ascii_uppercase();
-    let mut cur: Option<String> = Some(cls_name.to_ascii_uppercase());
+    if interfaces.contains_key(cls_up.as_str()) && interface_includes(&cls_up, &intf_up, interfaces)
+    {
+        return true;
+    }
+    let mut cur: Option<String> = Some(cls_up);
     let mut seen = HashSet::new();
     while let Some(c) = cur {
         let cup = c.to_ascii_uppercase();
@@ -425,8 +475,7 @@ fn implements_interface(
             return true;
         }
         if let Some(cd) = classes.get(cup.as_str()) {
-            if cd
-                .interfaces
+            if expand_transitive_interfaces(&cd.interfaces, interfaces)
                 .iter()
                 .any(|i| i.eq_ignore_ascii_case(&intf_up))
             {
@@ -447,7 +496,7 @@ fn is_obj_assignable(src: &str, target: &str, ctx: &CheckerCtx<'_>) -> bool {
     target.eq_ignore_ascii_case("OBJECT")
         || src.eq_ignore_ascii_case(target)
         || is_subclass_of_with_stdlib(src, target, ctx.classes)
-        || implements_interface(src, target, ctx.classes)
+        || implements_interface(src, target, ctx.classes, ctx.interfaces)
 }
 
 fn is_static_check_exception(cx: &str, classes: &HashMap<&str, &HirClass>) -> bool {
@@ -533,6 +582,7 @@ fn build_method_check_env(
     cls: &HirClass,
     method: &HirMethod,
     classes: &HashMap<&str, &HirClass>,
+    interfaces: &HashMap<&str, &HirInterface>,
 ) -> MethodCheckEnv {
     let mut types = HashMap::new();
     let mut declared: HashSet<String> = [
@@ -576,6 +626,21 @@ fn build_method_check_env(
                     readonly_vars.insert(a.name.clone());
                 }
             }
+            for iname in expand_transitive_interfaces(&cd.interfaces, interfaces) {
+                if let Some(idef) = interfaces.get(iname.as_str()) {
+                    for a in idef.attributes.iter().chain(idef.constants.iter()) {
+                        let qual = format!("{iname}~{}", a.name);
+                        types.entry(qual.clone()).or_insert_with(|| a.ty.clone());
+                        declared.insert(qual.clone());
+                        if a.is_constant {
+                            readonly_vars.insert(qual);
+                            types.entry(a.name.clone()).or_insert_with(|| a.ty.clone());
+                            declared.insert(a.name.clone());
+                            readonly_vars.insert(a.name.clone());
+                        }
+                    }
+                }
+            }
             cur = cd.superclass.as_deref();
         } else {
             break;
@@ -613,10 +678,17 @@ fn lookup_named_type<'a>(
         {
             return Some(t);
         }
-        if let Some(idef) = ctx.interfaces.get(owner)
-            && let Some(t) = idef.types.get(tname)
-        {
-            return Some(t);
+        if let Some(idef) = ctx.interfaces.get(owner) {
+            if let Some(t) = idef.types.get(tname) {
+                return Some(t);
+            }
+            for piname in expand_transitive_interfaces(&idef.interfaces, ctx.interfaces) {
+                if let Some(pdef) = ctx.interfaces.get(piname.as_str())
+                    && let Some(t) = pdef.types.get(tname)
+                {
+                    return Some(t);
+                }
+            }
         }
     }
     let mut cur = Some(caller_cls);
@@ -629,7 +701,7 @@ fn lookup_named_type<'a>(
             if let Some(t) = cd.types.get(name_upper) {
                 return Some(t);
             }
-            for iname in &cd.interfaces {
+            for iname in expand_transitive_interfaces(&cd.interfaces, ctx.interfaces) {
                 if let Some(idef) = ctx.interfaces.get(iname.as_str())
                     && let Some(t) = idef.types.get(name_upper)
                 {
@@ -762,14 +834,16 @@ fn infer_expr_type(
                         .unwrap_or(AbapType::Any),
                     _ => AbapType::Any,
                 },
-                AbapType::ObjRef(cls) => resolve_attr_decl(&cls, field, ctx.classes)
-                    .map(|(_, a)| resolve_type(&a.ty, caller_cls, ctx))
-                    .unwrap_or(AbapType::Any),
+                AbapType::ObjRef(cls) => {
+                    resolve_attr_decl(&cls, field, ctx.classes, ctx.interfaces)
+                        .map(|(_, a)| resolve_type(&a.ty, caller_cls, ctx))
+                        .unwrap_or(AbapType::Any)
+                }
                 _ => AbapType::Any,
             }
         }
         HirExpr::StaticMember { class_name, member } => {
-            resolve_attr_decl(class_name, member, ctx.classes)
+            resolve_attr_decl(class_name, member, ctx.classes, ctx.interfaces)
                 .map(|(_, a)| resolve_type(&a.ty, caller_cls, ctx))
                 .unwrap_or(AbapType::Any)
         }
@@ -896,8 +970,23 @@ fn infer_expr_type(
             | BinOp::Le
             | BinOp::Gt
             | BinOp::Ge
+            | BinOp::Co
+            | BinOp::Cn
+            | BinOp::Ca
+            | BinOp::Na
             | BinOp::Cs
+            | BinOp::Ns
             | BinOp::Cp
+            | BinOp::Np
+            | BinOp::ByteCo
+            | BinOp::ByteCn
+            | BinOp::ByteCa
+            | BinOp::ByteNa
+            | BinOp::ByteCs
+            | BinOp::ByteNs
+            | BinOp::BitO
+            | BinOp::BitZ
+            | BinOp::BitM
             | BinOp::InRange
             | BinOp::NotInRange
             | BinOp::And
@@ -951,7 +1040,51 @@ fn infer_expr_type(
             _ => AbapType::Any,
         },
         HirExpr::Let { body, .. } => infer_expr_type(body, env, caller_cls, ctx),
+        HirExpr::MeshPath { base, assoc, .. } => {
+            infer_mesh_path_row_type(base, assoc, env, caller_cls, ctx).unwrap_or(AbapType::Any)
+        }
         HirExpr::Throw { .. } => AbapType::Any,
+    }
+}
+
+fn infer_mesh_path_row_type(
+    base: &HirExpr,
+    assoc: &str,
+    env: &MethodCheckEnv,
+    caller_cls: &str,
+    ctx: &CheckerCtx<'_>,
+) -> Option<AbapType> {
+    let (mesh_st, src_node) = match base {
+        HirExpr::Field {
+            base: mesh_base,
+            field,
+        } => {
+            let mty = resolve_type(
+                &infer_expr_type(mesh_base, env, caller_cls, ctx),
+                caller_cls,
+                ctx,
+            );
+            let AbapType::Struct(st) = mty else {
+                return None;
+            };
+            (st, field.to_ascii_uppercase())
+        }
+        _ => return None,
+    };
+    let mesh_name = mesh_st.name.as_deref()?;
+    let qual_key = format!("{caller_cls}=>{mesh_name}");
+    let assocs = ctx
+        .mesh_associations
+        .get(&qual_key)
+        .or_else(|| ctx.mesh_associations.get(mesh_name))?;
+    let ma = assocs
+        .iter()
+        .find(|a| a.source_node == src_node && a.name.eq_ignore_ascii_case(assoc))?;
+    let target_tab_ty = resolve_type(mesh_st.field_type(&ma.target_node)?, caller_cls, ctx);
+    if let AbapType::Table(tt) = target_tab_ty {
+        Some(resolve_type(&tt.row_type, caller_cls, ctx))
+    } else {
+        None
     }
 }
 
@@ -1003,7 +1136,7 @@ fn infer_place_type(
                 };
             }
             match recv_ty {
-                AbapType::ObjRef(cls) => resolve_attr_decl(&cls, attr, ctx.classes)
+                AbapType::ObjRef(cls) => resolve_attr_decl(&cls, attr, ctx.classes, ctx.interfaces)
                     .map(|(_, a)| resolve_type(&a.ty, caller_cls, ctx))
                     .unwrap_or(AbapType::Any),
                 AbapType::DataRef(inner) => match resolve_type(&inner, caller_cls, ctx) {
@@ -1017,7 +1150,7 @@ fn infer_place_type(
             }
         }
         HirPlace::StaticAttr { class_name, attr } => {
-            resolve_attr_decl(class_name, attr, ctx.classes)
+            resolve_attr_decl(class_name, attr, ctx.classes, ctx.interfaces)
                 .map(|(_, a)| resolve_type(&a.ty, caller_cls, ctx))
                 .unwrap_or(AbapType::Any)
         }
@@ -1187,20 +1320,66 @@ fn resolve_method_sig_or_intf<'a>(
     if let Some(found) = resolve_method_sig(target_cls, method_name, ctx.classes) {
         return Some(found);
     }
-    if let Some(idef) = ctx.interfaces.get(target_cls) {
+    let m_up = method_name.to_ascii_uppercase();
+    // If `target_cls` is a class, also check its transitive interfaces (e.g. `DEFAULT IGNORE` / `DEFAULT FAIL` methods)
+    let mut cur = Some(target_cls);
+    let mut seen = HashSet::new();
+    while let Some(cname) = cur {
+        if !seen.insert(cname) {
+            break;
+        }
+        if let Some(cd) = ctx.classes.get(cname) {
+            let eff = cd.aliases.get(&m_up).map_or(m_up.as_str(), String::as_str);
+            for iname in expand_transitive_interfaces(&cd.interfaces, ctx.interfaces) {
+                if let Some(idef) = ctx.interfaces.get(iname.as_str()) {
+                    if let Some((qual_i, qual_m)) = eff.split_once('~') {
+                        if qual_i.eq_ignore_ascii_case(&idef.name)
+                            && let Some(sig) = idef
+                                .methods
+                                .iter()
+                                .find(|m| m.name.eq_ignore_ascii_case(qual_m))
+                        {
+                            return Some((idef.name.as_str(), sig));
+                        }
+                    } else if let Some(sig) = idef
+                        .methods
+                        .iter()
+                        .find(|m| m.name.eq_ignore_ascii_case(eff))
+                    {
+                        return Some((idef.name.as_str(), sig));
+                    }
+                }
+            }
+            cur = cd.superclass.as_deref();
+        } else {
+            break;
+        }
+    }
+    // If `target_cls` is an interface, check it AND all transitively included parent interfaces
+    if ctx.interfaces.contains_key(target_cls) {
         let short = method_name
             .split_once('~')
             .map_or(method_name, |(_, rhs)| rhs);
-        let lookup = idef
-            .aliases
-            .get(&short.to_ascii_uppercase())
-            .map_or(short, String::as_str);
-        if let Some(sig) = idef
-            .methods
-            .iter()
-            .find(|m| m.name.eq_ignore_ascii_case(lookup))
-        {
-            return Some((idef.name.as_str(), sig));
+        let qual_owner = method_name.split_once('~').map(|(lhs, _)| lhs);
+        for iname in expand_transitive_interfaces(&[target_cls.to_string()], ctx.interfaces) {
+            if let Some(idef) = ctx.interfaces.get(iname.as_str()) {
+                if let Some(qo) = qual_owner
+                    && !qo.eq_ignore_ascii_case(&idef.name)
+                {
+                    continue;
+                }
+                let lookup = idef
+                    .aliases
+                    .get(&short.to_ascii_uppercase())
+                    .map_or(short, String::as_str);
+                if let Some(sig) = idef
+                    .methods
+                    .iter()
+                    .find(|m| m.name.eq_ignore_ascii_case(lookup))
+                {
+                    return Some((idef.name.as_str(), sig));
+                }
+            }
         }
     }
     None
@@ -1210,7 +1389,35 @@ fn resolve_attr_decl<'a>(
     target_cls: &str,
     attr_name: &str,
     classes: &'a HashMap<&str, &'a HirClass>,
+    interfaces: &'a HashMap<&str, &'a HirInterface>,
 ) -> Option<(&'a str, &'a HirAttrDecl)> {
+    // Direct interface-qualified attribute `ZIF_X~MV_ATTR`
+    if let Some((iname, short)) = attr_name.split_once('~')
+        && let Some(idef) = interfaces.get(iname.to_ascii_uppercase().as_str())
+        && let Some(a) = idef
+            .attributes
+            .iter()
+            .chain(idef.constants.iter())
+            .find(|a| a.name.eq_ignore_ascii_case(short))
+    {
+        return Some((idef.name.as_str(), a));
+    }
+    // Interface static/instance attribute lookup (`zif_x=>sv_attr` or `lo_intf->mv_attr`)
+    if interfaces.contains_key(target_cls) {
+        let short = attr_name.split_once('~').map_or(attr_name, |(_, rhs)| rhs);
+        for iname in expand_transitive_interfaces(&[target_cls.to_string()], interfaces) {
+            if let Some(idef) = interfaces.get(iname.as_str())
+                && let Some(a) = idef
+                    .attributes
+                    .iter()
+                    .chain(idef.constants.iter())
+                    .find(|a| a.name.eq_ignore_ascii_case(short))
+            {
+                return Some((idef.name.as_str(), a));
+            }
+        }
+        return None;
+    }
     let mut cur = Some(target_cls);
     let mut seen = HashSet::new();
     while let Some(cname) = cur {
@@ -1224,6 +1431,20 @@ fn resolve_attr_decl<'a>(
             .find(|a| a.name.eq_ignore_ascii_case(attr_name))
         {
             return Some((cd.name.as_str(), a));
+        }
+        for iname in expand_transitive_interfaces(&cd.interfaces, interfaces) {
+            if let Some(idef) = interfaces.get(iname.as_str())
+                && let Some(a) = idef
+                    .attributes
+                    .iter()
+                    .chain(idef.constants.iter())
+                    .find(|a| {
+                        a.name.eq_ignore_ascii_case(attr_name)
+                            || format!("{iname}~{}", a.name).eq_ignore_ascii_case(attr_name)
+                    })
+            {
+                return Some((idef.name.as_str(), a));
+            }
         }
         cur = cd.superclass.as_deref();
     }
@@ -1415,9 +1636,28 @@ fn check_stmts(
                 env.types.insert(name.clone(), ty.clone());
                 env.declared.insert(name.clone());
             }
-            HirStmtKind::AssignFieldSymbol { fs_name, target } => {
+            HirStmtKind::AssignFieldSymbol {
+                fs_name,
+                target,
+                cast,
+            } => {
                 env.declared.insert(fs_name.clone());
                 check_place(caller_cls, target, false, loc, env, ctx, diagnostics);
+                if let Some(c) = cast {
+                    match c {
+                        AssignCast::Type(ty) => {
+                            env.types.insert(fs_name.clone(), ty.clone());
+                        }
+                        AssignCast::Like(e) => {
+                            check_expr(caller_cls, e, None, loc, env, ctx, diagnostics);
+                            let lt = infer_expr_type(e, env, caller_cls, ctx);
+                            if lt != AbapType::Any {
+                                env.types.insert(fs_name.clone(), lt);
+                            }
+                        }
+                        AssignCast::Implicit => {}
+                    }
+                }
             }
             HirStmtKind::Assign { target, op, value } => {
                 if let HirPlace::Ident {
@@ -1554,9 +1794,71 @@ fn check_stmts(
             HirStmtKind::Return(Some(e)) => {
                 check_expr(caller_cls, e, None, loc, env, ctx, diagnostics);
             }
-            HirStmtKind::Clear(p) => {
-                check_place(caller_cls, p, true, loc, env, ctx, diagnostics);
+            HirStmtKind::Clear {
+                target, with_val, ..
+            } => {
+                check_place(caller_cls, target, true, loc, env, ctx, diagnostics);
+                if let Some(w) = with_val {
+                    check_expr(caller_cls, w, None, loc, env, ctx, diagnostics);
+                }
             }
+            HirStmtKind::GetBit {
+                pos,
+                source,
+                target,
+            } => {
+                check_expr(caller_cls, pos, None, loc, env, ctx, diagnostics);
+                check_expr(caller_cls, source, None, loc, env, ctx, diagnostics);
+                record_place_decls(target, loc, env);
+                if let HirPlace::Ident {
+                    name,
+                    inline_decl: true,
+                    ..
+                } = target
+                {
+                    env.types.insert(name.clone(), AbapType::Int4);
+                }
+                check_place(caller_cls, target, true, loc, env, ctx, diagnostics);
+            }
+            HirStmtKind::SetBit { pos, target, value } => {
+                check_expr(caller_cls, pos, None, loc, env, ctx, diagnostics);
+                check_place(caller_cls, target, true, loc, env, ctx, diagnostics);
+                if let Some(v) = value {
+                    check_expr(caller_cls, v, None, loc, env, ctx, diagnostics);
+                }
+            }
+            HirStmtKind::Message { spec, into_target } => {
+                if let crate::model::RaiseMessageSpec::Explicit {
+                    msg_id,
+                    msg_ty,
+                    msg_no,
+                    with_args,
+                } = spec.as_ref()
+                {
+                    check_expr(caller_cls, msg_id, None, loc, env, ctx, diagnostics);
+                    check_expr(caller_cls, msg_ty, None, loc, env, ctx, diagnostics);
+                    check_expr(caller_cls, msg_no, None, loc, env, ctx, diagnostics);
+                    for w in with_args {
+                        check_expr(caller_cls, w, None, loc, env, ctx, diagnostics);
+                    }
+                }
+                if let Some(t) = into_target {
+                    record_place_decls(t, loc, env);
+                    if let HirPlace::Ident {
+                        name,
+                        inline_decl: true,
+                        ..
+                    } = t
+                    {
+                        env.types.insert(name.clone(), AbapType::String);
+                    }
+                    check_place(caller_cls, t, true, loc, env, ctx, diagnostics);
+                }
+            }
+            HirStmtKind::Wait(e) => {
+                check_expr(caller_cls, e, None, loc, env, ctx, diagnostics);
+            }
+            HirStmtKind::LogPoint => {}
             HirStmtKind::If {
                 branches,
                 else_body,
@@ -1626,13 +1928,24 @@ fn check_stmts(
             }
             HirStmtKind::LoopAt(lp) => {
                 check_expr(caller_cls, &lp.table, None, loc, env, ctx, diagnostics);
-                let row_ty = match resolve_type(
-                    &infer_expr_type(&lp.table, env, caller_cls, ctx),
-                    caller_cls,
-                    ctx,
-                ) {
-                    AbapType::Table(t) if t.row_type != AbapType::Any => Some(t.row_type.clone()),
-                    _ => None,
+                let row_ty = if matches!(lp.table, HirExpr::MeshPath { .. }) {
+                    let rt = resolve_type(
+                        &infer_expr_type(&lp.table, env, caller_cls, ctx),
+                        caller_cls,
+                        ctx,
+                    );
+                    (rt != AbapType::Any).then_some(rt)
+                } else {
+                    match resolve_type(
+                        &infer_expr_type(&lp.table, env, caller_cls, ctx),
+                        caller_cls,
+                        ctx,
+                    ) {
+                        AbapType::Table(t) if t.row_type != AbapType::Any => {
+                            Some(t.row_type.clone())
+                        }
+                        _ => None,
+                    }
                 };
                 match &lp.target {
                     crate::model::LoopTarget::Into { place, .. }
@@ -1890,18 +2203,18 @@ fn check_stmts(
                 check_stmts(caller_cls, &sel.loop_body, env, ctx, diagnostics);
             }
             HirStmtKind::OpenCursor { cursor, .. } => {
-                record_place_decls(cursor, env);
+                record_place_decls(cursor, loc, env);
             }
             HirStmtKind::FetchNextCursor { cursor, target, .. } => {
                 check_expr(caller_cls, cursor, None, loc, env, ctx, diagnostics);
                 match target {
                     crate::sql_ir::SelectIntoTarget::Table { place, .. }
                     | crate::sql_ir::SelectIntoTarget::WorkArea { place, .. } => {
-                        record_place_decls(place, env);
+                        record_place_decls(place, loc, env);
                     }
                     crate::sql_ir::SelectIntoTarget::ScalarList(list) => {
                         for p in list {
-                            record_place_decls(p, env);
+                            record_place_decls(p, loc, env);
                         }
                     }
                 }
@@ -2320,6 +2633,7 @@ fn check_place(
                     is_write,
                     loc,
                     ctx.classes,
+                    ctx.interfaces,
                     diagnostics,
                 );
             } else {
@@ -2334,6 +2648,7 @@ fn check_place(
                 is_write,
                 loc,
                 ctx.classes,
+                ctx.interfaces,
                 diagnostics,
             );
         }
@@ -2349,6 +2664,7 @@ fn check_place(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn check_attr_access(
     caller_cls: &str,
     target_cls: &str,
@@ -2356,9 +2672,10 @@ fn check_attr_access(
     is_write: bool,
     loc: &SourceLoc,
     classes: &HashMap<&str, &HirClass>,
+    interfaces: &HashMap<&str, &HirInterface>,
     diagnostics: &mut Vec<CloudDiagnostic>,
 ) {
-    let Some((decl_cls, adecl)) = resolve_attr_decl(target_cls, attr, classes) else {
+    let Some((decl_cls, adecl)) = resolve_attr_decl(target_cls, attr, classes, interfaces) else {
         return;
     };
     if !is_member_accessible(caller_cls, decl_cls, adecl.visibility, classes) {
@@ -2452,6 +2769,7 @@ fn check_expr(
                     false,
                     loc,
                     ctx.classes,
+                    ctx.interfaces,
                     diagnostics,
                 );
             } else {
@@ -2479,6 +2797,7 @@ fn check_expr(
                 false,
                 loc,
                 ctx.classes,
+                ctx.interfaces,
                 diagnostics,
             );
         }
@@ -2588,19 +2907,82 @@ fn check_expr(
                 }
             }
         }
+        HirExpr::ConstructorCorresponding {
+            base,
+            source,
+            lookup_from,
+            mappings,
+            ..
+        } => {
+            if let Some(b) = base {
+                check_expr(caller_cls, b, None, loc, env, ctx, diagnostics);
+            }
+            check_expr(caller_cls, source, None, loc, env, ctx, diagnostics);
+            if let Some(lf) = lookup_from {
+                check_expr(caller_cls, lf, None, loc, env, ctx, diagnostics);
+            }
+            check_corresponding_mappings(caller_cls, mappings, loc, env, ctx, diagnostics);
+        }
+        HirExpr::MeshPath {
+            base,
+            source_row,
+            extra_keys,
+            default,
+            ..
+        } => {
+            check_expr(caller_cls, base, None, loc, env, ctx, diagnostics);
+            if let Some(sr) = source_row {
+                check_expr(caller_cls, sr, None, loc, env, ctx, diagnostics);
+            }
+            for (_, v) in extra_keys {
+                check_expr(caller_cls, v, None, loc, env, ctx, diagnostics);
+            }
+            if let Some(d) = default {
+                check_expr(caller_cls, d, None, loc, env, ctx, diagnostics);
+            }
+        }
         HirExpr::Let { bindings, body } => {
             let mut added = Vec::new();
+            let mut prev_types = Vec::new();
             for (bname, e) in bindings {
                 check_expr(caller_cls, e, None, loc, env, ctx, diagnostics);
+                let bty = infer_expr_type(e, env, caller_cls, ctx);
+                let old_ty = env.types.insert(bname.clone(), bty);
+                prev_types.push((bname.clone(), old_ty));
                 if env.declared.insert(bname.clone()) {
                     added.push(bname.clone());
                 }
             }
             check_expr(caller_cls, body, expected_ty, loc, env, ctx, diagnostics);
+            for (bname, old_ty) in prev_types.into_iter().rev() {
+                if let Some(t) = old_ty {
+                    env.types.insert(bname, t);
+                } else {
+                    env.types.remove(&bname);
+                }
+            }
             for bname in added {
                 env.declared.remove(&bname);
             }
         }
         _ => {}
+    }
+}
+
+fn check_corresponding_mappings(
+    caller_cls: &str,
+    mappings: &[CorrespondingMapping],
+    loc: &SourceLoc,
+    env: &mut MethodCheckEnv,
+    ctx: &CheckerCtx<'_>,
+    diagnostics: &mut Vec<CloudDiagnostic>,
+) {
+    for m in mappings {
+        if let Some(def_e) = &m.default_expr {
+            check_expr(caller_cls, def_e, None, loc, env, ctx, diagnostics);
+        }
+        if !m.nested.is_empty() {
+            check_corresponding_mappings(caller_cls, &m.nested, loc, env, ctx, diagnostics);
+        }
     }
 }

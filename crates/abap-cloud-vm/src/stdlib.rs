@@ -18,6 +18,8 @@ pub struct SyState {
     pub tabix: i32,
     pub index: i32,
     pub dbcnt: i32,
+    #[serde(default)]
+    pub fdpos: i32,
     pub datum: String,
     pub uzeit: String,
     pub mandt: String,
@@ -47,6 +49,7 @@ impl Default for SyState {
             tabix: 0,
             index: 0,
             dbcnt: 0,
+            fdpos: 0,
             datum: "20261227".into(),
             uzeit: "120000".into(),
             mandt: "100".into(),
@@ -71,6 +74,7 @@ pub enum SyField {
     Tabix,
     Index,
     Dbcnt,
+    Fdpos,
     Datum,
     Uzeit,
     Mandt,
@@ -98,6 +102,8 @@ impl SyField {
             Self::Index
         } else if field.eq_ignore_ascii_case("DBCNT") {
             Self::Dbcnt
+        } else if field.eq_ignore_ascii_case("FDPOS") {
+            Self::Fdpos
         } else if field.eq_ignore_ascii_case("DATUM") {
             Self::Datum
         } else if field.eq_ignore_ascii_case("UZEIT") {
@@ -139,6 +145,7 @@ impl SyState {
             SyField::Tabix => AbapValue::Int4(self.tabix),
             SyField::Index => AbapValue::Int4(self.index),
             SyField::Dbcnt => AbapValue::Int4(self.dbcnt),
+            SyField::Fdpos => AbapValue::Int4(self.fdpos),
             SyField::Datum => {
                 let mut d = *b"20261227";
                 for (i, b) in self.datum.bytes().take(8).enumerate() {
@@ -207,6 +214,7 @@ impl SyState {
             SyField::Tabix => self.tabix = val.to_i64().unwrap_or(0) as i32,
             SyField::Index => self.index = val.to_i64().unwrap_or(0) as i32,
             SyField::Dbcnt => self.dbcnt = val.to_i64().unwrap_or(0) as i32,
+            SyField::Fdpos => self.fdpos = val.to_i64().unwrap_or(0) as i32,
             SyField::Msgid => self.msgid = val.to_abap_string(),
             SyField::Msgty => self.msgty = val.to_abap_string(),
             SyField::Msgno => self.msgno = val.to_abap_string(),

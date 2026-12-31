@@ -10694,4 +10694,519 @@ ENDCLASS.
             );
         }
     }
+
+    #[test]
+    fn s2_wt1_string_byte_bit_ops_fdpos_and_get_set_bit() {
+        let code = r#"
+CLASS zcl_s2_ops DEFINITION PUBLIC FINAL CREATE PUBLIC.
+  PUBLIC SECTION.
+    INTERFACES if_oo_adt_classrun.
+ENDCLASS.
+
+CLASS zcl_s2_ops IMPLEMENTATION.
+  METHOD if_oo_adt_classrun~main.
+    " 1. String comparison operators + sy-fdpos
+    DATA(lv_co1) = xsdbool( '12345' CO '0123456789' ).
+    DATA(lv_fp_co1) = sy-fdpos.
+    DATA(lv_co2) = xsdbool( '123a5' CO '0123456789' ).
+    DATA(lv_fp_co2) = sy-fdpos.
+    DATA(lv_cn1) = xsdbool( '123a5' CN '0123456789' ).
+    DATA(lv_fp_cn1) = sy-fdpos.
+    DATA(lv_co_sp) = xsdbool( 'hi me' CO 'hime ' ).
+
+    DATA(lv_ca1) = xsdbool( 'abcdef' CA 'xd' ).
+    DATA(lv_fp_ca1) = sy-fdpos.
+    DATA(lv_na1) = xsdbool( 'abcdef' NA 'xyz' ).
+    DATA(lv_fp_na1) = sy-fdpos.
+
+    DATA(lv_cs1) = xsdbool( 'Hello World' CS 'world' ).
+    DATA(lv_fp_cs1) = sy-fdpos.
+    DATA(lv_ns1) = xsdbool( 'Hello World' NS 'xyz' ).
+    DATA(lv_fp_ns1) = sy-fdpos.
+
+    DATA(lv_cp1) = xsdbool( 'Hello World' CP '*world' ).
+    DATA(lv_fp_cp1) = sy-fdpos.
+    DATA(lv_cp_esc) = xsdbool( 'A*B' CP 'a#*b' ).
+    DATA(lv_np1) = xsdbool( 'Hello' NP 'z*' ).
+    DATA(lv_fp_np1) = sy-fdpos.
+
+    " 2. Byte comparison operators + sy-fdpos
+    DATA lv_x1 TYPE xstring VALUE '01020304'.
+    DATA lv_xset TYPE xstring VALUE '010203'.
+    DATA(lv_bco) = xsdbool( lv_x1 BYTE-CO lv_xset ).
+    DATA(lv_fp_bco) = sy-fdpos.
+    DATA(lv_bcn) = xsdbool( lv_x1 BYTE-CN lv_xset ).
+    DATA(lv_bca) = xsdbool( lv_x1 BYTE-CA 'FF03' ).
+    DATA(lv_fp_bca) = sy-fdpos.
+    DATA(lv_bna) = xsdbool( lv_x1 BYTE-NA 'AAFF' ).
+    DATA(lv_bcs) = xsdbool( lv_x1 BYTE-CS '0203' ).
+    DATA(lv_fp_bcs) = sy-fdpos.
+    DATA(lv_bns) = xsdbool( lv_x1 BYTE-NS '0302' ).
+
+    " 3. Bit-mask comparison operators O / Z / M
+    DATA lv_bits TYPE xstring VALUE 'F0'.
+    DATA(lv_o1) = xsdbool( lv_bits O 'C0' ).
+    DATA(lv_o2) = xsdbool( lv_bits O 'FF' ).
+    DATA(lv_z1) = xsdbool( lv_bits Z '0F' ).
+    DATA(lv_z2) = xsdbool( lv_bits Z '80' ).
+    DATA(lv_m1) = xsdbool( lv_bits M '81' ).
+    DATA(lv_m2) = xsdbool( lv_bits M 'C0' ).
+
+    " Ensure identifiers named o / z / m are NOT misparsed as operators!
+    TYPES: BEGIN OF ty_ozm,
+             o TYPE i,
+             z TYPE i,
+             m TYPE i,
+           END OF ty_ozm.
+    DATA(o) = 1.
+    DATA(z) = 2.
+    DATA(m) = 3.
+    DATA(ls_ozm) = VALUE ty_ozm( o = o z = z m = m ).
+
+    " 4. GET BIT / SET BIT (1-based MSB-first, matching bit-set())
+    DATA lv_bs TYPE x LENGTH 2.
+    SET BIT 1 OF lv_bs.
+    SET BIT 9 OF lv_bs TO 1.
+    SET BIT 16 OF lv_bs TO 1.
+    GET BIT 1 OF lv_bs INTO DATA(lv_b1).
+    GET BIT 2 OF lv_bs INTO DATA(lv_b2).
+    GET BIT 9 OF lv_bs INTO DATA(lv_b9).
+    GET BIT 16 OF lv_bs INTO DATA(lv_b16).
+    SET BIT 1 OF lv_bs TO 0.
+    GET BIT 1 OF lv_bs INTO DATA(lv_b1_after).
+    GET BIT 17 OF lv_bs INTO DATA(lv_oob).
+    DATA(lv_oob_rc) = sy-subrc.
+
+    DATA(lv_from_bitset) = bit-set( 9 ).
+    GET BIT 9 OF lv_from_bitset INTO FINAL(lv_bs9).
+
+    out->write( |str={ lv_co1 }:{ lv_fp_co1 }/{ lv_co2 }:{ lv_fp_co2 }/{ lv_cn1 }:{ lv_fp_cn1 }/{ lv_co_sp }/{ lv_ca1 }:{ lv_fp_ca1 }/{ lv_na1 }:{ lv_fp_na1 }/{ lv_cs1 }:{ lv_fp_cs1 }/{ lv_ns1 }:{ lv_fp_ns1 }/{ lv_cp1 }:{ lv_fp_cp1 }/{ lv_cp_esc }/{ lv_np1 }:{ lv_fp_np1 }| ).
+    out->write( |byte={ lv_bco }:{ lv_fp_bco }/{ lv_bcn }/{ lv_bca }:{ lv_fp_bca }/{ lv_bna }/{ lv_bcs }:{ lv_fp_bcs }/{ lv_bns }| ).
+    out->write( |bit={ lv_o1 }/{ lv_o2 }/{ lv_z1 }/{ lv_z2 }/{ lv_m1 }/{ lv_m2 } ozm={ ls_ozm-o + ls_ozm-z + ls_ozm-m }| ).
+    out->write( |gs={ lv_b1 }{ lv_b2 }{ lv_b9 }{ lv_b16 }/{ lv_b1_after }/{ lv_oob_rc }/{ lv_bs9 }/{ lv_bs }| ).
+  ENDMETHOD.
+ENDCLASS.
+"#;
+        let (_, res) = run_wt1_adt("zcl_s2_ops.clas.abap", code);
+        assert!(
+            res.runtime_error.is_none(),
+            "unexpected runtime error: {:?}",
+            res.runtime_error
+        );
+        assert_eq!(
+            res.console.plain_text(),
+            "str=X:5/:3/X:3/X/X:3/X:6/X:6/X:11/X:6/X/X:5\nbyte=:3/X/X:2/X/X:1/X\nbit=X//X//X/ ozm=6\ngs=1011/0/4/1/0081"
+        );
+    }
+
+    #[test]
+    fn s2_wt1_interface_composition_attributes_events_and_defaults() {
+        let code = r#"
+INTERFACE zif_s2_grand.
+  CONSTANTS gc_grand TYPE string VALUE 'GRAND_C'.
+  METHODS get_grand RETURNING VALUE(rv_res) TYPE string.
+ENDINTERFACE.
+
+INTERFACE zif_s2_parent.
+  INTERFACES zif_s2_grand.
+  DATA mv_tag TYPE string VALUE 'init_tag'.
+  CLASS-DATA sv_counter TYPE i VALUE 10.
+  EVENTS changed EXPORTING VALUE(iv_new) TYPE string.
+  METHODS opt_ignore DEFAULT IGNORE
+    IMPORTING iv_x TYPE i
+    EXPORTING ev_out TYPE i
+    RETURNING VALUE(rv_val) TYPE i.
+  METHODS opt_fail DEFAULT FAIL
+    RETURNING VALUE(rv_val) TYPE string.
+ENDINTERFACE.
+
+INTERFACE zif_s2_child.
+  INTERFACES zif_s2_parent.
+  DATA mv_child TYPE i VALUE 7.
+  METHODS do_work RETURNING VALUE(rv_out) TYPE string.
+ENDINTERFACE.
+
+CLASS zcl_s2_impl DEFINITION PUBLIC FINAL CREATE PUBLIC.
+  PUBLIC SECTION.
+    INTERFACES zif_s2_child.
+    METHODS fire IMPORTING iv_val TYPE string.
+ENDCLASS.
+
+CLASS zcl_s2_impl IMPLEMENTATION.
+  METHOD zif_s2_grand~get_grand.
+    rv_res = |{ zif_s2_grand~gc_grand }:{ zif_s2_parent~mv_tag }|.
+  ENDMETHOD.
+
+  METHOD zif_s2_child~do_work.
+    zif_s2_parent~sv_counter += 5.
+    rv_out = |child:{ zif_s2_child~mv_child }/cnt:{ zif_s2_parent~sv_counter }|.
+  ENDMETHOD.
+
+  METHOD fire.
+    zif_s2_parent~mv_tag = iv_val.
+    RAISE EVENT zif_s2_parent~changed EXPORTING iv_new = iv_val.
+  ENDMETHOD.
+ENDCLASS.
+
+CLASS zcl_s2_listener DEFINITION PUBLIC FINAL CREATE PUBLIC.
+  PUBLIC SECTION.
+    DATA mv_log TYPE string.
+    METHODS on_cls_evt FOR EVENT zif_s2_parent~changed OF zcl_s2_impl
+      IMPORTING iv_new.
+    METHODS on_intf_evt FOR EVENT changed OF zif_s2_parent
+      IMPORTING iv_new.
+ENDCLASS.
+
+CLASS zcl_s2_listener IMPLEMENTATION.
+  METHOD on_cls_evt.
+    mv_log &&= |cls:{ iv_new };|.
+  ENDMETHOD.
+
+  METHOD on_intf_evt.
+    mv_log &&= |intf:{ iv_new };|.
+  ENDMETHOD.
+ENDCLASS.
+
+CLASS zcl_s2_runner DEFINITION PUBLIC FINAL CREATE PUBLIC.
+  PUBLIC SECTION.
+    INTERFACES if_oo_adt_classrun.
+ENDCLASS.
+
+CLASS zcl_s2_runner IMPLEMENTATION.
+  METHOD if_oo_adt_classrun~main.
+    DATA(lo_impl) = NEW zcl_s2_impl( ).
+    DATA lo_child TYPE REF TO zif_s2_child.
+    lo_child = lo_impl.
+
+    " Transitive interface checks: upcast, IS INSTANCE OF, CAST
+    DATA lo_parent TYPE REF TO zif_s2_parent.
+    lo_parent = lo_child.
+    DATA(lo_grand) = CAST zif_s2_grand( lo_child ).
+    DATA(lv_is_g) = xsdbool( lo_impl IS INSTANCE OF zif_s2_grand ).
+    DATA(lv_is_p) = xsdbool( lo_impl IS INSTANCE OF zif_s2_parent ).
+
+    " Interface DATA & CLASS-DATA attribute access (qualified, interface-ref, and static)
+    lo_impl->zif_s2_parent~mv_tag = 'alpha'.
+    DATA(lv_via_p) = lo_parent->mv_tag.
+    zif_s2_parent=>sv_counter = 20.
+    DATA(lv_work) = lo_child->do_work( ).
+    DATA(lv_stat_after) = zif_s2_parent=>sv_counter.
+    DATA(lv_grand_res) = lo_grand->get_grand( ).
+
+    " Interface EVENTS + SET HANDLER (both qualified on class and unqualified on interface)
+    DATA(lo_lst) = NEW zcl_s2_listener( ).
+    SET HANDLER lo_lst->on_cls_evt lo_lst->on_intf_evt FOR lo_impl.
+    lo_impl->fire( 'beta' ).
+
+    " DEFAULT IGNORE returns initial value without raising
+    DATA lv_ign_out TYPE i VALUE 99.
+    DATA(lv_ign_ret) = lo_parent->opt_ignore( EXPORTING iv_x = 12 IMPORTING ev_out = lv_ign_out ).
+
+    " DEFAULT FAIL raises CX_SY_DYN_CALL_ILLEGAL_METHOD
+    DATA lv_fail_caught TYPE string.
+    TRY.
+        DATA(lv_never) = lo_parent->opt_fail( ).
+        lv_fail_caught = lv_never.
+      CATCH cx_sy_dyn_call_illegal_method.
+        lv_fail_caught = 'CAUGHT_FAIL'.
+    ENDTRY.
+
+    out->write( |inst={ lv_is_g }/{ lv_is_p } tag={ lv_via_p }/{ lo_parent->mv_tag } work={ lv_work } stat={ lv_stat_after }| ).
+    out->write( |grand={ lv_grand_res } ev={ lo_lst->mv_log }| ).
+    out->write( |def={ lv_ign_ret }/{ lv_ign_out }/{ lv_fail_caught }| ).
+  ENDMETHOD.
+ENDCLASS.
+"#;
+        let (_, res) = run_wt1_adt("zcl_s2_intf.clas.abap", code);
+        assert!(
+            res.runtime_error.is_none(),
+            "unexpected runtime error: {:?}",
+            res.runtime_error
+        );
+        assert_eq!(
+            res.console.plain_text(),
+            "inst=X/X tag=alpha/beta work=child:7/cnt:25 stat=25\ngrand=GRAND_C:alpha ev=cls:beta;intf:beta;\ndef=0/0/CAUGHT_FAIL"
+        );
+
+        // Verify unimplemented mandatory method on transitive parent interface still emits OO_UNIMPLEMENTED_METHOD
+        let bad_code = r#"
+INTERFACE zif_req_base.
+  METHODS must_impl.
+  METHODS can_skip DEFAULT IGNORE.
+ENDINTERFACE.
+INTERFACE zif_req_sub.
+  INTERFACES zif_req_base.
+ENDINTERFACE.
+CLASS zcl_missing DEFINITION PUBLIC FINAL CREATE PUBLIC.
+  PUBLIC SECTION.
+    INTERFACES zif_req_sub.
+ENDCLASS.
+CLASS zcl_missing IMPLEMENTATION.
+ENDCLASS.
+"#;
+        let ws = lower_workspace(&[SourceFileInput {
+            name: "zcl_missing.clas.abap".into(),
+            content: bad_code.into(),
+        }]);
+        let unimpl: Vec<&str> = ws
+            .diagnostics
+            .iter()
+            .filter(|d| d.code == "OO_UNIMPLEMENTED_METHOD")
+            .map(|d| d.message.as_str())
+            .collect();
+        assert_eq!(
+            unimpl.len(),
+            1,
+            "expected exactly 1 unimplemented diag: {unimpl:?}"
+        );
+        assert!(unimpl[0].contains("ZIF_REQ_BASE~MUST_IMPL"));
+    }
+
+    #[test]
+    fn s2_wt1_clear_with_free_assign_casting_message_into_wait_assert_logpoint() {
+        let code = r#"
+CLASS zcl_s2_stmts DEFINITION PUBLIC FINAL CREATE PUBLIC.
+  PUBLIC SECTION.
+    INTERFACES if_oo_adt_classrun.
+ENDCLASS.
+
+CLASS zcl_s2_stmts IMPLEMENTATION.
+  METHOD if_oo_adt_classrun~main.
+    " 1. CLEAR ... WITH <val> [IN CHARACTER|BYTE MODE] & FREE
+    DATA lv_stars TYPE c LENGTH 5 VALUE 'hello'.
+    CLEAR lv_stars WITH '*'.
+    DATA lv_flag TYPE abap_bool VALUE abap_false.
+    CLEAR lv_flag WITH abap_true.
+    DATA lv_raw TYPE x LENGTH 3 VALUE '010203'.
+    CLEAR lv_raw WITH 'AB' IN BYTE MODE.
+    DATA lt_nums TYPE STANDARD TABLE OF i WITH EMPTY KEY.
+    APPEND 1 TO lt_nums.
+    APPEND 2 TO lt_nums.
+    FREE lt_nums.
+    DATA lv_n TYPE i VALUE 42.
+    FREE lv_n.
+
+    " 2. ASSIGN ... TO <fs> CASTING [TYPE <ty> | LIKE <var>]
+    TYPES: BEGIN OF ty_full,
+             code TYPE c LENGTH 6,
+           END OF ty_full.
+    TYPES: BEGIN OF ty_split,
+             p1 TYPE c LENGTH 2,
+             p2 TYPE c LENGTH 4,
+           END OF ty_split.
+    DATA(ls_full) = VALUE ty_full( code = 'AB1234' ).
+    ASSIGN ls_full TO FIELD-SYMBOL(<fs_split>) CASTING TYPE ty_split.
+    DATA(lv_before) = |{ <fs_split>-p1 }-{ <fs_split>-p2 }|.
+    <fs_split>-p1 = 'ZZ'.
+
+    DATA ls_like TYPE ty_split.
+    ASSIGN ls_full TO FIELD-SYMBOL(<fs_like>) CASTING LIKE ls_like.
+    DATA(lv_like_res) = |{ <fs_like>-p1 }:{ <fs_like>-p2 }|.
+
+    FIELD-SYMBOLS <fs_flat> TYPE c LENGTH 6.
+    ASSIGN ls_full TO <fs_flat> CASTING.
+
+    DATA lv_ab TYPE c LENGTH 2 VALUE 'AB'.
+    ASSIGN lv_ab TO FIELD-SYMBOL(<fs_hex>) CASTING TYPE x LENGTH 2.
+
+    " 3. Standalone MESSAGE ... INTO DATA(...) / FINAL(...) + sy-msg*
+    MESSAGE e001(zmsg) WITH 'ORD' '42' INTO DATA(lv_msg1).
+    DATA(lv_sy1) = |{ sy-msgid }/{ sy-msgty }/{ sy-msgno }/{ sy-msgv1 }/{ sy-msgv2 }|.
+    MESSAGE ID 'ZAPP' TYPE 'W' NUMBER '099' WITH 'WARN' INTO FINAL(lv_msg2).
+    DATA(lv_sy2) = |{ sy-msgid }/{ sy-msgty }/{ sy-msgno }/{ sy-msgv1 }|.
+
+    " 4. WAIT UP TO <n> SECONDS
+    sy-subrc = 4.
+    WAIT UP TO 1 SECONDS.
+    DATA(lv_wait_rc) = sy-subrc.
+
+    " 5. ASSERT [ID <group>] [CONDITION] <expr> & LOG-POINT
+    ASSERT lv_wait_rc = 0.
+    ASSERT ID zchk CONDITION lv_n = 0.
+    LOG-POINT ID zlog SUBKEY 'test' FIELDS lv_stars lv_n.
+
+    out->write( |clr={ lv_stars }/{ lv_flag }/{ lv_raw }/{ lines( lt_nums ) }/{ lv_n }| ).
+    out->write( |cast={ lv_before }->{ ls_full-code }/{ lv_like_res }/{ <fs_flat> }/{ <fs_hex> }| ).
+    out->write( |m1={ lv_msg1 } [{ lv_sy1 }] m2={ lv_msg2 } [{ lv_sy2 }] w={ lv_wait_rc }| ).
+  ENDMETHOD.
+ENDCLASS.
+"#;
+        let (_, res) = run_wt1_adt("zcl_s2_stmts.clas.abap", code);
+        assert!(
+            res.runtime_error.is_none(),
+            "unexpected runtime error: {:?}",
+            res.runtime_error
+        );
+        assert_eq!(
+            res.console.plain_text(),
+            "clr=*****/X/ABABAB/0/0\ncast=AB-1234->ZZ1234/ZZ:1234/ZZ1234/4142\nm1=E001(ZMSG): ORD 42 [ZMSG/E/001/ORD/42] m2=W099(ZAPP): WARN [ZAPP/W/099/WARN] w=0"
+        );
+    }
+
+    #[test]
+    fn s2_wt1_constructor_let_in_cond_switch_and_corresponding_nested_default() {
+        let code = r#"
+CLASS zcl_s2_ctors DEFINITION PUBLIC FINAL CREATE PUBLIC.
+  PUBLIC SECTION.
+    INTERFACES if_oo_adt_classrun.
+ENDCLASS.
+
+CLASS zcl_s2_ctors IMPLEMENTATION.
+  METHOD if_oo_adt_classrun~main.
+    " 1. COND #( LET ... IN WHEN ... THEN ... ELSE ... )
+    DATA(lv_cond) = COND string(
+      LET base = 10 bonus = base * 2 IN
+      WHEN bonus > 25 THEN 'high'
+      WHEN bonus = 20 THEN |exact:{ bonus }|
+      ELSE 'low'
+    ).
+
+    " 2. SWITCH #( LET ... IN <operand> WHEN ... THEN ... ELSE ... )
+    DATA(lv_sw) = SWITCH string(
+      LET code = 'B' prefix = 'tier_' IN
+      code
+      WHEN 'A' THEN prefix && '1'
+      WHEN 'B' THEN prefix && '2'
+      ELSE 'other'
+    ).
+
+    " 3. Nested CORRESPONDING sub-mappings & DEFAULT
+    TYPES: BEGIN OF ty_sub_src,
+             keep TYPE i,
+             b    TYPE string,
+           END OF ty_sub_src.
+    TYPES: BEGIN OF ty_src,
+             sub TYPE ty_sub_src,
+             d   TYPE string,
+             f   TYPE string,
+           END OF ty_src.
+    TYPES: BEGIN OF ty_sub_dst,
+             keep TYPE i,
+             a    TYPE string,
+           END OF ty_sub_dst.
+    TYPES: BEGIN OF ty_dst,
+             sub TYPE ty_sub_dst,
+             c   TYPE string,
+             e   TYPE string,
+           END OF ty_dst.
+
+    DATA(ls_src) = VALUE ty_src(
+      sub = VALUE #( keep = 7 b = 'inner_b' )
+      d   = ''
+      f   = 'present'
+    ).
+    DATA(ls_dst) = CORRESPONDING ty_dst(
+      ls_src
+      MAPPING ( sub = ( a = b ) )
+              c = d DEFAULT 'X'
+              e = f DEFAULT 'UNUSED'
+    ).
+
+    out->write( |cond={ lv_cond } sw={ lv_sw } corr={ ls_dst-sub-keep }/{ ls_dst-sub-a }/{ ls_dst-c }/{ ls_dst-e }| ).
+  ENDMETHOD.
+ENDCLASS.
+"#;
+        let (_, res) = run_wt1_adt("zcl_s2_ctors.clas.abap", code);
+        assert!(
+            res.runtime_error.is_none(),
+            "unexpected runtime error: {:?}",
+            res.runtime_error
+        );
+        assert_eq!(
+            res.console.plain_text(),
+            "cond=exact:20 sw=tier_2 corr=7/inner_b/X/present"
+        );
+    }
+
+    #[test]
+    fn s2_wt1_mesh_types_and_mesh_path_read_and_loop() {
+        let code = r#"
+CLASS zcl_s2_mesh DEFINITION PUBLIC FINAL CREATE PUBLIC.
+  PUBLIC SECTION.
+    INTERFACES if_oo_adt_classrun.
+ENDCLASS.
+
+CLASS zcl_s2_mesh IMPLEMENTATION.
+  METHOD if_oo_adt_classrun~main.
+    TYPES: BEGIN OF ty_flight,
+             carrid TYPE string,
+             connid TYPE string,
+           END OF ty_flight,
+           tt_flights TYPE STANDARD TABLE OF ty_flight WITH NON-UNIQUE KEY carrid connid.
+
+    TYPES: BEGIN OF ty_booking,
+             carrid  TYPE string,
+             connid  TYPE string,
+             bookid  TYPE i,
+             pass_id TYPE i,
+             price   TYPE i,
+           END OF ty_booking,
+           tt_bookings TYPE STANDARD TABLE OF ty_booking WITH NON-UNIQUE KEY carrid connid.
+
+    TYPES: BEGIN OF ty_passenger,
+             pass_id TYPE i,
+             name    TYPE string,
+           END OF ty_passenger,
+           tt_passengers TYPE STANDARD TABLE OF ty_passenger WITH NON-UNIQUE KEY pass_id.
+
+    TYPES: BEGIN OF MESH ty_travel_mesh,
+             flights    TYPE tt_flights
+               ASSOCIATION _to_bookings TO bookings ON carrid = carrid AND connid = connid,
+             bookings   TYPE tt_bookings
+               ASSOCIATION _to_passengers TO passengers ON pass_id = pass_id,
+             passengers TYPE tt_passengers,
+           END OF MESH ty_travel_mesh.
+
+    DATA ls_mesh TYPE ty_travel_mesh.
+    ls_mesh-flights = VALUE #(
+      ( carrid = 'LH' connid = '0400' )
+      ( carrid = 'UA' connid = '0900' )
+    ).
+    ls_mesh-bookings = VALUE #(
+      ( carrid = 'LH' connid = '0400' bookid = 101 pass_id = 1 price = 500 )
+      ( carrid = 'LH' connid = '0400' bookid = 102 pass_id = 2 price = 750 )
+      ( carrid = 'UA' connid = '0900' bookid = 201 pass_id = 3 price = 600 )
+    ).
+    ls_mesh-passengers = VALUE #(
+      ( pass_id = 1 name = 'Alice' )
+      ( pass_id = 2 name = 'Bob' )
+      ( pass_id = 3 name = 'Carol' )
+    ).
+
+    DATA(ls_fl) = ls_mesh-flights[ 1 ].
+
+    " 1. Single-row mesh path read expression + component access
+    DATA(ls_first_b) = ls_mesh-flights\_to_bookings[ ls_fl ].
+    DATA(lv_b1_price) = ls_mesh-flights\_to_bookings[ ls_fl ]-price.
+    DATA(ls_miss) = VALUE #( ls_mesh-flights\_to_bookings[ VALUE ty_flight( carrid = 'XX' connid = '0000' ) ] OPTIONAL ).
+
+    " 2. LOOP AT mesh path iterating all matching rows
+    DATA lv_sum TYPE i VALUE 0.
+    DATA lv_ids TYPE string.
+    LOOP AT ls_mesh-flights\_to_bookings[ ls_fl ] INTO DATA(ls_b).
+      lv_sum += ls_b-price.
+      lv_ids &&= |{ ls_b-bookid },|.
+    ENDLOOP.
+
+    " 3. Chained 2-hop mesh path: flights -> bookings -> passengers
+    DATA lv_names TYPE string.
+    LOOP AT ls_mesh-flights\_to_bookings[ ls_fl ]\_to_passengers[ ] INTO DATA(ls_p).
+      lv_names &&= |{ ls_p-name },|.
+    ENDLOOP.
+
+    out->write( |first={ ls_first_b-bookid }/{ lv_b1_price } miss={ ls_miss-bookid } sum={ lv_sum } ids={ lv_ids } names={ lv_names }| ).
+  ENDMETHOD.
+ENDCLASS.
+"#;
+        let (_, res) = run_wt1_adt("zcl_s2_mesh.clas.abap", code);
+        assert!(
+            res.runtime_error.is_none(),
+            "unexpected runtime error: {:?}",
+            res.runtime_error
+        );
+        assert_eq!(
+            res.console.plain_text(),
+            "first=101/500 miss=0 sum=1250 ids=101,102, names=Alice,Bob,"
+        );
+    }
 }

@@ -211,8 +211,19 @@ impl<'a> MethodSlotTable<'a> {
                     self.record_local_type(name, inferred);
                 }
             }
-            HirStmtKind::AssignFieldSymbol { target, .. } | HirStmtKind::Clear(target) => {
+            HirStmtKind::AssignFieldSymbol { target, cast, .. } => {
                 self.collect_place(target);
+                if let Some(abap_cloud_hir::AssignCast::Like(e)) = cast {
+                    self.collect_expr(e);
+                }
+            }
+            HirStmtKind::Clear {
+                target, with_val, ..
+            } => {
+                self.collect_place(target);
+                if let Some(w) = with_val {
+                    self.collect_expr(w);
+                }
             }
             HirStmtKind::AssignComponent {
                 component,
@@ -845,6 +856,44 @@ impl<'a> MethodSlotTable<'a> {
             HirStmtKind::RaiseEntityEvent { from_expr, .. } => {
                 self.collect_expr(from_expr);
             }
+            HirStmtKind::GetBit {
+                pos,
+                source,
+                target,
+            } => {
+                self.collect_expr(pos);
+                self.collect_expr(source);
+                self.collect_place(target);
+            }
+            HirStmtKind::SetBit { pos, target, value } => {
+                self.collect_expr(pos);
+                self.collect_place(target);
+                if let Some(v) = value {
+                    self.collect_expr(v);
+                }
+            }
+            HirStmtKind::Message { spec, into_target } => {
+                if let RaiseMessageSpec::Explicit {
+                    msg_id,
+                    msg_ty,
+                    msg_no,
+                    with_args,
+                } = spec.as_ref()
+                {
+                    self.collect_expr(msg_id);
+                    self.collect_expr(msg_ty);
+                    self.collect_expr(msg_no);
+                    for w in with_args {
+                        self.collect_expr(w);
+                    }
+                }
+                if let Some(t) = into_target {
+                    self.collect_place(t);
+                }
+            }
+            HirStmtKind::Wait(e) => {
+                self.collect_expr(e);
+            }
             HirStmtKind::DeclareFieldSymbol { .. }
             | HirStmtKind::UnassignFieldSymbol { .. }
             | HirStmtKind::Exit
@@ -854,6 +903,7 @@ impl<'a> MethodSlotTable<'a> {
             | HirStmtKind::EmlRollback
             | HirStmtKind::CommitWork
             | HirStmtKind::RollbackWork
+            | HirStmtKind::LogPoint
             | HirStmtKind::BreakPoint => {}
         }
     }
@@ -1058,6 +1108,7 @@ impl<'a> MethodSlotTable<'a> {
                 base,
                 source,
                 lookup_from,
+                mappings,
                 ..
             } => {
                 if let Some(b) = base {
@@ -1067,6 +1118,7 @@ impl<'a> MethodSlotTable<'a> {
                 if let Some(lf) = lookup_from {
                     self.collect_expr(lf);
                 }
+                self.collect_corresponding_mappings(mappings);
             }
             HirExpr::ConstructorFilter {
                 table,
@@ -1161,6 +1213,24 @@ impl<'a> MethodSlotTable<'a> {
                 }
                 self.collect_expr(body);
             }
+            HirExpr::MeshPath {
+                base,
+                source_row,
+                extra_keys,
+                default,
+                ..
+            } => {
+                self.collect_expr(base);
+                if let Some(sr) = source_row {
+                    self.collect_expr(sr);
+                }
+                for (_, v) in extra_keys {
+                    self.collect_expr(v);
+                }
+                if let Some(d) = default {
+                    self.collect_expr(d);
+                }
+            }
             HirExpr::Literal(_)
             | HirExpr::Var(_)
             | HirExpr::StaticMember { .. }
@@ -1168,6 +1238,43 @@ impl<'a> MethodSlotTable<'a> {
             | HirExpr::IsSupplied { .. } => {}
         }
     }
+
+    fn collect_corresponding_mappings(
+        &mut self,
+        mappings: &[abap_cloud_hir::CorrespondingMapping],
+    ) {
+        for m in mappings {
+            if let Some(def_e) = &m.default_expr {
+                self.collect_expr(def_e);
+            }
+            if !m.nested.is_empty() {
+                self.collect_corresponding_mappings(&m.nested);
+            }
+        }
+    }
+}
+
+fn expand_transitive_interfaces(
+    direct: &[String],
+    intf_map: &HashMap<String, &abap_cloud_hir::HirInterface>,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut stack: Vec<String> = direct.iter().rev().cloned().collect();
+    while let Some(iname) = stack.pop() {
+        if !seen.insert(iname.clone()) {
+            continue;
+        }
+        out.push(iname.clone());
+        if let Some(idef) = intf_map.get(&iname) {
+            for p in idef.interfaces.iter().rev() {
+                if !seen.contains(p) {
+                    stack.push(p.clone());
+                }
+            }
+        }
+    }
+    out
 }
 
 #[must_use]
@@ -1175,19 +1282,29 @@ pub fn compile_workspace(ws: &HirWorkspace) -> CompiledProgram {
     let mut classes = HashMap::new();
     let mut class_order = Vec::new();
 
-    // Merge interface constants/types into implementing classes so `zif_foo~c_val` & `c_val` resolve cleanly
+    // Merge interface attributes/constants/types (including transitively composed parent interfaces)
+    // into implementing classes so `zif_foo~mv_attr`, `zif_foo~c_val`, & `c_val` resolve cleanly.
     let intf_map: HashMap<String, _> = ws.interfaces.iter().map(|i| (i.name.clone(), i)).collect();
 
     for hcls in &ws.classes {
         let mut attributes = hcls.attributes.clone();
         let mut types = hcls.types.clone();
 
-        for iname in &hcls.interfaces {
-            if let Some(intf) = intf_map.get(iname) {
+        for iname in expand_transitive_interfaces(&hcls.interfaces, &intf_map) {
+            if let Some(intf) = intf_map.get(&iname) {
+                for a in &intf.attributes {
+                    let mut qual = a.clone();
+                    qual.name = format!("{iname}~{}", a.name);
+                    if !attributes.iter().any(|x| x.name == qual.name) {
+                        attributes.push(qual);
+                    }
+                }
                 for c in &intf.constants {
                     let mut qual = c.clone();
                     qual.name = format!("{iname}~{}", c.name);
-                    attributes.push(qual);
+                    if !attributes.iter().any(|x| x.name == qual.name) {
+                        attributes.push(qual);
+                    }
                     if !attributes.iter().any(|a| a.name == c.name) {
                         attributes.push(c.clone());
                     }
@@ -1281,6 +1398,7 @@ pub fn compile_workspace(ws: &HirWorkspace) -> CompiledProgram {
         ui_metadata: ws.ui_metadata.clone(),
         extra_tables: ws.extra_tables.clone(),
         global_types: ws.global_types.clone(),
+        mesh_associations: ws.mesh_associations.clone(),
     }
 }
 
@@ -2353,7 +2471,11 @@ impl<'s, 'a> ChunkBuilder<'s, 'a> {
                     self.chunk.emit(Op::ExecStmt(sidx), loc.clone());
                 }
             }
-            HirStmtKind::AssignFieldSymbol { fs_name, target } => {
+            HirStmtKind::AssignFieldSymbol {
+                fs_name,
+                target,
+                cast: None,
+            } => {
                 let fs_name_idx = self.intern_name(fs_name);
                 let pidx = self.add_place(target.clone());
                 self.chunk.emit(
@@ -2364,6 +2486,11 @@ impl<'s, 'a> ChunkBuilder<'s, 'a> {
                     loc.clone(),
                 );
             }
+            HirStmtKind::AssignFieldSymbol { cast: Some(_), .. } => {
+                let sidx = self.chunk.stmts.len() as u32;
+                self.chunk.stmts.push(stmt.kind.clone());
+                self.chunk.emit(Op::ExecStmt(sidx), loc.clone());
+            }
             HirStmtKind::UnassignFieldSymbol { fs_name } => {
                 let fs_name_idx = self.intern_name(fs_name);
                 self.chunk.emit(Op::UnassignFs(fs_name_idx), loc.clone());
@@ -2372,7 +2499,11 @@ impl<'s, 'a> ChunkBuilder<'s, 'a> {
                 self.emit_expr(expr, loc);
                 self.chunk.emit(Op::Pop, loc.clone());
             }
-            HirStmtKind::Clear(place) => {
+            HirStmtKind::Clear {
+                target: place,
+                with_val: None,
+                ..
+            } => {
                 if let HirPlace::Ident { name, .. } = place
                     && !name.starts_with('<')
                     && let Some(slot) = self.slots.get(name)
@@ -2382,6 +2513,13 @@ impl<'s, 'a> ChunkBuilder<'s, 'a> {
                     let pidx = self.add_place(place.clone());
                     self.chunk.emit(Op::ClearPlace(pidx), loc.clone());
                 }
+            }
+            HirStmtKind::Clear {
+                with_val: Some(_), ..
+            } => {
+                let sidx = self.chunk.stmts.len() as u32;
+                self.chunk.stmts.push(stmt.kind.clone());
+                self.chunk.emit(Op::ExecStmt(sidx), loc.clone());
             }
             HirStmtKind::If {
                 branches,

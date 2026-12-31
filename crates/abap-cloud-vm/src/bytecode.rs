@@ -7,8 +7,9 @@ use std::rc::Rc;
 use abap_cloud_hir::{
     AssignOp, AtBreakKind, BinOp, CdsViewDef, DclRoleDef, DdicTableSchema, ExecutionMode,
     HirAttrDecl, HirExpr, HirInterface, HirLoopAt, HirMethodSig, HirPlace, HirSelect, HirStmtKind,
-    RapBdef, ServiceDefinition, SourceLoc, TemplateAlign, TemplateCase, TemplateDateFormat,
-    TemplateNumberFormat, TemplateTimeFormat, TemplateTimestampFormat, UnaryOp, Visibility,
+    MeshAssociation, RapBdef, ServiceDefinition, SourceLoc, TemplateAlign, TemplateCase,
+    TemplateDateFormat, TemplateNumberFormat, TemplateTimeFormat, TemplateTimestampFormat, UnaryOp,
+    Visibility,
 };
 use abap_cloud_value::{AbapType, AbapValue};
 
@@ -341,6 +342,7 @@ pub struct CompiledProgram {
     pub ui_metadata: HashMap<String, abap_cloud_hir::EntityUiMetadata>,
     pub extra_tables: Vec<DdicTableSchema>,
     pub global_types: HashMap<String, AbapType>,
+    pub mesh_associations: HashMap<String, Vec<MeshAssociation>>,
 }
 
 impl CompiledProgram {

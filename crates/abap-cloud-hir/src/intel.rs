@@ -617,8 +617,16 @@ fn infer_stmts_symbols(stmts: &[HirStmt], ws: &HirWorkspace, env: &mut MethodEnv
                     },
                 );
             }
-            HirStmtKind::AssignFieldSymbol { fs_name, target } => {
-                let ty = infer_place_static_type(target, env);
+            HirStmtKind::AssignFieldSymbol {
+                fs_name,
+                target,
+                cast,
+            } => {
+                let ty = match cast {
+                    Some(crate::model::AssignCast::Type(cty)) => cty.clone(),
+                    Some(crate::model::AssignCast::Like(e)) => infer_expr_type(e, ws, env),
+                    _ => infer_place_static_type(target, env),
+                };
                 env.symbols.insert(
                     fs_name.clone(),
                     SymbolEntry {
@@ -1341,6 +1349,23 @@ fn infer_expr_type(expr: &HirExpr, ws: &HirWorkspace, env: &MethodEnv) -> AbapTy
         },
         HirExpr::Throw { .. } => AbapType::Any,
         HirExpr::Let { body, .. } => infer_expr_type(body, ws, env),
+        HirExpr::MeshPath { base, assoc, .. } => {
+            if let HirExpr::Field {
+                base: mesh_base,
+                field,
+            } = base.as_ref()
+                && let AbapType::Struct(st) = infer_expr_type(mesh_base, ws, env)
+                && let Some(mname) = st.name.as_deref()
+                && let Some(assocs) = ws.mesh_associations.get(mname)
+                && let Some(ma) = assocs.iter().find(|a| {
+                    a.source_node.eq_ignore_ascii_case(field) && a.name.eq_ignore_ascii_case(assoc)
+                })
+                && let Some(AbapType::Table(tt)) = st.field_type(&ma.target_node)
+            {
+                return tt.row_type.clone();
+            }
+            AbapType::Any
+        }
     }
 }
 
