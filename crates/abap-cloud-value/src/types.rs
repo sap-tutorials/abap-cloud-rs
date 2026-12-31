@@ -286,9 +286,7 @@ impl AbapType {
             (actual, Self::Generic(GenericKind::IndexTable)) => match actual {
                 Self::Table(t) => matches!(t.kind, TableKind::Standard | TableKind::Sorted),
                 Self::Generic(
-                    GenericKind::IndexTable
-                    | GenericKind::StandardTable
-                    | GenericKind::SortedTable,
+                    GenericKind::IndexTable | GenericKind::StandardTable | GenericKind::SortedTable,
                 ) => true,
                 _ => false,
             },

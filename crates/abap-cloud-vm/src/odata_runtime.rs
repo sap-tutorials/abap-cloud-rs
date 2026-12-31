@@ -16,9 +16,10 @@ use std::fmt::Write as _;
 use std::rc::Rc;
 
 use abap_cloud_hir::{
-    BinOp, CdsAssociation, DclCompareOp, DclRule, DclValue, EmlModifyOp, EntityUiMetadata,
-    HirEmlCommit, HirEmlModify, HirExpr, HirPlace, QueryPlan, RapBdef, RapEntityBehavior,
-    SelectItem, ServiceDefinition, SourceLoc, SqlCond, SqlExpr, SqlSource, SqlSourceKind,
+    AccessControlCheck, BinOp, CdsAssociation, DclCompareOp, DclReplacingRule, DclRule, DclValue,
+    EmlModifyOp, EmlReadOp, EntityUiMetadata, HirEmlCommit, HirEmlModify, HirEmlRead, HirExpr,
+    HirPlace, QueryPlan, RapBdef, RapEntityBehavior, SelectItem, ServiceDefinition, SourceLoc,
+    SqlCond, SqlExpr, SqlSource, SqlSourceKind,
 };
 use abap_cloud_value::{
     AbapType, AbapValue, ItabData, StructType, StructValue, TableKind, TableType,
@@ -327,6 +328,45 @@ impl CompiledProgram {
 // ─── 1. CDS DCL Row-Level Authorization Evaluator ────────────────────────────
 
 impl Vm<'_> {
+    fn preferred_etag_fields(&self, entity_upper: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        if let Some((_, eb)) = self.program.find_bdef_entity(entity_upper) {
+            if let Some(em) = &eb.etag_master {
+                out.push(em.clone());
+            }
+            if let Some(te) = &eb.total_etag
+                && !out.iter().any(|f| f.eq_ignore_ascii_case(te))
+            {
+                out.push(te.clone());
+            }
+        }
+        out
+    }
+
+    fn odata_entity_etag(&self, entity_upper: &str, row: &StructValue) -> String {
+        let pref = self.preferred_etag_fields(entity_upper);
+        compute_entity_etag_with_preferred(row, &pref)
+    }
+
+    fn check_odata_if_match(
+        &self,
+        entity_upper: &str,
+        headers: &HashMap<String, String>,
+        row: &StructValue,
+    ) -> Option<HttpResponseData> {
+        let if_match = get_header_ci(headers, "If-Match")?;
+        let current = self.odata_entity_etag(entity_upper, row);
+        if etag_matches(if_match, &current) {
+            None
+        } else {
+            Some(odata_error_response(
+                412,
+                "ODATA_PRECONDITION_FAILED",
+                "ETag mismatch: entity has been modified concurrently",
+            ))
+        }
+    }
+
     /// Evaluate all CDS DCL roles (`DEFINE ROLE`) targeting `entity_upper` against `row`.
     /// - If NO DCL role targets `entity_upper`, returns `true` (unrestricted / `#NOT_REQUIRED`).
     /// - If one or more DCL roles target `entity_upper`, returns `true` iff AT LEAST ONE role grants access.
@@ -342,17 +382,24 @@ impl Vm<'_> {
         row: &StructValue,
         visited: &mut HashSet<String>,
     ) -> bool {
+        let ent_up = entity_upper.to_ascii_uppercase();
+        if let Some(cv) = self.program.cds_views.get(&ent_up) {
+            match cv.access_control_check {
+                AccessControlCheck::NotRequired | AccessControlCheck::NotAllowed => return true,
+                AccessControlCheck::PrivilegedOnly => return false,
+                AccessControlCheck::Check => {}
+            }
+        }
         let matching: Vec<DclRule> = self
             .program
             .dcl_roles
             .iter()
-            .filter(|r| r.target_entity.eq_ignore_ascii_case(entity_upper))
+            .filter(|r| r.target_entity.eq_ignore_ascii_case(&ent_up))
             .map(|r| r.rule.clone())
             .collect();
         if matching.is_empty() {
             return true;
         }
-        let ent_up = entity_upper.to_ascii_uppercase();
         if !visited.insert(ent_up.clone()) {
             return true;
         }
@@ -599,8 +646,37 @@ impl Vm<'_> {
                 fields,
                 aspect_name,
             } => self.eval_custom_aspect(current_entity, row, fields, aspect_name, visited),
-            DclRule::InheritFromEntity { entity_name, .. } => {
-                self.eval_dcl_entity(entity_name, row, visited)
+            DclRule::InheritFromEntity {
+                entity_name,
+                replacing,
+                default_grant,
+            } => {
+                let target_up = entity_name.to_ascii_uppercase();
+                let inherited: Vec<DclRule> = self
+                    .program
+                    .dcl_roles
+                    .iter()
+                    .filter(|r| r.target_entity.eq_ignore_ascii_case(&target_up))
+                    .map(|r| r.rule.clone())
+                    .collect();
+                if inherited.is_empty() {
+                    return default_grant.unwrap_or(true);
+                }
+                if !visited.insert(target_up.clone()) {
+                    return true;
+                }
+                let granted = if replacing.is_empty() {
+                    inherited
+                        .iter()
+                        .any(|r| self.eval_dcl_rule(current_entity, r, row, visited))
+                } else {
+                    inherited.iter().any(|r| {
+                        let rewritten = rewrite_dcl_rule_with_replacing(r, replacing);
+                        self.eval_dcl_rule(current_entity, &rewritten, row, visited)
+                    })
+                };
+                visited.remove(&target_up);
+                granted
             }
             DclRule::And { lhs, rhs } => {
                 self.eval_dcl_rule(current_entity, lhs, row, visited)
@@ -1219,10 +1295,12 @@ impl Vm<'_> {
 
             if let Some((_, eb)) = bdef_ent {
                 for act in &eb.actions {
-                    if matches!(
-                        act.name.as_str(),
-                        "EDIT" | "ACTIVATE" | "DISCARD" | "RESUME" | "PREPARE"
-                    ) {
+                    if act.is_internal
+                        || matches!(
+                            act.name.as_str(),
+                            "EDIT" | "ACTIVATE" | "DISCARD" | "RESUME" | "PREPARE"
+                        )
+                    {
                         continue;
                     }
                     let _ = writeln!(
@@ -1230,9 +1308,14 @@ impl Vm<'_> {
                         r#"      <Action Name="{}" IsBound="true">"#,
                         act.name
                     );
+                    let binding_ty = if act.is_static {
+                        format!("Collection({ns}.{type_name})")
+                    } else {
+                        format!("{ns}.{type_name}")
+                    };
                     let _ = writeln!(
                         actions_xml,
-                        r#"        <Parameter Name="_it" Type="{ns}.{type_name}"/>"#
+                        r#"        <Parameter Name="_it" Type="{binding_ty}"/>"#
                     );
                     if let Some(pe) = &act.param_entity
                         && let Some(AbapType::Struct(pst)) = self.program.global_types.get(pe)
@@ -1251,6 +1334,55 @@ impl Vm<'_> {
                         r#"        <ReturnType Type="{ns}.{type_name}"/>"#
                     );
                     let _ = writeln!(actions_xml, r#"      </Action>"#);
+                }
+                for func in &eb.functions {
+                    if func.is_internal {
+                        continue;
+                    }
+                    let _ = writeln!(
+                        actions_xml,
+                        r#"      <Function Name="{}" IsBound="true">"#,
+                        func.name
+                    );
+                    let binding_ty = if func.is_static {
+                        format!("Collection({ns}.{type_name})")
+                    } else {
+                        format!("{ns}.{type_name}")
+                    };
+                    let _ = writeln!(
+                        actions_xml,
+                        r#"        <Parameter Name="_it" Type="{binding_ty}"/>"#
+                    );
+                    if let Some(pe) = &func.parameter_entity
+                        && let Some(AbapType::Struct(pst)) = self.program.global_types.get(pe)
+                    {
+                        for pf in &pst.fields {
+                            let _ = writeln!(
+                                actions_xml,
+                                r#"        <Parameter Name="{}" Type="{}"/>"#,
+                                pf.name.to_ascii_lowercase(),
+                                abap_type_to_edm(&pf.ty)
+                            );
+                        }
+                    }
+                    let ret_inner = if func.result_self {
+                        format!("{ns}.{type_name}")
+                    } else if let Some(re) = &func.result_entity {
+                        format!("{ns}.{re}Type")
+                    } else {
+                        format!("{ns}.{type_name}")
+                    };
+                    let is_many = func
+                        .result_cardinality
+                        .as_deref()
+                        .is_some_and(|c| c.contains('*'));
+                    let ret_ty = if is_many {
+                        format!("Collection({ret_inner})")
+                    } else {
+                        ret_inner
+                    };
+                    let _ = writeln!(actions_xml, r#"        <ReturnType Type="{ret_ty}"/>"#);
+                    let _ = writeln!(actions_xml, r#"      </Function>"#);
                 }
                 if with_draft {
                     for d_act in [
@@ -1664,6 +1796,7 @@ impl Vm<'_> {
         let expanded_data = self.preload_expand_targets(entity_upper, &expand_specs);
         let feat_flags = self.compute_odata_row_features(entity_upper, &paged);
 
+        let pref_etag = self.preferred_etag_fields(entity_upper);
         let value: Vec<serde_json::Value> = paged
             .iter()
             .zip(feat_flags)
@@ -1672,7 +1805,9 @@ impl Vm<'_> {
                 if let serde_json::Value::Object(map) = &mut jv {
                     map.insert(
                         "@odata.etag".into(),
-                        serde_json::Value::String(compute_entity_etag(r)),
+                        serde_json::Value::String(compute_entity_etag_with_preferred(
+                            r, &pref_etag,
+                        )),
                     );
                 }
                 attach_expanded_fields(&mut jv, r, &expanded_data, ui2);
@@ -1733,7 +1868,7 @@ impl Vm<'_> {
             );
         };
 
-        let current_etag = compute_entity_etag(&found_entry.0);
+        let current_etag = self.odata_entity_etag(entity_upper, &found_entry.0);
         if let Some(inm) = get_header_ci(headers, "If-None-Match")
             && etag_matches(inm, &current_etag)
         {
@@ -1942,7 +2077,7 @@ impl Vm<'_> {
             store_mut.rows.push((*sv).clone());
         }
         let disp = self.program.resolve_field_display_names(entity_upper);
-        let etag = compute_entity_etag(&sv);
+        let etag = self.odata_entity_etag(entity_upper, &sv);
         let mut obj = match serialize_odata_row(&sv, None, &disp, key_mode.as_ui2_mode()) {
             serde_json::Value::Object(m) => m,
             _ => serde_json::Map::new(),
@@ -2006,7 +2141,7 @@ impl Vm<'_> {
                 &format!("Entity `{alias}` not found or not authorized"),
             );
         };
-        if let Some(resp) = check_if_match_header(headers, &existing_entry.0) {
+        if let Some(resp) = self.check_odata_if_match(entity_upper, headers, &existing_entry.0) {
             return resp;
         }
 
@@ -2118,7 +2253,7 @@ impl Vm<'_> {
             }
             let updated = row_mut.clone();
             let disp = self.program.resolve_field_display_names(entity_upper);
-            let etag = compute_entity_etag(&updated);
+            let etag = self.odata_entity_etag(entity_upper, &updated);
             let mut obj = match serialize_odata_row(&updated, None, &disp, key_mode.as_ui2_mode()) {
                 serde_json::Value::Object(m) => m,
                 _ => serde_json::Map::new(),
@@ -2158,7 +2293,7 @@ impl Vm<'_> {
                 "Entity not found or not authorized",
             );
         };
-        if let Some(resp) = check_if_match_header(headers, &existing_entry.0) {
+        if let Some(resp) = self.check_odata_if_match(entity_upper, headers, &existing_entry.0) {
             return resp;
         }
 
@@ -2311,7 +2446,7 @@ impl Vm<'_> {
                 &format!("Entity `{alias}` not found or not authorized"),
             );
         };
-        if let Some(resp) = check_if_match_header(headers, &existing_entry.0) {
+        if let Some(resp) = self.check_odata_if_match(entity_upper, headers, &existing_entry.0) {
             return resp;
         }
 
@@ -2668,12 +2803,188 @@ impl Vm<'_> {
             (Vec::new(), false)
         };
 
-        // 1. Check RAP BDEF action/function handler (read-only: `commit_active = false`)
+        // 1. Check RAP BDEF `function` definitions (`READ ENTITIES ... EXECUTE <func>`) first,
+        //    then read-only action definitions (`commit_active = false`)
         if let Some((bdef, eb)) = self
             .program
             .find_bdef_entity(entity_upper)
             .map(|(b, e)| (b.clone(), e.clone()))
         {
+            if let Some(fn_def) = eb
+                .functions
+                .iter()
+                .find(|f| f.name.eq_ignore_ascii_case(func_short))
+                .cloned()
+            {
+                if bdef.with_draft {
+                    self.hydrate_drafts_from_db(&eb);
+                }
+                let root = bdef.root_entity.clone();
+                let bdef_alias = eb.alias.clone();
+                let imp_row_ty = self.resolve_action_import_row_type(&eb, &fn_def.name);
+                let failed_ty = Rc::clone(&bdef.failed_response_type);
+                let reported_ty = Rc::clone(&bdef.reported_response_type);
+                let loc = SourceLoc::synthetic(entity_upper);
+
+                let mut key_obj: serde_json::Map<String, serde_json::Value> = key_pairs
+                    .iter()
+                    .map(|(k, v)| (k.clone(), serde_json::Value::String(v.clone())))
+                    .collect();
+                if target_is_draft {
+                    key_obj.insert("%IS_DRAFT".into(), serde_json::Value::String("01".into()));
+                }
+                if !func_params.is_empty() {
+                    let pmap: serde_json::Map<String, serde_json::Value> =
+                        func_params.clone().into_iter().collect();
+                    key_obj.insert("%PARAM".into(), serde_json::Value::Object(pmap));
+                }
+                let imp_val = json_to_abap_value(
+                    &serde_json::Value::Object(key_obj),
+                    &AbapType::Struct(Rc::clone(&imp_row_ty)),
+                );
+                let tab_ty = Rc::new(TableType {
+                    kind: TableKind::Standard,
+                    row_type: AbapType::Struct(imp_row_ty),
+                    key_fields: Vec::new(),
+                    unique: false,
+                    secondary_keys: Vec::new(),
+                });
+                let mut itab = ItabData::new(tab_ty);
+                let _ = itab.append(imp_val);
+
+                let mut locals: HashMap<String, AbapValue> = HashMap::new();
+                locals.insert(
+                    "__ODATA_FUNC_RESULT".into(),
+                    AbapValue::Table(Rc::new(ItabData::new(Rc::new(TableType {
+                        kind: TableKind::Standard,
+                        row_type: AbapType::Any,
+                        key_fields: Vec::new(),
+                        unique: false,
+                        secondary_keys: Vec::new(),
+                    })))),
+                );
+                locals.insert(
+                    "__ODATA_FAILED".into(),
+                    AbapValue::initial_for(&AbapType::Struct(failed_ty)),
+                );
+                locals.insert(
+                    "__ODATA_REPORTED".into(),
+                    AbapValue::initial_for(&AbapType::Struct(reported_ty)),
+                );
+                self.push_host_frame("__ODATA_FUNC", locals, loc.clone());
+
+                let eml_read = HirEmlRead {
+                    root_bdef: Some(root),
+                    in_local_mode: false,
+                    privileged: false,
+                    forwarding_privileged: false,
+                    with_changes: false,
+                    dynamic_ops: None,
+                    reads: vec![EmlReadOp {
+                        entity: bdef_alias,
+                        entity_expr: None,
+                        by_assoc: None,
+                        execute_function: Some(fn_def.name.clone()),
+                        fields: None,
+                        with_changes: false,
+                        keys: HirExpr::Literal(AbapValue::Table(Rc::new(itab))),
+                        result_target: Some(ident_place("__ODATA_FUNC_RESULT")),
+                        link_target: None,
+                    }],
+                    failed_target: Some(ident_place("__ODATA_FAILED")),
+                    reported_target: Some(ident_place("__ODATA_REPORTED")),
+                };
+                let read_res = self.exec_eml_read(&eml_read, &loc);
+                let frame_out = self.frames.pop();
+                if let Err(sig) = read_res {
+                    let err = self.signal_to_runtime_error(sig);
+                    return odata_error_response(500, &err.exception_class, &err.message);
+                }
+                let disp = self.program.resolve_field_display_names(entity_upper);
+                let ui2 = key_mode.as_ui2_mode();
+                if let Some(f) = frame_out {
+                    let failed_val = f.get_local("__ODATA_FAILED");
+                    let reported_val = f.get_local("__ODATA_REPORTED");
+                    if let Some(fv) = failed_val
+                        && rap_response_non_empty(fv)
+                    {
+                        let mut details = Vec::new();
+                        if let Some(rv) = reported_val {
+                            collect_rap_reported_details(rv, &disp, ui2, &mut details);
+                        }
+                        let msg = details
+                            .first()
+                            .and_then(|d| d.get("message").and_then(serde_json::Value::as_str))
+                            .map(str::to_string)
+                            .unwrap_or_else(|| "RAP function failed".into());
+                        return odata_error_response_with_details(
+                            400,
+                            "RAP_FUNCTION_FAILED",
+                            &msg,
+                            details,
+                        );
+                    }
+                    let mut sap_msgs = Vec::new();
+                    if let Some(rv) = reported_val {
+                        collect_sap_messages(rv, &disp, ui2, &mut sap_msgs);
+                    }
+                    let result_json = match f.get_local("__ODATA_FUNC_RESULT") {
+                        Some(AbapValue::Table(t)) => {
+                            let is_many = fn_def
+                                .result_cardinality
+                                .as_deref()
+                                .is_some_and(|c| c.contains('*'));
+                            let items: Vec<serde_json::Value> = t
+                                .rows
+                                .iter()
+                                .map(|r| {
+                                    if let AbapValue::Struct(sv) = r
+                                        && let Some(p) = sv.get("%PARAM")
+                                    {
+                                        return abap_to_json_value(p, ui2, false);
+                                    }
+                                    abap_to_json_value(r, ui2, false)
+                                })
+                                .collect();
+                            if !is_many && items.len() == 1 {
+                                let mut obj = match items.into_iter().next().unwrap() {
+                                    serde_json::Value::Object(m) => m,
+                                    other => {
+                                        let mut m = serde_json::Map::new();
+                                        m.insert("value".into(), other);
+                                        m
+                                    }
+                                };
+                                obj.insert(
+                                    "@odata.context".into(),
+                                    serde_json::Value::String(format!(
+                                        "$metadata#{alias}/{}",
+                                        fn_def.name
+                                    )),
+                                );
+                                serde_json::Value::Object(obj)
+                            } else {
+                                serde_json::json!({
+                                    "@odata.context": format!("$metadata#{alias}/{}", fn_def.name),
+                                    "value": items,
+                                })
+                            }
+                        }
+                        Some(other) => serde_json::json!({
+                            "@odata.context": format!("$metadata#{alias}/{}", fn_def.name),
+                            "value": abap_to_json_value(other, ui2, false),
+                        }),
+                        None => serde_json::json!({
+                            "@odata.context": format!("$metadata#{alias}/{}", fn_def.name),
+                            "value": [],
+                        }),
+                    };
+                    let mut resp = odata_json_response(200, result_json);
+                    attach_sap_messages_header(&mut resp, &sap_msgs);
+                    return resp;
+                }
+            }
+
             if let Some(act_def) = eb
                 .actions
                 .iter()
@@ -2700,7 +3011,7 @@ impl Vm<'_> {
                 }
                 if !func_params.is_empty() {
                     let pmap: serde_json::Map<String, serde_json::Value> =
-                        func_params.into_iter().collect();
+                        func_params.clone().into_iter().collect();
                     key_obj.insert("%PARAM".into(), serde_json::Value::Object(pmap));
                 }
                 let imp_val = json_to_abap_value(
@@ -3147,7 +3458,7 @@ impl Vm<'_> {
         {
             let feats = self.compute_odata_row_features(entity_upper, std::slice::from_ref(&entry));
             let (row, is_active, has_active, has_draft) = entry;
-            let etag = compute_entity_etag(&row);
+            let etag = self.odata_entity_etag(entity_upper, &row);
             let mut row_jv = serialize_odata_row(&row, None, &disp, ui2);
             attach_draft_and_feature_fields(
                 &mut row_jv,
@@ -3425,10 +3736,115 @@ fn merge_deep_child_spec(list: &mut Vec<DeepInsertChildSpec>, incoming: DeepInse
     }
 }
 
+/// Rewrite a DCL field/association path according to `REPLACING { ... }` rules.
+fn rewrite_dcl_field_with_replacing(field: &str, replacing: &[DclReplacingRule]) -> String {
+    let field_up = field.trim().to_ascii_uppercase();
+    // 1. Exact or leading-segment element replacement (`ELEMENT AgencyId WITH MyAgencyId`)
+    for r in replacing {
+        let target_up = r.target.trim().to_ascii_uppercase();
+        let repl_up = r.replacement.trim().to_ascii_uppercase();
+        if target_up == "ROOT" {
+            continue;
+        }
+        if field_up == target_up {
+            return repl_up;
+        }
+        if let Some(rest) = field_up.strip_prefix(&format!("{target_up}.")) {
+            return format!("{repl_up}.{rest}");
+        }
+    }
+    // 2. `ROOT WITH _Assoc` prefixes root-level fields with `_Assoc.`
+    for r in replacing {
+        if r.target.trim().eq_ignore_ascii_case("ROOT") {
+            let repl_up = r.replacement.trim().to_ascii_uppercase();
+            if !repl_up.is_empty() {
+                return format!("{repl_up}.{field_up}");
+            }
+        }
+    }
+    field_up
+}
+
+fn rewrite_dcl_rule_with_replacing(rule: &DclRule, replacing: &[DclReplacingRule]) -> DclRule {
+    match rule {
+        DclRule::AllowAll => DclRule::AllowAll,
+        DclRule::DenyAll => DclRule::DenyAll,
+        DclRule::Compare {
+            field, op, value, ..
+        } => {
+            let new_field = rewrite_dcl_field_with_replacing(field, replacing);
+            let path = new_field.split('.').map(str::to_string).collect();
+            DclRule::Compare {
+                field: new_field,
+                path,
+                op: *op,
+                value: value.clone(),
+            }
+        }
+        DclRule::IsNull { field, negated, .. } => {
+            let new_field = rewrite_dcl_field_with_replacing(field, replacing);
+            let path = new_field.split('.').map(str::to_string).collect();
+            DclRule::IsNull {
+                field: new_field,
+                path,
+                negated: *negated,
+            }
+        }
+        DclRule::PfcgAuth {
+            fields,
+            auth_object,
+            auth_fields,
+            filters,
+        } => DclRule::PfcgAuth {
+            fields: fields
+                .iter()
+                .map(|f| rewrite_dcl_field_with_replacing(f, replacing))
+                .collect(),
+            auth_object: auth_object.clone(),
+            auth_fields: auth_fields.clone(),
+            filters: filters.clone(),
+        },
+        DclRule::CustomAspect {
+            fields,
+            aspect_name,
+        } => DclRule::CustomAspect {
+            fields: fields
+                .iter()
+                .map(|f| rewrite_dcl_field_with_replacing(f, replacing))
+                .collect(),
+            aspect_name: aspect_name.clone(),
+        },
+        DclRule::InheritFromEntity {
+            entity_name,
+            replacing: inner_repl,
+            default_grant,
+        } => {
+            let mut combined = inner_repl.clone();
+            combined.extend(replacing.iter().cloned());
+            DclRule::InheritFromEntity {
+                entity_name: entity_name.clone(),
+                replacing: combined,
+                default_grant: *default_grant,
+            }
+        }
+        DclRule::And { lhs, rhs } => DclRule::And {
+            lhs: Box::new(rewrite_dcl_rule_with_replacing(lhs, replacing)),
+            rhs: Box::new(rewrite_dcl_rule_with_replacing(rhs, replacing)),
+        },
+        DclRule::Or { lhs, rhs } => DclRule::Or {
+            lhs: Box::new(rewrite_dcl_rule_with_replacing(lhs, replacing)),
+            rhs: Box::new(rewrite_dcl_rule_with_replacing(rhs, replacing)),
+        },
+        DclRule::Not { inner } => DclRule::Not {
+            inner: Box::new(rewrite_dcl_rule_with_replacing(inner, replacing)),
+        },
+    }
+}
+
 /// Compute a deterministic weak ETag `W/"<etag_val>"` for an entity row.
-/// Prefers timestamp/changed-at fields (`LOCAL_LAST_CHANGED_AT`, `LASTCHANGEDAT`, `CHANGEDAT`)
-/// combined with a deterministic FNV-1a content digest so updates always change the ETag.
-fn compute_entity_etag(row: &StructValue) -> String {
+/// Prefers declared BDEF `etag_master` / `total_etag` fields, then timestamp/changed-at fields
+/// (`LOCAL_LAST_CHANGED_AT`, `LASTCHANGEDAT`, `CHANGEDAT`) combined with a deterministic FNV-1a digest.
+fn compute_entity_etag_with_preferred(row: &StructValue, preferred: &[String]) -> String {
     const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
     const FNV_PRIME: u64 = 0x0100_0000_01b3;
 
@@ -3447,6 +3863,20 @@ fn compute_entity_etag(row: &StructValue) -> String {
         feed(&mut hash, b";");
     }
 
+    for pf in preferred {
+        if let Some(v) = lookup_row_field_fuzzy(row, pf)
+            && !v.is_initial()
+        {
+            let clean = v
+                .to_abap_string()
+                .trim()
+                .replace(['"', '\\', '\r', '\n'], "");
+            if !clean.is_empty() {
+                return format!(r#"W/"{clean}-{:08x}""#, (hash & 0xffff_ffff) as u32);
+            }
+        }
+    }
+
     for ts_field in ["LOCALLASTCHANGEDAT", "LASTCHANGEDAT", "CHANGEDAT", "ETAG"] {
         if let Some(v) = lookup_row_field_fuzzy(row, ts_field)
             && !v.is_initial()
@@ -3462,6 +3892,10 @@ fn compute_entity_etag(row: &StructValue) -> String {
     }
 
     format!(r#"W/"{hash:016x}""#)
+}
+
+fn compute_entity_etag(row: &StructValue) -> String {
+    compute_entity_etag_with_preferred(row, &[])
 }
 
 fn get_header_ci<'a>(headers: &'a HashMap<String, String>, name: &str) -> Option<&'a str> {
@@ -3489,23 +3923,6 @@ fn etag_matches(header_val: &str, current_etag: &str) -> bool {
         .split(',')
         .map(strip_weak_etag_prefix)
         .any(|cand| !cand.is_empty() && cand == cur_opaque)
-}
-
-fn check_if_match_header(
-    headers: &HashMap<String, String>,
-    row: &StructValue,
-) -> Option<HttpResponseData> {
-    let if_match = get_header_ci(headers, "If-Match")?;
-    let current = compute_entity_etag(row);
-    if etag_matches(if_match, &current) {
-        None
-    } else {
-        Some(odata_error_response(
-            412,
-            "ODATA_PRECONDITION_FAILED",
-            "ETag mismatch: entity has been modified concurrently",
-        ))
-    }
 }
 
 fn infer_sap_numeric_severity(msg_text: &str, state_area: &str) -> u8 {
@@ -4197,6 +4614,44 @@ fn append_csdl_annotations(
     }
 
     let _ = writeln!(out, r#"      </Annotations>"#);
+
+    // Emit per-property semantic annotations (`@Semantics.amount.currencyCode`,
+    // `@Semantics.quantity.unitOfMeasure`, `@ObjectModel.text.element`).
+    for f in &ui.fields {
+        if f.currency_code_field.is_none()
+            && f.unit_of_measure_field.is_none()
+            && f.text_element.is_none()
+        {
+            continue;
+        }
+        let prop = format_odata_prop_name(&f.field_upper, disp, "X");
+        let _ = writeln!(
+            out,
+            r#"      <Annotations Target="{ns}.{type_name}/{prop}">"#
+        );
+        if let Some(cc) = &f.currency_code_field {
+            let cc_prop = format_odata_prop_name(cc, disp, "X");
+            let _ = writeln!(
+                out,
+                r#"        <Annotation Term="Org.OData.Measures.V1.ISOCurrency" Path="{cc_prop}"/>"#
+            );
+        }
+        if let Some(uom) = &f.unit_of_measure_field {
+            let uom_prop = format_odata_prop_name(uom, disp, "X");
+            let _ = writeln!(
+                out,
+                r#"        <Annotation Term="Org.OData.Measures.V1.Unit" Path="{uom_prop}"/>"#
+            );
+        }
+        if let Some(txt) = &f.text_element {
+            let txt_prop = format_odata_prop_name(txt, disp, "X");
+            let _ = writeln!(
+                out,
+                r#"        <Annotation Term="com.sap.vocabularies.Common.v1.Text" Path="{txt_prop}"/>"#
+            );
+        }
+        let _ = writeln!(out, r#"      </Annotations>"#);
+    }
 }
 
 fn extract_first_mapped_keys(

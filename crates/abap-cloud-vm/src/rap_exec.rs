@@ -410,7 +410,8 @@ impl Vm<'_> {
         reported: &mut AbapValue,
         loc: &SourceLoc,
     ) -> Result<(), VmSignal> {
-        let bypass_auth = eml.in_local_mode || is_privileged || self.rap_buffer.privileged_depth > 0;
+        let bypass_auth =
+            eml.in_local_mode || is_privileged || self.rap_buffer.privileged_depth > 0;
         // Track `(entity_alias, ...)` to fire `ON MODIFY` determinations!
         let mut touched_create: HashMap<String, Vec<TouchedInstance>> = HashMap::new();
         let mut touched_update: HashMap<String, Vec<(KeyPairs, bool, HashSet<String>)>> =
@@ -730,14 +731,7 @@ impl Vm<'_> {
                             is_privileged,
                         ) {
                             let kps = extract_keys_from_struct(&new_cds, &eb);
-                            append_failed_entry(
-                                failed,
-                                &eb,
-                                &cid,
-                                &kps,
-                                is_draft,
-                                "UNAUTHORIZED",
-                            );
+                            append_failed_entry(failed, &eb, &cid, &kps, is_draft, "UNAUTHORIZED");
                             continue;
                         }
 
@@ -916,7 +910,11 @@ impl Vm<'_> {
                             if let Some(ef) = &child_eb.etag_master
                                 && new_child.get(ef).is_none_or(AbapValue::is_initial)
                             {
-                                self.stamp_etag_field(&child_eb, &mut new_child, &mut changed_fields);
+                                self.stamp_etag_field(
+                                    &child_eb,
+                                    &mut new_child,
+                                    &mut changed_fields,
+                                );
                             }
 
                             let child_keys = extract_keys_from_struct(&new_child, &child_eb);
@@ -1074,10 +1072,9 @@ impl Vm<'_> {
                         }
 
                         let mut non_key_filter: Vec<String> = match &effective_fields {
-                            Some(explicit) => explicit
-                                .iter()
-                                .map(|s| s.to_ascii_uppercase())
-                                .collect(),
+                            Some(explicit) => {
+                                explicit.iter().map(|s| s.to_ascii_uppercase()).collect()
+                            }
                             None if *set_fields => eb
                                 .all_fields
                                 .iter()
@@ -1117,11 +1114,8 @@ impl Vm<'_> {
 
                         if is_draft {
                             // Check DCL & ETag against current draft row
-                            let draft_existing = self
-                                .rap_buffer
-                                .entities
-                                .get(&buf_key)
-                                .and_then(|b| {
+                            let draft_existing =
+                                self.rap_buffer.entities.get(&buf_key).and_then(|b| {
                                     b.drafts
                                         .iter()
                                         .find(|d| keys_eq(&d.key_pairs, &key_pairs))
@@ -1147,17 +1141,8 @@ impl Vm<'_> {
                                 );
                                 continue;
                             }
-                            if !eml.in_local_mode
-                                && is_etag_conflict(&eb, &in_row, &cur_draft)
-                            {
-                                append_failed_entry(
-                                    failed,
-                                    &eb,
-                                    "",
-                                    &key_pairs,
-                                    true,
-                                    "CONFLICT",
-                                );
+                            if !eml.in_local_mode && is_etag_conflict(&eb, &in_row, &cur_draft) {
+                                append_failed_entry(failed, &eb, "", &key_pairs, true, "CONFLICT");
                                 continue;
                             }
                             let mut updated_draft = cur_draft;
@@ -1187,11 +1172,10 @@ impl Vm<'_> {
                                 d_slot.cds_row = updated_draft;
                                 d_slot.changed_fields.extend(chg_set.iter().cloned());
                                 self.sync_draft_table_in_db(&eb, &buf_key);
-                                touched_update.entry(eb.alias.clone()).or_default().push((
-                                    key_pairs,
-                                    true,
-                                    chg_set,
-                                ));
+                                touched_update
+                                    .entry(eb.alias.clone())
+                                    .or_default()
+                                    .push((key_pairs, true, chg_set));
                             }
                             continue;
                         }
@@ -1212,14 +1196,7 @@ impl Vm<'_> {
                             eml.in_local_mode,
                             is_privileged,
                         ) {
-                            append_failed_entry(
-                                failed,
-                                &eb,
-                                "",
-                                &key_pairs,
-                                false,
-                                "UNAUTHORIZED",
-                            );
+                            append_failed_entry(failed, &eb, "", &key_pairs, false, "UNAUTHORIZED");
                             continue;
                         }
 
@@ -1235,8 +1212,7 @@ impl Vm<'_> {
                             Some(&non_key_filter),
                         );
 
-                        let mut chg_set: HashSet<String> =
-                            non_key_filter.iter().cloned().collect();
+                        let mut chg_set: HashSet<String> = non_key_filter.iter().cloned().collect();
                         if eb.etag_master.is_some()
                             && (!eml.in_local_mode
                                 || eb
@@ -1272,11 +1248,10 @@ impl Vm<'_> {
                             });
                         }
 
-                        touched_update.entry(eb.alias.clone()).or_default().push((
-                            key_pairs,
-                            false,
-                            chg_set,
-                        ));
+                        touched_update
+                            .entry(eb.alias.clone())
+                            .or_default()
+                            .push((key_pairs, false, chg_set));
                     }
                 }
                 EmlModifyOp::UpdateByAssoc {
@@ -1340,21 +1315,15 @@ impl Vm<'_> {
 
                         if self.has_external_lock_conflict(bdef, &child_eb, &key_pairs) {
                             append_failed_entry(
-                                failed,
-                                &child_eb,
-                                "",
-                                &key_pairs,
-                                is_draft,
-                                "LOCKED",
+                                failed, &child_eb, "", &key_pairs, is_draft, "LOCKED",
                             );
                             continue;
                         }
 
                         let mut non_key_filter: Vec<String> = match fields {
-                            Some(explicit) => explicit
-                                .iter()
-                                .map(|s| s.to_ascii_uppercase())
-                                .collect(),
+                            Some(explicit) => {
+                                explicit.iter().map(|s| s.to_ascii_uppercase()).collect()
+                            }
                             None if *set_fields => child_eb
                                 .all_fields
                                 .iter()
@@ -1439,16 +1408,9 @@ impl Vm<'_> {
                             continue;
                         };
 
-                        if !eml.in_local_mode
-                            && is_etag_conflict(&child_eb, &in_row, &target_cds)
-                        {
+                        if !eml.in_local_mode && is_etag_conflict(&child_eb, &in_row, &target_cds) {
                             append_failed_entry(
-                                failed,
-                                &child_eb,
-                                "",
-                                &key_pairs,
-                                false,
-                                "CONFLICT",
+                                failed, &child_eb, "", &key_pairs, false, "CONFLICT",
                             );
                             continue;
                         }
@@ -1458,8 +1420,7 @@ impl Vm<'_> {
                             &in_row,
                             Some(&non_key_filter),
                         );
-                        let mut chg_set: HashSet<String> =
-                            non_key_filter.iter().cloned().collect();
+                        let mut chg_set: HashSet<String> = non_key_filter.iter().cloned().collect();
                         if child_eb.etag_master.is_some() {
                             self.stamp_etag_field(&child_eb, &mut target_cds, &mut chg_set);
                         }
@@ -1579,12 +1540,7 @@ impl Vm<'_> {
                     for (key_pairs, is_draft) in keys_to_delete {
                         if self.has_external_lock_conflict(bdef, &child_eb, &key_pairs) {
                             append_failed_entry(
-                                failed,
-                                &child_eb,
-                                "",
-                                &key_pairs,
-                                is_draft,
-                                "LOCKED",
+                                failed, &child_eb, "", &key_pairs, is_draft, "LOCKED",
                             );
                             continue;
                         }
@@ -1705,20 +1661,23 @@ impl Vm<'_> {
                             continue;
                         }
                         if let Some(ref rows_dcl) = active_for_dcl {
-                            let existing_row = if is_draft {
+                            let existing_row: Option<StructValue> = if is_draft {
                                 self.rap_buffer.entities.get(&buf_key).and_then(|b| {
                                     b.drafts
                                         .iter()
                                         .find(|d| keys_eq(&d.key_pairs, &key_pairs))
-                                        .map(|d| &d.cds_row)
+                                        .map(|d| d.cds_row.clone())
                                 })
                             } else {
-                                rows_dcl.iter().find(|r| row_matches_keys(r, &key_pairs))
+                                rows_dcl
+                                    .iter()
+                                    .find(|r| row_matches_keys(r, &key_pairs))
+                                    .cloned()
                             };
                             if let Some(erow) = existing_row
                                 && !self.is_rap_entity_row_dcl_authorized(
                                     &proj_eb,
-                                    erow,
+                                    &erow,
                                     eml.in_local_mode,
                                     is_privileged,
                                 )
@@ -1964,8 +1923,7 @@ impl Vm<'_> {
         }
 
         if let Some(ops_expr) = &eml.dynamic_ops {
-            let res =
-                self.exec_eml_read_dynamic_ops(eml, ops_expr, effective_privileged, loc);
+            let res = self.exec_eml_read_dynamic_ops(eml, ops_expr, effective_privileged, loc);
             if explicit_privileged {
                 self.rap_buffer.privileged_depth =
                     self.rap_buffer.privileged_depth.saturating_sub(1);
@@ -2286,22 +2244,26 @@ impl Vm<'_> {
 
                 if is_draft {
                     let buf_key = eb.base_entity_name.as_deref().unwrap_or(&eb.entity_name);
-                    let ent_buf = self.rap_buffer.entities.get(buf_key);
-                    // Per ABAP 2611 `WITH CHANGES` spec: discarded drafts return in `FAILED` (not `RESULT`)!
-                    if ent_buf.is_some_and(|b| {
+                    let is_discarded = self.rap_buffer.entities.get(buf_key).is_some_and(|b| {
                         b.discarded_draft_keys
                             .iter()
                             .any(|dk| keys_eq(dk, &key_pairs))
-                    }) {
+                    });
+                    // Per ABAP 2611 `WITH CHANGES` spec: discarded drafts return in `FAILED` (not `RESULT`)!
+                    if is_discarded {
                         append_failed_entry(&mut failed, &eb, "", &key_pairs, true, "NOT_FOUND");
                         continue;
                     }
-                    if let Some(d_inst) = ent_buf
-                        .and_then(|b| b.drafts.iter().find(|d| keys_eq(&d.key_pairs, &key_pairs)))
-                    {
+                    let d_found = self.rap_buffer.entities.get(buf_key).and_then(|b| {
+                        b.drafts
+                            .iter()
+                            .find(|d| keys_eq(&d.key_pairs, &key_pairs))
+                            .map(|d| (d.cds_row.clone(), d.changed_fields.clone()))
+                    });
+                    if let Some((d_cds_row, d_changed_fields)) = d_found {
                         if !self.is_rap_entity_row_dcl_authorized(
                             &proj_eb,
-                            &d_inst.cds_row,
+                            &d_cds_row,
                             eml.in_local_mode,
                             is_privileged,
                         ) {
@@ -2324,18 +2286,18 @@ impl Vm<'_> {
                                 };
                             let chg_row = build_read_changes_struct(
                                 &eb,
-                                Some(&d_inst.cds_row),
+                                Some(&d_cds_row),
                                 &key_pairs,
                                 true,
                                 chg_code,
-                                &d_inst.changed_fields,
+                                &d_changed_fields,
                                 rd.fields.as_deref(),
                             );
                             out_itab.rows.push(AbapValue::Struct(Box::new(chg_row)));
                         } else {
                             let mut res_row = build_read_result_struct(
                                 &eb,
-                                &d_inst.cds_row,
+                                &d_cds_row,
                                 true,
                                 rd.fields.as_deref(),
                             );
@@ -2351,11 +2313,13 @@ impl Vm<'_> {
                 }
 
                 if with_changes {
-                    let ent_buf = self.rap_buffer.entities.get(&eb.entity_name);
+                    let is_deleted = self
+                        .rap_buffer
+                        .entities
+                        .get(&eb.entity_name)
+                        .is_some_and(|b| b.deleted_keys.iter().any(|dk| keys_eq(dk, &key_pairs)));
                     // 1. Deleted instances in RAP transaction appear in RESULT with `%tky` and `%chg = 'D'`!
-                    if ent_buf
-                        .is_some_and(|b| b.deleted_keys.iter().any(|dk| keys_eq(dk, &key_pairs)))
-                    {
+                    if is_deleted {
                         let chg_row = build_read_changes_struct(
                             &eb,
                             None,
@@ -2369,12 +2333,16 @@ impl Vm<'_> {
                         continue;
                     }
                     // 2. Created in RAP transaction -> `%chg = 'C'` + `%control`
-                    if let Some(cr) = ent_buf
-                        .and_then(|b| b.created.iter().find(|c| keys_eq(&c.key_pairs, &key_pairs)))
-                    {
+                    let cr_found = self.rap_buffer.entities.get(&eb.entity_name).and_then(|b| {
+                        b.created
+                            .iter()
+                            .find(|c| keys_eq(&c.key_pairs, &key_pairs))
+                            .map(|c| (c.cds_row.clone(), c.changed_fields.clone()))
+                    });
+                    if let Some((cr_row, cr_changed)) = cr_found {
                         if !self.is_rap_entity_row_dcl_authorized(
                             &proj_eb,
-                            &cr.cds_row,
+                            &cr_row,
                             eml.in_local_mode,
                             is_privileged,
                         ) {
@@ -2390,23 +2358,27 @@ impl Vm<'_> {
                         }
                         let chg_row = build_read_changes_struct(
                             &eb,
-                            Some(&cr.cds_row),
+                            Some(&cr_row),
                             &key_pairs,
                             false,
                             "C",
-                            &cr.changed_fields,
+                            &cr_changed,
                             rd.fields.as_deref(),
                         );
                         out_itab.rows.push(AbapValue::Struct(Box::new(chg_row)));
                         continue;
                     }
                     // 3. Updated in RAP transaction -> `%chg = 'U'` + `%control`
-                    if let Some(up) = ent_buf
-                        .and_then(|b| b.updated.iter().find(|u| keys_eq(&u.key_pairs, &key_pairs)))
-                    {
+                    let up_found = self.rap_buffer.entities.get(&eb.entity_name).and_then(|b| {
+                        b.updated
+                            .iter()
+                            .find(|u| keys_eq(&u.key_pairs, &key_pairs))
+                            .map(|u| (u.cds_row.clone(), u.changed_fields.clone()))
+                    });
+                    if let Some((up_row, up_changed)) = up_found {
                         if !self.is_rap_entity_row_dcl_authorized(
                             &proj_eb,
-                            &up.cds_row,
+                            &up_row,
                             eml.in_local_mode,
                             is_privileged,
                         ) {
@@ -2422,11 +2394,11 @@ impl Vm<'_> {
                         }
                         let chg_row = build_read_changes_struct(
                             &eb,
-                            Some(&up.cds_row),
+                            Some(&up_row),
                             &key_pairs,
                             false,
                             "U",
-                            &up.changed_fields,
+                            &up_changed,
                             rd.fields.as_deref(),
                         );
                         out_itab.rows.push(AbapValue::Struct(Box::new(chg_row)));
@@ -3460,21 +3432,11 @@ impl Vm<'_> {
                             "NOT_FOUND",
                         );
                     } else if self.has_external_lock_conflict(&bdef, &eb, &key_pairs) {
-                        append_failed_entry(
-                            &mut failed,
-                            &eb,
-                            "",
-                            &key_pairs,
-                            is_draft,
-                            "LOCKED",
-                        );
+                        append_failed_entry(&mut failed, &eb, "", &key_pairs, is_draft, "LOCKED");
                     } else {
-                        let (lock_ent, lock_keys) = self.resolve_lock_target(&bdef, &eb, &key_pairs);
-                        let locks = self
-                            .rap_buffer
-                            .locked_keys
-                            .entry(lock_ent)
-                            .or_default();
+                        let (lock_ent, lock_keys) =
+                            self.resolve_lock_target(&bdef, &eb, &key_pairs);
+                        let locks = self.rap_buffer.locked_keys.entry(lock_ent).or_default();
                         if !locks.iter().any(|ex| keys_eq(ex, &lock_keys)) {
                             locks.push(lock_keys);
                         }
@@ -3581,7 +3543,9 @@ impl Vm<'_> {
             if let Some(gslot) = res_struct.get_mut("%GLOBAL") {
                 *gslot = AbapValue::Struct(Box::new(global_struct.clone()));
             }
-            for fname in ["%CREATE", "%UPDATE", "%DELETE", "%ACTION", "%FIELD", "%ASSOC"] {
+            for fname in [
+                "%CREATE", "%UPDATE", "%DELETE", "%ACTION", "%FIELD", "%ASSOC",
+            ] {
                 if let (Some(v), Some(slot)) = (global_struct.get(fname), res_struct.get_mut(fname))
                 {
                     *slot = v.clone();
@@ -4253,17 +4217,31 @@ impl Vm<'_> {
         self.resolve_dcl_entity_for_rap(eb).is_some()
     }
 
+    fn is_rap_entity_privileged_only(&self, eb: &RapEntityBehavior) -> bool {
+        let check_one = |name: &str| {
+            self.program.cds_views.get(name).is_some_and(|cv| {
+                cv.access_control_check == abap_cloud_hir::AccessControlCheck::PrivilegedOnly
+            })
+        };
+        check_one(&eb.entity_name) || eb.base_entity_name.as_deref().is_some_and(check_one)
+    }
+
     fn resolve_dcl_entity_for_rap(&self, eb: &RapEntityBehavior) -> Option<String> {
         let check_one = |name: &str| -> Option<String> {
             if self
                 .program
                 .cds_views
                 .get(name)
-                .is_some_and(|cv| cv.authorization_check_not_required)
+                .is_some_and(|cv| cv.is_auth_not_required())
             {
                 return None;
             }
-            if self.program.dcl_roles.iter().any(|r| r.target_entity == name) {
+            if self
+                .program
+                .dcl_roles
+                .iter()
+                .any(|r| r.target_entity == name)
+            {
                 Some(name.to_string())
             } else {
                 None
@@ -4279,7 +4257,7 @@ impl Vm<'_> {
     }
 
     fn is_rap_entity_row_dcl_authorized(
-        &self,
+        &mut self,
         eb: &RapEntityBehavior,
         row: &StructValue,
         in_local_mode: bool,
@@ -4287,6 +4265,9 @@ impl Vm<'_> {
     ) -> bool {
         if in_local_mode || is_privileged || self.rap_buffer.privileged_depth > 0 {
             return true;
+        }
+        if self.is_rap_entity_privileged_only(eb) {
+            return false;
         }
         let Some(dcl_ent) = self.resolve_dcl_entity_for_rap(eb) else {
             return true;
@@ -4745,7 +4726,8 @@ impl Vm<'_> {
         for db_row in &store.rows {
             let mut cds_row = initial_struct_value(&cds_ty);
             for (sf, slot) in cds_ty.fields.iter().zip(&mut cds_row.fields) {
-                let db_col = resolve_db_col_for_cds_field(&resolved, &sf.name, &store.schema.row_type);
+                let db_col =
+                    resolve_db_col_for_cds_field(&resolved, &sf.name, &store.schema.row_type);
                 if let Some(sv) = db_row.get(&db_col).or_else(|| db_row.get(&sf.name))
                     && let Ok(c) = sv.convert_to(&sf.ty)
                 {
@@ -7517,7 +7499,10 @@ fn clone_modify_op_with_entity(op: &EmlModifyOp, entity: String) -> EmlModifyOp 
     }
 }
 
-fn extract_active_control_fields(in_row: &AbapValue, eb: &RapEntityBehavior) -> Option<Vec<String>> {
+fn extract_active_control_fields(
+    in_row: &AbapValue,
+    eb: &RapEntityBehavior,
+) -> Option<Vec<String>> {
     let AbapValue::Struct(ctrl) = in_row.field("%CONTROL")? else {
         return None;
     };
@@ -7603,15 +7588,12 @@ fn is_etag_conflict(eb: &RapEntityBehavior, in_row: &AbapValue, current_row: &St
     let Some(cur_val) = current_row.get(ef).filter(|v| !v.is_initial()) else {
         return false;
     };
-    let provided = in_row
-        .field(ef)
-        .filter(|v| !v.is_initial())
-        .or_else(|| {
-            in_row
-                .field("%DATA")
-                .and_then(|d| d.field(ef))
-                .filter(|v| !v.is_initial())
-        });
+    let provided = in_row.field(ef).filter(|v| !v.is_initial()).or_else(|| {
+        in_row
+            .field("%DATA")
+            .and_then(|d| d.field(ef))
+            .filter(|v| !v.is_initial())
+    });
     let Some(prov_val) = provided else {
         return false;
     };

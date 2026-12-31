@@ -184,7 +184,7 @@ impl PathSegment {
     /// from this path segment's filter, if present. Defaults to `None` (-> `JoinKind::LeftOuter`).
     #[must_use]
     pub fn join_kind(&self) -> Option<JoinKind> {
-        self.join_kind.or_else(|| match self.filter.as_deref() {
+        self.join_kind.or(match self.filter.as_deref() {
             Some(SqlCond::PathFilter { join_kind, .. }) => *join_kind,
             _ => None,
         })

@@ -2798,7 +2798,9 @@ fn parse_rap_handler_method_sig(
     if let Some(kp) = keys_param_name.or_else(|| {
         (!matches!(
             rap_handler,
-            Some(RapHandlerKind::GlobalAuthorization { .. } | RapHandlerKind::GlobalFeatures { .. })
+            Some(
+                RapHandlerKind::GlobalAuthorization { .. } | RapHandlerKind::GlobalFeatures { .. }
+            )
         ))
         .then(|| "KEYS".to_string())
     }) {
@@ -5298,9 +5300,7 @@ fn lower_delete_table_stmt(
         if kw_at(toks, cur, "KEY") {
             cur += 1;
         }
-        if cur + 1 < toks.len()
-            && toks[cur + 1].text() != "="
-            && kw_at(toks, cur + 1, "COMPONENTS")
+        if cur + 1 < toks.len() && toks[cur + 1].text() != "=" && kw_at(toks, cur + 1, "COMPONENTS")
         {
             using_key = Some(toks[cur].text().to_ascii_uppercase());
             cur += 2;

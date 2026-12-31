@@ -177,7 +177,10 @@ mod tests {
         let feb29_2024 = dats_to_abap_int(b"20240229");
         assert!(feb29_2024 > 0);
         assert_eq!(abap_int_to_dats(feb29_2024), *b"20240229");
-        assert_eq!(dats_to_abap_int(b"20000229"), dats_to_abap_int(b"20000228") + 1);
+        assert_eq!(
+            dats_to_abap_int(b"20000229"),
+            dats_to_abap_int(b"20000228") + 1
+        );
         assert_eq!(dats_to_abap_int(b"19000229"), 0);
         assert_eq!(dats_to_abap_int(b"20250229"), 0);
         assert_eq!(dats_to_abap_int(b"20260431"), 0);

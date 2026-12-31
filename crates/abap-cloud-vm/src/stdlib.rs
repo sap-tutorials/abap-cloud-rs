@@ -2378,7 +2378,10 @@ impl ReExec<'_> {
                     let mut next_states = Vec::new();
                     for (p, c) in states {
                         for ns in self.match_node(item, p, &c, cur_flags) {
-                            if !next_states.iter().any(|(ep, ec)| *ep == ns.0 && *ec == ns.1) {
+                            if !next_states
+                                .iter()
+                                .any(|(ep, ec)| *ep == ns.0 && *ec == ns.1)
+                            {
                                 next_states.push(ns);
                             }
                         }
@@ -2479,8 +2482,7 @@ impl ReExec<'_> {
                 }
             }
             ReNode::EndAnchor => {
-                let at_end =
-                    pos == self.text.len() || (flags.multiline && self.text[pos] == '\n');
+                let at_end = pos == self.text.len() || (flags.multiline && self.text[pos] == '\n');
                 if at_end {
                     vec![(pos, caps.to_vec())]
                 } else {

@@ -7637,22 +7637,46 @@ impl<'p> Vm<'p> {
                                 let body = s.strip_prefix('-').unwrap_or(s.as_str()).to_string();
                                 s = match sign_opt {
                                     TemplateSign::Left => {
-                                        if is_neg { format!("-{body}") } else { body }
+                                        if is_neg {
+                                            format!("-{body}")
+                                        } else {
+                                            body
+                                        }
                                     }
                                     TemplateSign::LeftPlus => {
-                                        if is_neg { format!("-{body}") } else { format!("+{body}") }
+                                        if is_neg {
+                                            format!("-{body}")
+                                        } else {
+                                            format!("+{body}")
+                                        }
                                     }
                                     TemplateSign::LeftSpace => {
-                                        if is_neg { format!("-{body}") } else { format!(" {body}") }
+                                        if is_neg {
+                                            format!("-{body}")
+                                        } else {
+                                            format!(" {body}")
+                                        }
                                     }
                                     TemplateSign::Right => {
-                                        if is_neg { format!("{body}-") } else { body }
+                                        if is_neg {
+                                            format!("{body}-")
+                                        } else {
+                                            body
+                                        }
                                     }
                                     TemplateSign::RightPlus => {
-                                        if is_neg { format!("{body}-") } else { format!("{body}+") }
+                                        if is_neg {
+                                            format!("{body}-")
+                                        } else {
+                                            format!("{body}+")
+                                        }
                                     }
                                     TemplateSign::RightSpace => {
-                                        if is_neg { format!("{body}-") } else { format!("{body} ") }
+                                        if is_neg {
+                                            format!("{body}-")
+                                        } else {
+                                            format!("{body} ")
+                                        }
                                     }
                                 };
                             }
@@ -14009,8 +14033,16 @@ CLASS zcl_deep_corr IMPLEMENTATION.
 ENDCLASS.
 "#;
         let (ws, res) = run_adt("zcl_deep_corr.clas.abap", code);
-        assert!(!ws.has_errors(), "unexpected HIR errors: {:?}", ws.diagnostics);
-        assert!(res.runtime_error.is_none(), "runtime error: {:?}", res.runtime_error);
+        assert!(
+            !ws.has_errors(),
+            "unexpected HIR errors: {:?}",
+            ws.diagnostics
+        );
+        assert!(
+            res.runtime_error.is_none(),
+            "runtime error: {:?}",
+            res.runtime_error
+        );
         let plain = res.console.plain_text();
         let lines: Vec<&str> = plain.lines().collect();
         assert_eq!(lines[0], "deep=7:Walldorf/DE/69190:2:A1x2,B2x5");
@@ -14076,8 +14108,16 @@ CLASS zcl_sec_keys IMPLEMENTATION.
 ENDCLASS.
 "#;
         let (ws, res) = run_adt("zcl_sec_keys.clas.abap", code);
-        assert!(!ws.has_errors(), "unexpected HIR errors: {:?}", ws.diagnostics);
-        assert!(res.runtime_error.is_none(), "runtime error: {:?}", res.runtime_error);
+        assert!(
+            !ws.has_errors(),
+            "unexpected HIR errors: {:?}",
+            ws.diagnostics
+        );
+        assert!(
+            res.runtime_error.is_none(),
+            "runtime error: {:?}",
+            res.runtime_error
+        );
         let plain = res.console.plain_text();
         let lines: Vec<&str> = plain.lines().collect();
         assert_eq!(lines[0], "min=P2:1 p3=200 mut=250");
@@ -14134,8 +14174,16 @@ CLASS zcl_append_chk IMPLEMENTATION.
 ENDCLASS.
 "#;
         let (ws, res) = run_adt("zcl_append_chk.clas.abap", code);
-        assert!(!ws.has_errors(), "unexpected HIR errors: {:?}", ws.diagnostics);
-        assert!(res.runtime_error.is_none(), "runtime error: {:?}", res.runtime_error);
+        assert!(
+            !ws.has_errors(),
+            "unexpected HIR errors: {:?}",
+            ws.diagnostics
+        );
+        assert!(
+            res.runtime_error.is_none(),
+            "runtime error: {:?}",
+            res.runtime_error
+        );
         assert_eq!(
             res.console.plain_text(),
             "hash=X dup=X ord=X sort_len=2 snu_len=2"
@@ -14203,8 +14251,16 @@ CLASS zcl_dref_cast IMPLEMENTATION.
 ENDCLASS.
 "#;
         let (ws, res) = run_adt("zcl_dref_cast.clas.abap", code);
-        assert!(!ws.has_errors(), "unexpected HIR errors: {:?}", ws.diagnostics);
-        assert!(res.runtime_error.is_none(), "runtime error: {:?}", res.runtime_error);
+        assert!(
+            !ws.has_errors(),
+            "unexpected HIR errors: {:?}",
+            ws.diagnostics
+        );
+        assert!(
+            res.runtime_error.is_none(),
+            "runtime error: {:?}",
+            res.runtime_error
+        );
         assert_eq!(
             res.console.plain_text(),
             "i=42/42 up=X bad=X/X st=9:ok tab=3 null=X"
@@ -14240,8 +14296,16 @@ CLASS zcl_def_expr IMPLEMENTATION.
 ENDCLASS.
 "#;
         let (ws, res) = run_adt("zcl_def_expr.clas.abap", code);
-        assert!(!ws.has_errors(), "unexpected HIR errors: {:?}", ws.diagnostics);
-        assert!(res.runtime_error.is_none(), "runtime error: {:?}", res.runtime_error);
+        assert!(
+            !ws.has_errors(),
+            "unexpected HIR errors: {:?}",
+            ws.diagnostics
+        );
+        assert!(
+            res.runtime_error.is_none(),
+            "runtime error: {:?}",
+            res.runtime_error
+        );
         assert_eq!(res.console.plain_text(), "-1/CONST_OK/X/abc/hello/15");
     }
 
@@ -14272,7 +14336,11 @@ ENDCLASS.
             "valid options should not trigger unknown diagnostic: {:?}",
             ws_ok.diagnostics
         );
-        assert!(res_ok.runtime_error.is_none(), "runtime error: {:?}", res_ok.runtime_error);
+        assert!(
+            res_ok.runtime_error.is_none(),
+            "runtime error: {:?}",
+            res_ok.runtime_error
+        );
         assert_eq!(res_ok.console.plain_text(), "+12.35//42/0007");
 
         let bad_code = r#"
@@ -14346,8 +14414,16 @@ CLASS zcl_gen_ok IMPLEMENTATION.
 ENDCLASS.
 "#;
         let (ws_ok, res_ok) = run_adt("zcl_gen_ok.clas.abap", ok_code);
-        assert!(!ws_ok.has_errors(), "unexpected HIR errors: {:?}", ws_ok.diagnostics);
-        assert!(res_ok.runtime_error.is_none(), "runtime error: {:?}", res_ok.runtime_error);
+        assert!(
+            !ws_ok.has_errors(),
+            "unexpected HIR errors: {:?}",
+            ws_ok.diagnostics
+        );
+        assert!(
+            res_ok.runtime_error.is_none(),
+            "runtime error: {:?}",
+            res_ok.runtime_error
+        );
         assert_eq!(res_ok.console.plain_text(), "X,,X,,X,X,,X:11:abc:1");
 
         // 2. Static visibility checker catches passing string to `TYPE numeric` and int to `TYPE clike`
@@ -14418,8 +14494,16 @@ CLASS zcl_tx_dml IMPLEMENTATION.
 ENDCLASS.
 "#;
         let (ws, res) = run_adt("zcl_tx_dml.clas.abap", code);
-        assert!(!ws.has_errors(), "unexpected HIR errors: {:?}", ws.diagnostics);
-        assert!(res.runtime_error.is_none(), "runtime error: {:?}", res.runtime_error);
+        assert!(
+            !ws.has_errors(),
+            "unexpected HIR errors: {:?}",
+            ws.diagnostics
+        );
+        assert!(
+            res.runtime_error.is_none(),
+            "runtime error: {:?}",
+            res.runtime_error
+        );
         assert_eq!(
             res.console.plain_text(),
             "before=Temp Air rb=0 gone=4 cm=0 restored=Committed Air"
@@ -14451,8 +14535,16 @@ CLASS zcl_pcre_ext IMPLEMENTATION.
 ENDCLASS.
 "#;
         let (ws, res) = run_adt("zcl_pcre_ext.clas.abap", code);
-        assert!(!ws.has_errors(), "unexpected HIR errors: {:?}", ws.diagnostics);
-        assert!(res.runtime_error.is_none(), "runtime error: {:?}", res.runtime_error);
+        assert!(
+            !ws.has_errors(),
+            "unexpected HIR errors: {:?}",
+            ws.diagnostics
+        );
+        assert!(
+            res.runtime_error.is_none(),
+            "runtime error: {:?}",
+            res.runtime_error
+        );
         assert_eq!(res.console.plain_text(), "foo/foo/c-c/123:key/X/");
     }
 
@@ -14485,8 +14577,16 @@ CLASS zcl_bad_stdlib IMPLEMENTATION.
 ENDCLASS.
 "#;
         let (ws, res) = run_adt("zcl_bad_stdlib.clas.abap", code);
-        assert!(!ws.has_errors(), "unexpected HIR errors: {:?}", ws.diagnostics);
-        assert!(res.runtime_error.is_none(), "runtime error: {:?}", res.runtime_error);
+        assert!(
+            !ws.has_errors(),
+            "unexpected HIR errors: {:?}",
+            ws.diagnostics
+        );
+        assert!(
+            res.runtime_error.is_none(),
+            "runtime error: {:?}",
+            res.runtime_error
+        );
         let text = res.console.plain_text();
         assert!(text.contains("ASSERT_NONEXISTENT"), "got: {text}");
         assert!(text.contains("BOGUS_METHOD"), "got: {text}");

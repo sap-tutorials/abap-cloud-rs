@@ -271,8 +271,11 @@ fn merge_extension_into_base_bdefs(
                 }
             }
             // Rebuild derived types for the extended base entity so extended actions/fields appear in `%ACTION` / `%CONTROL`
-            let assoc_names: Vec<String> =
-                base_eb.associations.iter().map(|a| a.name.clone()).collect();
+            let assoc_names: Vec<String> = base_eb
+                .associations
+                .iter()
+                .map(|a| a.name.clone())
+                .collect();
             base_eb.derived = build_entity_derived_types(
                 &base_eb.entity_name,
                 &base_eb.key_fields,
@@ -1849,7 +1852,8 @@ fn populate_entity_associations(
 
         // Rebuild derived types with final resolved association names so `%ASSOC` contains all associations
         if !ent.associations.is_empty() {
-            let assoc_names: Vec<String> = ent.associations.iter().map(|a| a.name.clone()).collect();
+            let assoc_names: Vec<String> =
+                ent.associations.iter().map(|a| a.name.clone()).collect();
             ent.derived = build_entity_derived_types(
                 &ent.entity_name,
                 &ent.key_fields,
@@ -2643,7 +2647,12 @@ fn parse_result_clause(toks: &[String]) -> (bool, bool, Option<String>, Option<S
         result_cardinality = Some(card);
     }
 
-    (returns_self, is_selective, result_entity, result_cardinality)
+    (
+        returns_self,
+        is_selective,
+        result_entity,
+        result_cardinality,
+    )
 }
 
 fn find_entity_after_parameter(toks: &[String]) -> Option<String> {
@@ -2651,7 +2660,10 @@ fn find_entity_after_parameter(toks: &[String]) -> Option<String> {
         .iter()
         .position(|t| t.eq_ignore_ascii_case("parameter"))?;
     let mut i = pos + 1;
-    if toks.get(i).is_some_and(|t| t.eq_ignore_ascii_case("entity")) {
+    if toks
+        .get(i)
+        .is_some_and(|t| t.eq_ignore_ascii_case("entity"))
+    {
         i += 1;
     }
     let mut name = String::new();
@@ -3221,7 +3233,11 @@ persistent table /dmo/travel
             .into(),
         }]);
         assert!(!ws_warn.has_errors());
-        let codes: Vec<&str> = ws_warn.diagnostics.iter().map(|d| d.code.as_str()).collect();
+        let codes: Vec<&str> = ws_warn
+            .diagnostics
+            .iter()
+            .map(|d| d.code.as_str())
+            .collect();
         assert!(codes.contains(&"BDEF_STRICT2_MISSING_ALIAS"), "{codes:?}");
         assert!(codes.contains(&"BDEF_STRICT2_MISSING_LOCK"), "{codes:?}");
         assert!(

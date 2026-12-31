@@ -522,7 +522,10 @@ impl Vm<'_> {
                 });
                 let m_val = AbapValue::Struct(Box::new(StructValue {
                     ty: Rc::clone(&m_st),
-                    fields: m_vals.iter().map(|v| AbapValue::Str(Rc::from(*v))).collect(),
+                    fields: m_vals
+                        .iter()
+                        .map(|v| AbapValue::Str(Rc::from(*v)))
+                        .collect(),
                 }));
 
                 let r_names = ["READ", "READ_BA", "EVALUATE"];
@@ -539,7 +542,10 @@ impl Vm<'_> {
                 });
                 let r_val = AbapValue::Struct(Box::new(StructValue {
                     ty: Rc::clone(&r_st),
-                    fields: r_vals.iter().map(|v| AbapValue::Str(Rc::from(*v))).collect(),
+                    fields: r_vals
+                        .iter()
+                        .map(|v| AbapValue::Str(Rc::from(*v)))
+                        .collect(),
                 }));
 
                 let op_st = Rc::new(StructType {

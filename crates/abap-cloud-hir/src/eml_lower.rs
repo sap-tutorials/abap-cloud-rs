@@ -669,7 +669,12 @@ pub fn lower_commit_entities_multi(
     }
 
     // Standalone `COMMIT ENTITIES END [OF <root>].` is a closing delimiter, not a second commit.
-    if has_end && !has_begin && responses.is_empty() && loose_failed.is_none() && loose_reported.is_none() {
+    if has_end
+        && !has_begin
+        && responses.is_empty()
+        && loose_failed.is_none()
+        && loose_reported.is_none()
+    {
         return Ok(Vec::new());
     }
 

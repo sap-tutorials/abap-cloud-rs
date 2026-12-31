@@ -1124,26 +1124,32 @@ impl Vm<'_> {
 
                     // 1d. Enforce CDS DCL row-level authorization unless bypassed via
                     //     `SELECT ... WITH PRIVILEGED ACCESS` or `@AccessControl.authorizationCheck: #NOT_REQUIRED`!
-                    if !privileged_access
-                        && !cds_view.is_auth_not_required()
-                        && self
-                            .program
-                            .dcl_roles
-                            .iter()
-                            .any(|r| r.target_entity.eq_ignore_ascii_case(&cds_view.name))
-                    {
-                        let mut filtered_rows = Vec::with_capacity(rel.rows.len());
-                        let mut filtered_nulls = Vec::with_capacity(rel.null_flags.len());
-                        for (idx, row) in rel.rows.into_iter().enumerate() {
-                            if self.is_row_authorized_by_dcl(&cds_view.name, &row) {
-                                filtered_rows.push(row);
-                                if let Some(nf) = rel.null_flags.get(idx) {
-                                    filtered_nulls.push(nf.clone());
+                    if !privileged_access {
+                        if cds_view.access_control_check
+                            == abap_cloud_hir::AccessControlCheck::PrivilegedOnly
+                        {
+                            rel.rows.clear();
+                            rel.null_flags.clear();
+                        } else if !cds_view.is_auth_not_required()
+                            && self
+                                .program
+                                .dcl_roles
+                                .iter()
+                                .any(|r| r.target_entity.eq_ignore_ascii_case(&cds_view.name))
+                        {
+                            let mut filtered_rows = Vec::with_capacity(rel.rows.len());
+                            let mut filtered_nulls = Vec::with_capacity(rel.null_flags.len());
+                            for (idx, row) in rel.rows.into_iter().enumerate() {
+                                if self.is_row_authorized_by_dcl(&cds_view.name, &row) {
+                                    filtered_rows.push(row);
+                                    if let Some(nf) = rel.null_flags.get(idx) {
+                                        filtered_nulls.push(nf.clone());
+                                    }
                                 }
                             }
+                            rel.rows = filtered_rows;
+                            rel.null_flags = filtered_nulls;
                         }
-                        rel.rows = filtered_rows;
-                        rel.null_flags = filtered_nulls;
                     }
 
                     return Ok(rel);

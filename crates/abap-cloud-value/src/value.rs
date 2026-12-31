@@ -896,20 +896,24 @@ impl AbapValue {
                         secondary_keys: Vec::new(),
                     }))))
                 }
-                GenericKind::SortedTable => Self::Table(Rc::new(ItabData::new(Rc::new(TableType {
-                    kind: TableKind::Sorted,
-                    row_type: AbapType::Any,
-                    key_fields: Vec::new(),
-                    unique: false,
-                    secondary_keys: Vec::new(),
-                })))),
-                GenericKind::HashedTable => Self::Table(Rc::new(ItabData::new(Rc::new(TableType {
-                    kind: TableKind::Hashed,
-                    row_type: AbapType::Any,
-                    key_fields: Vec::new(),
-                    unique: true,
-                    secondary_keys: Vec::new(),
-                })))),
+                GenericKind::SortedTable => {
+                    Self::Table(Rc::new(ItabData::new(Rc::new(TableType {
+                        kind: TableKind::Sorted,
+                        row_type: AbapType::Any,
+                        key_fields: Vec::new(),
+                        unique: false,
+                        secondary_keys: Vec::new(),
+                    }))))
+                }
+                GenericKind::HashedTable => {
+                    Self::Table(Rc::new(ItabData::new(Rc::new(TableType {
+                        kind: TableKind::Hashed,
+                        row_type: AbapType::Any,
+                        key_fields: Vec::new(),
+                        unique: true,
+                        secondary_keys: Vec::new(),
+                    }))))
+                }
                 GenericKind::Any
                 | GenericKind::Data
                 | GenericKind::Simple
