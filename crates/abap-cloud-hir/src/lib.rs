@@ -21,9 +21,10 @@ pub mod table_lower;
 pub mod types_lower;
 pub mod visibility;
 
+pub use cds_lower::{CdsEnumTypeDef, lower_cds_enum_types};
 pub use ddlx_lower::{
-    EntityUiMetadata, LargeObjectDef, UiActionAnnotation, UiFacetDef, UiFieldAnnotation,
-    UiHeaderInfo, ValueHelpDef,
+    ConsumptionFilterDef, EntityUiMetadata, LargeObjectDef, MetadataLayer, UiActionAnnotation,
+    UiFacetDef, UiFieldAnnotation, UiHeaderInfo, ValueHelpDef,
 };
 pub use diagnostics::{
     AppliedQuickFix, CloudDiagnostic, QuickFix, Severity, SourceLoc, Utf16Map, apply_quick_fixes,
@@ -49,8 +50,10 @@ pub use model::*;
 pub use rap_ir::*;
 pub use sql_ir::*;
 pub use srvd_dcl_lower::{
-    DclAspectDef, DclCompareOp, DclRoleDef, DclRule, DclValue, ServiceDefinition, ServiceExposure,
+    DclAspectDef, DclCompareOp, DclReplacingRule, DclRoleDef, DclRule, DclValue, ServiceDefinition,
+    ServiceExposure,
 };
+pub use table_lower::{ParsedDdicTable, TableIncludeSpec, parse_define_table_metadata};
 
 #[cfg(test)]
 mod tests {

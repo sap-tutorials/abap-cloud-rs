@@ -201,7 +201,7 @@ impl Association {
     #[must_use]
     pub fn name(&self) -> Option<String> {
         // Alias may be direct child of `AssociationDef` or inside its `DataSource`
-        let alias_node = self
+        if let Some(alias_node) = self
             .0
             .children()
             .find(|n| n.kind() == SyntaxKind::Alias)
@@ -210,11 +210,42 @@ impl Association {
                     .children()
                     .find(|n| n.kind() == SyntaxKind::DataSource)
                     .and_then(|ds| ds.children().find(|n| n.kind() == SyntaxKind::Alias))
-            })?;
-        non_trivia_tokens(&alias_node)
+            })
+        {
+            return non_trivia_tokens(&alias_node)
+                .into_iter()
+                .rfind(|t| t.kind() == SyntaxKind::Ident)
+                .map(|t| t.text().to_string());
+        }
+        // Fallback for element-style declarations (`_Booking : composition [0..*] of ZChild;`)
+        if let Some(parent) = self.0.parent()
+            && parent.kind() == SyntaxKind::Element
+        {
+            return non_trivia_tokens(&parent)
+                .into_iter()
+                .find(|t| t.kind() == SyntaxKind::Ident)
+                .map(|t| t.text().to_string());
+        }
+        None
+    }
+
+    /// Returns `true` if declared with the `composition` keyword.
+    #[must_use]
+    pub fn is_composition(&self) -> bool {
+        non_trivia_tokens(&self.0)
             .into_iter()
-            .rfind(|t| t.kind() == SyntaxKind::Ident)
-            .map(|t| t.text().to_string())
+            .next()
+            .is_some_and(|t| {
+                t.kind() == SyntaxKind::Keyword && t.text().eq_ignore_ascii_case("composition")
+            })
+    }
+
+    /// Returns `true` if declared with `association to parent ...`.
+    #[must_use]
+    pub fn is_to_parent(&self) -> bool {
+        non_trivia_tokens(&self.0)
+            .into_iter()
+            .any(|t| t.kind() == SyntaxKind::Keyword && t.text().eq_ignore_ascii_case("parent"))
     }
 
     /// Cardinality text (e.g., `"[0..1]"`, `"[1..*]"` or `"of exact one to many"`).
@@ -233,6 +264,15 @@ impl Association {
             .children()
             .find(|n| n.kind() == SyntaxKind::OnClause)
             .and_then(|on| on.children().next())
+    }
+
+    /// Condition child node inside `[WITH] DEFAULT FILTER <cond>`, if present.
+    #[must_use]
+    pub fn default_filter(&self) -> Option<SyntaxNode> {
+        self.0
+            .children()
+            .find(|n| n.kind() == SyntaxKind::DefaultFilterClause)
+            .and_then(|df| df.children().next())
     }
 }
 
@@ -265,6 +305,25 @@ impl Element {
             .children_with_tokens()
             .filter_map(NodeOrToken::into_token)
             .any(|t| t.kind() == SyntaxKind::Keyword && t.text().eq_ignore_ascii_case("key"))
+    }
+
+    #[must_use]
+    pub fn is_localized(&self) -> bool {
+        self.0
+            .children_with_tokens()
+            .filter_map(NodeOrToken::into_token)
+            .any(|t| t.kind() == SyntaxKind::Keyword && t.text().eq_ignore_ascii_case("localized"))
+    }
+
+    #[must_use]
+    pub fn is_not_null(&self) -> bool {
+        let toks = non_trivia_tokens(&self.0);
+        toks.windows(2).any(|w| {
+            w[0].kind() == SyntaxKind::Keyword
+                && w[0].text().eq_ignore_ascii_case("not")
+                && w[1].kind() == SyntaxKind::Keyword
+                && w[1].text().eq_ignore_ascii_case("null")
+        })
     }
 
     #[must_use]

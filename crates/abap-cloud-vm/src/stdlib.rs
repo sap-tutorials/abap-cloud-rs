@@ -1,6 +1,7 @@
 //! ABAP Cloud built-in functions, PCRE regex engine, Range Table evaluator,
 //! `utclong` timestamp math, `sy` system structure, and standard `cx_root` hierarchy.
 
+use std::collections::HashMap;
 use std::rc::Rc;
 
 use abap_cloud_value::{
@@ -1652,6 +1653,35 @@ pub fn format_utclong_epoch_secs(total_secs: f64) -> String {
 
 // ─── Bounded Pure-Rust PCRE Subset Engine (`MiniRegex`) ───────────────────────
 
+#[derive(Debug, Clone, Copy, Default)]
+struct ReFlags {
+    ignore_case: bool,
+    multiline: bool,
+    dot_all: bool,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct FlagDelta {
+    ignore_case: Option<bool>,
+    multiline: Option<bool>,
+    dot_all: Option<bool>,
+}
+
+impl FlagDelta {
+    const fn apply(self, mut base: ReFlags) -> ReFlags {
+        if let Some(v) = self.ignore_case {
+            base.ignore_case = v;
+        }
+        if let Some(v) = self.multiline {
+            base.multiline = v;
+        }
+        if let Some(v) = self.dot_all {
+            base.dot_all = v;
+        }
+        base
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct RegexMatch {
     pub start_char: usize,
@@ -1662,8 +1692,9 @@ pub struct RegexMatch {
 #[derive(Debug, Clone)]
 pub struct MiniRegex {
     node: ReNode,
-    ignore_case: bool,
+    flags: ReFlags,
     group_count: usize,
+    named_groups: HashMap<String, usize>,
 }
 
 #[derive(Debug, Clone)]
@@ -1674,6 +1705,16 @@ enum ReNode {
         idx: Option<usize>,
         inner: Box<ReNode>,
     },
+    Lookahead {
+        positive: bool,
+        inner: Box<ReNode>,
+    },
+    SetFlags(FlagDelta),
+    ScopedFlags {
+        delta: FlagDelta,
+        inner: Box<ReNode>,
+    },
+    Backref(usize),
     Repeat {
         inner: Box<ReNode>,
         min: usize,
@@ -1696,24 +1737,34 @@ enum ReNode {
 }
 
 impl MiniRegex {
-    pub fn compile(pattern: &str, mut ignore_case: bool) -> Result<Self, String> {
-        let mut pat = pattern;
-        if let Some(rest) = pat.strip_prefix("(?i)") {
-            ignore_case = true;
-            pat = rest;
-        }
-        let chars: Vec<char> = pat.chars().collect();
+    pub fn compile(pattern: &str, ignore_case: bool) -> Result<Self, String> {
+        let chars: Vec<char> = pattern.chars().collect();
         let mut parser = ReParser {
             chars: &chars,
             pos: 0,
             groups: 0,
+            named_groups: HashMap::new(),
         };
         let node = parser.parse_alt()?;
+        if parser.pos < chars.len() {
+            return Err("CX_SY_INVALID_REGEX: unmatched `)`".into());
+        }
         Ok(Self {
             node,
-            ignore_case,
+            flags: ReFlags {
+                ignore_case,
+                multiline: false,
+                dot_all: false,
+            },
             group_count: parser.groups,
+            named_groups: parser.named_groups,
         })
+    }
+
+    /// Return the 0-based capture group index for a named group `(?<name>...)`.
+    #[must_use]
+    pub fn group_index(&self, name: &str) -> Option<usize> {
+        self.named_groups.get(name).copied()
     }
 
     #[must_use]
@@ -1721,13 +1772,12 @@ impl MiniRegex {
         let chars: Vec<char> = text.chars().collect();
         let mut matcher = ReExec {
             text: &chars,
-            ignore_case: self.ignore_case,
             steps: 0,
             max_steps: 60_000,
         };
         let caps = vec![None; self.group_count];
         matcher
-            .match_node(&self.node, 0, &caps)
+            .match_node(&self.node, 0, &caps, self.flags)
             .into_iter()
             .any(|(end_pos, _)| end_pos == chars.len())
     }
@@ -1741,13 +1791,12 @@ impl MiniRegex {
         for start in start_offset..=chars.len() {
             let mut matcher = ReExec {
                 text: &chars,
-                ignore_case: self.ignore_case,
                 steps: 0,
                 max_steps: 40_000,
             };
             let init_caps = vec![None; self.group_count];
             if let Some((end, final_caps)) = matcher
-                .match_node(&self.node, start, &init_caps)
+                .match_node(&self.node, start, &init_caps, self.flags)
                 .into_iter()
                 .next()
             {
@@ -1786,6 +1835,49 @@ impl MiniRegex {
         out
     }
 
+    fn expand_replacement(&self, chars: &[char], m: &RegexMatch, rep_chars: &[char]) -> String {
+        let mut expanded = String::new();
+        let mut ri = 0;
+        while ri < rep_chars.len() {
+            if rep_chars[ri] == '$' && ri + 1 < rep_chars.len() {
+                if rep_chars[ri + 1] == '&' {
+                    expanded.extend(&chars[m.start_char..m.end_char]);
+                    ri += 2;
+                    continue;
+                }
+                if rep_chars[ri + 1] == '{' || rep_chars[ri + 1] == '<' {
+                    let close = if rep_chars[ri + 1] == '{' { '}' } else { '>' };
+                    let mut j = ri + 2;
+                    while j < rep_chars.len() && rep_chars[j] != close {
+                        j += 1;
+                    }
+                    if j < rep_chars.len() {
+                        let name: String = rep_chars[ri + 2..j].iter().collect();
+                        if let Some(&gid) = self.named_groups.get(&name)
+                            && let Some(Some((gs, ge))) = m.groups.get(gid)
+                        {
+                            expanded.extend(&chars[*gs..*ge]);
+                        }
+                        ri = j + 1;
+                        continue;
+                    }
+                }
+                if let Some(d) = rep_chars[ri + 1].to_digit(10) {
+                    if d == 0 {
+                        expanded.extend(&chars[m.start_char..m.end_char]);
+                    } else if let Some(Some((gs, ge))) = m.groups.get((d - 1) as usize) {
+                        expanded.extend(&chars[*gs..*ge]);
+                    }
+                    ri += 2;
+                    continue;
+                }
+            }
+            expanded.push(rep_chars[ri]);
+            ri += 1;
+        }
+        expanded
+    }
+
     /// Replace first or all regex matches, returning `(new_text, count, last_offset_chars, last_len_chars)`.
     #[must_use]
     pub fn replace_with_info(
@@ -1817,28 +1909,7 @@ impl MiniRegex {
             out_chars += prefix.len();
             last_off = out_chars;
 
-            let mut expanded = String::new();
-            let mut ri = 0;
-            while ri < rep_chars.len() {
-                if rep_chars[ri] == '$' && ri + 1 < rep_chars.len() {
-                    if rep_chars[ri + 1] == '&' {
-                        expanded.extend(&chars[m.start_char..m.end_char]);
-                        ri += 2;
-                        continue;
-                    }
-                    if let Some(d) = rep_chars[ri + 1].to_digit(10) {
-                        if d == 0 {
-                            expanded.extend(&chars[m.start_char..m.end_char]);
-                        } else if let Some(Some((gs, ge))) = m.groups.get((d - 1) as usize) {
-                            expanded.extend(&chars[*gs..*ge]);
-                        }
-                        ri += 2;
-                        continue;
-                    }
-                }
-                expanded.push(rep_chars[ri]);
-                ri += 1;
-            }
+            let expanded = self.expand_replacement(&chars, m, &rep_chars);
             last_len = expanded.chars().count();
             out.push_str(&expanded);
             out_chars += last_len;
@@ -1871,28 +1942,12 @@ impl MiniRegex {
             return text.to_string();
         }
 
+        let rep_chars: Vec<char> = replacement.chars().collect();
         let mut out = String::with_capacity(text.len());
         let mut prev_end = 0usize;
         for m in selected {
             out.extend(&chars[prev_end..m.start_char]);
-            // Support `$1`..`$9` backreferences in replacement!
-            let rep_chars: Vec<char> = replacement.chars().collect();
-            let mut ri = 0;
-            while ri < rep_chars.len() {
-                if rep_chars[ri] == '$'
-                    && let Some(d) = rep_chars.get(ri + 1).and_then(|c| c.to_digit(10))
-                {
-                    if d == 0 {
-                        out.extend(&chars[m.start_char..m.end_char]);
-                    } else if let Some(Some((gs, ge))) = m.groups.get((d - 1) as usize) {
-                        out.extend(&chars[*gs..*ge]);
-                    }
-                    ri += 2;
-                    continue;
-                }
-                out.push(rep_chars[ri]);
-                ri += 1;
-            }
+            out.push_str(&self.expand_replacement(&chars, m, &rep_chars));
             prev_end = m.end_char;
         }
         out.extend(&chars[prev_end..]);
@@ -1904,6 +1959,7 @@ struct ReParser<'a> {
     chars: &'a [char],
     pos: usize,
     groups: usize,
+    named_groups: HashMap<String, usize>,
 }
 
 impl ReParser<'_> {
@@ -1924,10 +1980,186 @@ impl ReParser<'_> {
         let mut items = Vec::new();
         while self.pos < self.chars.len() && !matches!(self.chars[self.pos], '|' | ')') {
             let atom = self.parse_atom()?;
-            let quantified = self.parse_quantifier(atom)?;
+            let quantified = if matches!(atom, ReNode::SetFlags(_)) {
+                atom
+            } else {
+                self.parse_quantifier(atom)?
+            };
             items.push(quantified);
         }
         Ok(ReNode::Seq(items))
+    }
+
+    fn parse_group(&mut self) -> Result<ReNode, String> {
+        if self.chars.get(self.pos) == Some(&'?') {
+            match self.chars.get(self.pos + 1) {
+                // Non-capturing group `(?:...)`
+                Some(':') => {
+                    self.pos += 2;
+                    let inner = self.parse_alt()?;
+                    if self.chars.get(self.pos) != Some(&')') {
+                        return Err("CX_SY_INVALID_REGEX: unclosed `(`".into());
+                    }
+                    self.pos += 1;
+                    return Ok(ReNode::Group {
+                        idx: None,
+                        inner: Box::new(inner),
+                    });
+                }
+                // Positive lookahead `(?=...)` / Negative lookahead `(?!...)`
+                Some('=' | '!') => {
+                    let positive = self.chars[self.pos + 1] == '=';
+                    self.pos += 2;
+                    let inner = self.parse_alt()?;
+                    if self.chars.get(self.pos) != Some(&')') {
+                        return Err("CX_SY_INVALID_REGEX: unclosed lookahead".into());
+                    }
+                    self.pos += 1;
+                    return Ok(ReNode::Lookahead {
+                        positive,
+                        inner: Box::new(inner),
+                    });
+                }
+                // Named capture group `(?<name>...)`
+                Some('<') => {
+                    self.pos += 2;
+                    let mut name = String::new();
+                    while self.pos < self.chars.len() && self.chars[self.pos] != '>' {
+                        let c = self.chars[self.pos];
+                        if !c.is_alphanumeric() && c != '_' {
+                            return Err(format!(
+                                "CX_SY_INVALID_REGEX: invalid character `{c}` in named capture group"
+                            ));
+                        }
+                        name.push(c);
+                        self.pos += 1;
+                    }
+                    if self.chars.get(self.pos) != Some(&'>') || name.is_empty() {
+                        return Err("CX_SY_INVALID_REGEX: malformed named capture group".into());
+                    }
+                    self.pos += 1; // consume '>'
+                    let id = self.groups;
+                    self.groups += 1;
+                    self.named_groups.insert(name, id);
+                    let inner = self.parse_alt()?;
+                    if self.chars.get(self.pos) != Some(&')') {
+                        return Err("CX_SY_INVALID_REGEX: unclosed named capture group".into());
+                    }
+                    self.pos += 1;
+                    return Ok(ReNode::Group {
+                        idx: Some(id),
+                        inner: Box::new(inner),
+                    });
+                }
+                // Python/PCRE named capture `(?P<name>...)` or named backref `(?P=name)`
+                Some('P') => {
+                    if self.chars.get(self.pos + 2) == Some(&'<') {
+                        self.pos += 3;
+                        let mut name = String::new();
+                        while self.pos < self.chars.len() && self.chars[self.pos] != '>' {
+                            name.push(self.chars[self.pos]);
+                            self.pos += 1;
+                        }
+                        if self.chars.get(self.pos) != Some(&'>') || name.is_empty() {
+                            return Err("CX_SY_INVALID_REGEX: malformed `(?P<name>...)`".into());
+                        }
+                        self.pos += 1;
+                        let id = self.groups;
+                        self.groups += 1;
+                        self.named_groups.insert(name, id);
+                        let inner = self.parse_alt()?;
+                        if self.chars.get(self.pos) != Some(&')') {
+                            return Err("CX_SY_INVALID_REGEX: unclosed `(?P<name>...)`".into());
+                        }
+                        self.pos += 1;
+                        return Ok(ReNode::Group {
+                            idx: Some(id),
+                            inner: Box::new(inner),
+                        });
+                    } else if self.chars.get(self.pos + 2) == Some(&'=') {
+                        self.pos += 3;
+                        let mut name = String::new();
+                        while self.pos < self.chars.len() && self.chars[self.pos] != ')' {
+                            name.push(self.chars[self.pos]);
+                            self.pos += 1;
+                        }
+                        if self.chars.get(self.pos) != Some(&')') || name.is_empty() {
+                            return Err("CX_SY_INVALID_REGEX: malformed `(?P=name)`".into());
+                        }
+                        self.pos += 1;
+                        let &gid = self.named_groups.get(&name).ok_or_else(|| {
+                            format!("CX_SY_INVALID_REGEX: unknown named group `{name}`")
+                        })?;
+                        return Ok(ReNode::Backref(gid));
+                    }
+                }
+                // Inline flags `(?i)`, `(?m)`, `(?s)`, `(?-i)`, or scoped `(?i:...)`
+                Some('i' | 'm' | 's' | '-') => {
+                    self.pos += 1; // consume '?'
+                    let mut delta = FlagDelta::default();
+                    let mut enable = true;
+                    while self.pos < self.chars.len() {
+                        match self.chars[self.pos] {
+                            'i' => {
+                                delta.ignore_case = Some(enable);
+                                self.pos += 1;
+                            }
+                            'm' => {
+                                delta.multiline = Some(enable);
+                                self.pos += 1;
+                            }
+                            's' => {
+                                delta.dot_all = Some(enable);
+                                self.pos += 1;
+                            }
+                            '-' => {
+                                enable = false;
+                                self.pos += 1;
+                            }
+                            ')' => {
+                                self.pos += 1;
+                                return Ok(ReNode::SetFlags(delta));
+                            }
+                            ':' => {
+                                self.pos += 1;
+                                let inner = self.parse_alt()?;
+                                if self.chars.get(self.pos) != Some(&')') {
+                                    return Err(
+                                        "CX_SY_INVALID_REGEX: unclosed scoped flag group".into()
+                                    );
+                                }
+                                self.pos += 1;
+                                return Ok(ReNode::ScopedFlags {
+                                    delta,
+                                    inner: Box::new(inner),
+                                });
+                            }
+                            other => {
+                                return Err(format!(
+                                    "CX_SY_INVALID_REGEX: unsupported inline flag `{other}`"
+                                ));
+                            }
+                        }
+                    }
+                    return Err("CX_SY_INVALID_REGEX: unclosed inline flag group".into());
+                }
+                _ => {}
+            }
+        }
+
+        // Standard capturing group `(...)`
+        let id = self.groups;
+        self.groups += 1;
+        let inner = self.parse_alt()?;
+        if self.chars.get(self.pos) == Some(&')') {
+            self.pos += 1;
+        } else {
+            return Err("CX_SY_INVALID_REGEX: unclosed `(`".into());
+        }
+        Ok(ReNode::Group {
+            idx: Some(id),
+            inner: Box::new(inner),
+        })
     }
 
     fn parse_atom(&mut self) -> Result<ReNode, String> {
@@ -1937,28 +2169,7 @@ impl ReParser<'_> {
             '^' => Ok(ReNode::StartAnchor),
             '$' => Ok(ReNode::EndAnchor),
             '.' => Ok(ReNode::AnyChar),
-            '(' => {
-                let idx = if self.chars.get(self.pos) == Some(&'?')
-                    && self.chars.get(self.pos + 1) == Some(&':')
-                {
-                    self.pos += 2;
-                    None
-                } else {
-                    let id = self.groups;
-                    self.groups += 1;
-                    Some(id)
-                };
-                let inner = self.parse_alt()?;
-                if self.chars.get(self.pos) == Some(&')') {
-                    self.pos += 1;
-                } else {
-                    return Err("CX_SY_INVALID_REGEX: unclosed `(`".into());
-                }
-                Ok(ReNode::Group {
-                    idx,
-                    inner: Box::new(inner),
-                })
-            }
+            '(' => self.parse_group(),
             '[' => self.parse_char_class(),
             '\\' => {
                 let Some(&esc) = self.chars.get(self.pos) else {
@@ -1972,6 +2183,26 @@ impl ReParser<'_> {
                     'n' => Ok(ReNode::Literal('\n')),
                     'r' => Ok(ReNode::Literal('\r')),
                     't' => Ok(ReNode::Literal('\t')),
+                    '1'..='9' => {
+                        let gid = (esc as u8 - b'1') as usize;
+                        Ok(ReNode::Backref(gid))
+                    }
+                    'k' if self.chars.get(self.pos) == Some(&'<') => {
+                        self.pos += 1;
+                        let mut name = String::new();
+                        while self.pos < self.chars.len() && self.chars[self.pos] != '>' {
+                            name.push(self.chars[self.pos]);
+                            self.pos += 1;
+                        }
+                        if self.chars.get(self.pos) != Some(&'>') || name.is_empty() {
+                            return Err("CX_SY_INVALID_REGEX: malformed `\\k<name>`".into());
+                        }
+                        self.pos += 1;
+                        let &gid = self.named_groups.get(&name).ok_or_else(|| {
+                            format!("CX_SY_INVALID_REGEX: unknown named group `{name}`")
+                        })?;
+                        Ok(ReNode::Backref(gid))
+                    }
                     other => Ok(ReNode::Literal(other)),
                 }
             }
@@ -2118,7 +2349,6 @@ type MatchStates = Vec<(usize, Vec<Option<(usize, usize)>>)>;
 
 struct ReExec<'a> {
     text: &'a [char],
-    ignore_case: bool,
     steps: usize,
     max_steps: usize,
 }
@@ -2129,6 +2359,7 @@ impl ReExec<'_> {
         node: &ReNode,
         pos: usize,
         caps: &[Option<(usize, usize)>],
+        flags: ReFlags,
     ) -> MatchStates {
         if self.steps >= self.max_steps {
             return Vec::new();
@@ -2137,13 +2368,19 @@ impl ReExec<'_> {
 
         match node {
             ReNode::Seq(items) => {
+                let mut cur_flags = flags;
                 let mut states = vec![(pos, caps.to_vec())];
                 for item in items {
+                    if let ReNode::SetFlags(delta) = item {
+                        cur_flags = delta.apply(cur_flags);
+                        continue;
+                    }
                     let mut next_states = Vec::new();
                     for (p, c) in states {
-                        for ns in self.match_node(item, p, &c) {
-                            if !next_states.iter().any(|(ep, _)| *ep == ns.0)
-                                || matches!(item, ReNode::Group { .. } | ReNode::Repeat { .. })
+                        for ns in self.match_node(item, p, &c, cur_flags) {
+                            if !next_states
+                                .iter()
+                                .any(|(ep, ec)| *ep == ns.0 && *ec == ns.1)
                             {
                                 next_states.push(ns);
                             }
@@ -2159,12 +2396,12 @@ impl ReExec<'_> {
             ReNode::Alt(branches) => {
                 let mut out = Vec::new();
                 for b in branches {
-                    out.extend(self.match_node(b, pos, caps));
+                    out.extend(self.match_node(b, pos, caps, flags));
                 }
                 out
             }
             ReNode::Group { idx, inner } => {
-                let sub = self.match_node(inner, pos, caps);
+                let sub = self.match_node(inner, pos, caps, flags);
                 if let Some(gid) = idx {
                     sub.into_iter()
                         .map(|(end_p, mut c)| {
@@ -2178,6 +2415,44 @@ impl ReExec<'_> {
                     sub
                 }
             }
+            ReNode::Lookahead { positive, inner } => {
+                let sub = self.match_node(inner, pos, caps, flags);
+                if *positive {
+                    if let Some((_, sub_caps)) = sub.into_iter().next() {
+                        vec![(pos, sub_caps)]
+                    } else {
+                        Vec::new()
+                    }
+                } else if sub.is_empty() {
+                    vec![(pos, caps.to_vec())]
+                } else {
+                    Vec::new()
+                }
+            }
+            ReNode::SetFlags(_) => vec![(pos, caps.to_vec())],
+            ReNode::ScopedFlags { delta, inner } => {
+                let scoped = delta.apply(flags);
+                self.match_node(inner, pos, caps, scoped)
+            }
+            ReNode::Backref(gid) => {
+                let Some(Some((gs, ge))) = caps.get(*gid) else {
+                    return Vec::new();
+                };
+                let captured = &self.text[*gs..*ge];
+                let end_pos = pos + captured.len();
+                if end_pos > self.text.len() {
+                    return Vec::new();
+                }
+                if captured
+                    .iter()
+                    .zip(&self.text[pos..end_pos])
+                    .all(|(&a, &b)| chars_eq(a, b, flags.ignore_case))
+                {
+                    vec![(end_pos, caps.to_vec())]
+                } else {
+                    Vec::new()
+                }
+            }
             ReNode::Repeat {
                 inner,
                 min,
@@ -2185,18 +2460,30 @@ impl ReExec<'_> {
                 greedy,
             } => {
                 let mut results = Vec::new();
-                self.expand_repeat(inner, pos, caps, 0, *min, *max, *greedy, &mut results);
+                self.expand_repeat(
+                    inner,
+                    pos,
+                    caps,
+                    flags,
+                    0,
+                    *min,
+                    *max,
+                    *greedy,
+                    &mut results,
+                );
                 results
             }
             ReNode::StartAnchor => {
-                if pos == 0 {
+                let at_start = pos == 0 || (flags.multiline && self.text[pos - 1] == '\n');
+                if at_start {
                     vec![(pos, caps.to_vec())]
                 } else {
                     Vec::new()
                 }
             }
             ReNode::EndAnchor => {
-                if pos == self.text.len() {
+                let at_end = pos == self.text.len() || (flags.multiline && self.text[pos] == '\n');
+                if at_end {
                     vec![(pos, caps.to_vec())]
                 } else {
                     Vec::new()
@@ -2214,7 +2501,7 @@ impl ReExec<'_> {
             }
             ReNode::AnyChar => {
                 if let Some(&ch) = self.text.get(pos)
-                    && ch != '\n'
+                    && (flags.dot_all || ch != '\n')
                 {
                     vec![(pos + 1, caps.to_vec())]
                 } else {
@@ -2223,7 +2510,7 @@ impl ReExec<'_> {
             }
             ReNode::Literal(expected) => {
                 if let Some(&actual) = self.text.get(pos)
-                    && chars_eq(actual, *expected, self.ignore_case)
+                    && chars_eq(actual, *expected, flags.ignore_case)
                 {
                     vec![(pos + 1, caps.to_vec())]
                 } else {
@@ -2248,7 +2535,7 @@ impl ReExec<'_> {
                     return Vec::new();
                 };
                 let hit_range = ranges.iter().any(|&(lo, hi)| {
-                    if self.ignore_case {
+                    if flags.ignore_case {
                         let a = actual.to_ascii_lowercase();
                         a >= lo.to_ascii_lowercase() && a <= hi.to_ascii_lowercase()
                     } else {
@@ -2271,6 +2558,7 @@ impl ReExec<'_> {
         inner: &ReNode,
         pos: usize,
         caps: &[Option<(usize, usize)>],
+        flags: ReFlags,
         count: usize,
         min: usize,
         max: Option<usize>,
@@ -2284,12 +2572,22 @@ impl ReExec<'_> {
             out.push((pos, caps.to_vec()));
         }
         if max.is_none_or(|m| count < m) {
-            for (next_p, next_c) in self.match_node(inner, pos, caps) {
+            for (next_p, next_c) in self.match_node(inner, pos, caps, flags) {
                 // Guard zero-width infinite repetition
                 if next_p == pos && count >= min {
                     continue;
                 }
-                self.expand_repeat(inner, next_p, &next_c, count + 1, min, max, greedy, out);
+                self.expand_repeat(
+                    inner,
+                    next_p,
+                    &next_c,
+                    flags,
+                    count + 1,
+                    min,
+                    max,
+                    greedy,
+                    out,
+                );
             }
         }
         if greedy && count >= min {
@@ -2319,5 +2617,56 @@ fn match_shorthand(kind: char, c: char) -> bool {
         's' => c.is_whitespace(),
         'S' => !c.is_whitespace(),
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pcre_lookahead_backref_named_groups_and_inline_flags() {
+        // Positive & negative lookahead
+        let pos_la = MiniRegex::compile(r"foo(?=bar)", false).unwrap();
+        let m = pos_la.find("xxfoobar").unwrap();
+        assert_eq!((m.start_char, m.end_char), (2, 5));
+        assert!(pos_la.find("xxfoobaz").is_none());
+
+        let neg_la = MiniRegex::compile(r"foo(?!bar)", false).unwrap();
+        assert!(neg_la.find("foobar").is_none());
+        let m2 = neg_la.find("foobaz").unwrap();
+        assert_eq!((m2.start_char, m2.end_char), (0, 3));
+
+        // Backreferences \1..\9
+        let br = MiniRegex::compile(r"(\w+)-\1", false).unwrap();
+        assert!(br.is_full_match("abc-abc"));
+        assert!(!br.is_full_match("abc-def"));
+        let br2 = MiniRegex::compile(r"([a-z])([0-9])\2\1", false).unwrap();
+        assert!(br2.is_full_match("x77x"));
+        assert!(!br2.is_full_match("x78x"));
+
+        // Named capture groups (?<name>...) + \k<name> + ${name} replacement
+        let named = MiniRegex::compile(r"(?<tag>[a-z]+)=(?<val>\d+)", false).unwrap();
+        assert_eq!(named.group_index("tag"), Some(0));
+        assert_eq!(named.group_index("val"), Some(1));
+        assert_eq!(named.replace("id=42", "${val}:${tag}", 0), "42:id");
+        let named_br = MiniRegex::compile(r"(?<w>\w+) \k<w>", false).unwrap();
+        assert!(named_br.is_full_match("echo echo"));
+        assert!(!named_br.is_full_match("echo bravo"));
+
+        // Inline flags (?i), (?m), (?s), and scoped (?i:...)
+        let scoped_i = MiniRegex::compile(r"(?i:abap)Cloud", false).unwrap();
+        assert!(scoped_i.is_full_match("ABAPCloud"));
+        assert!(scoped_i.is_full_match("abapCloud"));
+        assert!(!scoped_i.is_full_match("ABAPCLOUD"));
+
+        let multi = MiniRegex::compile(r"(?m)^line\d$", false).unwrap();
+        let all = multi.find_all("line1\nline2\nline3");
+        assert_eq!(all.len(), 3);
+
+        let dotall = MiniRegex::compile(r"(?s)a.+b", false).unwrap();
+        assert!(dotall.is_full_match("a\nb"));
+        let no_dotall = MiniRegex::compile(r"a.+b", false).unwrap();
+        assert!(!no_dotall.is_full_match("a\nb"));
     }
 }

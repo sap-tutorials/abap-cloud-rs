@@ -910,7 +910,37 @@ fn infer_expr_type(
         HirExpr::ConstructorNew {
             type_name: None, ..
         } => AbapType::Any,
-        HirExpr::Cast { type_name, .. } => AbapType::ObjRef(type_name.clone()),
+        HirExpr::Cast {
+            type_name,
+            type_spec,
+            ..
+        } => {
+            if let Some(ts) = type_spec {
+                let rt = resolve_type(ts, caller_cls, ctx);
+                match rt {
+                    AbapType::ObjRef(_) | AbapType::DataRef(_) => rt,
+                    other => AbapType::DataRef(Box::new(other)),
+                }
+            } else if type_name == "#" {
+                AbapType::Any
+            } else if let Some(b) = builtin_scalar_type(&type_name.to_ascii_uppercase()) {
+                AbapType::DataRef(Box::new(b))
+            } else if let Some(t) =
+                lookup_named_type(&type_name.to_ascii_uppercase(), caller_cls, ctx)
+            {
+                let rt = resolve_type(t, caller_cls, ctx);
+                match rt {
+                    AbapType::ObjRef(_) | AbapType::DataRef(_) => rt,
+                    other => AbapType::DataRef(Box::new(other)),
+                }
+            } else if type_name.eq_ignore_ascii_case("DATA")
+                || type_name.eq_ignore_ascii_case("ANY")
+            {
+                AbapType::DataRef(Box::new(AbapType::Any))
+            } else {
+                AbapType::ObjRef(type_name.clone())
+            }
+        }
         HirExpr::ConstructorRef {
             type_spec,
             type_name,
@@ -1244,7 +1274,7 @@ fn check_assign_type_compat(
     diagnostics: &mut Vec<CloudDiagnostic>,
 ) {
     let lhs = resolve_type(lhs_ty, caller_cls, ctx);
-    if lhs == AbapType::Any {
+    if lhs.is_unconstrained_generic() {
         return;
     }
     let rhs = resolve_type(
@@ -1252,11 +1282,12 @@ fn check_assign_type_compat(
         caller_cls,
         ctx,
     );
-    if rhs == AbapType::Any {
+    if rhs.is_unconstrained_generic() {
         return;
     }
 
     let mismatch = match (&lhs, &rhs) {
+        (AbapType::Generic(_), r) => !r.is_compatible_with(&lhs),
         (AbapType::ObjRef(_), r)
             if is_scalar_type(r) || is_struct_type(r) || matches!(r, AbapType::Table(_)) =>
         {
@@ -2257,15 +2288,20 @@ fn check_stmts(
             HirStmtKind::DeleteTable { table, selector } => {
                 check_place(caller_cls, table, true, loc, env, ctx, diagnostics);
                 match selector {
-                    DeleteSelector::Index(e) => {
-                        check_expr(caller_cls, e, None, loc, env, ctx, diagnostics);
+                    DeleteSelector::Index { index, .. } => {
+                        check_expr(caller_cls, index, None, loc, env, ctx, diagnostics);
                     }
-                    DeleteSelector::Range { from, to } => {
+                    DeleteSelector::Range { from, to, .. } => {
                         if let Some(fe) = from {
                             check_expr(caller_cls, fe, None, loc, env, ctx, diagnostics);
                         }
                         if let Some(te) = to {
                             check_expr(caller_cls, te, None, loc, env, ctx, diagnostics);
+                        }
+                    }
+                    DeleteSelector::TableKey { keys, .. } => {
+                        for (_, ke) in keys {
+                            check_expr(caller_cls, ke, None, loc, env, ctx, diagnostics);
                         }
                     }
                     _ => {}
@@ -2581,6 +2617,22 @@ fn check_method_call(
                 }
 
                 if !is_external_intf_stub {
+                    let single_imp_param = {
+                        let imps: Vec<_> = sig
+                            .params
+                            .iter()
+                            .filter(|p| p.kind == ParamKind::Importing)
+                            .collect();
+                        if imps.len() == 1 {
+                            Some(imps[0])
+                        } else if let Some(pref) = &sig.preferred_param {
+                            sig.params
+                                .iter()
+                                .find(|p| p.name.eq_ignore_ascii_case(pref))
+                        } else {
+                            None
+                        }
+                    };
                     for a in args {
                         if let Some(pname) = &a.name {
                             let up = pname.to_ascii_uppercase();
@@ -2590,11 +2642,26 @@ fn check_method_call(
                             ) {
                                 continue;
                             }
-                            let exists = sig
+                            if let Some(formal) = sig
                                 .params
                                 .iter()
-                                .any(|p| p.name.eq_ignore_ascii_case(pname));
-                            if !exists {
+                                .find(|p| p.name.eq_ignore_ascii_case(pname))
+                            {
+                                if a.target_place.is_none()
+                                    && matches!(formal.ty, AbapType::Generic(_))
+                                    && !formal.ty.is_unconstrained_generic()
+                                {
+                                    check_assign_type_compat(
+                                        caller_cls,
+                                        &formal.ty,
+                                        &a.expr,
+                                        loc,
+                                        env,
+                                        ctx,
+                                        diagnostics,
+                                    );
+                                }
+                            } else {
                                 report_diag(
                                     diagnostics,
                                     "OO_UNKNOWN_PARAM",
@@ -2604,6 +2671,20 @@ fn check_method_call(
                                     ),
                                 );
                             }
+                        } else if a.target_place.is_none()
+                            && let Some(formal) = single_imp_param
+                            && matches!(formal.ty, AbapType::Generic(_))
+                            && !formal.ty.is_unconstrained_generic()
+                        {
+                            check_assign_type_compat(
+                                caller_cls,
+                                &formal.ty,
+                                &a.expr,
+                                loc,
+                                env,
+                                ctx,
+                                diagnostics,
+                            );
                         }
                     }
                 }
@@ -2933,8 +3014,36 @@ fn check_expr(
         }
         HirExpr::Template(parts) => {
             for p in parts {
-                if let crate::model::HirTemplatePart::Embed { expr, .. } = p {
+                if let crate::model::HirTemplatePart::Embed {
+                    expr,
+                    country,
+                    extra,
+                    ..
+                } = p
+                {
                     check_expr(caller_cls, expr, None, loc, env, ctx, diagnostics);
+                    if let Some(c) = country {
+                        check_expr(caller_cls, c, None, loc, env, ctx, diagnostics);
+                    }
+                    if let Some(ex) = extra {
+                        if let Some(cur) = &ex.currency {
+                            check_expr(caller_cls, cur, None, loc, env, ctx, diagnostics);
+                        }
+                        if let Some(tz) = &ex.timezone {
+                            check_expr(caller_cls, tz, None, loc, env, ctx, diagnostics);
+                        }
+                        for bad_opt in &ex.unknown_options {
+                            diagnostics.push(CloudDiagnostic {
+                                code: "TEMPLATE_UNKNOWN_FORMAT_OPTION".into(),
+                                severity: Severity::Warning,
+                                message: format!(
+                                    "Unknown string template formatting option `{bad_opt}` in `{caller_cls}`."
+                                ),
+                                loc: loc.clone(),
+                                quick_fix: None,
+                            });
+                        }
+                    }
                 }
             }
         }

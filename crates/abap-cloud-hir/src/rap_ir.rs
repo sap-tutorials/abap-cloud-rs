@@ -13,10 +13,35 @@ pub struct RapActionDef {
     pub name: String,
     pub returns_self: bool,
     pub is_factory: bool,
+    pub is_static: bool,
+    pub is_internal: bool,
+    pub is_selective: bool,
     pub has_instance_features: bool,
     pub has_precheck: bool,
     /// Optional uppercase abstract entity name from `parameter <AbstractEntity>`.
     pub param_entity: Option<String>,
+    /// Optional uppercase result entity name from `result [...] <Entity>` when not `$self`.
+    pub result_entity: Option<String>,
+    /// Optional result cardinality string (e.g. `"[1]"`, `"[0..1]"`, `"[0..*]"`, `"[1..*]"`).
+    pub result_cardinality: Option<String>,
+    /// Optional authorization modifier (e.g. `"NONE"`, `"UPDATE"`, `"GLOBAL"`, `"INSTANCE"`).
+    pub authorization: Option<String>,
+    /// Optional default function name from `{ default function <Name>; }`.
+    pub default_function: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct RapFunctionDef {
+    /// Uppercase function name (`CALCULATETOTAL`).
+    pub name: String,
+    pub is_static: bool,
+    pub is_internal: bool,
+    pub is_instance_features: bool,
+    pub parameter_entity: Option<String>,
+    pub result_entity: Option<String>,
+    pub result_self: bool,
+    pub result_cardinality: Option<String>,
+    pub authorization: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -59,6 +84,7 @@ pub struct RapDeterminationDef {
     pub on_save: bool,
     pub on_create: bool,
     pub on_update: bool,
+    pub on_delete: bool,
     pub trigger_fields: Vec<String>,
 }
 
@@ -68,6 +94,7 @@ pub struct RapValidationDef {
     pub name: String,
     pub on_create: bool,
     pub on_update: bool,
+    pub on_delete: bool,
     pub trigger_fields: Vec<String>,
 }
 
@@ -78,6 +105,7 @@ pub struct RapAssocDef {
     /// Target CDS entity name (`ZI_RAP_BOOKING`), uppercase.
     pub target_entity: String,
     pub has_create: bool,
+    pub with_draft: bool,
     /// `(SOURCE_KEY_FIELD, TARGET_KEY_FIELD)` pairs, e.g. `[("TRAVELID", "TRAVELID")]`.
     pub join_keys: Vec<(String, String)>,
     pub create_by_assoc_row: Rc<StructType>,
@@ -121,8 +149,14 @@ pub struct RapEntityBehavior {
     pub with_unmanaged_save: bool,
     pub early_numbering: bool,
     pub late_numbering: bool,
+    pub lock_master: bool,
+    pub lock_dependent_by: Option<String>,
+    pub etag_master: Option<String>,
+    pub etag_dependent_by: Option<String>,
+    pub total_etag: Option<String>,
     pub global_authorization: bool,
     pub instance_authorization: bool,
+    pub auth_dependent_by: Option<String>,
     pub has_create: bool,
     pub has_update: bool,
     pub has_delete: bool,
@@ -135,9 +169,14 @@ pub struct RapEntityBehavior {
     pub delete_instance_features: bool,
     pub draft_edit_instance_features: bool,
     pub readonly_fields: Vec<String>,
+    pub readonly_update_fields: Vec<String>,
     pub mandatory_fields: Vec<String>,
-    pub managed_numbering_fields: Vec<String>,
+    pub mandatory_create_fields: Vec<String>,
+    pub suppressed_fields: Vec<String>,
+    pub features_instance_fields: Vec<String>,
+    pub numbering_managed_fields: Vec<String>,
     pub actions: Vec<RapActionDef>,
+    pub functions: Vec<RapFunctionDef>,
     pub events: Vec<RapEventDef>,
     pub side_effects: Vec<RapSideEffectDef>,
     pub determinations: Vec<RapDeterminationDef>,
@@ -145,6 +184,7 @@ pub struct RapEntityBehavior {
     pub prepare_validations: Vec<String>,
     pub prepare_determinations: Vec<String>,
     pub associations: Vec<RapAssocDef>,
+    pub mapping_corresponding: bool,
     /// `(CDS_FIELD_UPPER, DB_COL_UPPER)` pairs from `mapping for <dbtab> { ... }`.
     pub field_mapping: Vec<(String, String)>,
     pub key_fields: Vec<String>,
@@ -165,6 +205,18 @@ impl RapEntityBehavior {
             .iter()
             .find(|a| a.name == norm || a.name == with_us)
     }
+
+    #[must_use]
+    pub fn find_action(&self, name: &str) -> Option<&RapActionDef> {
+        let up = name.to_ascii_uppercase();
+        self.actions.iter().find(|a| a.name == up)
+    }
+
+    #[must_use]
+    pub fn find_function(&self, name: &str) -> Option<&RapFunctionDef> {
+        let up = name.to_ascii_uppercase();
+        self.functions.iter().find(|f| f.name == up)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -173,9 +225,15 @@ pub struct RapBdef {
     pub root_entity: String,
     pub managed: bool,
     pub is_unmanaged: bool,
+    pub is_interface: bool,
     pub is_projection: bool,
     pub is_abstract: bool,
     pub is_extension: bool,
+    pub strict_mode: Option<u8>,
+    pub is_unique: bool,
+    pub is_extensible: bool,
+    pub with_privileged_mode: bool,
+    pub with_cross_associations: bool,
     pub with_additional_save: bool,
     pub with_unmanaged_save: bool,
     /// When `is_projection == true`, the underlying base root BDEF entity name.
@@ -244,6 +302,19 @@ pub enum EmlModifyOp {
         keys: HirExpr,
         result_target: Option<HirPlace>,
     },
+    /// Modifier op carrying `PRIVILEGED` / `FORWARDING PRIVILEGED` on `MODIFY ENTITIES`.
+    SetPrivileged {
+        forwarding: bool,
+    },
+    /// Dynamic EML `MODIFY ENTITIES OPERATIONS <lt_ops>`.
+    DynamicOperations {
+        ops_table: HirExpr,
+    },
+    /// Dynamic entity name `ENTITY (lv_entity)` wrapping an inner modify operation.
+    DynamicEntity {
+        entity_expr: HirExpr,
+        op: Box<EmlModifyOp>,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -260,7 +331,10 @@ pub struct HirEmlModify {
 #[derive(Debug, Clone)]
 pub struct EmlReadOp {
     pub entity: String,
+    pub entity_expr: Option<HirExpr>,
     pub by_assoc: Option<String>,
+    /// Optional RAP function name for `READ ENTITIES ... ENTITY <ent> EXECUTE <func> FROM <itab> RESULT <res>`.
+    pub execute_function: Option<String>,
     /// `None` means `ALL FIELDS`.
     pub fields: Option<Vec<String>>,
     pub with_changes: bool,
@@ -273,7 +347,10 @@ pub struct EmlReadOp {
 pub struct HirEmlRead {
     pub root_bdef: Option<String>,
     pub in_local_mode: bool,
+    pub privileged: bool,
+    pub forwarding_privileged: bool,
     pub with_changes: bool,
+    pub dynamic_ops: Option<HirExpr>,
     pub reads: Vec<EmlReadOp>,
     pub failed_target: Option<HirPlace>,
     pub reported_target: Option<HirPlace>,
@@ -290,6 +367,7 @@ pub struct HirEmlCommit {
 #[derive(Debug, Clone)]
 pub struct EmlSetLockOp {
     pub entity: String,
+    pub entity_expr: Option<HirExpr>,
     pub keys: HirExpr,
 }
 
@@ -297,6 +375,8 @@ pub struct EmlSetLockOp {
 pub struct HirEmlSetLocks {
     pub root_bdef: Option<String>,
     pub in_local_mode: bool,
+    pub privileged: bool,
+    pub forwarding_privileged: bool,
     pub locks: Vec<EmlSetLockOp>,
     pub failed_target: Option<HirPlace>,
     pub reported_target: Option<HirPlace>,
@@ -319,6 +399,7 @@ pub enum EmlPermissionsAspect {
 #[derive(Debug, Clone)]
 pub struct EmlGetPermissionsOp {
     pub entity: String,
+    pub entity_expr: Option<HirExpr>,
     pub keys: Option<HirExpr>,
     pub request: HirExpr,
     pub result_target: Option<HirPlace>,
@@ -330,6 +411,8 @@ pub struct HirEmlGetPermissions {
     pub aspect: EmlPermissionsAspect,
     pub root_bdef: Option<String>,
     pub in_local_mode: bool,
+    pub privileged: bool,
+    pub forwarding_privileged: bool,
     pub operations: Vec<EmlGetPermissionsOp>,
     pub failed_target: Option<HirPlace>,
     pub reported_target: Option<HirPlace>,

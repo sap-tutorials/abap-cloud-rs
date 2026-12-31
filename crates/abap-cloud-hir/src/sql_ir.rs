@@ -12,6 +12,7 @@ pub enum JoinKind {
     Inner,
     LeftOuter,
     RightOuter,
+    FullOuter,
     Cross,
 }
 
@@ -50,7 +51,11 @@ pub struct CdsAssociation {
     /// Target entity name (`ZI_BOOKING`, `/DMO/CARRIER`), uppercase.
     pub target: String,
     pub is_to_one: bool,
+    pub is_composition: bool,
+    pub is_to_parent: bool,
     pub on: SqlCond,
+    /// Optional `[WITH] DEFAULT FILTER <cond>` predicate declared on the association.
+    pub default_filter: Option<SqlCond>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -104,6 +109,8 @@ pub enum SetOpKind {
 #[derive(Debug, Clone)]
 pub enum SqlExpr {
     Literal(AbapValue),
+    /// Explicit SQL `NULL` literal.
+    Null,
     /// Column or path reference:
     /// - `["TRAVEL_ID"]` -> unqualified column `travel_id`
     /// - `["TRAVEL", "TRAVEL_ID"]` -> alias-qualified `Travel.travel_id` / `travel~travel_id`
@@ -115,7 +122,7 @@ pub enum SqlExpr {
     ProjectionRef(String),
     /// `$parameters.<PARAM>` or `:param` inside parameterized CDS views.
     ParameterRef(String),
-    /// `$session.system_date | user | client | system_language`.
+    /// `$session.system_date | user_date | user_timezone | user | client | system_language`.
     SessionVar(String),
     /// `@<abap_expr>` host expression inside ABAP SQL!
     HostExpr(Box<HirExpr>),
@@ -165,13 +172,57 @@ pub enum SqlExpr {
 #[derive(Debug, Clone)]
 pub struct PathSegment {
     pub name: String,
-    /// Optional inline association filter `_Booking[ booking_status = 'B' ]`.
+    /// Optional inline association filter `_Booking[ booking_status = 'B' ]`
+    /// or join-attributed filter `SqlCond::PathFilter { join_kind, cond }`.
     pub filter: Option<Box<SqlCond>>,
+    /// Optional explicit join-kind attribute (`[inner: ...]`, `[left outer: ...]`, `[right outer: ...]`).
+    pub join_kind: Option<JoinKind>,
+}
+
+impl PathSegment {
+    /// Extract an explicit join kind override (`inner:` / `left outer:` / `right outer:` / `full outer:`)
+    /// from this path segment's filter, if present. Defaults to `None` (-> `JoinKind::LeftOuter`).
+    #[must_use]
+    pub fn join_kind(&self) -> Option<JoinKind> {
+        self.join_kind.or(match self.filter.as_deref() {
+            Some(SqlCond::PathFilter { join_kind, .. }) => *join_kind,
+            _ => None,
+        })
+    }
+
+    /// Extract the underlying filter condition, unwrapping `SqlCond::PathFilter` when present.
+    #[must_use]
+    pub fn filter_cond(&self) -> Option<&SqlCond> {
+        match self.filter.as_deref() {
+            Some(SqlCond::PathFilter { cond, .. }) => cond.as_deref(),
+            other => other,
+        }
+    }
+
+    /// Construct a `PathSegment` with an optional join kind override and optional filter condition.
+    #[must_use]
+    pub fn with_join_filter(
+        name: String,
+        join_kind: Option<JoinKind>,
+        cond: Option<SqlCond>,
+    ) -> Self {
+        Self {
+            name,
+            filter: cond.map(Box::new),
+            join_kind,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
 pub enum SqlCond {
     True,
+    /// Association path join attribute & optional filter (`_Assoc[INNER: col = 'X']`,
+    /// `_Assoc[RIGHT OUTER: col = 'X']`, `_Assoc[INNER]`).
+    PathFilter {
+        join_kind: Option<JoinKind>,
+        cond: Option<Box<SqlCond>>,
+    },
     Compare {
         op: BinOp,
         lhs: SqlExpr,
@@ -293,8 +344,29 @@ pub struct VirtualElementDef {
     pub calculator_class: String,
 }
 
-/// Compiled ABAP CDS View Entity (`DEFINE [ROOT] VIEW ENTITY ...`, `DEFINE CUSTOM ENTITY ...`,
-/// or `DEFINE HIERARCHY ...`).
+/// `@AccessControl.authorizationCheck` annotation value on a CDS entity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AccessControlCheck {
+    /// `#CHECK` (default when omitted or explicitly `#CHECK`).
+    #[default]
+    Check,
+    /// `#NOT_REQUIRED` — DCL authorization check is bypassed.
+    NotRequired,
+    /// `#NOT_ALLOWED` — DCL roles are not allowed for this entity.
+    NotAllowed,
+    /// `#PRIVILEGED_ONLY` — access requires `WITH PRIVILEGED ACCESS`.
+    PrivilegedOnly,
+}
+
+impl AccessControlCheck {
+    #[must_use]
+    pub const fn is_auth_not_required(self) -> bool {
+        matches!(self, Self::NotRequired | Self::NotAllowed)
+    }
+}
+
+/// Compiled ABAP CDS View Entity (`DEFINE [ROOT] VIEW ENTITY ...`, `DEFINE [ROOT] TABLE ENTITY ...`,
+/// `DEFINE CUSTOM ENTITY ...`, or `DEFINE HIERARCHY ...`).
 #[derive(Debug, Clone)]
 pub struct CdsViewDef {
     /// Uppercase canonical entity name (`ZI_TRAVEL_ANALYTICS`).
@@ -302,14 +374,17 @@ pub struct CdsViewDef {
     pub label: Option<String>,
     pub is_root: bool,
     pub is_custom_entity: bool,
-    /// `true` when `@AccessControl.authorizationCheck: #NOT_REQUIRED` is declared on the view.
-    pub authorization_check_not_required: bool,
+    pub is_table_entity: bool,
+    /// `@AccessControl.authorizationCheck` setting (`#CHECK`, `#NOT_REQUIRED`, `#NOT_ALLOWED`, `#PRIVILEGED_ONLY`).
+    pub access_control_check: AccessControlCheck,
     /// Optional `@ObjectModel.query.implementedBy: 'ABAP:ZCL_...'` class name (uppercase).
     pub custom_query_provider: Option<String>,
     /// Optional `DEFINE HIERARCHY ... AS PARENT CHILD HIERARCHY (...)` specification.
     pub hierarchy: Option<CdsHierarchySpec>,
     /// Virtual elements annotated with `@ObjectModel.virtualElementCalculatedBy: 'ABAP:ZCL_...'`.
     pub virtual_elements: Vec<VirtualElementDef>,
+    /// Uppercase field names marked `localized` (`localized name as Name` or `: localized`).
+    pub localized_fields: Vec<String>,
     pub params: Vec<CdsParamDef>,
     pub query: QueryPlan,
     /// Resolved output structure type (registered in `HirWorkspace::global_types`!).
@@ -317,6 +392,14 @@ pub struct CdsViewDef {
     /// Original-case CDS element aliases (`"TRAVELID"` -> `"TravelId"`), for OData V4 CSDL/JSON.
     pub field_display_names: std::collections::HashMap<String, String>,
     pub loc: SourceLoc,
+}
+
+impl CdsViewDef {
+    /// Backward-compatible check for `#NOT_REQUIRED` / `#NOT_ALLOWED`.
+    #[must_use]
+    pub const fn is_auth_not_required(&self) -> bool {
+        self.access_control_check.is_auth_not_required()
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

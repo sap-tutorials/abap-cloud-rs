@@ -18,9 +18,83 @@ use rowan::NodeOrToken;
 use crate::diagnostics::{CloudDiagnostic, Severity, SourceLoc, Utf16Map};
 use crate::rap_ir::{
     RapActionDef, RapAssocDef, RapBdef, RapDerivedTypes, RapDeterminationDef, RapEntityBehavior,
-    RapEventDef, RapSideEffectDef, RapSideEffectSource, RapSideEffectTarget, RapValidationDef,
+    RapEventDef, RapFunctionDef, RapSideEffectDef, RapSideEffectSource, RapSideEffectTarget,
+    RapValidationDef,
 };
 use crate::sql_ir::{CdsViewDef, SelectItem};
+
+fn register_dynamic_eml_types(global_types: &mut HashMap<String, AbapType>) {
+    let changes_row = Rc::new(StructType {
+        name: Some("ABP_BEHV_CHANGES".into()),
+        fields: vec![
+            StructField {
+                name: "OP".into(),
+                ty: AbapType::String,
+            },
+            StructField {
+                name: "ENTITY_NAME".into(),
+                ty: AbapType::String,
+            },
+            StructField {
+                name: "SUB_NAME".into(),
+                ty: AbapType::String,
+            },
+            StructField {
+                name: "INSTANCES".into(),
+                ty: AbapType::DataRef(Box::new(AbapType::Any)),
+            },
+            StructField {
+                name: "RESULTS".into(),
+                ty: AbapType::DataRef(Box::new(AbapType::Any)),
+            },
+        ],
+    });
+    let retrievals_row = Rc::new(StructType {
+        name: Some("ABP_BEHV_RETRIEVALS".into()),
+        fields: vec![
+            StructField {
+                name: "OP".into(),
+                ty: AbapType::String,
+            },
+            StructField {
+                name: "ENTITY_NAME".into(),
+                ty: AbapType::String,
+            },
+            StructField {
+                name: "SUB_NAME".into(),
+                ty: AbapType::String,
+            },
+            StructField {
+                name: "INSTANCES".into(),
+                ty: AbapType::DataRef(Box::new(AbapType::Any)),
+            },
+            StructField {
+                name: "RESULTS".into(),
+                ty: AbapType::DataRef(Box::new(AbapType::Any)),
+            },
+            StructField {
+                name: "LINKS".into(),
+                ty: AbapType::DataRef(Box::new(AbapType::Any)),
+            },
+            StructField {
+                name: "FULL".into(),
+                ty: AbapType::Char(1),
+            },
+        ],
+    });
+    global_types
+        .entry("ABP_BEHV_CHANGES".into())
+        .or_insert_with(|| AbapType::Struct(Rc::clone(&changes_row)));
+    global_types
+        .entry("ABP_BEHV_CHANGES_TAB".into())
+        .or_insert_with(|| std_tab(AbapType::Struct(changes_row)));
+    global_types
+        .entry("ABP_BEHV_RETRIEVALS".into())
+        .or_insert_with(|| AbapType::Struct(Rc::clone(&retrievals_row)));
+    global_types
+        .entry("ABP_BEHV_RETRIEVALS_TAB".into())
+        .or_insert_with(|| std_tab(AbapType::Struct(retrievals_row)));
+}
 
 pub fn lower_bdef_files(
     bdef_sources: &[(String, SourceText)],
@@ -28,6 +102,8 @@ pub fn lower_bdef_files(
     global_types: &mut HashMap<String, AbapType>,
     diagnostics: &mut Vec<CloudDiagnostic>,
 ) -> Vec<RapBdef> {
+    register_dynamic_eml_types(global_types);
+
     let mut base_bdefs = Vec::new();
     let mut ext_bdefs = Vec::new();
     let mut proj_bdefs = Vec::new();
@@ -48,7 +124,7 @@ pub fn lower_bdef_files(
             Span::new(r.start().into(), r.end().into()),
         );
 
-        match lower_single_bdef(&sf, cds_views, global_types, loc.clone()) {
+        match lower_single_bdef(&sf, cds_views, global_types, diagnostics, loc.clone()) {
             Ok(Some(bdef)) => {
                 if bdef.is_extension {
                     ext_bdefs.push(bdef);
@@ -70,21 +146,22 @@ pub fn lower_bdef_files(
     }
 
     // Merge BDEF extensions (`extend behavior for <Entity> { ... }`) into base BDEFs before
-    // linking projections so projection BDEFs also see extended actions/events/side effects!
+    // linking projections so projection BDEFs also see extended actions/functions/events/side effects!
     for ext in &ext_bdefs {
         merge_extension_into_base_bdefs(ext, &mut base_bdefs, global_types);
     }
 
-    // Re-register action import & event derived types after all base/abstract BDEFs are lowered
+    // Re-register action/function import & result & event derived types after all base/abstract BDEFs are lowered
     // so `parameter <AbstractEntity>` resolves `STRUCTURE FOR HIERARCHY` regardless of file order!
     for b in &base_bdefs {
         register_bdef_action_import_types(&b.root_entity, &b.entities, global_types);
+        register_bdef_function_types(&b.root_entity, &b.entities, global_types);
         register_bdef_event_types(&b.root_entity, &b.entities, global_types);
     }
 
     // Resolve projection BDEFs against their underlying base BDEFs so `SRVD` exposing `ZC_*`
     // inherits `persistent_table`, `draft_table`, `impl_class`, `early_numbering`, determinations,
-    // validations, mappings, and typed actions while honoring `use create/update/delete/action`!
+    // validations, mappings, and typed actions/functions while honoring `use create/update/delete/action/function`!
     for pb in &mut proj_bdefs {
         link_projection_to_base_bdef(pb, &base_bdefs, cds_views, global_types);
     }
@@ -112,6 +189,11 @@ fn merge_extension_into_base_bdefs(
                     base_eb.actions.push(act.clone());
                 }
             }
+            for func in &ext_eb.functions {
+                if !base_eb.functions.iter().any(|f| f.name == func.name) {
+                    base_eb.functions.push(func.clone());
+                }
+            }
             for det in &ext_eb.determinations {
                 if !base_eb.determinations.iter().any(|d| d.name == det.name) {
                     base_eb.determinations.push(det.clone());
@@ -135,15 +217,38 @@ fn merge_extension_into_base_bdefs(
                     base_eb.readonly_fields.push(f.clone());
                 }
             }
+            for f in &ext_eb.readonly_update_fields {
+                if !base_eb.readonly_update_fields.contains(f) {
+                    base_eb.readonly_update_fields.push(f.clone());
+                }
+            }
             for f in &ext_eb.mandatory_fields {
                 if !base_eb.mandatory_fields.contains(f) {
                     base_eb.mandatory_fields.push(f.clone());
                 }
             }
-            for f in &ext_eb.managed_numbering_fields {
-                if !base_eb.managed_numbering_fields.contains(f) {
-                    base_eb.managed_numbering_fields.push(f.clone());
+            for f in &ext_eb.mandatory_create_fields {
+                if !base_eb.mandatory_create_fields.contains(f) {
+                    base_eb.mandatory_create_fields.push(f.clone());
                 }
+            }
+            for f in &ext_eb.suppressed_fields {
+                if !base_eb.suppressed_fields.contains(f) {
+                    base_eb.suppressed_fields.push(f.clone());
+                }
+            }
+            for f in &ext_eb.features_instance_fields {
+                if !base_eb.features_instance_fields.contains(f) {
+                    base_eb.features_instance_fields.push(f.clone());
+                }
+            }
+            for f in &ext_eb.numbering_managed_fields {
+                if !base_eb.numbering_managed_fields.contains(f) {
+                    base_eb.numbering_managed_fields.push(f.clone());
+                }
+            }
+            if ext_eb.mapping_corresponding {
+                base_eb.mapping_corresponding = true;
             }
             for (c, d) in &ext_eb.field_mapping {
                 if !base_eb.field_mapping.iter().any(|(ec, _)| ec == c) {
@@ -166,13 +271,20 @@ fn merge_extension_into_base_bdefs(
                 }
             }
             // Rebuild derived types for the extended base entity so extended actions/fields appear in `%ACTION` / `%CONTROL`
+            let assoc_names: Vec<String> = base_eb
+                .associations
+                .iter()
+                .map(|a| a.name.clone())
+                .collect();
             base_eb.derived = build_entity_derived_types(
                 &base_eb.entity_name,
                 &base_eb.key_fields,
                 &base_eb.all_fields,
                 &base_eb.actions,
+                &assoc_names,
                 base.with_draft,
             );
+            attach_path_components(&mut base.entities);
             register_bdef_derived_types(
                 &base.root_entity,
                 base.is_projection,
@@ -232,8 +344,24 @@ fn link_projection_to_base_bdef(
         ent.with_unmanaged_save = ent.with_unmanaged_save || base_eb.with_unmanaged_save;
         ent.early_numbering = base_eb.early_numbering;
         ent.late_numbering = base_eb.late_numbering;
+        ent.lock_master = ent.lock_master || base_eb.lock_master;
+        if ent.lock_dependent_by.is_none() {
+            ent.lock_dependent_by = base_eb.lock_dependent_by.clone();
+        }
+        if ent.etag_master.is_none() {
+            ent.etag_master = base_eb.etag_master.clone();
+        }
+        if ent.etag_dependent_by.is_none() {
+            ent.etag_dependent_by = base_eb.etag_dependent_by.clone();
+        }
+        if ent.total_etag.is_none() {
+            ent.total_etag = base_eb.total_etag.clone();
+        }
         ent.global_authorization = ent.global_authorization || base_eb.global_authorization;
         ent.instance_authorization = ent.instance_authorization || base_eb.instance_authorization;
+        if ent.auth_dependent_by.is_none() {
+            ent.auth_dependent_by = base_eb.auth_dependent_by.clone();
+        }
         ent.create_precheck = ent.create_precheck || base_eb.create_precheck;
         ent.update_precheck = ent.update_precheck || base_eb.update_precheck;
         ent.delete_precheck = ent.delete_precheck || base_eb.delete_precheck;
@@ -243,11 +371,23 @@ fn link_projection_to_base_bdef(
         if ent.readonly_fields.is_empty() {
             ent.readonly_fields = base_eb.readonly_fields.clone();
         }
+        if ent.readonly_update_fields.is_empty() {
+            ent.readonly_update_fields = base_eb.readonly_update_fields.clone();
+        }
         if ent.mandatory_fields.is_empty() {
             ent.mandatory_fields = base_eb.mandatory_fields.clone();
         }
-        if ent.managed_numbering_fields.is_empty() {
-            ent.managed_numbering_fields = base_eb.managed_numbering_fields.clone();
+        if ent.mandatory_create_fields.is_empty() {
+            ent.mandatory_create_fields = base_eb.mandatory_create_fields.clone();
+        }
+        if ent.suppressed_fields.is_empty() {
+            ent.suppressed_fields = base_eb.suppressed_fields.clone();
+        }
+        if ent.features_instance_fields.is_empty() {
+            ent.features_instance_fields = base_eb.features_instance_fields.clone();
+        }
+        if ent.numbering_managed_fields.is_empty() {
+            ent.numbering_managed_fields = base_eb.numbering_managed_fields.clone();
         }
         ent.determinations = base_eb.determinations.clone();
         ent.validations = base_eb.validations.clone();
@@ -259,6 +399,7 @@ fn link_projection_to_base_bdef(
         }
         ent.prepare_validations = base_eb.prepare_validations.clone();
         ent.prepare_determinations = base_eb.prepare_determinations.clone();
+        ent.mapping_corresponding = ent.mapping_corresponding || base_eb.mapping_corresponding;
         if ent.field_mapping.is_empty() {
             ent.field_mapping = base_eb.field_mapping.clone();
         }
@@ -274,30 +415,67 @@ fn link_projection_to_base_bdef(
                     name,
                     returns_self: true,
                     is_factory: false,
+                    is_static: false,
+                    is_internal: false,
+                    is_selective: false,
                     has_instance_features: false,
                     has_precheck: false,
                     param_entity: None,
+                    result_entity: None,
+                    result_cardinality: None,
+                    authorization: None,
+                    default_function: None,
                 });
             }
         }
         ent.actions = resolved_actions;
+
+        // Enrich `use function <Name>` entries with base function metadata
+        let allowed_funcs: Vec<String> = ent.functions.iter().map(|f| f.name.clone()).collect();
+        let mut resolved_funcs = Vec::new();
+        for name in allowed_funcs {
+            if let Some(bf) = base_eb.functions.iter().find(|f| f.name == name) {
+                resolved_funcs.push(bf.clone());
+            } else {
+                resolved_funcs.push(RapFunctionDef {
+                    name,
+                    is_static: false,
+                    is_internal: false,
+                    is_instance_features: false,
+                    parameter_entity: None,
+                    result_entity: None,
+                    result_self: true,
+                    result_cardinality: None,
+                    authorization: None,
+                });
+            }
+        }
+        ent.functions = resolved_funcs;
     }
 
-    // Re-register action-specific derived types for projection entities
+    // Re-register action/function-specific derived types for projection entities
     register_bdef_action_import_types(&proj.root_entity, &proj.entities, global_types);
+    register_bdef_function_types(&proj.root_entity, &proj.entities, global_types);
 }
 
 fn lower_single_bdef(
     sf: &abap_cloud_syntax::cds::ast::SourceFile,
     cds_views: &[CdsViewDef],
     global_types: &mut HashMap<String, AbapType>,
+    diagnostics: &mut Vec<CloudDiagnostic>,
     loc: SourceLoc,
 ) -> Result<Option<RapBdef>, String> {
-    let mut managed = true;
+    let mut managed = false;
     let mut is_unmanaged = false;
+    let mut is_interface = false;
     let mut is_projection = false;
     let mut is_abstract = false;
     let mut is_extension = false;
+    let mut strict_mode: Option<u8> = None;
+    let mut is_unique = false;
+    let mut is_extensible = false;
+    let mut with_privileged_mode = false;
+    let mut with_cross_associations = false;
     let mut default_impl_class = None;
     let mut with_draft = false;
     let mut top_additional_save = false;
@@ -305,34 +483,77 @@ fn lower_single_bdef(
 
     for stmt in sf.statements() {
         let toks = stmt_tokens(stmt.syntax());
-        if toks
-            .first()
-            .is_some_and(|t| t.eq_ignore_ascii_case("unmanaged"))
-        {
-            managed = false;
-            is_unmanaged = true;
+        let first = toks.first().map(|t| t.to_ascii_lowercase());
+        match first.as_deref() {
+            Some("managed") => {
+                managed = true;
+                is_unmanaged = false;
+            }
+            Some("unmanaged") => {
+                managed = false;
+                is_unmanaged = true;
+            }
+            Some("projection") => {
+                managed = false;
+                is_projection = true;
+            }
+            Some("interface") => {
+                managed = false;
+                is_interface = true;
+            }
+            Some("abstract") => {
+                managed = false;
+                is_abstract = true;
+            }
+            Some("extension") => {
+                managed = false;
+                is_extension = true;
+            }
+            Some("extensible") => {
+                is_extensible = true;
+            }
+            Some("strict") => {
+                // `strict;` -> Some(1), `strict ( 1 );` -> Some(1), `strict ( 2 );` -> Some(2)
+                if let Some(lp) = toks.iter().position(|t| t == "(") {
+                    if let Some(level_tok) = toks.get(lp + 1) {
+                        match level_tok.parse::<u8>() {
+                            Ok(1) => strict_mode = Some(1),
+                            Ok(2) => strict_mode = Some(2),
+                            _ => {
+                                diagnostics.push(CloudDiagnostic {
+                                    code: "BDEF_INVALID_STRICT_LEVEL".into(),
+                                    severity: Severity::Error,
+                                    message: format!(
+                                        "Invalid BDEF strict level `{level_tok}` (expected 1 or 2)"
+                                    ),
+                                    loc: loc.clone(),
+                                    quick_fix: None,
+                                });
+                            }
+                        }
+                    } else {
+                        strict_mode = Some(1);
+                    }
+                } else {
+                    strict_mode = Some(1);
+                }
+            }
+            _ => {}
         }
-        if toks
-            .first()
-            .is_some_and(|t| t.eq_ignore_ascii_case("projection"))
-        {
-            is_projection = true;
+        if toks.iter().any(|t| t.eq_ignore_ascii_case("unique")) {
+            is_unique = true;
         }
-        if toks
-            .first()
-            .is_some_and(|t| t.eq_ignore_ascii_case("abstract"))
-        {
-            managed = false;
-            is_abstract = true;
+        if toks.iter().any(|t| t.eq_ignore_ascii_case("extensible")) {
+            is_extensible = true;
         }
-        if toks
-            .first()
-            .is_some_and(|t| t.eq_ignore_ascii_case("extension"))
-        {
-            is_extension = true;
-        }
-        if toks.iter().any(|t| t.eq_ignore_ascii_case("draft")) {
+        if has_kw_pair(&toks, "with", "draft") || has_kw_pair(&toks, "use", "draft") {
             with_draft = true;
+        }
+        if has_kw_triple(&toks, "with", "privileged", "mode") {
+            with_privileged_mode = true;
+        }
+        if has_kw_triple(&toks, "with", "cross", "associations") {
+            with_cross_associations = true;
         }
         if has_kw_pair(&toks, "additional", "save") {
             top_additional_save = true;
@@ -361,14 +582,22 @@ fn lower_single_bdef(
             .is_some_and(|t| t.eq_ignore_ascii_case("extend"))
         {
             is_extension = true;
+            managed = false;
         }
     }
 
+    // Default to `managed` only when no explicit implementation type keyword was given
+    if !managed && !is_unmanaged && !is_projection && !is_interface && !is_abstract && !is_extension
+    {
+        managed = true;
+    }
+
     let mut entities = Vec::with_capacity(behavior_defs.len());
-    let mut raw_assocs_per_entity: Vec<Vec<(String, bool)>> =
+    let mut raw_assocs_per_entity: Vec<Vec<(String, bool, bool)>> =
         Vec::with_capacity(behavior_defs.len());
+    let mut entity_strict_meta: Vec<(bool, bool)> = Vec::with_capacity(behavior_defs.len());
     for def in &behavior_defs {
-        let (ent, raw_assocs) = lower_entity_behavior(
+        let (ent, raw_assocs, has_explicit_alias, has_draft_prepare) = lower_entity_behavior(
             def,
             default_impl_class.as_deref(),
             is_unmanaged,
@@ -380,9 +609,55 @@ fn lower_single_bdef(
         )?;
         entities.push(ent);
         raw_assocs_per_entity.push(raw_assocs);
+        entity_strict_meta.push((has_explicit_alias, has_draft_prepare));
     }
 
     populate_entity_associations(&mut entities, &raw_assocs_per_entity, cds_views, with_draft);
+
+    // `strict ( 2 )` validation checks (for non-abstract, non-extension BDEFs)
+    if strict_mode == Some(2) && !is_abstract && !is_extension {
+        for (ent, &(has_explicit_alias, _)) in entities.iter().zip(&entity_strict_meta) {
+            if !has_explicit_alias {
+                diagnostics.push(CloudDiagnostic {
+                    code: "BDEF_STRICT2_MISSING_ALIAS".into(),
+                    severity: Severity::Warning,
+                    message: format!(
+                        "Under `strict ( 2 )`, `define behavior for {}` should declare an `alias`.",
+                        ent.entity_name
+                    ),
+                    loc: loc.clone(),
+                    quick_fix: None,
+                });
+            }
+            if (managed || is_unmanaged) && !ent.lock_master && ent.lock_dependent_by.is_none() {
+                diagnostics.push(CloudDiagnostic {
+                    code: "BDEF_STRICT2_MISSING_LOCK".into(),
+                    severity: Severity::Warning,
+                    message: format!(
+                        "Under `strict ( 2 )`, entity `{}` must declare `lock master` or `lock dependent by`.",
+                        ent.entity_name
+                    ),
+                    loc: loc.clone(),
+                    quick_fix: None,
+                });
+            }
+        }
+        if with_draft
+            && (managed || is_unmanaged)
+            && !entity_strict_meta.iter().any(|(_, has_prep)| *has_prep)
+        {
+            diagnostics.push(CloudDiagnostic {
+                code: "BDEF_STRICT2_MISSING_DRAFT_PREPARE".into(),
+                severity: Severity::Warning,
+                message: format!(
+                    "Under `strict ( 2 )` with `with draft`, root entity `{}` must declare `draft determine action Prepare`.",
+                    entities[0].entity_name
+                ),
+                loc: loc.clone(),
+                quick_fix: None,
+            });
+        }
+    }
 
     let root_entity = entities[0].entity_name.clone();
     let with_additional_save =
@@ -441,9 +716,15 @@ fn lower_single_bdef(
         root_entity,
         managed,
         is_unmanaged,
+        is_interface,
         is_projection,
         is_abstract,
         is_extension,
+        strict_mode,
+        is_unique,
+        is_extensible,
+        with_privileged_mode,
+        with_cross_associations,
         with_additional_save,
         with_unmanaged_save,
         base_bdef_root: None,
@@ -457,7 +738,7 @@ fn lower_single_bdef(
     }))
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn lower_entity_behavior(
     def: &Definition,
     default_impl: Option<&str>,
@@ -467,19 +748,23 @@ fn lower_entity_behavior(
     with_draft: bool,
     cds_views: &[CdsViewDef],
     global_types: &HashMap<String, AbapType>,
-) -> Result<(RapEntityBehavior, Vec<(String, bool)>), String> {
+) -> Result<(RapEntityBehavior, Vec<(String, bool, bool)>, bool, bool), String> {
     let entity_name = def
         .name()
         .ok_or("`define behavior for` missing entity name")?
         .trim()
         .to_ascii_uppercase();
+    let has_explicit_alias = def.alias().is_some();
     let alias = def
         .alias()
         .map_or_else(|| entity_name.clone(), |a| a.trim().to_ascii_uppercase());
 
     // Header tokens before `{`: `persistent table /dmo/travel`, `draft table zrap_d_travel`,
     // `early numbering`, `late numbering`, `with additional save`, `with unmanaged save`,
-    // `authorization master ( global, instance )`, `implementation in class zbp_...`
+    // `lock master [total etag <Field>]`, `lock dependent by <Assoc>`,
+    // `etag master <Field>`, `etag dependent by <Assoc>`,
+    // `authorization master ( global, instance )`, `authorization dependent by <Assoc>`,
+    // `implementation in class zbp_...`
     let header_toks = header_tokens_before_block(def.syntax());
     let persistent_table = find_table_after_kw_pair(&header_toks, "persistent", "table");
     let mut draft_table = find_table_after_kw_pair(&header_toks, "draft", "table");
@@ -492,8 +777,15 @@ fn lower_entity_behavior(
         top_additional_save || has_kw_pair(&header_toks, "additional", "save");
     let mut with_unmanaged_save =
         top_unmanaged_save || has_kw_pair(&header_toks, "unmanaged", "save");
+    let mut lock_master = has_kw_pair(&header_toks, "lock", "master");
+    let mut lock_dependent_by = find_assoc_after_kw_triple(&header_toks, "lock", "dependent", "by");
+    let mut total_etag = find_field_after_kw_pair(&header_toks, "total", "etag");
+    let mut etag_master = find_field_after_kw_pair(&header_toks, "etag", "master");
+    let mut etag_dependent_by = find_assoc_after_kw_triple(&header_toks, "etag", "dependent", "by");
     let (mut global_authorization, mut instance_authorization) =
         parse_authorization_flags(&header_toks);
+    let mut auth_dependent_by =
+        find_assoc_after_kw_triple(&header_toks, "authorization", "dependent", "by");
 
     let mut has_create = false;
     let mut has_update = false;
@@ -506,17 +798,24 @@ fn lower_entity_behavior(
     let mut update_instance_features = false;
     let mut delete_instance_features = false;
     let mut draft_edit_instance_features = false;
+    let mut has_draft_prepare = false;
     let mut readonly_fields = Vec::new();
+    let mut readonly_update_fields = Vec::new();
     let mut mandatory_fields = Vec::new();
-    let mut managed_numbering_fields = Vec::new();
+    let mut mandatory_create_fields = Vec::new();
+    let mut suppressed_fields = Vec::new();
+    let mut features_instance_fields = Vec::new();
+    let mut numbering_managed_fields = Vec::new();
     let mut actions = Vec::new();
+    let mut functions = Vec::new();
     let mut events = Vec::new();
     let mut side_effects = Vec::new();
     let mut determinations = Vec::new();
     let mut validations = Vec::new();
     let mut prepare_validations = Vec::new();
     let mut prepare_determinations = Vec::new();
-    let mut raw_assocs: Vec<(String, bool)> = Vec::new();
+    let mut raw_assocs: Vec<(String, bool, bool)> = Vec::new();
+    let mut mapping_corresponding = false;
     let mut field_mapping = Vec::new();
 
     for stmt in def.statements() {
@@ -573,31 +872,67 @@ fn lower_entity_behavior(
             with_additional_save = true;
         } else if has_kw_pair(&toks, "unmanaged", "save") {
             with_unmanaged_save = true;
+        } else if words.starts_with("lock") {
+            if has_kw_pair(&toks, "lock", "master") {
+                lock_master = true;
+            }
+            if let Some(te) = find_field_after_kw_pair(&toks, "total", "etag") {
+                total_etag = Some(te);
+            }
+            if let Some(dep) = find_assoc_after_kw_triple(&toks, "lock", "dependent", "by") {
+                lock_dependent_by = Some(dep);
+            }
+        } else if words.starts_with("etag") {
+            if let Some(em) = find_field_after_kw_pair(&toks, "etag", "master") {
+                etag_master = Some(em);
+            }
+            if let Some(dep) = find_assoc_after_kw_triple(&toks, "etag", "dependent", "by") {
+                etag_dependent_by = Some(dep);
+            }
         } else if words.starts_with("authorization") {
             let (g, i) = parse_authorization_flags(&toks);
             global_authorization = global_authorization || g;
             instance_authorization = instance_authorization || i;
+            if let Some(dep) = find_assoc_after_kw_triple(&toks, "authorization", "dependent", "by")
+            {
+                auth_dependent_by = Some(dep);
+            }
         } else if words.starts_with("draft table") {
             if draft_table.is_none() {
                 draft_table = find_table_after_kw_pair(&toks, "draft", "table");
             }
         } else if words.starts_with("draft determine action") {
+            has_draft_prepare = true;
             parse_prepare_block(&stmt, &mut prepare_validations, &mut prepare_determinations);
         } else if words.starts_with("draft action") {
-            if let Some(act) = parse_action_stmt(&toks, false) {
+            if let Some(act) = parse_action_stmt(&stmt, &toks, false) {
                 if act.name == "EDIT" && act.has_instance_features {
                     draft_edit_instance_features = true;
                 }
                 actions.push(act);
             }
         } else if words.starts_with("use action") {
-            if let Some(act) = parse_action_stmt(&toks, false) {
+            if let Some(act) = parse_action_stmt(&stmt, &toks, false) {
                 actions.push(act);
+            }
+        } else if words == "function"
+            || words.starts_with("use function")
+            || words.starts_with("function ")
+            || words.starts_with("function(")
+            || words.starts_with("static function")
+            || words.starts_with("internal function")
+            || words.starts_with("internal static function")
+            || words.starts_with("static internal function")
+        {
+            if let Some(func) = parse_function_stmt(&toks) {
+                functions.push(func);
             }
         } else if words.starts_with("factory action")
             || words.starts_with("internal factory action")
+            || words.starts_with("static factory action")
+            || words.starts_with("internal static factory action")
         {
-            if let Some(act) = parse_action_stmt(&toks, true) {
+            if let Some(act) = parse_action_stmt(&stmt, &toks, true) {
                 actions.push(act);
             }
         } else if words.starts_with("event ")
@@ -619,20 +954,30 @@ fn lower_entity_behavior(
                     .iter()
                     .skip(2)
                     .any(|t| t.eq_ignore_ascii_case("create"));
-                raw_assocs.push((norm, assoc_has_create));
+                let assoc_with_draft = stmt.statements().into_iter().any(|s| {
+                    let st = stmt_tokens(s.syntax());
+                    has_kw_pair(&st, "with", "draft")
+                }) || has_kw_pair(&toks, "with", "draft");
+                raw_assocs.push((norm, assoc_has_create, assoc_with_draft));
             }
         } else if words.starts_with("field") {
             parse_field_characteristics(
                 stmt.syntax(),
                 &mut readonly_fields,
+                &mut readonly_update_fields,
                 &mut mandatory_fields,
-                &mut managed_numbering_fields,
+                &mut mandatory_create_fields,
+                &mut suppressed_fields,
+                &mut features_instance_fields,
+                &mut numbering_managed_fields,
             );
         } else if words.starts_with("action")
             || words.starts_with("internal action")
             || words.starts_with("static action")
+            || words.starts_with("internal static action")
+            || words.starts_with("static internal action")
         {
-            if let Some(act) = parse_action_stmt(&toks, false) {
+            if let Some(act) = parse_action_stmt(&stmt, &toks, false) {
                 actions.push(act);
             }
         } else if words.starts_with("determination") {
@@ -644,14 +989,33 @@ fn lower_entity_behavior(
                 validations.push(val);
             }
         } else if words.starts_with("mapping for") {
+            if toks.iter().any(|t| t.eq_ignore_ascii_case("corresponding")) {
+                mapping_corresponding = true;
+            }
             field_mapping.extend(parse_mapping_block(&stmt));
         }
     }
 
     // Resolve entity fields & key fields from `CdsViewDef` or `global_types`
     let (key_fields, all_fields) = resolve_entity_fields(&entity_name, cds_views, global_types);
-    let derived =
-        build_entity_derived_types(&entity_name, &key_fields, &all_fields, &actions, with_draft);
+    let init_assoc_names: Vec<String> = raw_assocs
+        .iter()
+        .map(|(n, _, _)| {
+            if n.starts_with('_') {
+                n.clone()
+            } else {
+                format!("_{n}")
+            }
+        })
+        .collect();
+    let derived = build_entity_derived_types(
+        &entity_name,
+        &key_fields,
+        &all_fields,
+        &actions,
+        &init_assoc_names,
+        with_draft,
+    );
 
     Ok((
         RapEntityBehavior {
@@ -666,8 +1030,14 @@ fn lower_entity_behavior(
             with_unmanaged_save,
             early_numbering,
             late_numbering,
+            lock_master,
+            lock_dependent_by,
+            etag_master,
+            etag_dependent_by,
+            total_etag,
             global_authorization,
             instance_authorization,
+            auth_dependent_by,
             has_create,
             has_update,
             has_delete,
@@ -680,9 +1050,14 @@ fn lower_entity_behavior(
             delete_instance_features,
             draft_edit_instance_features,
             readonly_fields,
+            readonly_update_fields,
             mandatory_fields,
-            managed_numbering_fields,
+            mandatory_create_fields,
+            suppressed_fields,
+            features_instance_fields,
+            numbering_managed_fields,
             actions,
+            functions,
             events,
             side_effects,
             determinations,
@@ -690,12 +1065,15 @@ fn lower_entity_behavior(
             prepare_validations,
             prepare_determinations,
             associations: Vec::new(),
+            mapping_corresponding,
             field_mapping,
             key_fields,
             all_fields,
             derived,
         },
         raw_assocs,
+        has_explicit_alias,
+        has_draft_prepare,
     ))
 }
 
@@ -757,6 +1135,7 @@ fn build_entity_derived_types(
     key_fields: &[String],
     all_fields: &[(String, AbapType)],
     actions: &[RapActionDef],
+    assoc_names: &[String],
     with_draft: bool,
 ) -> RapDerivedTypes {
     let pure_key_fields: Vec<StructField> = all_fields
@@ -830,6 +1209,26 @@ fn build_entity_derived_types(
         fields: action_flag_fields,
     });
 
+    // `%ASSOC` flags struct for `%OP-%ASSOC-<assoc>` and `%FEATURES-%ASSOC-<assoc>` / `%ASSOC-<assoc>`
+    let mut assoc_flag_fields: Vec<StructField> = Vec::with_capacity(assoc_names.len());
+    for an in assoc_names {
+        let norm = if an.starts_with('_') {
+            an.clone()
+        } else {
+            format!("_{an}")
+        };
+        if !assoc_flag_fields.iter().any(|f| f.name == norm) {
+            assoc_flag_fields.push(StructField {
+                name: norm,
+                ty: AbapType::Numc(2),
+            });
+        }
+    }
+    let assoc_flags_struct = Rc::new(StructType {
+        name: Some(format!("%ASSOC_{entity_name}")),
+        fields: assoc_flag_fields,
+    });
+
     let op_struct = Rc::new(StructType {
         name: Some(format!("%OP_{entity_name}")),
         fields: vec![
@@ -848,6 +1247,10 @@ fn build_entity_derived_types(
             StructField {
                 name: "%ACTION".into(),
                 ty: AbapType::Struct(Rc::clone(&action_flags_struct)),
+            },
+            StructField {
+                name: "%ASSOC".into(),
+                ty: AbapType::Struct(Rc::clone(&assoc_flags_struct)),
             },
         ],
     });
@@ -874,6 +1277,10 @@ fn build_entity_derived_types(
             StructField {
                 name: "%FIELD".into(),
                 ty: AbapType::Struct(Rc::clone(&control_struct)),
+            },
+            StructField {
+                name: "%ASSOC".into(),
+                ty: AbapType::Struct(Rc::clone(&assoc_flags_struct)),
             },
         ],
     });
@@ -1122,17 +1529,25 @@ fn build_entity_derived_types(
         name: "%FIELD".into(),
         ty: AbapType::Struct(Rc::clone(&control_struct)),
     });
+    feat_row_fields.push(StructField {
+        name: "%ASSOC".into(),
+        ty: AbapType::Struct(Rc::clone(&assoc_flags_struct)),
+    });
     let instance_features_row = Rc::new(StructType {
         name: Some(format!("STRUCTURE FOR INSTANCE FEATURES {entity_name}")),
         fields: feat_row_fields,
     });
 
-    // `permissions_result_struct` (`GLOBAL`, `INSTANCES`, plus mirrored `%CREATE`, `%UPDATE`, `%DELETE`, `%ACTION`, `%FIELD`)
+    // `permissions_result_struct` (`GLOBAL`, `%GLOBAL`, `INSTANCES`, plus mirrored `%CREATE`, `%UPDATE`, `%DELETE`, `%ACTION`, `%FIELD`, `%ASSOC`)
     let permissions_result_struct = Rc::new(StructType {
         name: Some(format!("STRUCTURE FOR PERMISSIONS RESULT {entity_name}")),
         fields: vec![
             StructField {
                 name: "GLOBAL".into(),
+                ty: AbapType::Struct(Rc::clone(&features_sub_struct)),
+            },
+            StructField {
+                name: "%GLOBAL".into(),
                 ty: AbapType::Struct(Rc::clone(&features_sub_struct)),
             },
             StructField {
@@ -1158,6 +1573,10 @@ fn build_entity_derived_types(
             StructField {
                 name: "%FIELD".into(),
                 ty: AbapType::Struct(Rc::clone(&control_struct)),
+            },
+            StructField {
+                name: "%ASSOC".into(),
+                ty: AbapType::Struct(Rc::clone(&assoc_flags_struct)),
             },
         ],
     });
@@ -1295,7 +1714,7 @@ fn build_entity_derived_types(
 
 fn populate_entity_associations(
     entities: &mut [RapEntityBehavior],
-    raw_assocs_per_entity: &[Vec<(String, bool)>],
+    raw_assocs_per_entity: &[Vec<(String, bool, bool)>],
     cds_views: &[CdsViewDef],
     with_draft: bool,
 ) {
@@ -1314,14 +1733,14 @@ fn populate_entity_associations(
             if snapshot
                 .iter()
                 .any(|e| e.entity_name == ca.target || e.alias == ca.target)
-                && !pairs.iter().any(|(n, _)| n == &ca.name)
+                && !pairs.iter().any(|(n, _, _)| n == &ca.name)
             {
-                pairs.push((ca.name.clone(), false));
+                pairs.push((ca.name.clone(), false, false));
             }
         }
 
         let mut built_assocs = Vec::new();
-        for (raw_name, has_create) in pairs {
+        for (raw_name, has_create, assoc_with_draft) in pairs {
             let assoc_name = if raw_name.starts_with('_') {
                 raw_name
             } else {
@@ -1423,12 +1842,27 @@ fn populate_entity_associations(
                 name: assoc_name,
                 target_entity: target_ent.entity_name.clone(),
                 has_create,
+                with_draft: assoc_with_draft,
                 join_keys,
                 create_by_assoc_row,
                 read_link_row,
             });
         }
         ent.associations = built_assocs;
+
+        // Rebuild derived types with final resolved association names so `%ASSOC` contains all associations
+        if !ent.associations.is_empty() {
+            let assoc_names: Vec<String> =
+                ent.associations.iter().map(|a| a.name.clone()).collect();
+            ent.derived = build_entity_derived_types(
+                &ent.entity_name,
+                &ent.key_fields,
+                &ent.all_fields,
+                &ent.actions,
+                &assoc_names,
+                with_draft,
+            );
+        }
 
         // Enrich `hierarchy_struct` with child association table components (for `abstract; with hierarchy;`)
         if !ent.associations.is_empty() {
@@ -1448,6 +1882,51 @@ fn populate_entity_associations(
             ent.derived.hierarchy_struct = Rc::new(StructType {
                 name: ent.derived.hierarchy_struct.name.clone(),
                 fields: hfields,
+            });
+        }
+    }
+
+    attach_path_components(entities);
+}
+
+/// Synthesize `%PATH` (containing one `%TKY`-typed field per entity alias in the BDEF)
+/// onto `reported_row` and `failed_row` for every entity in the BDEF.
+fn attach_path_components(entities: &mut [RapEntityBehavior]) {
+    let path_fields: Vec<StructField> = entities
+        .iter()
+        .map(|e| StructField {
+            name: e.alias.clone(),
+            ty: AbapType::Struct(Rc::clone(&e.derived.tky_struct)),
+        })
+        .collect();
+    if path_fields.is_empty() {
+        return;
+    }
+    for ent in entities.iter_mut() {
+        let path_struct = Rc::new(StructType {
+            name: Some(format!("%PATH_{}", ent.entity_name)),
+            fields: path_fields.clone(),
+        });
+        let mut rep_fields = ent.derived.reported_row.fields.clone();
+        if !rep_fields.iter().any(|f| f.name == "%PATH") {
+            rep_fields.push(StructField {
+                name: "%PATH".into(),
+                ty: AbapType::Struct(Rc::clone(&path_struct)),
+            });
+            ent.derived.reported_row = Rc::new(StructType {
+                name: ent.derived.reported_row.name.clone(),
+                fields: rep_fields,
+            });
+        }
+        let mut fail_fields = ent.derived.failed_row.fields.clone();
+        if !fail_fields.iter().any(|f| f.name == "%PATH") {
+            fail_fields.push(StructField {
+                name: "%PATH".into(),
+                ty: AbapType::Struct(path_struct),
+            });
+            ent.derived.failed_row = Rc::new(StructType {
+                name: ent.derived.failed_row.name.clone(),
+                fields: fail_fields,
             });
         }
     }
@@ -1581,6 +2060,10 @@ fn register_bdef_derived_types(
                 AbapType::Struct(Rc::clone(&ent.derived.requested_features_struct)),
             );
             insert_type(
+                format!("RAP::STRUCT_FOR_GLOBAL_FEATURES::{key}"),
+                AbapType::Struct(Rc::clone(&ent.derived.requested_features_struct)),
+            );
+            insert_type(
                 format!("RAP::STRUCT_FOR_PERMISSIONS_REQUEST::{key}"),
                 AbapType::Struct(Rc::clone(&ent.derived.requested_features_struct)),
             );
@@ -1645,6 +2128,7 @@ fn register_bdef_derived_types(
     }
 
     register_bdef_action_import_types(root_entity, entities, global_types);
+    register_bdef_function_types(root_entity, entities, global_types);
     register_bdef_event_types(root_entity, entities, global_types);
 }
 
@@ -1655,47 +2139,173 @@ fn register_bdef_action_import_types(
 ) {
     for ent in entities {
         for act in &ent.actions {
-            let Some(param_ent_name) = &act.param_entity else {
-                continue;
+            if let Some(param_ent_name) = &act.param_entity
+                && let Some(param_ty) = global_types
+                    .get(&format!("RAP::STRUCT_FOR_HIERARCHY::{param_ent_name}"))
+                    .or_else(|| global_types.get(param_ent_name))
+                    .cloned()
+            {
+                let mut fields: Vec<StructField> = ent
+                    .derived
+                    .key_row
+                    .fields
+                    .iter()
+                    .filter(|f| f.name != "%PARAM")
+                    .cloned()
+                    .collect();
+                fields.push(StructField {
+                    name: "%PARAM".into(),
+                    ty: param_ty,
+                });
+                let act_imp_row = Rc::new(StructType {
+                    name: Some(format!("ACTION IMPORT {}~{}", ent.entity_name, act.name)),
+                    fields,
+                });
+                let tab = std_tab(AbapType::Struct(Rc::clone(&act_imp_row)));
+                let struc = AbapType::Struct(act_imp_row);
+                for key in [
+                    ent.entity_name.clone(),
+                    ent.alias.clone(),
+                    format!("{root_entity}\\{}", ent.alias),
+                ] {
+                    global_types.insert(
+                        format!("RAP::TABLE_FOR_ACTION_IMPORT::{key}~{}", act.name),
+                        tab.clone(),
+                    );
+                    global_types.insert(
+                        format!("RAP::STRUCT_FOR_ACTION_IMPORT::{key}~{}", act.name),
+                        struc.clone(),
+                    );
+                }
+            }
+            if let Some(res_ent_name) = &act.result_entity
+                && let Some(res_param_ty) = global_types
+                    .get(&format!("RAP::STRUCT_FOR_HIERARCHY::{res_ent_name}"))
+                    .or_else(|| global_types.get(res_ent_name))
+                    .cloned()
+            {
+                let mut fields: Vec<StructField> = ent
+                    .derived
+                    .action_result_row
+                    .fields
+                    .iter()
+                    .filter(|f| f.name != "%PARAM")
+                    .cloned()
+                    .collect();
+                fields.push(StructField {
+                    name: "%PARAM".into(),
+                    ty: res_param_ty,
+                });
+                let act_res_row = Rc::new(StructType {
+                    name: Some(format!("ACTION RESULT {}~{}", ent.entity_name, act.name)),
+                    fields,
+                });
+                let tab = std_tab(AbapType::Struct(Rc::clone(&act_res_row)));
+                let struc = AbapType::Struct(act_res_row);
+                for key in [
+                    ent.entity_name.clone(),
+                    ent.alias.clone(),
+                    format!("{root_entity}\\{}", ent.alias),
+                ] {
+                    global_types.insert(
+                        format!("RAP::TABLE_FOR_ACTION_RESULT::{key}~{}", act.name),
+                        tab.clone(),
+                    );
+                    global_types.insert(
+                        format!("RAP::STRUCT_FOR_ACTION_RESULT::{key}~{}", act.name),
+                        struc.clone(),
+                    );
+                }
+            }
+        }
+    }
+}
+
+fn register_bdef_function_types(
+    root_entity: &str,
+    entities: &[RapEntityBehavior],
+    global_types: &mut HashMap<String, AbapType>,
+) {
+    for ent in entities {
+        for func in &ent.functions {
+            // Import row type: key_row (with optional custom `%PARAM`)
+            let imp_row = if let Some(param_ent_name) = &func.parameter_entity
+                && let Some(param_ty) = global_types
+                    .get(&format!("RAP::STRUCT_FOR_HIERARCHY::{param_ent_name}"))
+                    .or_else(|| global_types.get(param_ent_name))
+                    .cloned()
+            {
+                let mut fields: Vec<StructField> = ent
+                    .derived
+                    .key_row
+                    .fields
+                    .iter()
+                    .filter(|f| f.name != "%PARAM")
+                    .cloned()
+                    .collect();
+                fields.push(StructField {
+                    name: "%PARAM".into(),
+                    ty: param_ty,
+                });
+                Rc::new(StructType {
+                    name: Some(format!("FUNCTION IMPORT {}~{}", ent.entity_name, func.name)),
+                    fields,
+                })
+            } else {
+                Rc::clone(&ent.derived.key_row)
             };
-            // Prefer hierarchy struct if `param_ent_name` has an abstract BDEF with hierarchy, else global struct
-            let Some(param_ty) = global_types
-                .get(&format!("RAP::STRUCT_FOR_HIERARCHY::{param_ent_name}"))
-                .or_else(|| global_types.get(param_ent_name))
-                .cloned()
-            else {
-                continue;
+
+            // Result row type: action_result_row (with optional custom `result_entity` `%PARAM`)
+            let res_row = if let Some(res_ent_name) = &func.result_entity
+                && let Some(res_param_ty) = global_types
+                    .get(&format!("RAP::STRUCT_FOR_HIERARCHY::{res_ent_name}"))
+                    .or_else(|| global_types.get(res_ent_name))
+                    .cloned()
+            {
+                let mut fields: Vec<StructField> = ent
+                    .derived
+                    .action_result_row
+                    .fields
+                    .iter()
+                    .filter(|f| f.name != "%PARAM")
+                    .cloned()
+                    .collect();
+                fields.push(StructField {
+                    name: "%PARAM".into(),
+                    ty: res_param_ty,
+                });
+                Rc::new(StructType {
+                    name: Some(format!("FUNCTION RESULT {}~{}", ent.entity_name, func.name)),
+                    fields,
+                })
+            } else {
+                Rc::clone(&ent.derived.action_result_row)
             };
-            let mut fields: Vec<StructField> = ent
-                .derived
-                .key_row
-                .fields
-                .iter()
-                .filter(|f| f.name != "%PARAM")
-                .cloned()
-                .collect();
-            fields.push(StructField {
-                name: "%PARAM".into(),
-                ty: param_ty,
-            });
-            let act_imp_row = Rc::new(StructType {
-                name: Some(format!("ACTION IMPORT {}~{}", ent.entity_name, act.name)),
-                fields,
-            });
-            let tab = std_tab(AbapType::Struct(Rc::clone(&act_imp_row)));
-            let struc = AbapType::Struct(act_imp_row);
+
+            let imp_tab = std_tab(AbapType::Struct(Rc::clone(&imp_row)));
+            let imp_struct = AbapType::Struct(imp_row);
+            let res_tab = std_tab(AbapType::Struct(Rc::clone(&res_row)));
+            let res_struct = AbapType::Struct(res_row);
             for key in [
                 ent.entity_name.clone(),
                 ent.alias.clone(),
                 format!("{root_entity}\\{}", ent.alias),
             ] {
                 global_types.insert(
-                    format!("RAP::TABLE_FOR_ACTION_IMPORT::{key}~{}", act.name),
-                    tab.clone(),
+                    format!("RAP::TABLE_FOR_FUNCTION_IMPORT::{key}~{}", func.name),
+                    imp_tab.clone(),
                 );
                 global_types.insert(
-                    format!("RAP::STRUCT_FOR_ACTION_IMPORT::{key}~{}", act.name),
-                    struc.clone(),
+                    format!("RAP::STRUCT_FOR_FUNCTION_IMPORT::{key}~{}", func.name),
+                    imp_struct.clone(),
+                );
+                global_types.insert(
+                    format!("RAP::TABLE_FOR_FUNCTION_RESULT::{key}~{}", func.name),
+                    res_tab.clone(),
+                );
+                global_types.insert(
+                    format!("RAP::STRUCT_FOR_FUNCTION_RESULT::{key}~{}", func.name),
+                    res_struct.clone(),
                 );
             }
         }
@@ -1769,13 +2379,18 @@ fn std_tab(row_type: AbapType) -> AbapType {
     }))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn parse_field_characteristics(
     node: &SyntaxNode,
     readonly: &mut Vec<String>,
+    readonly_update: &mut Vec<String>,
     mandatory: &mut Vec<String>,
-    managed_numbering: &mut Vec<String>,
+    mandatory_create: &mut Vec<String>,
+    suppressed: &mut Vec<String>,
+    features_instance: &mut Vec<String>,
+    numbering_managed: &mut Vec<String>,
 ) {
-    // `field ( readonly, numbering : managed ) TravelId, ...;`
+    // `field ( readonly, readonly : update, mandatory : create, suppress, features : instance, numbering : managed ) TravelId, ...;`
     let mut inside_parens = String::new();
     let mut after_parens = Vec::new();
     let mut seen_group = false;
@@ -1783,7 +2398,16 @@ fn parse_field_characteristics(
     for child in node.children_with_tokens() {
         match child {
             NodeOrToken::Node(n) if n.kind() == K::Group => {
-                inside_parens.push_str(&n.text().to_string().to_ascii_lowercase());
+                if !inside_parens.is_empty() {
+                    inside_parens.push(',');
+                }
+                let raw = n.text().to_string();
+                let trimmed = raw
+                    .trim()
+                    .strip_prefix('(')
+                    .and_then(|s| s.strip_suffix(')'))
+                    .unwrap_or(&raw);
+                inside_parens.push_str(&trimmed.to_ascii_lowercase());
                 seen_group = true;
             }
             NodeOrToken::Token(t) if seen_group && t.kind() == K::Ident => {
@@ -1793,19 +2417,72 @@ fn parse_field_characteristics(
         }
     }
 
-    let is_ro = inside_parens.contains("readonly");
-    let is_mand = inside_parens.contains("mandatory");
-    let is_num = inside_parens.contains("numbering") && inside_parens.contains("managed");
+    let mut is_ro = false;
+    let mut is_ro_upd = false;
+    let mut is_mand = false;
+    let mut is_mand_create = false;
+    let mut is_suppress = false;
+    let mut is_feat_inst = false;
+    let mut is_num_managed = false;
+
+    for item in inside_parens.split(',') {
+        let parts: Vec<&str> = item
+            .split(|c: char| c.is_whitespace() || c == ':')
+            .filter(|s| !s.is_empty())
+            .collect();
+        match parts.as_slice() {
+            ["readonly"] => is_ro = true,
+            ["readonly", "update"] => is_ro_upd = true,
+            ["mandatory"] => is_mand = true,
+            ["mandatory", "create"] => is_mand_create = true,
+            ["suppress"] => is_suppress = true,
+            ["features", "instance"] => is_feat_inst = true,
+            ["numbering", "managed"] => is_num_managed = true,
+            _ => {
+                if parts.first().copied() == Some("readonly") {
+                    if parts.contains(&"update") {
+                        is_ro_upd = true;
+                    } else {
+                        is_ro = true;
+                    }
+                } else if parts.first().copied() == Some("mandatory") {
+                    if parts.contains(&"create") {
+                        is_mand_create = true;
+                    } else {
+                        is_mand = true;
+                    }
+                } else if parts.first().copied() == Some("suppress") {
+                    is_suppress = true;
+                } else if parts.contains(&"features") && parts.contains(&"instance") {
+                    is_feat_inst = true;
+                } else if parts.contains(&"numbering") && parts.contains(&"managed") {
+                    is_num_managed = true;
+                }
+            }
+        }
+    }
 
     for f in after_parens {
         if is_ro && !readonly.contains(&f) {
             readonly.push(f.clone());
         }
+        if is_ro_upd && !readonly_update.contains(&f) {
+            readonly_update.push(f.clone());
+        }
         if is_mand && !mandatory.contains(&f) {
             mandatory.push(f.clone());
         }
-        if is_num && !managed_numbering.contains(&f) {
-            managed_numbering.push(f);
+        if is_mand_create && !mandatory_create.contains(&f) {
+            mandatory_create.push(f.clone());
+        }
+        if is_suppress && !suppressed.contains(&f) {
+            suppressed.push(f.clone());
+        }
+        if is_feat_inst && !features_instance.contains(&f) {
+            features_instance.push(f.clone());
+        }
+        if is_num_managed && !numbering_managed.contains(&f) {
+            numbering_managed.push(f);
         }
     }
 }
@@ -1826,6 +2503,184 @@ fn stmt_has_augment(toks: &[String]) -> bool {
 fn has_kw_pair(toks: &[String], kw1: &str, kw2: &str) -> bool {
     toks.windows(2)
         .any(|w| w[0].eq_ignore_ascii_case(kw1) && w[1].eq_ignore_ascii_case(kw2))
+}
+
+fn has_kw_triple(toks: &[String], kw1: &str, kw2: &str, kw3: &str) -> bool {
+    toks.windows(3).any(|w| {
+        w[0].eq_ignore_ascii_case(kw1)
+            && w[1].eq_ignore_ascii_case(kw2)
+            && w[2].eq_ignore_ascii_case(kw3)
+    })
+}
+
+fn find_field_after_kw_pair(toks: &[String], kw1: &str, kw2: &str) -> Option<String> {
+    let pos = toks
+        .windows(2)
+        .position(|w| w[0].eq_ignore_ascii_case(kw1) && w[1].eq_ignore_ascii_case(kw2))?;
+    let cand = toks.get(pos + 2)?;
+    if matches!(cand.as_str(), ";" | "{" | "(" | ")" | ",") {
+        return None;
+    }
+    Some(cand.to_ascii_uppercase())
+}
+
+fn find_assoc_after_kw_triple(toks: &[String], kw1: &str, kw2: &str, kw3: &str) -> Option<String> {
+    let pos = toks.windows(3).position(|w| {
+        w[0].eq_ignore_ascii_case(kw1)
+            && w[1].eq_ignore_ascii_case(kw2)
+            && w[2].eq_ignore_ascii_case(kw3)
+    })?;
+    let cand = toks.get(pos + 3)?;
+    if matches!(cand.as_str(), ";" | "{" | "(" | ")" | ",") {
+        return None;
+    }
+    let norm = cand.trim_start_matches('\\').to_ascii_uppercase();
+    if norm.starts_with('_') {
+        Some(norm)
+    } else {
+        Some(format!("_{norm}"))
+    }
+}
+
+fn parse_modifier_authorization(toks: &[String], start_idx: usize) -> Option<String> {
+    let mut cur = start_idx;
+    if !toks.get(cur).is_some_and(|t| t == "(") {
+        return None;
+    }
+    let mut depth = 0i32;
+    while cur < toks.len() {
+        if toks[cur] == "(" {
+            depth += 1;
+        } else if toks[cur] == ")" {
+            depth -= 1;
+            if depth == 0 {
+                break;
+            }
+        } else if toks[cur].eq_ignore_ascii_case("authorization") {
+            let mut j = cur + 1;
+            if toks.get(j).is_some_and(|t| t == ":") {
+                j += 1;
+            }
+            if let Some(val) = toks.get(j)
+                && !matches!(val.as_str(), ")" | ",")
+            {
+                return Some(val.to_ascii_uppercase());
+            }
+        }
+        cur += 1;
+    }
+    None
+}
+
+fn parse_result_clause(toks: &[String]) -> (bool, bool, Option<String>, Option<String>) {
+    // Returns `(returns_self, is_selective, result_entity, result_cardinality)`.
+    let mut returns_self = toks.iter().any(|t| t.eq_ignore_ascii_case("$self"));
+    let mut is_selective = false;
+    let mut result_entity = None;
+    let mut result_cardinality = None;
+
+    if let Some(rpos) = toks.iter().position(|t| t.eq_ignore_ascii_case("result")) {
+        let mut i = rpos + 1;
+        while i < toks.len() {
+            let t = &toks[i];
+            if matches!(t.as_str(), ";" | "{") {
+                break;
+            }
+            if t.eq_ignore_ascii_case("selective") {
+                is_selective = true;
+                i += 1;
+                continue;
+            }
+            if t == "[" {
+                let mut card = String::from("[");
+                i += 1;
+                while i < toks.len() && toks[i] != "]" {
+                    card.push_str(&toks[i]);
+                    i += 1;
+                }
+                if i < toks.len() && toks[i] == "]" {
+                    card.push(']');
+                    i += 1;
+                }
+                result_cardinality = Some(card);
+                continue;
+            }
+            if t.eq_ignore_ascii_case("$self") {
+                returns_self = true;
+                i += 1;
+                continue;
+            }
+            if t.eq_ignore_ascii_case("entity") {
+                i += 1;
+                continue;
+            }
+            if result_entity.is_none() && !returns_self {
+                // Collect qualified entity name (supporting `/dmo/...` namespaces)
+                let mut ename = String::new();
+                while i < toks.len() && !matches!(toks[i].as_str(), ";" | "{" | "}") {
+                    ename.push_str(&toks[i].to_ascii_uppercase());
+                    let cur_t = &toks[i];
+                    i += 1;
+                    if !cur_t.ends_with('/') && toks.get(i).is_none_or(|nxt| !nxt.starts_with('/'))
+                    {
+                        break;
+                    }
+                }
+                if !ename.is_empty() {
+                    result_entity = Some(ename);
+                }
+                continue;
+            }
+            i += 1;
+        }
+    } else if let Some(bpos) = toks.iter().position(|t| t == "[") {
+        // e.g. `factory action copyTravel [1];`
+        let mut card = String::from("[");
+        let mut i = bpos + 1;
+        while i < toks.len() && toks[i] != "]" {
+            card.push_str(&toks[i]);
+            i += 1;
+        }
+        if i < toks.len() && toks[i] == "]" {
+            card.push(']');
+        }
+        result_cardinality = Some(card);
+    }
+
+    (
+        returns_self,
+        is_selective,
+        result_entity,
+        result_cardinality,
+    )
+}
+
+fn find_entity_after_parameter(toks: &[String]) -> Option<String> {
+    let pos = toks
+        .iter()
+        .position(|t| t.eq_ignore_ascii_case("parameter"))?;
+    let mut i = pos + 1;
+    if toks
+        .get(i)
+        .is_some_and(|t| t.eq_ignore_ascii_case("entity"))
+    {
+        i += 1;
+    }
+    let mut name = String::new();
+    while let Some(t) = toks.get(i) {
+        if matches!(
+            t.to_ascii_lowercase().as_str(),
+            "result" | ";" | "{" | "}" | "selective"
+        ) {
+            break;
+        }
+        name.push_str(&t.to_ascii_uppercase());
+        i += 1;
+        if !t.ends_with('/') && toks.get(i).is_none_or(|nxt| !nxt.starts_with('/')) {
+            break;
+        }
+    }
+    (!name.is_empty()).then_some(name)
 }
 
 fn parse_authorization_flags(toks: &[String]) -> (bool, bool) {
@@ -2016,10 +2871,16 @@ fn parse_side_effects_block(stmt: &Stmt) -> Vec<RapSideEffectDef> {
     out
 }
 
-fn parse_action_stmt(toks: &[String], is_factory: bool) -> Option<RapActionDef> {
+fn parse_action_stmt(stmt: &Stmt, toks: &[String], is_factory: bool) -> Option<RapActionDef> {
     let act_pos = toks.iter().position(|t| t.eq_ignore_ascii_case("action"))?;
+    let prefix = &toks[..act_pos];
+    let is_static = prefix.iter().any(|t| t.eq_ignore_ascii_case("static"));
+    let is_internal = prefix.iter().any(|t| t.eq_ignore_ascii_case("internal"));
+    let is_factory = is_factory || prefix.iter().any(|t| t.eq_ignore_ascii_case("factory"));
+
     let mut cur = act_pos + 1;
-    // Skip optional `( features : instance, precheck, ... )` modifier group before action name!
+    let authorization = parse_modifier_authorization(toks, cur);
+    // Skip optional `( features : instance, precheck, authorization : none, ... )` modifier group before action name!
     if toks.get(cur).is_some_and(|t| t == "(") {
         let mut depth = 0i32;
         while cur < toks.len() {
@@ -2036,21 +2897,80 @@ fn parse_action_stmt(toks: &[String], is_factory: bool) -> Option<RapActionDef> 
         }
     }
     let name = toks.get(cur)?.to_ascii_uppercase();
-    let returns_self = toks.iter().any(|t| t.eq_ignore_ascii_case("$self"));
+    let (returns_self, is_selective, result_entity, result_cardinality) = parse_result_clause(toks);
     let has_instance_features = stmt_has_instance_features(toks);
     let has_precheck = stmt_has_precheck(toks);
-    let param_entity = toks
-        .iter()
-        .position(|t| t.eq_ignore_ascii_case("parameter"))
-        .and_then(|p| toks.get(p + 1))
-        .map(|s| s.to_ascii_uppercase());
+    let param_entity = find_entity_after_parameter(toks);
+    let mut default_function = None;
+    for sub in stmt.statements() {
+        let stoks = stmt_tokens(sub.syntax());
+        if let Some(df) = find_field_after_kw_pair(&stoks, "default", "function") {
+            default_function = Some(df);
+        }
+    }
+    if default_function.is_none() {
+        default_function = find_field_after_kw_pair(toks, "default", "function");
+    }
     Some(RapActionDef {
         name,
         returns_self,
         is_factory,
+        is_static,
+        is_internal,
+        is_selective,
         has_instance_features,
         has_precheck,
         param_entity,
+        result_entity,
+        result_cardinality,
+        authorization,
+        default_function,
+    })
+}
+
+fn parse_function_stmt(toks: &[String]) -> Option<RapFunctionDef> {
+    let fn_pos = toks
+        .iter()
+        .position(|t| t.eq_ignore_ascii_case("function"))?;
+    let prefix = &toks[..fn_pos];
+    let is_static = prefix.iter().any(|t| t.eq_ignore_ascii_case("static"));
+    let is_internal = prefix.iter().any(|t| t.eq_ignore_ascii_case("internal"));
+
+    let mut cur = fn_pos + 1;
+    let authorization = parse_modifier_authorization(toks, cur);
+    if toks.get(cur).is_some_and(|t| t == "(") {
+        let mut depth = 0i32;
+        while cur < toks.len() {
+            if toks[cur] == "(" {
+                depth += 1;
+            } else if toks[cur] == ")" {
+                depth -= 1;
+                if depth == 0 {
+                    cur += 1;
+                    break;
+                }
+            }
+            cur += 1;
+        }
+    }
+    let name = toks.get(cur)?.to_ascii_uppercase();
+    if name == ";" || name.is_empty() {
+        return None;
+    }
+    let is_instance_features = stmt_has_instance_features(toks);
+    let parameter_entity = find_entity_after_parameter(toks);
+    let (result_self, _, result_entity, result_cardinality) = parse_result_clause(toks);
+
+    Some(RapFunctionDef {
+        name,
+        is_static,
+        is_internal,
+        is_instance_features,
+        parameter_entity,
+        result_entity,
+        result_self,
+        result_cardinality,
+        authorization,
     })
 }
 
@@ -2061,12 +2981,13 @@ fn parse_determination_stmt(stmt: &Stmt, toks: &[String]) -> Option<RapDetermina
     let name = toks.get(dpos + 1)?.to_ascii_uppercase();
     let on_save = toks.iter().any(|t| t.eq_ignore_ascii_case("save"));
 
-    let (on_create, on_update, trigger_fields) = parse_trigger_block(stmt);
+    let (on_create, on_update, on_delete, trigger_fields) = parse_trigger_block(stmt);
     Some(RapDeterminationDef {
         name,
         on_save,
         on_create,
         on_update,
+        on_delete,
         trigger_fields,
     })
 }
@@ -2076,18 +2997,20 @@ fn parse_validation_stmt(stmt: &Stmt, toks: &[String]) -> Option<RapValidationDe
         .iter()
         .position(|t| t.eq_ignore_ascii_case("validation"))?;
     let name = toks.get(vpos + 1)?.to_ascii_uppercase();
-    let (on_create, on_update, trigger_fields) = parse_trigger_block(stmt);
+    let (on_create, on_update, on_delete, trigger_fields) = parse_trigger_block(stmt);
     Some(RapValidationDef {
         name,
         on_create,
         on_update,
+        on_delete,
         trigger_fields,
     })
 }
 
-fn parse_trigger_block(stmt: &Stmt) -> (bool, bool, Vec<String>) {
+fn parse_trigger_block(stmt: &Stmt) -> (bool, bool, bool, Vec<String>) {
     let mut on_create = false;
     let mut on_update = false;
+    let mut on_delete = false;
     let mut fields = Vec::new();
     for sub in stmt.statements() {
         let w = sub.words();
@@ -2095,6 +3018,8 @@ fn parse_trigger_block(stmt: &Stmt) -> (bool, bool, Vec<String>) {
             on_create = true;
         } else if w == "update" {
             on_update = true;
+        } else if w == "delete" {
+            on_delete = true;
         } else if w.starts_with("field") {
             let stoks = stmt_tokens(sub.syntax());
             for f in stoks.into_iter().skip(1) {
@@ -2104,7 +3029,7 @@ fn parse_trigger_block(stmt: &Stmt) -> (bool, bool, Vec<String>) {
             }
         }
     }
-    (on_create, on_update, fields)
+    (on_create, on_update, on_delete, fields)
 }
 
 fn parse_mapping_block(stmt: &Stmt) -> Vec<(String, String)> {
@@ -2203,4 +3128,356 @@ fn find_table_after_kw_pair(toks: &[String], kw1: &str, kw2: &str) -> Option<Str
         }
     }
     (!name.is_empty()).then_some(name)
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::diagnostics::Severity;
+    use crate::{SourceFileInput, lower_workspace};
+    use abap_cloud_value::AbapType;
+
+    #[test]
+    fn gap_rap_01_bdef_impl_types_flags_and_strict2_validation() {
+        // 1. Managed BDEF with class name containing "draft" must NOT set `with_draft`,
+        //    while setting all header flags accurately.
+        let ws = lower_workspace(&[
+            SourceFileInput {
+                name: "zi_hdr_travel.ddls.asddls".into(),
+                content: r#"
+@AccessControl.authorizationCheck: #NOT_REQUIRED
+define root view entity ZI_HDR_TRAVEL as select from /dmo/travel {
+  key travel_id as TravelId,
+      description as Description
+}
+"#
+                .into(),
+            },
+            SourceFileInput {
+                name: "zi_hdr_travel.bdef.asbdef".into(),
+                content: r#"
+managed implementation in class zbp_draft_named_cls unique;
+strict ( 2 );
+extensible;
+with privileged mode;
+with cross associations;
+
+define behavior for ZI_HDR_TRAVEL alias Travel
+persistent table /dmo/travel
+lock master
+authorization master ( global )
+{
+  create;
+  update;
+  delete;
+}
+"#
+                .into(),
+            },
+        ]);
+        assert!(!ws.has_errors(), "{:?}", ws.diagnostics);
+        assert!(
+            ws.diagnostics.is_empty(),
+            "valid strict(2) BDEF should have no warnings: {:?}",
+            ws.diagnostics
+        );
+        let b = &ws.bdefs[0];
+        assert!(b.managed);
+        assert!(!b.is_unmanaged);
+        assert!(!b.is_interface);
+        assert!(!b.is_projection);
+        assert!(!b.is_abstract);
+        assert!(
+            !b.with_draft,
+            "class name containing 'draft' must not set with_draft"
+        );
+        assert_eq!(b.strict_mode, Some(2));
+        assert!(b.is_unique);
+        assert!(b.is_extensible);
+        assert!(b.with_privileged_mode);
+        assert!(b.with_cross_associations);
+
+        // 2. Interface BDEF classification
+        let ws_intf = lower_workspace(&[SourceFileInput {
+            name: "zi_intf_bo.bdef.asbdef".into(),
+            content: r#"
+interface;
+strict ( 1 );
+define behavior for ZI_INTF_BO alias Bo
+{
+  use create;
+  use update;
+}
+"#
+            .into(),
+        }]);
+        assert!(!ws_intf.has_errors(), "{:?}", ws_intf.diagnostics);
+        assert!(ws_intf.bdefs[0].is_interface);
+        assert!(!ws_intf.bdefs[0].managed);
+        assert_eq!(ws_intf.bdefs[0].strict_mode, Some(1));
+
+        // 3. strict ( 2 ) warnings: missing alias, missing lock, missing draft Prepare
+        let ws_warn = lower_workspace(&[SourceFileInput {
+            name: "zi_strict_warn.bdef.asbdef".into(),
+            content: r#"
+managed implementation in class zbp_strict_warn unique;
+strict ( 2 );
+with draft;
+
+define behavior for ZI_STRICT_WARN
+persistent table /dmo/travel
+{
+  create;
+  update;
+}
+"#
+            .into(),
+        }]);
+        assert!(!ws_warn.has_errors());
+        let codes: Vec<&str> = ws_warn
+            .diagnostics
+            .iter()
+            .map(|d| d.code.as_str())
+            .collect();
+        assert!(codes.contains(&"BDEF_STRICT2_MISSING_ALIAS"), "{codes:?}");
+        assert!(codes.contains(&"BDEF_STRICT2_MISSING_LOCK"), "{codes:?}");
+        assert!(
+            codes.contains(&"BDEF_STRICT2_MISSING_DRAFT_PREPARE"),
+            "{codes:?}"
+        );
+        assert!(ws_warn.bdefs[0].with_draft);
+
+        // 4. Invalid strict level emits Error
+        let ws_bad = lower_workspace(&[SourceFileInput {
+            name: "zi_bad_strict.bdef.asbdef".into(),
+            content: r#"
+managed;
+strict ( 9 );
+define behavior for ZI_BAD_STRICT alias Bad { create; }
+"#
+            .into(),
+        }]);
+        assert!(
+            ws_bad
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "BDEF_INVALID_STRICT_LEVEL" && d.severity == Severity::Error),
+            "{:?}",
+            ws_bad.diagnostics
+        );
+    }
+
+    #[test]
+    fn gap_rap_02_functions_actions_lock_etag_fields_triggers_and_derived_types() {
+        let ws = lower_workspace(&[
+            SourceFileInput {
+                name: "za_param.ddls.asddls".into(),
+                content: "define abstract entity ZA_PARAM { Discount : abap.int4; }\n".into(),
+            },
+            SourceFileInput {
+                name: "za_res.ddls.asddls".into(),
+                content: "define abstract entity ZA_RES { Score : abap.int4; }\n".into(),
+            },
+            SourceFileInput {
+                name: "zi_full_trv.ddls.asddls".into(),
+                content: r#"
+@AccessControl.authorizationCheck: #NOT_REQUIRED
+define root view entity ZI_FULL_TRV as select from /dmo/travel
+  composition [0..*] of ZI_FULL_BKG as _Booking
+{
+  key travel_id as TravelId,
+      agency_id as AgencyId,
+      customer_id as CustomerId,
+      description as Description,
+      overall_status as OverallStatus,
+      lastchangedat as LastChangedAt,
+      _Booking
+}
+"#
+                .into(),
+            },
+            SourceFileInput {
+                name: "zi_full_bkg.ddls.asddls".into(),
+                content: r#"
+@AccessControl.authorizationCheck: #NOT_REQUIRED
+define view entity ZI_FULL_BKG as select from /dmo/booking
+  association to parent ZI_FULL_TRV as _Travel on $projection.TravelId = _Travel.TravelId
+{
+  key travel_id as TravelId,
+  key booking_id as BookingId,
+      carrier_id as CarrierId,
+      _Travel
+}
+"#
+                .into(),
+            },
+            SourceFileInput {
+                name: "zi_full_trv.bdef.asbdef".into(),
+                content: r#"
+managed implementation in class zbp_full_trv unique;
+strict ( 2 );
+with draft;
+
+define behavior for ZI_FULL_TRV alias Travel
+persistent table /dmo/travel
+draft table z_d_full_trv
+lock master total etag LastChangedAt
+etag master LastChangedAt
+authorization master ( global, instance )
+{
+  create;
+  update;
+  delete;
+
+  field ( readonly, numbering : managed ) TravelId;
+  field ( readonly : update ) AgencyId;
+  field ( mandatory : create ) CustomerId;
+  field ( mandatory ) Description;
+  field ( suppress ) OverallStatus;
+  field ( features : instance ) LastChangedAt;
+
+  static internal action ( authorization : none ) calcSummary
+    parameter ZA_PARAM
+    result selective [0..*] ZA_RES
+  {
+    default function getSummaryDefaults;
+  }
+
+  function ( features : instance, authorization : update ) getScore
+    parameter ZA_PARAM
+    result [1] $self;
+  static internal function getStats result [0..1] ZA_RES;
+
+  determination logDelete on modify { delete; }
+  validation guardDelete on save { create; update; delete; field Description; }
+
+  association _Booking { create; with draft; }
+
+  draft action Edit;
+  draft action Activate optimized;
+  draft action Discard;
+  draft action Resume;
+  draft determine action Prepare { validation guardDelete; }
+
+  mapping for /dmo/travel corresponding
+  {
+    TravelId = travel_id;
+  }
+}
+
+define behavior for ZI_FULL_BKG alias Booking
+persistent table /dmo/booking
+draft table z_d_full_bkg
+lock dependent by _Travel
+etag dependent by _Travel
+authorization dependent by _Travel
+{
+  update;
+  delete;
+  association _Travel { with draft; }
+}
+"#
+                .into(),
+            },
+        ]);
+
+        assert!(!ws.has_errors(), "{:?}", ws.diagnostics);
+        let b = &ws.bdefs[0];
+        let trv = b.find_entity("TRAVEL").unwrap();
+        let bkg = b.find_entity("BOOKING").unwrap();
+
+        // Lock, ETag, Auth dependent by, mapping corresponding
+        assert!(trv.lock_master);
+        assert_eq!(trv.total_etag.as_deref(), Some("LASTCHANGEDAT"));
+        assert_eq!(trv.etag_master.as_deref(), Some("LASTCHANGEDAT"));
+        assert!(trv.mapping_corresponding);
+        assert!(!bkg.lock_master);
+        assert_eq!(bkg.lock_dependent_by.as_deref(), Some("_TRAVEL"));
+        assert_eq!(bkg.etag_dependent_by.as_deref(), Some("_TRAVEL"));
+        assert_eq!(bkg.auth_dependent_by.as_deref(), Some("_TRAVEL"));
+
+        // Field characteristics (strict separation of `readonly` vs `readonly : update` and `mandatory` vs `mandatory : create`)
+        assert_eq!(trv.readonly_fields, vec!["TRAVELID"]);
+        assert_eq!(trv.numbering_managed_fields, vec!["TRAVELID"]);
+        assert_eq!(trv.readonly_update_fields, vec!["AGENCYID"]);
+        assert_eq!(trv.mandatory_create_fields, vec!["CUSTOMERID"]);
+        assert_eq!(trv.mandatory_fields, vec!["DESCRIPTION"]);
+        assert_eq!(trv.suppressed_fields, vec!["OVERALLSTATUS"]);
+        assert_eq!(trv.features_instance_fields, vec!["LASTCHANGEDAT"]);
+
+        // Association `with_draft`
+        let bkg_assoc = trv.find_assoc("_BOOKING").unwrap();
+        assert!(bkg_assoc.has_create);
+        assert!(bkg_assoc.with_draft);
+
+        // Action metadata
+        let act = trv.find_action("CALCSUMMARY").unwrap();
+        assert!(act.is_static);
+        assert!(act.is_internal);
+        assert!(act.is_selective);
+        assert_eq!(act.authorization.as_deref(), Some("NONE"));
+        assert_eq!(act.param_entity.as_deref(), Some("ZA_PARAM"));
+        assert_eq!(act.result_entity.as_deref(), Some("ZA_RES"));
+        assert_eq!(act.result_cardinality.as_deref(), Some("[0..*]"));
+        assert_eq!(act.default_function.as_deref(), Some("GETSUMMARYDEFAULTS"));
+
+        // Function metadata
+        assert_eq!(trv.functions.len(), 2);
+        let f1 = trv.find_function("GETSCORE").unwrap();
+        assert!(!f1.is_static);
+        assert!(!f1.is_internal);
+        assert!(f1.is_instance_features);
+        assert_eq!(f1.authorization.as_deref(), Some("UPDATE"));
+        assert_eq!(f1.parameter_entity.as_deref(), Some("ZA_PARAM"));
+        assert!(f1.result_self);
+        assert_eq!(f1.result_cardinality.as_deref(), Some("[1]"));
+
+        let f2 = trv.find_function("GETSTATS").unwrap();
+        assert!(f2.is_static);
+        assert!(f2.is_internal);
+        assert_eq!(f2.result_entity.as_deref(), Some("ZA_RES"));
+        assert_eq!(f2.result_cardinality.as_deref(), Some("[0..1]"));
+
+        // `on_delete` trigger on determination & validation
+        assert!(trv.determinations[0].on_delete);
+        assert!(trv.validations[0].on_delete);
+        assert!(trv.validations[0].on_create);
+        assert!(trv.validations[0].on_update);
+        assert_eq!(trv.validations[0].trigger_fields, vec!["DESCRIPTION"]);
+
+        // Derived types: `%PATH`, `%ASSOC`, `%GLOBAL`
+        let path_field = bkg
+            .derived
+            .reported_row
+            .fields
+            .iter()
+            .find(|f| f.name == "%PATH")
+            .expect("%PATH must exist on reported_row");
+        if let AbapType::Struct(pst) = &path_field.ty {
+            assert!(pst.fields.iter().any(|f| f.name == "TRAVEL"));
+            assert!(pst.fields.iter().any(|f| f.name == "BOOKING"));
+        } else {
+            panic!("%PATH must be a Struct");
+        }
+
+        let assoc_field = trv
+            .derived
+            .requested_features_struct
+            .fields
+            .iter()
+            .find(|f| f.name == "%ASSOC")
+            .expect("%ASSOC must exist on requested_features_struct");
+        if let AbapType::Struct(ast) = &assoc_field.ty {
+            assert!(ast.fields.iter().any(|f| f.name == "_BOOKING"));
+        } else {
+            panic!("%ASSOC must be a Struct");
+        }
+
+        assert!(
+            trv.derived
+                .permissions_result_struct
+                .fields
+                .iter()
+                .any(|f| f.name == "%GLOBAL")
+        );
+    }
 }

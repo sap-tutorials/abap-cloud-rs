@@ -32,8 +32,21 @@ pub struct ServiceDefinition {
     /// Original-case display name (`ZUI_Travel`).
     pub display_name: String,
     pub label: Option<String>,
+    /// Optional uppercase leading entity name declared via `leading entity <Name>;`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub leading_entity: Option<String>,
     pub exposures: Vec<ServiceExposure>,
     pub loc: SourceLoc,
+}
+
+/// Single `REPLACING` mapping in `INHERITING CONDITIONS FROM ENTITY <ent> REPLACING { ... }`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DclReplacingRule {
+    /// Source element or `ROOT` (uppercase).
+    pub target: String,
+    /// Replacement association or element path (uppercase, e.g. `_TRAVEL` or `_TRAVEL.AGENCYID`).
+    pub replacement: String,
 }
 
 /// Operand value in a CDS DCL `WHERE` predicate.
@@ -57,15 +70,21 @@ pub enum DclRule {
     AllowAll,
     /// `WHERE FALSE;`
     DenyAll,
-    /// Scalar predicate: `Field = 'A'`, `CreatedBy = aspect user`, `TotalPrice > 100`.
+    /// Scalar predicate: `Field = 'A'`, `_Customer.CountryCode = 'DE'`, `CreatedBy = aspect user`.
     Compare {
+        /// Full uppercase field or dotted association path (`COUNTRYCODE` or `_CUSTOMER.COUNTRYCODE`).
         field: String,
+        /// Split uppercase path segments (`["COUNTRYCODE"]` or `["_CUSTOMER", "COUNTRYCODE"]`).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        path: Vec<String>,
         op: DclCompareOp,
         value: DclValue,
     },
     /// `Field IS [NOT] NULL` / `Field IS [NOT] INITIAL`.
     IsNull {
         field: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        path: Vec<String>,
         negated: bool,
     },
     /// `( Field1, ... ) = aspect pfcg_auth( OBJECT, AUTH_FIELD, ACTVT = '03' )`
@@ -81,9 +100,13 @@ pub enum DclRule {
         fields: Vec<String>,
         aspect_name: String,
     },
-    /// `inheriting conditions from entity <target_entity>`
+    /// `inheriting conditions from entity <target_entity> [default true|false] [replacing { ... }]`
     InheritFromEntity {
         entity_name: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        replacing: Vec<DclReplacingRule>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        default_grant: Option<bool>,
     },
     And {
         lhs: Box<DclRule>,
@@ -199,12 +222,13 @@ pub fn lower_srvd_files(
                 continue;
             }
 
-            let exposures = parse_srvd_exposures(def.syntax());
+            let (exposures, leading_entity) = parse_srvd_body(def.syntax());
             let label = extract_label_from_node(def.syntax()).or_else(|| header_label.clone());
             services.push(ServiceDefinition {
                 name: up_name,
                 display_name: raw_name,
                 label,
+                leading_entity,
                 exposures,
                 loc,
             });
@@ -214,21 +238,45 @@ pub fn lower_srvd_files(
     services
 }
 
-fn parse_srvd_exposures(service_node: &SyntaxNode) -> Vec<ServiceExposure> {
+fn parse_srvd_body(service_node: &SyntaxNode) -> (Vec<ServiceExposure>, Option<String>) {
     let mut exposures = Vec::new();
+    let mut leading_entity: Option<String> = None;
     let text = service_node.text().to_string();
     let Some(open) = text.find('{') else {
-        return exposures;
+        return (exposures, leading_entity);
     };
     let Some(close) = text.rfind('}') else {
-        return exposures;
+        return (exposures, leading_entity);
     };
     if close <= open {
-        return exposures;
+        return (exposures, leading_entity);
     }
+
+    // Optional header-level `leading entity <Name>` before `{`
+    let header = strip_cds_comments(&text[..open]);
+    let header_toks: Vec<&str> = header.split_whitespace().collect();
+    for w in header_toks.windows(3) {
+        if w[0].eq_ignore_ascii_case("leading") && w[1].eq_ignore_ascii_case("entity") {
+            let ent = w[2].trim_matches([',', ';']);
+            if !ent.is_empty() {
+                leading_entity = Some(ent.to_ascii_uppercase());
+            }
+        }
+    }
+
     let body = strip_cds_comments(&text[open + 1..close]);
     for stmt in body.split(';') {
         let tokens: Vec<&str> = stmt.split_whitespace().collect();
+        if tokens.len() >= 3
+            && tokens[0].eq_ignore_ascii_case("leading")
+            && tokens[1].eq_ignore_ascii_case("entity")
+        {
+            let ent = tokens[2].trim_matches(',');
+            if !ent.is_empty() {
+                leading_entity = Some(ent.to_ascii_uppercase());
+            }
+            continue;
+        }
         if tokens.len() < 2 || !tokens[0].eq_ignore_ascii_case("expose") {
             continue;
         }
@@ -244,7 +292,7 @@ fn parse_srvd_exposures(service_node: &SyntaxNode) -> Vec<ServiceExposure> {
         };
         exposures.push(ServiceExposure { entity_name, alias });
     }
-    exposures
+    (exposures, leading_entity)
 }
 
 // ─── 2. DCL Lowering ─────────────────────────────────────────────────────────
@@ -560,12 +608,16 @@ impl<'a> DclParser<'a> {
             return Some(inner);
         }
 
-        // Field predicate: `<field> <op> <val>` or `<field> IS [NOT] NULL|INITIAL`
-        let field = self.next()?.to_ascii_uppercase();
+        // Field or association-path predicate: `<path> <op> <val>` or `<path> IS [NOT] NULL|INITIAL`
+        let (field, path) = self.parse_field_path()?;
         if self.eat_kw("IS") {
             let negated = self.eat_kw("NOT");
             let _ = self.eat_kw("NULL") || self.eat_kw("INITIAL");
-            return Some(DclRule::IsNull { field, negated });
+            return Some(DclRule::IsNull {
+                field,
+                path,
+                negated,
+            });
         }
 
         // Single-field `Field = aspect pfcg_auth(...)` OR `Field = aspect <custom_aspect>`
@@ -601,7 +653,43 @@ impl<'a> DclParser<'a> {
         };
 
         let value = self.parse_value()?;
-        Some(DclRule::Compare { field, op, value })
+        Some(DclRule::Compare {
+            field,
+            path,
+            op,
+            value,
+        })
+    }
+
+    fn parse_field_path(&mut self) -> Option<(String, Vec<String>)> {
+        let mut raw = self.next()?.to_ascii_uppercase();
+        // Join spaced dot segments (e.g. `_Customer . CountryCode`)
+        while let Some(next_tok) = self.peek() {
+            if next_tok == "." {
+                self.pos += 1;
+                if let Some(seg) = self.next() {
+                    raw.push('.');
+                    raw.push_str(&seg.to_ascii_uppercase());
+                }
+            } else if next_tok.starts_with('.') {
+                let seg = self.next()?.to_ascii_uppercase();
+                raw.push_str(&seg);
+            } else {
+                break;
+            }
+        }
+        let segments: Vec<String> = raw
+            .split('.')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect();
+        let canonical = segments.join(".");
+        if canonical.is_empty() {
+            None
+        } else {
+            Some((canonical, segments))
+        }
     }
 
     fn parse_inheriting(&mut self) -> Option<DclRule> {
@@ -610,23 +698,50 @@ impl<'a> DclParser<'a> {
         let _ = self.eat_kw("FROM");
         let _ = self.eat_kw("ENTITY");
         let target = self.next()?.to_ascii_uppercase();
-        // Skip optional `default true/false` or `replacing { ... }`
+        let mut replacing = Vec::new();
+        let mut default_grant = None;
         while let Some(t) = self.peek() {
             if t.eq_ignore_ascii_case("DEFAULT") {
-                self.pos += 2;
+                self.pos += 1;
+                if let Some(dv) = self.next() {
+                    if dv.eq_ignore_ascii_case("TRUE") {
+                        default_grant = Some(true);
+                    } else if dv.eq_ignore_ascii_case("FALSE") {
+                        default_grant = Some(false);
+                    }
+                }
             } else if t.eq_ignore_ascii_case("REPLACING") {
                 self.pos += 1;
-                if self.peek() == Some("{") {
-                    let mut depth = 0usize;
-                    while let Some(tok) = self.next() {
-                        if tok == "{" {
-                            depth += 1;
-                        } else if tok == "}" {
-                            depth = depth.saturating_sub(1);
-                            if depth == 0 {
+                if self.eat_kw("{") {
+                    while let Some(cur) = self.peek() {
+                        if cur == "}" {
+                            self.pos += 1;
+                            break;
+                        }
+                        if cur == "," {
+                            self.pos += 1;
+                            continue;
+                        }
+                        let _ = self.eat_kw("ELEMENT");
+                        let Some((src_target, _)) = self.parse_field_path() else {
+                            break;
+                        };
+                        if !self.eat_kw("WITH") {
+                            // Recover cleanly if malformed
+                            if self.peek() == Some("}") {
+                                self.pos += 1;
                                 break;
                             }
+                            continue;
                         }
+                        let Some((repl_path, _)) = self.parse_field_path() else {
+                            break;
+                        };
+                        replacing.push(DclReplacingRule {
+                            target: src_target,
+                            replacement: repl_path,
+                        });
+                        let _ = self.eat_kw(",");
                     }
                 }
             } else {
@@ -635,6 +750,8 @@ impl<'a> DclParser<'a> {
         }
         Some(DclRule::InheritFromEntity {
             entity_name: target,
+            replacing,
+            default_grant,
         })
     }
 
@@ -670,8 +787,11 @@ impl<'a> DclParser<'a> {
             if let Some(asp_name) = self.next() {
                 let up = asp_name.to_ascii_uppercase();
                 if up == "USER" && fields.len() == 1 {
+                    let f = fields.into_iter().next().unwrap();
+                    let p = f.split('.').map(str::to_string).collect();
                     return Some(DclRule::Compare {
-                        field: fields.into_iter().next().unwrap(),
+                        field: f,
+                        path: p,
                         op: DclCompareOp::Eq,
                         value: DclValue::SessionUser,
                     });
@@ -870,4 +990,99 @@ fn extract_label_from_node(node: &SyntaxNode) -> Option<String> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dcl_replacing_and_association_paths_and_srvd_leading_entity() {
+        let srvd = (
+            "zui_lead.srvd.assrvd".to_string(),
+            SourceText::from_normalized(
+                r#"
+@EndUserText.label: 'Lead Travel Service'
+define service ZUI_LEAD {
+  leading entity ZC_TRAVEL;
+  expose ZC_TRAVEL as Travel;
+  expose ZC_BOOKING as Booking;
+}
+"#,
+            ),
+        );
+        let dcl = (
+            "zr_booking.dcls.asdcls".to_string(),
+            SourceText::from_normalized(
+                r#"
+@MappingRole: true
+define role ZR_BOOKING {
+  grant select on ZI_BOOKING
+    where _Customer.CountryCode = 'DE'
+      and _Booking._Travel.AgencyId is not null
+      and inheriting conditions from entity ZI_TRAVEL
+          default true
+          replacing { ROOT WITH _Travel, element AgencyId WITH _Travel.AgencyId };
+}
+"#,
+            ),
+        );
+
+        let mut diags = Vec::new();
+        let svcs = lower_srvd_files(&[srvd], &mut diags);
+        assert!(diags.is_empty(), "srvd diags: {diags:?}");
+        assert_eq!(svcs.len(), 1);
+        assert_eq!(svcs[0].leading_entity.as_deref(), Some("ZC_TRAVEL"));
+        assert_eq!(svcs[0].exposures.len(), 2);
+
+        let roles = lower_dcl_files(&[dcl], &mut diags);
+        assert!(diags.is_empty(), "dcl diags: {diags:?}");
+        assert_eq!(roles.len(), 1);
+
+        // Expect: And(And(Compare(_CUSTOMER.COUNTRYCODE), IsNull(_BOOKING._TRAVEL.AGENCYID)), InheritFromEntity(ZI_TRAVEL))
+        match &roles[0].rule {
+            DclRule::And { lhs, rhs } => {
+                match lhs.as_ref() {
+                    DclRule::And { lhs: c1, rhs: c2 } => {
+                        assert_eq!(
+                            **c1,
+                            DclRule::Compare {
+                                field: "_CUSTOMER.COUNTRYCODE".into(),
+                                path: vec!["_CUSTOMER".into(), "COUNTRYCODE".into()],
+                                op: DclCompareOp::Eq,
+                                value: DclValue::String("DE".into()),
+                            }
+                        );
+                        assert_eq!(
+                            **c2,
+                            DclRule::IsNull {
+                                field: "_BOOKING._TRAVEL.AGENCYID".into(),
+                                path: vec!["_BOOKING".into(), "_TRAVEL".into(), "AGENCYID".into(),],
+                                negated: true,
+                            }
+                        );
+                    }
+                    other => panic!("expected nested And, got {other:?}"),
+                }
+                assert_eq!(
+                    **rhs,
+                    DclRule::InheritFromEntity {
+                        entity_name: "ZI_TRAVEL".into(),
+                        replacing: vec![
+                            DclReplacingRule {
+                                target: "ROOT".into(),
+                                replacement: "_TRAVEL".into(),
+                            },
+                            DclReplacingRule {
+                                target: "AGENCYID".into(),
+                                replacement: "_TRAVEL.AGENCYID".into(),
+                            },
+                        ],
+                        default_grant: Some(true),
+                    }
+                );
+            }
+            other => panic!("expected top-level And, got {other:?}"),
+        }
+    }
 }

@@ -24,6 +24,53 @@ use abap_cloud_value::{
 use crate::stdlib::{eval_in_range_table, format_utclong_epoch_secs, parse_utclong_epoch_secs};
 use crate::vm::{CallFrame, Vm, VmSignal};
 
+/// SQL 3-valued logic truth value (`TRUE`, `FALSE`, `UNKNOWN`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TriBool {
+    True,
+    False,
+    Unknown,
+}
+
+impl TriBool {
+    #[inline]
+    fn is_true(self) -> bool {
+        self == Self::True
+    }
+
+    #[inline]
+    fn from_bool(b: bool) -> Self {
+        if b { Self::True } else { Self::False }
+    }
+
+    #[inline]
+    fn not(self) -> Self {
+        match self {
+            Self::True => Self::False,
+            Self::False => Self::True,
+            Self::Unknown => Self::Unknown,
+        }
+    }
+
+    #[inline]
+    fn and(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::False, _) | (_, Self::False) => Self::False,
+            (Self::True, Self::True) => Self::True,
+            _ => Self::Unknown,
+        }
+    }
+
+    #[inline]
+    fn or(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::True, _) | (_, Self::True) => Self::True,
+            (Self::False, Self::False) => Self::False,
+            _ => Self::Unknown,
+        }
+    }
+}
+
 /// Evaluated relation returned by any `SELECT`, CTE, nested CDS View Entity, or `F8` Data Preview.
 #[derive(Debug, Clone)]
 pub struct RelationResult {
@@ -212,6 +259,7 @@ impl Vm<'_> {
 
             let matches = if let Some(wc) = where_cond {
                 self.eval_sql_cond(wc, &tuple, &empty_params, &empty_ctes, loc)?
+                    .is_true()
             } else {
                 true
             };
@@ -328,40 +376,30 @@ impl Vm<'_> {
             }
         }
 
-        // 2. Auto-expand referenced `_Assoc` path expressions into on-demand `LEFT OUTER JOIN`s!
+        // 2. Auto-expand referenced `_Assoc` path expressions (including multi-hop chains,
+        //    join-kind attributes `inner:` / `right outer:`, and multiple distinct filters on
+        //    the same association) into on-demand joins with collision-free internal aliases!
         let mut effective_joins = plan.joins.clone();
         let existing_aliases: HashSet<String> = std::iter::once(primary_alias.clone())
             .chain(effective_joins.iter().map(|j| j.source.alias.clone()))
             .collect();
-        let mut injected = HashSet::new();
 
-        let mut referenced_assocs: Vec<(String, Option<SqlCond>)> = Vec::new();
-        collect_plan_assoc_refs(plan, &associations, &mut referenced_assocs);
-
-        for (assoc_name, opt_filter) in referenced_assocs {
-            if existing_aliases.contains(&assoc_name) || !injected.insert(assoc_name.clone()) {
-                continue;
-            }
-            if let Some(assoc_def) = associations.iter().find(|a| a.name == assoc_name) {
-                let mut on_cond =
-                    rewrite_projection_refs_in_cond(&assoc_def.on, &projection_expr_map);
-                if let Some(extra_f) = opt_filter {
-                    let qual_f = qualify_unqualified_cols_in_cond(&extra_f, &assoc_name);
-                    on_cond = SqlCond::And(Box::new(on_cond), Box::new(qual_f));
-                }
-                effective_joins.push(SqlJoin {
-                    kind: JoinKind::LeftOuter,
-                    source: SqlSource {
-                        kind: SqlSourceKind::NamedEntity {
-                            name: assoc_def.target.clone(),
-                            args: Vec::new(),
-                        },
-                        alias: assoc_name,
-                    },
-                    on: on_cond,
-                });
-            }
-        }
+        let rewritten_plan_opt = if associations.is_empty() {
+            None
+        } else {
+            let mut expander = AssocExpander::new(
+                &self.program.cds_views,
+                &primary_alias,
+                &associations,
+                &projection_expr_map,
+                &existing_aliases,
+                &mut effective_joins,
+            );
+            let mut wp = plan.clone();
+            expander.rewrite_plan(&mut wp);
+            Some(wp)
+        };
+        let active_plan = rewritten_plan_opt.as_ref().unwrap_or(plan);
 
         let mut tuples: Vec<JoinedTuple> = base_rel
             .rows
@@ -383,6 +421,7 @@ impl Vm<'_> {
 
         let mut schema_by_alias: HashMap<String, Rc<StructType>> = HashMap::new();
         schema_by_alias.insert(primary_alias.clone(), Rc::clone(&base_rel.row_type));
+        let mut alias_order_so_far: Vec<String> = vec![primary_alias.clone()];
 
         // 3. Execute `JOIN`s
         for join in &effective_joins {
@@ -396,6 +435,9 @@ impl Vm<'_> {
             )?;
             let r_alias = join.source.alias.clone();
             schema_by_alias.insert(r_alias.clone(), Rc::clone(&right_rel.row_type));
+            if !alias_order_so_far.contains(&r_alias) {
+                alias_order_so_far.push(r_alias.clone());
+            }
 
             let mut next_tuples = Vec::new();
             match join.kind {
@@ -410,13 +452,10 @@ impl Vm<'_> {
                                 (Rc::clone(&right_rel.row_type), Some(rrow.clone())),
                             );
                             candidate.alias_order.push(r_alias.clone());
-                            if self.eval_sql_cond(
-                                &join.on,
-                                &candidate,
-                                params,
-                                &active_ctes,
-                                loc,
-                            )? {
+                            if self
+                                .eval_sql_cond(&join.on, &candidate, params, &active_ctes, loc)?
+                                .is_true()
+                            {
                                 matched_any = true;
                                 next_tuples.push(candidate);
                             }
@@ -442,13 +481,10 @@ impl Vm<'_> {
                                 (Rc::clone(&right_rel.row_type), Some(rrow.clone())),
                             );
                             candidate.alias_order.push(r_alias.clone());
-                            if self.eval_sql_cond(
-                                &join.on,
-                                &candidate,
-                                params,
-                                &active_ctes,
-                                loc,
-                            )? {
+                            if self
+                                .eval_sql_cond(&join.on, &candidate, params, &active_ctes, loc)?
+                                .is_true()
+                            {
                                 matched_any = true;
                                 next_tuples.push(candidate);
                             }
@@ -465,7 +501,56 @@ impl Vm<'_> {
                             next_tuples.push(JoinedTuple {
                                 primary_alias: primary_alias.clone(),
                                 sources,
-                                alias_order: schema_by_alias.keys().cloned().collect(),
+                                alias_order: alias_order_so_far.clone(),
+                                outer: outer_tuple.cloned(),
+                            });
+                        }
+                    }
+                }
+                JoinKind::FullOuter => {
+                    let mut right_matched = vec![false; right_rel.rows.len()];
+                    for ltuple in &tuples {
+                        let mut matched_any = false;
+                        for (r_idx, rrow) in right_rel.rows.iter().enumerate() {
+                            self.consume_fuel(loc)?;
+                            let mut candidate = ltuple.clone();
+                            candidate.sources.insert(
+                                r_alias.clone(),
+                                (Rc::clone(&right_rel.row_type), Some(rrow.clone())),
+                            );
+                            candidate.alias_order.push(r_alias.clone());
+                            if self
+                                .eval_sql_cond(&join.on, &candidate, params, &active_ctes, loc)?
+                                .is_true()
+                            {
+                                matched_any = true;
+                                right_matched[r_idx] = true;
+                                next_tuples.push(candidate);
+                            }
+                        }
+                        if !matched_any {
+                            let mut null_extended = ltuple.clone();
+                            null_extended
+                                .sources
+                                .insert(r_alias.clone(), (Rc::clone(&right_rel.row_type), None));
+                            null_extended.alias_order.push(r_alias.clone());
+                            next_tuples.push(null_extended);
+                        }
+                    }
+                    for (r_idx, rrow) in right_rel.rows.iter().enumerate() {
+                        if !right_matched[r_idx] {
+                            let mut sources = HashMap::new();
+                            for (al, st) in &schema_by_alias {
+                                if al == &r_alias {
+                                    sources.insert(al.clone(), (Rc::clone(st), Some(rrow.clone())));
+                                } else {
+                                    sources.insert(al.clone(), (Rc::clone(st), None));
+                                }
+                            }
+                            next_tuples.push(JoinedTuple {
+                                primary_alias: primary_alias.clone(),
+                                sources,
+                                alias_order: alias_order_so_far.clone(),
                                 outer: outer_tuple.cloned(),
                             });
                         }
@@ -489,12 +574,15 @@ impl Vm<'_> {
             tuples = next_tuples;
         }
 
-        // 4. Filter `WHERE`
-        if let Some(wcond) = &plan.where_clause {
+        // 4. Filter `WHERE` (SQL 3-valued logic: keep row only when condition evaluates to `True`)
+        if let Some(wcond) = &active_plan.where_clause {
             let mut filtered = Vec::with_capacity(tuples.len());
             for t in tuples {
                 self.consume_fuel(loc)?;
-                if self.eval_sql_cond(wcond, &t, params, &active_ctes, loc)? {
+                if self
+                    .eval_sql_cond(wcond, &t, params, &active_ctes, loc)?
+                    .is_true()
+                {
                     filtered.push(t);
                 }
             }
@@ -503,7 +591,7 @@ impl Vm<'_> {
 
         // 5. Build output `StructType` & exposed associations
         let mut exposed_assocs = Vec::new();
-        for item in &plan.projections {
+        for item in &active_plan.projections {
             if let SelectItem::ExposeAssociation(aname) = item
                 && let Some(a) = associations.iter().find(|x| &x.name == aname)
             {
@@ -511,14 +599,14 @@ impl Vm<'_> {
             }
         }
 
-        let has_aggregates = !plan.group_by.is_empty()
-            || !plan.grouping_sets.is_empty()
-            || plan.projections.iter().any(select_item_has_agg)
-            || plan.having.as_ref().is_some_and(cond_has_agg);
+        let has_aggregates = !active_plan.group_by.is_empty()
+            || !active_plan.grouping_sets.is_empty()
+            || active_plan.projections.iter().any(select_item_has_agg)
+            || active_plan.having.as_ref().is_some_and(cond_has_agg);
 
         let (out_struct_ty, mut out_rows, mut out_nulls) = if has_aggregates {
             self.eval_grouped_projections(
-                plan,
+                active_plan,
                 &tuples,
                 &primary_alias,
                 &schema_by_alias,
@@ -528,7 +616,7 @@ impl Vm<'_> {
             )?
         } else {
             self.eval_scalar_projections(
-                plan,
+                active_plan,
                 &tuples,
                 &primary_alias,
                 &schema_by_alias,
@@ -618,13 +706,13 @@ impl Vm<'_> {
         }
 
         // 7. `DISTINCT`
-        if plan.distinct {
+        if active_plan.distinct {
             (out_rows, out_nulls) = dedup_struct_rows_with_nulls(out_rows, out_nulls);
         }
 
         // 8. `ORDER BY` + `OFFSET` + `UP TO n ROWS`
         let (out_rows, out_nulls) = self.apply_order_and_limit(
-            plan,
+            active_plan,
             &out_struct_ty,
             out_rows,
             out_nulls,
@@ -972,7 +1060,25 @@ impl Vm<'_> {
                     }
 
                     // 1a. `DEFINE CUSTOM ENTITY` with `@ObjectModel.query.implementedBy: 'ABAP:ZCL_...'`
-                    let mut rel = if cds_view.is_custom_entity {
+                    let mut rel = if cds_view.is_table_entity {
+                        if let Some(store) = self.db.get_table(name) {
+                            let ncols = store.schema.row_type.fields.len();
+                            let null_flags = vec![vec![false; ncols]; store.rows.len()];
+                            RelationResult {
+                                row_type: Rc::clone(&store.schema.row_type),
+                                rows: store.rows.clone(),
+                                null_flags,
+                                associations: cds_view.query.associations.clone(),
+                            }
+                        } else {
+                            RelationResult {
+                                row_type: Rc::clone(&cds_view.row_type),
+                                rows: Vec::new(),
+                                null_flags: Vec::new(),
+                                associations: cds_view.query.associations.clone(),
+                            }
+                        }
+                    } else if cds_view.is_custom_entity {
                         if let Some(provider_cls) = &cds_view.custom_query_provider {
                             self.exec_custom_entity_provider(
                                 &cds_view,
@@ -1018,26 +1124,32 @@ impl Vm<'_> {
 
                     // 1d. Enforce CDS DCL row-level authorization unless bypassed via
                     //     `SELECT ... WITH PRIVILEGED ACCESS` or `@AccessControl.authorizationCheck: #NOT_REQUIRED`!
-                    if !privileged_access
-                        && !cds_view.authorization_check_not_required
-                        && self
-                            .program
-                            .dcl_roles
-                            .iter()
-                            .any(|r| r.target_entity.eq_ignore_ascii_case(&cds_view.name))
-                    {
-                        let mut filtered_rows = Vec::with_capacity(rel.rows.len());
-                        let mut filtered_nulls = Vec::with_capacity(rel.null_flags.len());
-                        for (idx, row) in rel.rows.into_iter().enumerate() {
-                            if self.is_row_authorized_by_dcl(&cds_view.name, &row) {
-                                filtered_rows.push(row);
-                                if let Some(nf) = rel.null_flags.get(idx) {
-                                    filtered_nulls.push(nf.clone());
+                    if !privileged_access {
+                        if cds_view.access_control_check
+                            == abap_cloud_hir::AccessControlCheck::PrivilegedOnly
+                        {
+                            rel.rows.clear();
+                            rel.null_flags.clear();
+                        } else if !cds_view.is_auth_not_required()
+                            && self
+                                .program
+                                .dcl_roles
+                                .iter()
+                                .any(|r| r.target_entity.eq_ignore_ascii_case(&cds_view.name))
+                        {
+                            let mut filtered_rows = Vec::with_capacity(rel.rows.len());
+                            let mut filtered_nulls = Vec::with_capacity(rel.null_flags.len());
+                            for (idx, row) in rel.rows.into_iter().enumerate() {
+                                if self.is_row_authorized_by_dcl(&cds_view.name, &row) {
+                                    filtered_rows.push(row);
+                                    if let Some(nf) = rel.null_flags.get(idx) {
+                                        filtered_nulls.push(nf.clone());
+                                    }
                                 }
                             }
+                            rel.rows = filtered_rows;
+                            rel.null_flags = filtered_nulls;
                         }
-                        rel.rows = filtered_rows;
-                        rel.null_flags = filtered_nulls;
                     }
 
                     return Ok(rel);
@@ -1407,7 +1519,10 @@ impl Vm<'_> {
                         alias_order: vec![src_alias.clone(), assoc_name.clone()],
                         outer: None,
                     };
-                    if self.eval_sql_cond(&assoc.on, &pair, bound_params, active_ctes, loc)? {
+                    if self
+                        .eval_sql_cond(&assoc.on, &pair, bound_params, active_ctes, loc)?
+                        .is_true()
+                    {
                         parent_of[i] = Some(j);
                         children_of[j].push(i);
                         break;
@@ -1432,7 +1547,10 @@ impl Vm<'_> {
                     alias_order: vec![src_alias.clone()],
                     outer: None,
                 };
-                if self.eval_sql_cond(start_cond, &t, bound_params, active_ctes, loc)? {
+                if self
+                    .eval_sql_cond(start_cond, &t, bound_params, active_ctes, loc)?
+                    .is_true()
+                {
                     roots.push(i);
                 }
             }
@@ -2234,14 +2352,16 @@ impl Vm<'_> {
 
             for (_, group_tuples) in groups {
                 if let Some(hcond) = &plan.having
-                    && !self.eval_group_cond(
-                        hcond,
-                        &group_tuples,
-                        active_ref,
-                        params,
-                        active_ctes,
-                        loc,
-                    )?
+                    && !self
+                        .eval_group_cond(
+                            hcond,
+                            &group_tuples,
+                            active_ref,
+                            params,
+                            active_ctes,
+                            loc,
+                        )?
+                        .is_true()
                 {
                     continue;
                 }
@@ -2290,63 +2410,59 @@ impl Vm<'_> {
         params: &HashMap<String, AbapValue>,
         active_ctes: &HashMap<String, RelationResult>,
         loc: &SourceLoc,
-    ) -> Result<bool, VmSignal> {
+    ) -> Result<TriBool, VmSignal> {
         match cond {
-            SqlCond::True => Ok(true),
+            SqlCond::True => Ok(TriBool::True),
+            SqlCond::PathFilter { cond, .. } => {
+                if let Some(inner) = cond {
+                    self.eval_group_cond(inner, group, active_group_cols, params, active_ctes, loc)
+                } else {
+                    Ok(TriBool::True)
+                }
+            }
             SqlCond::And(a, b) => {
-                Ok(
-                    self.eval_group_cond(a, group, active_group_cols, params, active_ctes, loc)?
-                        && self.eval_group_cond(
-                            b,
-                            group,
-                            active_group_cols,
-                            params,
-                            active_ctes,
-                            loc,
-                        )?,
-                )
+                let la =
+                    self.eval_group_cond(a, group, active_group_cols, params, active_ctes, loc)?;
+                if la == TriBool::False {
+                    return Ok(TriBool::False);
+                }
+                let lb =
+                    self.eval_group_cond(b, group, active_group_cols, params, active_ctes, loc)?;
+                Ok(la.and(lb))
             }
             SqlCond::Or(a, b) => {
-                Ok(
-                    self.eval_group_cond(a, group, active_group_cols, params, active_ctes, loc)?
-                        || self.eval_group_cond(
-                            b,
-                            group,
-                            active_group_cols,
-                            params,
-                            active_ctes,
-                            loc,
-                        )?,
-                )
+                let la =
+                    self.eval_group_cond(a, group, active_group_cols, params, active_ctes, loc)?;
+                if la == TriBool::True {
+                    return Ok(TriBool::True);
+                }
+                let lb =
+                    self.eval_group_cond(b, group, active_group_cols, params, active_ctes, loc)?;
+                Ok(la.or(lb))
             }
-            SqlCond::Not(inner) => Ok(!self.eval_group_cond(
-                inner,
-                group,
-                active_group_cols,
-                params,
-                active_ctes,
-                loc,
-            )?),
+            SqlCond::Not(inner) => Ok(self
+                .eval_group_cond(inner, group, active_group_cols, params, active_ctes, loc)?
+                .not()),
             SqlCond::Compare { op, lhs, rhs } => {
                 let (lv, ln) =
                     self.eval_group_expr(lhs, group, active_group_cols, params, active_ctes, loc)?;
                 let (rv, rn) =
                     self.eval_group_expr(rhs, group, active_group_cols, params, active_ctes, loc)?;
                 if ln || rn {
-                    return Ok(false);
+                    return Ok(TriBool::Unknown);
                 }
-                Ok(compare_values(*op, &lv, &rv))
+                Ok(TriBool::from_bool(compare_values(*op, &lv, &rv)))
             }
             SqlCond::IsNull { expr, negated } => {
                 let (_, is_null) =
                     self.eval_group_expr(expr, group, active_group_cols, params, active_ctes, loc)?;
-                Ok(is_null ^ *negated)
+                Ok(TriBool::from_bool(is_null ^ *negated))
             }
             other => {
                 if let Some(first) = group.first() {
                     self.eval_sql_cond(other, first, params, active_ctes, loc)
                 } else {
-                    Ok(false)
+                    Ok(TriBool::False)
                 }
             }
         }
@@ -2422,7 +2538,10 @@ impl Vm<'_> {
                             Some(cur) => self.eval_sql_binary(BinOp::Add, &cur, &v, loc)?,
                         });
                     }
-                    Ok((acc.unwrap_or(AbapValue::Int4(0)), false))
+                    match acc {
+                        Some(v) => Ok((v, false)),
+                        None => Ok((AbapValue::Int4(0), true)),
+                    }
                 }
                 SqlAggFn::Avg => {
                     let Some(inner) = arg else {
@@ -2441,7 +2560,7 @@ impl Vm<'_> {
                         }
                     }
                     if count == 0 {
-                        Ok((AbapValue::Packed(PackedDecimal::zero(8, 2)), false))
+                        Ok((AbapValue::Packed(PackedDecimal::zero(8, 2)), true))
                     } else {
                         let den = PackedDecimal::from_i64(count, 16, 0).unwrap();
                         let avg = sum
@@ -2474,7 +2593,10 @@ impl Vm<'_> {
                             }
                         });
                     }
-                    Ok((best.unwrap_or(AbapValue::Int4(0)), false))
+                    match best {
+                        Some(v) => Ok((v, false)),
+                        None => Ok((AbapValue::Int4(0), true)),
+                    }
                 }
                 SqlAggFn::StringAgg => {
                     let Some(inner) = arg else {
@@ -2579,14 +2701,10 @@ impl Vm<'_> {
                 else_expr,
             } => {
                 for (c, ve) in branches {
-                    if self.eval_group_cond(
-                        c,
-                        group,
-                        active_group_cols,
-                        params,
-                        active_ctes,
-                        loc,
-                    )? {
+                    if self
+                        .eval_group_cond(c, group, active_group_cols, params, active_ctes, loc)?
+                        .is_true()
+                    {
                         return self.eval_group_expr(
                             ve,
                             group,
@@ -2695,24 +2813,47 @@ impl Vm<'_> {
         params: &HashMap<String, AbapValue>,
         active_ctes: &HashMap<String, RelationResult>,
         loc: &SourceLoc,
-    ) -> Result<bool, VmSignal> {
+    ) -> Result<TriBool, VmSignal> {
         match cond {
-            SqlCond::True => Ok(true),
-            SqlCond::And(a, b) => Ok(self.eval_sql_cond(a, tuple, params, active_ctes, loc)?
-                && self.eval_sql_cond(b, tuple, params, active_ctes, loc)?),
-            SqlCond::Or(a, b) => Ok(self.eval_sql_cond(a, tuple, params, active_ctes, loc)?
-                || self.eval_sql_cond(b, tuple, params, active_ctes, loc)?),
-            SqlCond::Not(inner) => {
-                Ok(!self.eval_sql_cond(inner, tuple, params, active_ctes, loc)?)
+            SqlCond::True => Ok(TriBool::True),
+            SqlCond::PathFilter { cond, .. } => {
+                if let Some(inner) = cond {
+                    self.eval_sql_cond(inner, tuple, params, active_ctes, loc)
+                } else {
+                    Ok(TriBool::True)
+                }
             }
+            SqlCond::And(a, b) => {
+                let la = self.eval_sql_cond(a, tuple, params, active_ctes, loc)?;
+                if la == TriBool::False {
+                    return Ok(TriBool::False);
+                }
+                let lb = self.eval_sql_cond(b, tuple, params, active_ctes, loc)?;
+                Ok(la.and(lb))
+            }
+            SqlCond::Or(a, b) => {
+                let la = self.eval_sql_cond(a, tuple, params, active_ctes, loc)?;
+                if la == TriBool::True {
+                    return Ok(TriBool::True);
+                }
+                let lb = self.eval_sql_cond(b, tuple, params, active_ctes, loc)?;
+                Ok(la.or(lb))
+            }
+            SqlCond::Not(inner) => Ok(self
+                .eval_sql_cond(inner, tuple, params, active_ctes, loc)?
+                .not()),
             SqlCond::IsNull { expr, negated } => {
                 let (_, is_null) =
                     self.eval_sql_expr(expr, tuple, params, active_ctes, None, loc)?;
-                Ok(is_null ^ *negated)
+                Ok(TriBool::from_bool(is_null ^ *negated))
             }
             SqlCond::IsInitial { expr, negated } => {
-                let (v, _) = self.eval_sql_expr(expr, tuple, params, active_ctes, None, loc)?;
-                Ok(v.is_initial() ^ *negated)
+                let (v, is_null) =
+                    self.eval_sql_expr(expr, tuple, params, active_ctes, None, loc)?;
+                if is_null {
+                    return Ok(TriBool::Unknown);
+                }
+                Ok(TriBool::from_bool(v.is_initial() ^ *negated))
             }
             SqlCond::Between {
                 expr,
@@ -2721,13 +2862,20 @@ impl Vm<'_> {
                 negated,
             } => {
                 let (v, vn) = self.eval_sql_expr(expr, tuple, params, active_ctes, None, loc)?;
-                if vn {
-                    return Ok(false);
-                }
-                let (lv, _) = self.eval_sql_expr(low, tuple, params, active_ctes, None, loc)?;
-                let (hv, _) = self.eval_sql_expr(high, tuple, params, active_ctes, None, loc)?;
-                let inside = v.abap_cmp(&lv).is_ge() && v.abap_cmp(&hv).is_le();
-                Ok(inside ^ *negated)
+                let (lv, lvn) = self.eval_sql_expr(low, tuple, params, active_ctes, None, loc)?;
+                let (hv, hvn) = self.eval_sql_expr(high, tuple, params, active_ctes, None, loc)?;
+                let ge = if vn || lvn {
+                    TriBool::Unknown
+                } else {
+                    TriBool::from_bool(v.abap_cmp(&lv).is_ge())
+                };
+                let le = if vn || hvn {
+                    TriBool::Unknown
+                } else {
+                    TriBool::from_bool(v.abap_cmp(&hv).is_le())
+                };
+                let inside = ge.and(le);
+                Ok(if *negated { inside.not() } else { inside })
             }
             SqlCond::Like {
                 expr,
@@ -2735,33 +2883,46 @@ impl Vm<'_> {
                 negated,
             } => {
                 let (v, vn) = self.eval_sql_expr(expr, tuple, params, active_ctes, None, loc)?;
-                if vn {
-                    return Ok(false);
-                }
-                let (pat, _) =
+                let (pat, pat_n) =
                     self.eval_sql_expr(pattern, tuple, params, active_ctes, None, loc)?;
+                if vn || pat_n {
+                    return Ok(TriBool::Unknown);
+                }
                 let matched = sql_like_match(&v.to_abap_string(), &pat.to_abap_string());
-                Ok(matched ^ *negated)
+                Ok(TriBool::from_bool(matched ^ *negated))
             }
             SqlCond::InList {
                 expr,
                 values,
                 negated,
             } => {
+                if values.is_empty() {
+                    return Ok(TriBool::from_bool(*negated));
+                }
                 let (v, vn) = self.eval_sql_expr(expr, tuple, params, active_ctes, None, loc)?;
                 if vn {
-                    return Ok(false);
+                    return Ok(TriBool::Unknown);
                 }
                 let mut hit = false;
+                let mut has_null = false;
                 for item in values {
-                    let (iv, _) =
+                    let (iv, inull) =
                         self.eval_sql_expr(item, tuple, params, active_ctes, None, loc)?;
-                    if v.abap_eq(&iv) {
+                    if inull {
+                        has_null = true;
+                    } else if v.abap_eq(&iv) {
                         hit = true;
                         break;
                     }
                 }
-                Ok(hit ^ *negated)
+                let in_res = if hit {
+                    TriBool::True
+                } else if has_null {
+                    TriBool::Unknown
+                } else {
+                    TriBool::False
+                };
+                Ok(if *negated { in_res.not() } else { in_res })
             }
             SqlCond::InRangeTable {
                 expr,
@@ -2769,9 +2930,6 @@ impl Vm<'_> {
                 negated,
             } => {
                 let (v, vn) = self.eval_sql_expr(expr, tuple, params, active_ctes, None, loc)?;
-                if vn {
-                    return Ok(false);
-                }
                 let tab_v = self.eval_expr(host_table, None, loc)?;
                 let AbapValue::Table(rc_tab) = tab_v else {
                     return Err(self.raise_system_exception(
@@ -2780,7 +2938,15 @@ impl Vm<'_> {
                         loc,
                     ));
                 };
-                Ok(eval_in_range_table(&v, &rc_tab) ^ *negated)
+                if rc_tab.is_empty() {
+                    return Ok(TriBool::from_bool(!*negated));
+                }
+                if vn {
+                    return Ok(TriBool::Unknown);
+                }
+                Ok(TriBool::from_bool(
+                    eval_in_range_table(&v, &rc_tab) ^ *negated,
+                ))
             }
             SqlCond::InSubquery {
                 expr,
@@ -2788,9 +2954,6 @@ impl Vm<'_> {
                 negated,
             } => {
                 let (v, vn) = self.eval_sql_expr(expr, tuple, params, active_ctes, None, loc)?;
-                if vn {
-                    return Ok(false);
-                }
                 let outer_rc = Rc::new(tuple.clone());
                 let sub_rel = self.eval_query_plan_ctx(
                     subquery,
@@ -2801,11 +2964,36 @@ impl Vm<'_> {
                     1,
                     subquery.privileged_access,
                 )?;
-                let hit = sub_rel
-                    .rows
-                    .iter()
-                    .any(|r| r.fields.first().is_some_and(|fv| v.abap_eq(fv)));
-                Ok(hit ^ *negated)
+                if sub_rel.rows.is_empty() {
+                    return Ok(TriBool::from_bool(*negated));
+                }
+                if vn {
+                    return Ok(TriBool::Unknown);
+                }
+                let mut hit = false;
+                let mut has_null = false;
+                for (r_idx, r) in sub_rel.rows.iter().enumerate() {
+                    let is_null = sub_rel
+                        .null_flags
+                        .get(r_idx)
+                        .and_then(|nf| nf.first())
+                        .copied()
+                        .unwrap_or(false);
+                    if is_null {
+                        has_null = true;
+                    } else if r.fields.first().is_some_and(|fv| v.abap_eq(fv)) {
+                        hit = true;
+                        break;
+                    }
+                }
+                let in_res = if hit {
+                    TriBool::True
+                } else if has_null {
+                    TriBool::Unknown
+                } else {
+                    TriBool::False
+                };
+                Ok(if *negated { in_res.not() } else { in_res })
             }
             SqlCond::Exists { subquery, negated } => {
                 let outer_rc = Rc::new(tuple.clone());
@@ -2819,15 +3007,15 @@ impl Vm<'_> {
                     subquery.privileged_access,
                 )?;
                 let non_empty = !sub_rel.rows.is_empty();
-                Ok(non_empty ^ *negated)
+                Ok(TriBool::from_bool(non_empty ^ *negated))
             }
             SqlCond::Compare { op, lhs, rhs } => {
                 let (lv, ln) = self.eval_sql_expr(lhs, tuple, params, active_ctes, None, loc)?;
                 let (rv, rn) = self.eval_sql_expr(rhs, tuple, params, active_ctes, None, loc)?;
                 if ln || rn {
-                    return Ok(false);
+                    return Ok(TriBool::Unknown);
                 }
-                Ok(compare_values(*op, &lv, &rv))
+                Ok(TriBool::from_bool(compare_values(*op, &lv, &rv)))
             }
         }
     }
@@ -2845,6 +3033,7 @@ impl Vm<'_> {
     ) -> Result<(AbapValue, bool), VmSignal> {
         match expr {
             SqlExpr::Literal(v) => Ok((v.clone(), false)),
+            SqlExpr::Null => Ok((AbapValue::Str(Rc::from("")), true)),
             SqlExpr::ColumnPath { segments } => {
                 if let Some(found) = tuple.resolve_column(segments) {
                     Ok(found)
@@ -2863,14 +3052,27 @@ impl Vm<'_> {
                 let seg = [PathSegment {
                     name: f.clone(),
                     filter: None,
+                    join_kind: None,
                 }];
                 Ok(tuple
                     .resolve_column(&seg)
                     .unwrap_or_else(|| (AbapValue::Str(Rc::from("")), false)))
             }
             SqlExpr::SessionVar(sv) => {
-                let val = match sv.as_str() {
+                let val = match sv.to_ascii_uppercase().as_str() {
                     "SYSTEM_DATE" => self.sy.get_field("DATUM"),
+                    "USER_DATE" => {
+                        if let Some(ud) = &self.user_date {
+                            let mut bytes = *b"00000000";
+                            for (i, b) in ud.bytes().take(8).enumerate() {
+                                bytes[i] = b;
+                            }
+                            AbapValue::Date(bytes)
+                        } else {
+                            self.sy.get_field("DATUM")
+                        }
+                    }
+                    "USER_TIMEZONE" => AbapValue::Str(Rc::from(self.user_timezone.as_str())),
                     "USER" => AbapValue::Str(Rc::from(self.sy.uname.as_str())),
                     "CLIENT" => self.sy.get_field("MANDT"),
                     "SYSTEM_LANGUAGE" => self.sy.get_field("LANGU"),
@@ -2923,7 +3125,10 @@ impl Vm<'_> {
                 else_expr,
             } => {
                 for (c, ve) in branches {
-                    if self.eval_sql_cond(c, tuple, params, active_ctes, loc)? {
+                    if self
+                        .eval_sql_cond(c, tuple, params, active_ctes, loc)?
+                        .is_true()
+                    {
                         return self.eval_sql_expr(ve, tuple, params, active_ctes, win_state, loc);
                     }
                 }
@@ -3091,8 +3296,22 @@ impl Vm<'_> {
             }
             "UPPER" => AbapValue::Str(Rc::from(s0().to_uppercase())),
             "LOWER" => AbapValue::Str(Rc::from(s0().to_lowercase())),
-            "LENGTH" => AbapValue::Int4(s0().chars().count() as i32),
-            "TRIM" => AbapValue::Str(Rc::from(s0().trim())),
+            "INITCAP" => AbapValue::Str(Rc::from(initcap_str(&s0()))),
+            "LENGTH" | "CHAR_LENGTH" | "CHARACTER_LENGTH" => {
+                AbapValue::Int4(s0().chars().count() as i32)
+            }
+            "TRIM" | "BTRIM" => {
+                if evaled.len() >= 2 {
+                    let pat: Vec<char> = s1().chars().collect();
+                    AbapValue::Str(Rc::from(s0().trim_matches(pat.as_slice())))
+                } else {
+                    AbapValue::Str(Rc::from(s0().trim()))
+                }
+            }
+            "REVERSE" => {
+                let rev: String = s0().chars().rev().collect();
+                AbapValue::Str(Rc::from(rev))
+            }
             "LTRIM" => {
                 if evaled.len() >= 2 {
                     let pat: Vec<char> = s1().chars().collect();
@@ -3162,19 +3381,18 @@ impl Vm<'_> {
                 }
             }
             "REPLACE" => AbapValue::Str(Rc::from(s0().replace(&s1(), &s2()))),
-            "INSTR" => {
+            "INSTR" | "LOCATE" => {
                 let hay = s0();
                 let needle = s1();
-                // SQL `INSTR` is 1-based (0 if not found)!
-                let pos_1 = if needle.is_empty() {
-                    0
-                } else {
-                    hay.find(&needle)
-                        .map_or(0, |b| hay[..b].chars().count() as i32 + 1)
-                };
-                AbapValue::Int4(pos_1)
+                let start_1 = evaled.get(2).and_then(|v| v.to_i64().ok()).unwrap_or(1);
+                let occ = evaled
+                    .get(3)
+                    .and_then(|v| v.to_i64().ok())
+                    .unwrap_or(1)
+                    .max(1) as usize;
+                AbapValue::Int4(locate_str(&hay, &needle, start_1, occ))
             }
-            "SUBSTRING" => {
+            "SUBSTRING" | "SUBSTR" => {
                 let chars: Vec<char> = s0().chars().collect();
                 let pos_1 = evaled
                     .get(1)
@@ -3213,7 +3431,7 @@ impl Vm<'_> {
                     0
                 })
             }
-            "CEIL" => AbapValue::Int8(
+            "CEIL" | "CEILING" => AbapValue::Int8(
                 evaled
                     .first()
                     .and_then(|v| v.to_f64().ok())
@@ -3227,6 +3445,154 @@ impl Vm<'_> {
                     .unwrap_or(0.0)
                     .floor() as i64,
             ),
+            "TRUNC" | "TRUNCATE" => {
+                let f = evaled.first().and_then(|v| v.to_f64().ok()).unwrap_or(0.0);
+                let dec = evaled
+                    .get(1)
+                    .and_then(|v| v.to_i64().ok())
+                    .unwrap_or(0)
+                    .clamp(0, 14) as i32;
+                let factor = 10f64.powi(dec);
+                let truncated = (f * factor).trunc() / factor;
+                if dec == 0 {
+                    AbapValue::Int8(truncated as i64)
+                } else {
+                    let pd = PackedDecimal::from_f64(truncated, 16, dec as u8)
+                        .map_err(|e| self.raise_value_error(e, loc))?;
+                    AbapValue::Packed(pd)
+                }
+            }
+            "FLTP_TO_DEC" => {
+                let num = evaled.first().cloned().unwrap_or(AbapValue::Float(0.0));
+                let dec = evaled
+                    .get(1)
+                    .and_then(|v| v.to_i64().ok())
+                    .unwrap_or(2)
+                    .clamp(0, 14) as u8;
+                let pd = num
+                    .to_packed(16, dec)
+                    .map_err(|e| self.raise_value_error(e, loc))?;
+                AbapValue::Packed(pd)
+            }
+            "POWER" => {
+                let base = evaled.first().and_then(|v| v.to_f64().ok()).unwrap_or(0.0);
+                let exp = evaled.get(1).and_then(|v| v.to_f64().ok()).unwrap_or(0.0);
+                let r = base.powf(exp);
+                if !r.is_finite() {
+                    return Err(self.raise_system_exception(
+                        "CX_SY_OPEN_SQL_DB",
+                        format!("POWER({base}, {exp}) produced non-finite result"),
+                        loc,
+                    ));
+                }
+                AbapValue::Float(r)
+            }
+            "SQRT" => {
+                let x = evaled.first().and_then(|v| v.to_f64().ok()).unwrap_or(0.0);
+                if x < 0.0 {
+                    return Err(self.raise_system_exception(
+                        "CX_SY_OPEN_SQL_DB",
+                        format!("SQRT argument must be non-negative (got {x})"),
+                        loc,
+                    ));
+                }
+                AbapValue::Float(x.sqrt())
+            }
+            "LN" => {
+                let x = evaled.first().and_then(|v| v.to_f64().ok()).unwrap_or(0.0);
+                if x <= 0.0 {
+                    return Err(self.raise_system_exception(
+                        "CX_SY_OPEN_SQL_DB",
+                        format!("LN argument must be positive (got {x})"),
+                        loc,
+                    ));
+                }
+                AbapValue::Float(x.ln())
+            }
+            "LOG10" => {
+                let x = evaled.first().and_then(|v| v.to_f64().ok()).unwrap_or(0.0);
+                if x <= 0.0 {
+                    return Err(self.raise_system_exception(
+                        "CX_SY_OPEN_SQL_DB",
+                        format!("LOG10 argument must be positive (got {x})"),
+                        loc,
+                    ));
+                }
+                AbapValue::Float(x.log10())
+            }
+            "EXP" => {
+                let x = evaled.first().and_then(|v| v.to_f64().ok()).unwrap_or(0.0);
+                let r = x.exp();
+                if !r.is_finite() {
+                    return Err(self.raise_system_exception(
+                        "CX_SY_OPEN_SQL_DB",
+                        format!("EXP({x}) overflowed"),
+                        loc,
+                    ));
+                }
+                AbapValue::Float(r)
+            }
+            "SIN" => {
+                let x = evaled.first().and_then(|v| v.to_f64().ok()).unwrap_or(0.0);
+                AbapValue::Float(x.sin())
+            }
+            "COS" => {
+                let x = evaled.first().and_then(|v| v.to_f64().ok()).unwrap_or(0.0);
+                AbapValue::Float(x.cos())
+            }
+            "TAN" => {
+                let x = evaled.first().and_then(|v| v.to_f64().ok()).unwrap_or(0.0);
+                AbapValue::Float(x.tan())
+            }
+            "ASIN" => {
+                let x = evaled.first().and_then(|v| v.to_f64().ok()).unwrap_or(0.0);
+                if !(-1.0..=1.0).contains(&x) {
+                    return Err(self.raise_system_exception(
+                        "CX_SY_OPEN_SQL_DB",
+                        format!("ASIN argument out of [-1, 1] range (got {x})"),
+                        loc,
+                    ));
+                }
+                AbapValue::Float(x.asin())
+            }
+            "ACOS" => {
+                let x = evaled.first().and_then(|v| v.to_f64().ok()).unwrap_or(0.0);
+                if !(-1.0..=1.0).contains(&x) {
+                    return Err(self.raise_system_exception(
+                        "CX_SY_OPEN_SQL_DB",
+                        format!("ACOS argument out of [-1, 1] range (got {x})"),
+                        loc,
+                    ));
+                }
+                AbapValue::Float(x.acos())
+            }
+            "ATAN" => {
+                let x = evaled.first().and_then(|v| v.to_f64().ok()).unwrap_or(0.0);
+                AbapValue::Float(x.atan())
+            }
+            "GREATEST" => evaled
+                .into_iter()
+                .max_by(AbapValue::abap_cmp)
+                .unwrap_or(AbapValue::Int4(0)),
+            "LEAST" => evaled
+                .into_iter()
+                .min_by(AbapValue::abap_cmp)
+                .unwrap_or(AbapValue::Int4(0)),
+            "AS_BOOLEAN" => {
+                let truthy = match evaled.first() {
+                    Some(AbapValue::Bool(b)) => *b,
+                    Some(AbapValue::Int4(n)) => *n != 0,
+                    Some(AbapValue::Int8(n)) => *n != 0,
+                    Some(v) => {
+                        let s = v.to_abap_string();
+                        let t = s.trim();
+                        t.eq_ignore_ascii_case("X") || t.eq_ignore_ascii_case("TRUE") || t == "1"
+                    }
+                    None => false,
+                };
+                AbapValue::Bool(truthy)
+            }
+            "ALLOW_PRECISION_LOSS" => evaled.into_iter().next().unwrap_or(AbapValue::Int4(0)),
             "ROUND" => {
                 let num = evaled.first().cloned().unwrap_or(AbapValue::Int4(0));
                 let dec = evaled
@@ -3293,7 +3659,7 @@ impl Vm<'_> {
                     && raw[4..6].parse::<u32>().is_ok_and(|s| s < 60);
                 AbapValue::Int4(i32::from(valid))
             }
-            "DATS_DAYS_BETWEEN" => {
+            "DATS_DAYS_BETWEEN" | "DATN_DAYS_BETWEEN" => {
                 let d1 = evaled
                     .first()
                     .and_then(|v| v.convert_to(&AbapType::Date).ok())
@@ -3310,7 +3676,7 @@ impl Vm<'_> {
                 };
                 AbapValue::Int4(diff as i32)
             }
-            "DATS_ADD_DAYS" => {
+            "DATS_ADD_DAYS" | "DATN_ADD_DAYS" => {
                 let d1 = evaled
                     .first()
                     .and_then(|v| v.convert_to(&AbapType::Date).ok())
@@ -3322,11 +3688,18 @@ impl Vm<'_> {
                 };
                 AbapValue::Date(out)
             }
-            "DATS_ADD_MONTHS" => {
+            "DATS_ADD_MONTHS" | "DATN_ADD_MONTHS" => {
                 let raw = s0();
                 let months = evaled.get(1).and_then(|v| v.to_i64().ok()).unwrap_or(0);
                 AbapValue::Date(dats_add_months_bytes(&raw, months))
             }
+            "DATS_TIMS_TO_TSTMP" => AbapValue::Str(Rc::from(eval_dats_tims_to_tstmp(&s0(), &s1()))),
+            "EXTRACT_YEAR" => AbapValue::Int4(extract_date_part(&s0(), 0..4)),
+            "EXTRACT_MONTH" => AbapValue::Int4(extract_date_part(&s0(), 4..6)),
+            "EXTRACT_DAY" => AbapValue::Int4(extract_date_part(&s0(), 6..8)),
+            "EXTRACT_HOUR" => AbapValue::Int4(extract_time_part(&s0(), 0..2)),
+            "EXTRACT_MINUTE" => AbapValue::Int4(extract_time_part(&s0(), 2..4)),
+            "EXTRACT_SECOND" => AbapValue::Int4(extract_time_part(&s0(), 4..6)),
             "TSTMP_CURRENT_UTCTIMESTAMP" => {
                 AbapValue::Str(Rc::from(format!("{}{}", self.sy.datum, self.sy.uzeit)))
             }
@@ -3366,7 +3739,13 @@ impl Vm<'_> {
             "UUID" => AbapValue::XString(self.next_deterministic_uuid_bytes().to_vec()),
             "HEXTOBIN" => eval_hextobin(&s0()),
             "BINTOHEX" => eval_bintohex(evaled.first().unwrap_or(&AbapValue::XString(Vec::new()))),
-            _ => AbapValue::Str(Rc::from(s0())),
+            other => {
+                return Err(self.raise_system_exception(
+                    "CX_SY_OPEN_SQL_DB",
+                    format!("Unsupported SQL scalar function `{other}`"),
+                    loc,
+                ));
+            }
         };
         Ok((val, false))
     }
@@ -3527,6 +3906,103 @@ impl Vm<'_> {
                     .map_or_else(String::new, AbapValue::to_abap_string);
                 Ok((eval_hextobin(&raw), false))
             }
+            "DECIMAL_SHIFT" => {
+                let err_mode = map.get("ERROR_HANDLING").map_or_else(
+                    || "FAIL_ON_ERROR".to_string(),
+                    |v| v.to_abap_string().trim().to_ascii_uppercase(),
+                );
+                let curr = map.get("CURRENCY").map_or_else(String::new, |v| {
+                    v.to_abap_string().trim().to_ascii_uppercase()
+                });
+                let Some(amount_val) = map.get("AMOUNT") else {
+                    return match err_mode.as_str() {
+                        "SET_TO_NULL" => Ok((AbapValue::Packed(PackedDecimal::zero(16, 2)), true)),
+                        "KEEP_UNCONVERTED" => {
+                            Ok((AbapValue::Packed(PackedDecimal::zero(16, 2)), false))
+                        }
+                        _ => Err(self.raise_system_exception(
+                            "CX_SY_OPEN_SQL_DB",
+                            "DECIMAL_SHIFT requires `amount => ...` argument",
+                            loc,
+                        )),
+                    };
+                };
+                if curr.is_empty() {
+                    return match err_mode.as_str() {
+                        "SET_TO_NULL" => Ok((AbapValue::Packed(PackedDecimal::zero(16, 2)), true)),
+                        "KEEP_UNCONVERTED" => Ok((amount_val.clone(), false)),
+                        _ => Err(self.raise_system_exception(
+                            "CX_SY_OPEN_SQL_DB",
+                            "DECIMAL_SHIFT requires non-empty `currency => ...` argument",
+                            loc,
+                        )),
+                    };
+                }
+                let src_dec = match amount_val {
+                    AbapValue::Packed(p) => p.decimals.max(2),
+                    _ => 2,
+                };
+                let pa = match amount_val.to_packed(16, src_dec) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        return match err_mode.as_str() {
+                            "SET_TO_NULL" => {
+                                Ok((AbapValue::Packed(PackedDecimal::zero(16, 2)), true))
+                            }
+                            "KEEP_UNCONVERTED" => Ok((amount_val.clone(), false)),
+                            _ => Err(self.raise_value_error(e, loc)),
+                        };
+                    }
+                };
+                let target_dec = currency_minor_units(&curr);
+                // Relative to standard 2-decimal CURR storage: amount * 10^(2 - target_dec).
+                // Since `pa` represents `pa.raw * 10^(-pa.decimals)` with `pa.decimals >= 2`,
+                // shifting by `2 - target_dec` changes the scale to `pa.decimals + target_dec - 2`.
+                let shifted_dec = (i32::from(pa.decimals) + i32::from(target_dec) - 2).max(0) as u8;
+                let pd = if shifted_dec <= 14 {
+                    PackedDecimal::from_scaled(pa.raw, 16, shifted_dec)
+                } else {
+                    PackedDecimal::from_scaled(pa.raw, 16, 14)
+                }
+                .map_err(|e| self.raise_value_error(e, loc))?;
+                Ok((AbapValue::Packed(pd), false))
+            }
+            "DATS_ADD_MONTHS" => {
+                let raw = map
+                    .get("DATE")
+                    .map_or_else(String::new, AbapValue::to_abap_string);
+                let months = map.get("MONTHS").and_then(|v| v.to_i64().ok()).unwrap_or(0);
+                Ok((AbapValue::Date(dats_add_months_bytes(&raw, months)), false))
+            }
+            "DATS_IS_VALID" => {
+                let raw = map
+                    .get("DATE")
+                    .map_or_else(String::new, AbapValue::to_abap_string);
+                Ok((AbapValue::Int4(i32::from(is_valid_dats(&raw))), false))
+            }
+            "TIMS_IS_VALID" => {
+                let raw = map
+                    .get("TIME")
+                    .map_or_else(String::new, AbapValue::to_abap_string);
+                let valid = raw.len() == 6
+                    && raw.chars().all(|c| c.is_ascii_digit())
+                    && raw[0..2].parse::<u32>().is_ok_and(|h| h < 24)
+                    && raw[2..4].parse::<u32>().is_ok_and(|m| m < 60)
+                    && raw[4..6].parse::<u32>().is_ok_and(|s| s < 60);
+                Ok((AbapValue::Int4(i32::from(valid)), false))
+            }
+            "DATS_TIMS_TO_TSTMP" => {
+                let d = map
+                    .get("DATE")
+                    .map_or_else(String::new, AbapValue::to_abap_string);
+                let t = map
+                    .get("TIME")
+                    .map_or_else(String::new, AbapValue::to_abap_string);
+                Ok((
+                    AbapValue::Str(Rc::from(eval_dats_tims_to_tstmp(&d, &t))),
+                    false,
+                ))
+            }
             "BINTOHEX" => {
                 let val = map
                     .get("VAL")
@@ -3534,7 +4010,11 @@ impl Vm<'_> {
                     .unwrap_or_else(|| AbapValue::XString(Vec::new()));
                 Ok((eval_bintohex(&val), false))
             }
-            _ => Ok((AbapValue::Int4(0), false)),
+            other => Err(self.raise_system_exception(
+                "CX_SY_OPEN_SQL_DB",
+                format!("Unsupported named SQL function `{other}`"),
+                loc,
+            )),
         }
     }
 
@@ -3616,6 +4096,128 @@ impl Vm<'_> {
             Ok(AbapValue::Int8(res))
         }
     }
+}
+
+fn currency_minor_units(curr_upper: &str) -> u8 {
+    match curr_upper {
+        "JPY" | "KRW" | "VND" | "HUF" | "CLP" | "PYG" | "RWF" | "UGX" | "XAF" | "XOF" => 0,
+        "KWD" | "BHD" | "OMR" | "JOD" | "TND" | "IQD" | "LYD" => 3,
+        _ => 2,
+    }
+}
+
+fn initcap_str(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut start_of_word = true;
+    for ch in s.chars() {
+        if ch.is_alphanumeric() {
+            if start_of_word {
+                for up in ch.to_uppercase() {
+                    out.push(up);
+                }
+                start_of_word = false;
+            } else {
+                for lo in ch.to_lowercase() {
+                    out.push(lo);
+                }
+            }
+        } else {
+            out.push(ch);
+            start_of_word = true;
+        }
+    }
+    out
+}
+
+fn locate_str(hay: &str, needle: &str, start_1: i64, occurrence: usize) -> i32 {
+    if needle.is_empty() {
+        return 0;
+    }
+    let hay_chars: Vec<char> = hay.chars().collect();
+    let needle_chars: Vec<char> = needle.chars().collect();
+    if needle_chars.len() > hay_chars.len() {
+        return 0;
+    }
+    if start_1 < 0 {
+        // Negative start searches backwards from end (HANA LOCATE/INSTR semantics)
+        let from_end = (-start_1) as usize;
+        if from_end > hay_chars.len() {
+            return 0;
+        }
+        let max_start = (hay_chars.len() - from_end).min(hay_chars.len() - needle_chars.len());
+        let mut found = 0usize;
+        for idx in (0..=max_start).rev() {
+            if hay_chars[idx..idx + needle_chars.len()] == needle_chars[..] {
+                found += 1;
+                if found == occurrence {
+                    return (idx + 1) as i32;
+                }
+            }
+        }
+        return 0;
+    }
+    let start_idx = (start_1.max(1) as usize) - 1;
+    if start_idx + needle_chars.len() > hay_chars.len() {
+        return 0;
+    }
+    let mut found = 0usize;
+    for idx in start_idx..=(hay_chars.len() - needle_chars.len()) {
+        if hay_chars[idx..idx + needle_chars.len()] == needle_chars[..] {
+            found += 1;
+            if found == occurrence {
+                return (idx + 1) as i32;
+            }
+        }
+    }
+    0
+}
+
+fn eval_dats_tims_to_tstmp(dats_raw: &str, tims_raw: &str) -> String {
+    let d: String = dats_raw
+        .trim()
+        .chars()
+        .filter(char::is_ascii_digit)
+        .take(8)
+        .collect();
+    let t: String = tims_raw
+        .trim()
+        .chars()
+        .filter(char::is_ascii_digit)
+        .take(6)
+        .collect();
+    let d_pad = if d.len() == 8 {
+        d
+    } else {
+        "00000000".to_string()
+    };
+    let t_pad = if t.len() == 6 {
+        t
+    } else {
+        "000000".to_string()
+    };
+    format!("{d_pad}{t_pad}")
+}
+
+fn extract_date_part(raw: &str, range: std::ops::Range<usize>) -> i32 {
+    let digits: String = raw.trim().chars().filter(char::is_ascii_digit).collect();
+    digits
+        .get(range)
+        .and_then(|s| s.parse::<i32>().ok())
+        .unwrap_or(0)
+}
+
+fn extract_time_part(raw: &str, range: std::ops::Range<usize>) -> i32 {
+    let digits: String = raw.trim().chars().filter(char::is_ascii_digit).collect();
+    // Support both `HHMMSS` (6 digits) and `YYYYMMDDHHMMSS` (14 digits)
+    let slice = if digits.len() >= 14 {
+        &digits[8..14]
+    } else {
+        digits.as_str()
+    };
+    slice
+        .get(range)
+        .and_then(|s| s.parse::<i32>().ok())
+        .unwrap_or(0)
 }
 
 fn fx_rate_to_eur(curr: &str) -> f64 {
@@ -3917,12 +4519,7 @@ fn build_output_struct_type(
                     .clone()
                     .or_else(|| infer_default_col_name(expr))
                     .unwrap_or_else(|| format!("COL_{}", fields.len() + 1));
-                let col_ty = abap_cloud_hir::cds_lower::infer_sql_expr_type(
-                    expr,
-                    primary_st,
-                    schema_by_alias,
-                    &HashMap::new(),
-                );
+                let col_ty = infer_vm_sql_expr_type(expr, primary_st, schema_by_alias);
                 fields.push(StructField {
                     name: col_name,
                     ty: col_ty,
@@ -3932,6 +4529,48 @@ fn build_output_struct_type(
     }
 
     Rc::new(StructType { name: None, fields })
+}
+
+fn infer_vm_sql_expr_type(
+    expr: &SqlExpr,
+    primary_st: Option<&StructType>,
+    schema_by_alias: &HashMap<String, Rc<StructType>>,
+) -> AbapType {
+    match expr {
+        SqlExpr::NamedFuncCall { name, .. } if name.eq_ignore_ascii_case("DECIMAL_SHIFT") => {
+            AbapType::Any
+        }
+        SqlExpr::FuncCall { name, args } => match name.to_ascii_uppercase().as_str() {
+            "COALESCE" => args.first().map_or(AbapType::String, |a| {
+                infer_vm_sql_expr_type(a, primary_st, schema_by_alias)
+            }),
+            "POWER" | "SQRT" | "LN" | "LOG10" | "EXP" | "SIN" | "COS" | "TAN" | "ASIN" | "ACOS"
+            | "ATAN" => AbapType::Float,
+            "LOCATE" | "CHAR_LENGTH" | "CHARACTER_LENGTH" | "EXTRACT_YEAR" | "EXTRACT_MONTH"
+            | "EXTRACT_DAY" | "EXTRACT_HOUR" | "EXTRACT_MINUTE" | "EXTRACT_SECOND" => {
+                AbapType::Int4
+            }
+            "AS_BOOLEAN" => AbapType::Bool,
+            "FLTP_TO_DEC"
+            | "TRUNC"
+            | "TRUNCATE"
+            | "GREATEST"
+            | "LEAST"
+            | "ALLOW_PRECISION_LOSS" => AbapType::Any,
+            _ => abap_cloud_hir::cds_lower::infer_sql_expr_type(
+                expr,
+                primary_st,
+                schema_by_alias,
+                &HashMap::new(),
+            ),
+        },
+        _ => abap_cloud_hir::cds_lower::infer_sql_expr_type(
+            expr,
+            primary_st,
+            schema_by_alias,
+            &HashMap::new(),
+        ),
+    }
 }
 
 fn compare_values(op: BinOp, a: &AbapValue, b: &AbapValue) -> bool {
@@ -4026,162 +4665,723 @@ fn cond_has_agg(cond: &SqlCond) -> bool {
     }
 }
 
-fn collect_plan_assoc_refs(
-    plan: &QueryPlan,
-    assocs: &[CdsAssociation],
-    out: &mut Vec<(String, Option<SqlCond>)>,
-) {
-    let known: HashSet<&str> = assocs.iter().map(|a| a.name.as_str()).collect();
-    for item in &plan.projections {
-        if let SelectItem::Expr { expr, .. } = item {
-            collect_expr_assoc_refs(expr, &known, out);
-        }
-    }
-    if let Some(w) = &plan.where_clause {
-        collect_cond_assoc_refs(w, &known, out);
-    }
-    for g in &plan.group_by {
-        collect_expr_assoc_refs(g, &known, out);
-    }
-    if let Some(h) = &plan.having {
-        collect_cond_assoc_refs(h, &known, out);
-    }
-    for ob in &plan.order_by {
-        collect_expr_assoc_refs(&ob.expr, &known, out);
-    }
+fn segment_canonical_key(seg: &PathSegment) -> String {
+    let jk = match seg.join_kind() {
+        None => "D",
+        Some(JoinKind::LeftOuter) => "LO",
+        Some(JoinKind::Inner) => "IN",
+        Some(JoinKind::RightOuter) => "RO",
+        Some(JoinKind::FullOuter) => "FO",
+        Some(JoinKind::Cross) => "CR",
+    };
+    let fk = match seg.filter_cond() {
+        None => String::new(),
+        Some(c) => format!("{c:?}"),
+    };
+    format!("{}|{}|{}", seg.name, jk, fk)
 }
 
-fn collect_expr_assoc_refs(
-    expr: &SqlExpr,
-    known: &HashSet<&str>,
-    out: &mut Vec<(String, Option<SqlCond>)>,
-) {
-    match expr {
-        SqlExpr::ColumnPath { segments } => {
-            for seg in segments.iter().take(segments.len().saturating_sub(1)) {
-                if known.contains(seg.name.as_str()) {
-                    out.push((seg.name.clone(), seg.filter.as_deref().cloned()));
+fn resolve_view_assocs(
+    cds_views: &HashMap<String, CdsViewDef>,
+    entity_name: &str,
+) -> Vec<CdsAssociation> {
+    let mut out = Vec::new();
+    let mut visited = HashSet::new();
+    let mut cur = entity_name.to_ascii_uppercase();
+    while visited.insert(cur.clone()) {
+        let Some(view) = cds_views.get(&cur) else {
+            break;
+        };
+        for a in &view.query.associations {
+            if !out.iter().any(|x: &CdsAssociation| x.name == a.name) {
+                out.push(a.clone());
+            }
+        }
+        if let SqlSourceKind::NamedEntity { name, .. } = &view.query.from.kind {
+            cur = name.to_ascii_uppercase();
+        } else {
+            break;
+        }
+    }
+    out
+}
+
+struct AssocExpander<'a> {
+    cds_views: &'a HashMap<String, CdsViewDef>,
+    primary_alias: &'a str,
+    root_assocs: &'a [CdsAssociation],
+    root_proj_map: &'a HashMap<String, SqlExpr>,
+    used_aliases: HashSet<String>,
+    /// `(parent_alias, segment_canonical_key) -> (internal_alias, target_entity)`
+    injected: HashMap<(String, String), (String, String)>,
+    next_id: usize,
+    effective_joins: &'a mut Vec<SqlJoin>,
+}
+
+impl<'a> AssocExpander<'a> {
+    fn new(
+        cds_views: &'a HashMap<String, CdsViewDef>,
+        primary_alias: &'a str,
+        root_assocs: &'a [CdsAssociation],
+        root_proj_map: &'a HashMap<String, SqlExpr>,
+        existing_aliases: &HashSet<String>,
+        effective_joins: &'a mut Vec<SqlJoin>,
+    ) -> Self {
+        Self {
+            cds_views,
+            primary_alias,
+            root_assocs,
+            root_proj_map,
+            used_aliases: existing_aliases.clone(),
+            injected: HashMap::new(),
+            next_id: 0,
+            effective_joins,
+        }
+    }
+
+    fn alloc_alias(&mut self, assoc_name: &str, prefer_bare: bool) -> String {
+        if prefer_bare && !self.used_aliases.contains(assoc_name) {
+            self.used_aliases.insert(assoc_name.to_string());
+            return assoc_name.to_string();
+        }
+        loop {
+            let cand = format!("__ASSOC_{}_{}", assoc_name, self.next_id);
+            self.next_id += 1;
+            if self.used_aliases.insert(cand.clone()) {
+                return cand;
+            }
+        }
+    }
+
+    fn rewrite_plan(&mut self, plan: &mut QueryPlan) {
+        for item in &mut plan.projections {
+            if let SelectItem::Expr { expr, .. } = item {
+                self.rewrite_expr(expr);
+            }
+        }
+        if let Some(w) = &mut plan.where_clause {
+            self.rewrite_cond(w);
+        }
+        for g in &mut plan.group_by {
+            self.rewrite_expr(g);
+        }
+        for gs in &mut plan.grouping_sets {
+            for e in gs {
+                self.rewrite_expr(e);
+            }
+        }
+        if let Some(h) = &mut plan.having {
+            self.rewrite_cond(h);
+        }
+        for ob in &mut plan.order_by {
+            self.rewrite_expr(&mut ob.expr);
+        }
+    }
+
+    fn rewrite_expr(&mut self, expr: &mut SqlExpr) {
+        match expr {
+            SqlExpr::ColumnPath { segments } => self.rewrite_column_path(segments),
+            SqlExpr::Binary { lhs, rhs, .. } => {
+                self.rewrite_expr(lhs);
+                self.rewrite_expr(rhs);
+            }
+            SqlExpr::Neg(inner) | SqlExpr::Cast { expr: inner, .. } => {
+                self.rewrite_expr(inner);
+            }
+            SqlExpr::FuncCall { args, .. } => {
+                for a in args {
+                    self.rewrite_expr(a);
                 }
             }
+            SqlExpr::NamedFuncCall { named_args, .. } => {
+                for (_, a) in named_args {
+                    self.rewrite_expr(a);
+                }
+            }
+            SqlExpr::Window {
+                arg,
+                extra_args,
+                partition_by,
+                order_by,
+                ..
+            } => {
+                if let Some(a) = arg {
+                    self.rewrite_expr(a);
+                }
+                for ea in extra_args {
+                    self.rewrite_expr(ea);
+                }
+                for p in partition_by {
+                    self.rewrite_expr(p);
+                }
+                for ob in order_by {
+                    self.rewrite_expr(&mut ob.expr);
+                }
+            }
+            SqlExpr::Aggregate {
+                arg,
+                separator,
+                order_by,
+                ..
+            } => {
+                if let Some(inner) = arg {
+                    self.rewrite_expr(inner);
+                }
+                if let Some(sep) = separator {
+                    self.rewrite_expr(sep);
+                }
+                for ob in order_by {
+                    self.rewrite_expr(&mut ob.expr);
+                }
+            }
+            SqlExpr::CaseSearched {
+                branches,
+                else_expr,
+            } => {
+                for (c, v) in branches {
+                    self.rewrite_cond(c);
+                    self.rewrite_expr(v);
+                }
+                if let Some(e) = else_expr {
+                    self.rewrite_expr(e);
+                }
+            }
+            SqlExpr::CaseSimple {
+                operand,
+                branches,
+                else_expr,
+            } => {
+                self.rewrite_expr(operand);
+                for (m, v) in branches {
+                    self.rewrite_expr(m);
+                    self.rewrite_expr(v);
+                }
+                if let Some(e) = else_expr {
+                    self.rewrite_expr(e);
+                }
+            }
+            _ => {}
         }
-        SqlExpr::Binary { lhs, rhs, .. } => {
-            collect_expr_assoc_refs(lhs, known, out);
-            collect_expr_assoc_refs(rhs, known, out);
+    }
+
+    fn rewrite_cond(&mut self, cond: &mut SqlCond) {
+        match cond {
+            SqlCond::Compare { lhs, rhs, .. } => {
+                self.rewrite_expr(lhs);
+                self.rewrite_expr(rhs);
+            }
+            SqlCond::Between {
+                expr, low, high, ..
+            } => {
+                self.rewrite_expr(expr);
+                self.rewrite_expr(low);
+                self.rewrite_expr(high);
+            }
+            SqlCond::Like { expr, pattern, .. } => {
+                self.rewrite_expr(expr);
+                self.rewrite_expr(pattern);
+            }
+            SqlCond::InList { expr, values, .. } => {
+                self.rewrite_expr(expr);
+                for v in values {
+                    self.rewrite_expr(v);
+                }
+            }
+            SqlCond::InRangeTable { expr, .. } | SqlCond::InSubquery { expr, .. } => {
+                self.rewrite_expr(expr);
+            }
+            SqlCond::IsNull { expr, .. } | SqlCond::IsInitial { expr, .. } => {
+                self.rewrite_expr(expr);
+            }
+            SqlCond::And(a, b) | SqlCond::Or(a, b) => {
+                self.rewrite_cond(a);
+                self.rewrite_cond(b);
+            }
+            SqlCond::Not(c) => self.rewrite_cond(c),
+            SqlCond::PathFilter { cond, .. } => {
+                if let Some(inner) = cond {
+                    self.rewrite_cond(inner);
+                }
+            }
+            SqlCond::Exists { .. } | SqlCond::True => {}
         }
-        SqlExpr::Neg(inner) | SqlExpr::Cast { expr: inner, .. } => {
-            collect_expr_assoc_refs(inner, known, out);
+    }
+
+    fn rewrite_column_path(&mut self, segments: &mut Vec<PathSegment>) {
+        if segments.len() < 2 {
+            return;
         }
-        SqlExpr::FuncCall { args, .. } => {
-            for a in args {
-                collect_expr_assoc_refs(a, known, out);
-            }
+        let start_hop =
+            if self.used_aliases.contains(&segments[0].name) && segments[0].filter.is_none() {
+                if segments.len() >= 3
+                    && segments[0].name == self.primary_alias
+                    && self.root_assocs.iter().any(|a| a.name == segments[1].name)
+                {
+                    1
+                } else {
+                    return;
+                }
+            } else if self.root_assocs.iter().any(|a| a.name == segments[0].name) {
+                0
+            } else {
+                return;
+            };
+
+        let mut parent_alias = self.primary_alias.to_string();
+        let mut parent_entity: Option<String> = None;
+        let mut current_assocs: Vec<CdsAssociation> = self.root_assocs.to_vec();
+        let mut hops_resolved = 0usize;
+
+        for seg in &segments[start_hop..segments.len() - 1] {
+            let Some(assoc_def) = current_assocs.iter().find(|a| a.name == seg.name).cloned()
+            else {
+                break;
+            };
+
+            let seg_key = segment_canonical_key(seg);
+            let cache_key = (parent_alias.clone(), seg_key);
+
+            let (internal_alias, target_entity) =
+                if let Some(cached) = self.injected.get(&cache_key) {
+                    cached.clone()
+                } else {
+                    let prefer_bare = parent_entity.is_none() && seg.filter.is_none();
+                    let alias = self.alloc_alias(&assoc_def.name, prefer_bare);
+
+                    let mut on_cond = if let Some(pe) = &parent_entity {
+                        let parent_view = self.cds_views.get(pe);
+                        rewrite_chained_assoc_on_cond(
+                            &assoc_def.on,
+                            &parent_alias,
+                            parent_view,
+                            &assoc_def.name,
+                            &alias,
+                        )
+                    } else {
+                        let rewritten_proj =
+                            rewrite_projection_refs_in_cond(&assoc_def.on, self.root_proj_map);
+                        remap_alias_in_cond(&rewritten_proj, &assoc_def.name, &alias)
+                    };
+
+                    if let Some(extra_f) = seg.filter_cond() {
+                        let qual_f = qualify_cond_for_alias(extra_f, &assoc_def.name, &alias);
+                        on_cond = SqlCond::And(Box::new(on_cond), Box::new(qual_f));
+                    }
+
+                    let join_kind = seg.join_kind().unwrap_or(JoinKind::LeftOuter);
+                    self.effective_joins.push(SqlJoin {
+                        kind: join_kind,
+                        source: SqlSource {
+                            kind: SqlSourceKind::NamedEntity {
+                                name: assoc_def.target.clone(),
+                                args: Vec::new(),
+                            },
+                            alias: alias.clone(),
+                        },
+                        on: on_cond,
+                    });
+
+                    self.injected
+                        .insert(cache_key, (alias.clone(), assoc_def.target.clone()));
+                    (alias, assoc_def.target)
+                };
+
+            parent_alias = internal_alias;
+            current_assocs = resolve_view_assocs(self.cds_views, &target_entity);
+            parent_entity = Some(target_entity);
+            hops_resolved += 1;
         }
-        SqlExpr::NamedFuncCall { named_args, .. } => {
-            for (_, a) in named_args {
-                collect_expr_assoc_refs(a, known, out);
-            }
+
+        if hops_resolved > 0 {
+            let tail_start = start_hop + hops_resolved;
+            let mut new_segs = Vec::with_capacity(1 + (segments.len() - tail_start));
+            new_segs.push(PathSegment {
+                name: parent_alias,
+                filter: None,
+                join_kind: None,
+            });
+            new_segs.extend(segments[tail_start..].iter().cloned());
+            *segments = new_segs;
         }
-        SqlExpr::Window {
-            arg,
-            partition_by,
-            order_by,
-            ..
-        } => {
-            if let Some(a) = arg {
-                collect_expr_assoc_refs(a, known, out);
-            }
-            for p in partition_by {
-                collect_expr_assoc_refs(p, known, out);
-            }
-            for ob in order_by {
-                collect_expr_assoc_refs(&ob.expr, known, out);
-            }
-        }
-        SqlExpr::Aggregate {
-            arg,
-            separator,
-            order_by,
-            ..
-        } => {
-            if let Some(inner) = arg {
-                collect_expr_assoc_refs(inner, known, out);
-            }
-            if let Some(sep) = separator {
-                collect_expr_assoc_refs(sep, known, out);
-            }
-            for ob in order_by {
-                collect_expr_assoc_refs(&ob.expr, known, out);
-            }
-        }
-        SqlExpr::CaseSearched {
-            branches,
-            else_expr,
-        } => {
-            for (c, v) in branches {
-                collect_cond_assoc_refs(c, known, out);
-                collect_expr_assoc_refs(v, known, out);
-            }
-            if let Some(e) = else_expr {
-                collect_expr_assoc_refs(e, known, out);
-            }
-        }
-        SqlExpr::CaseSimple {
-            operand,
-            branches,
-            else_expr,
-        } => {
-            collect_expr_assoc_refs(operand, known, out);
-            for (m, v) in branches {
-                collect_expr_assoc_refs(m, known, out);
-                collect_expr_assoc_refs(v, known, out);
-            }
-            if let Some(e) = else_expr {
-                collect_expr_assoc_refs(e, known, out);
-            }
-        }
-        _ => {}
     }
 }
 
-fn collect_cond_assoc_refs(
+fn rewrite_chained_assoc_on_cond(
     cond: &SqlCond,
-    known: &HashSet<&str>,
-    out: &mut Vec<(String, Option<SqlCond>)>,
-) {
+    parent_alias: &str,
+    parent_view: Option<&CdsViewDef>,
+    assoc_name: &str,
+    internal_alias: &str,
+) -> SqlCond {
     match cond {
-        SqlCond::Compare { lhs, rhs, .. } => {
-            collect_expr_assoc_refs(lhs, known, out);
-            collect_expr_assoc_refs(rhs, known, out);
-        }
+        SqlCond::Compare { op, lhs, rhs } => SqlCond::Compare {
+            op: *op,
+            lhs: rewrite_chained_assoc_on_expr(
+                lhs,
+                parent_alias,
+                parent_view,
+                assoc_name,
+                internal_alias,
+            ),
+            rhs: rewrite_chained_assoc_on_expr(
+                rhs,
+                parent_alias,
+                parent_view,
+                assoc_name,
+                internal_alias,
+            ),
+        },
         SqlCond::Between {
-            expr, low, high, ..
-        } => {
-            collect_expr_assoc_refs(expr, known, out);
-            collect_expr_assoc_refs(low, known, out);
-            collect_expr_assoc_refs(high, known, out);
+            expr,
+            low,
+            high,
+            negated,
+        } => SqlCond::Between {
+            expr: rewrite_chained_assoc_on_expr(
+                expr,
+                parent_alias,
+                parent_view,
+                assoc_name,
+                internal_alias,
+            ),
+            low: rewrite_chained_assoc_on_expr(
+                low,
+                parent_alias,
+                parent_view,
+                assoc_name,
+                internal_alias,
+            ),
+            high: rewrite_chained_assoc_on_expr(
+                high,
+                parent_alias,
+                parent_view,
+                assoc_name,
+                internal_alias,
+            ),
+            negated: *negated,
+        },
+        SqlCond::Like {
+            expr,
+            pattern,
+            negated,
+        } => SqlCond::Like {
+            expr: rewrite_chained_assoc_on_expr(
+                expr,
+                parent_alias,
+                parent_view,
+                assoc_name,
+                internal_alias,
+            ),
+            pattern: rewrite_chained_assoc_on_expr(
+                pattern,
+                parent_alias,
+                parent_view,
+                assoc_name,
+                internal_alias,
+            ),
+            negated: *negated,
+        },
+        SqlCond::InList {
+            expr,
+            values,
+            negated,
+        } => SqlCond::InList {
+            expr: rewrite_chained_assoc_on_expr(
+                expr,
+                parent_alias,
+                parent_view,
+                assoc_name,
+                internal_alias,
+            ),
+            values: values
+                .iter()
+                .map(|v| {
+                    rewrite_chained_assoc_on_expr(
+                        v,
+                        parent_alias,
+                        parent_view,
+                        assoc_name,
+                        internal_alias,
+                    )
+                })
+                .collect(),
+            negated: *negated,
+        },
+        SqlCond::IsNull { expr, negated } => SqlCond::IsNull {
+            expr: rewrite_chained_assoc_on_expr(
+                expr,
+                parent_alias,
+                parent_view,
+                assoc_name,
+                internal_alias,
+            ),
+            negated: *negated,
+        },
+        SqlCond::IsInitial { expr, negated } => SqlCond::IsInitial {
+            expr: rewrite_chained_assoc_on_expr(
+                expr,
+                parent_alias,
+                parent_view,
+                assoc_name,
+                internal_alias,
+            ),
+            negated: *negated,
+        },
+        SqlCond::And(a, b) => SqlCond::And(
+            Box::new(rewrite_chained_assoc_on_cond(
+                a,
+                parent_alias,
+                parent_view,
+                assoc_name,
+                internal_alias,
+            )),
+            Box::new(rewrite_chained_assoc_on_cond(
+                b,
+                parent_alias,
+                parent_view,
+                assoc_name,
+                internal_alias,
+            )),
+        ),
+        SqlCond::Or(a, b) => SqlCond::Or(
+            Box::new(rewrite_chained_assoc_on_cond(
+                a,
+                parent_alias,
+                parent_view,
+                assoc_name,
+                internal_alias,
+            )),
+            Box::new(rewrite_chained_assoc_on_cond(
+                b,
+                parent_alias,
+                parent_view,
+                assoc_name,
+                internal_alias,
+            )),
+        ),
+        SqlCond::Not(c) => SqlCond::Not(Box::new(rewrite_chained_assoc_on_cond(
+            c,
+            parent_alias,
+            parent_view,
+            assoc_name,
+            internal_alias,
+        ))),
+        other => other.clone(),
+    }
+}
+
+fn map_parent_source_col(parent_view: Option<&CdsViewDef>, col: &str) -> String {
+    let Some(pv) = parent_view else {
+        return col.to_string();
+    };
+    for item in &pv.query.projections {
+        if let SelectItem::Expr {
+            expr: SqlExpr::ColumnPath { segments },
+            alias: Some(al),
+            ..
+        } = item
+            && segments.last().is_some_and(|s| s.name == col)
+        {
+            return al.clone();
         }
-        SqlCond::Like { expr, pattern, .. } => {
-            collect_expr_assoc_refs(expr, known, out);
-            collect_expr_assoc_refs(pattern, known, out);
-        }
-        SqlCond::InList { expr, values, .. } => {
-            collect_expr_assoc_refs(expr, known, out);
-            for v in values {
-                collect_expr_assoc_refs(v, known, out);
+    }
+    col.to_string()
+}
+
+fn rewrite_chained_assoc_on_expr(
+    expr: &SqlExpr,
+    parent_alias: &str,
+    parent_view: Option<&CdsViewDef>,
+    assoc_name: &str,
+    internal_alias: &str,
+) -> SqlExpr {
+    match expr {
+        SqlExpr::ProjectionRef(fname) => SqlExpr::ColumnPath {
+            segments: vec![
+                PathSegment {
+                    name: parent_alias.to_string(),
+                    filter: None,
+                    join_kind: None,
+                },
+                PathSegment {
+                    name: fname.clone(),
+                    filter: None,
+                    join_kind: None,
+                },
+            ],
+        },
+        SqlExpr::ColumnPath { segments } => {
+            if segments.len() == 1 {
+                let mapped = map_parent_source_col(parent_view, &segments[0].name);
+                SqlExpr::ColumnPath {
+                    segments: vec![
+                        PathSegment {
+                            name: parent_alias.to_string(),
+                            filter: None,
+                            join_kind: None,
+                        },
+                        PathSegment {
+                            name: mapped,
+                            filter: None,
+                            join_kind: None,
+                        },
+                    ],
+                }
+            } else if segments.len() >= 2 && segments[0].name == assoc_name {
+                let mut new_segs = segments.clone();
+                new_segs[0].name = internal_alias.to_string();
+                SqlExpr::ColumnPath { segments: new_segs }
+            } else if segments.len() == 2 {
+                let mapped = map_parent_source_col(parent_view, &segments[1].name);
+                SqlExpr::ColumnPath {
+                    segments: vec![
+                        PathSegment {
+                            name: parent_alias.to_string(),
+                            filter: None,
+                            join_kind: None,
+                        },
+                        PathSegment {
+                            name: mapped,
+                            filter: None,
+                            join_kind: None,
+                        },
+                    ],
+                }
+            } else {
+                expr.clone()
             }
         }
-        SqlCond::InRangeTable { expr, .. } | SqlCond::InSubquery { expr, .. } => {
-            collect_expr_assoc_refs(expr, known, out);
+        SqlExpr::Binary { op, lhs, rhs } => SqlExpr::Binary {
+            op: *op,
+            lhs: Box::new(rewrite_chained_assoc_on_expr(
+                lhs,
+                parent_alias,
+                parent_view,
+                assoc_name,
+                internal_alias,
+            )),
+            rhs: Box::new(rewrite_chained_assoc_on_expr(
+                rhs,
+                parent_alias,
+                parent_view,
+                assoc_name,
+                internal_alias,
+            )),
+        },
+        SqlExpr::Neg(inner) => SqlExpr::Neg(Box::new(rewrite_chained_assoc_on_expr(
+            inner,
+            parent_alias,
+            parent_view,
+            assoc_name,
+            internal_alias,
+        ))),
+        SqlExpr::FuncCall { name, args } => SqlExpr::FuncCall {
+            name: name.clone(),
+            args: args
+                .iter()
+                .map(|a| {
+                    rewrite_chained_assoc_on_expr(
+                        a,
+                        parent_alias,
+                        parent_view,
+                        assoc_name,
+                        internal_alias,
+                    )
+                })
+                .collect(),
+        },
+        other => other.clone(),
+    }
+}
+
+fn remap_alias_in_cond(cond: &SqlCond, from_alias: &str, to_alias: &str) -> SqlCond {
+    if from_alias == to_alias {
+        return cond.clone();
+    }
+    match cond {
+        SqlCond::Compare { op, lhs, rhs } => SqlCond::Compare {
+            op: *op,
+            lhs: remap_alias_in_expr(lhs, from_alias, to_alias),
+            rhs: remap_alias_in_expr(rhs, from_alias, to_alias),
+        },
+        SqlCond::Between {
+            expr,
+            low,
+            high,
+            negated,
+        } => SqlCond::Between {
+            expr: remap_alias_in_expr(expr, from_alias, to_alias),
+            low: remap_alias_in_expr(low, from_alias, to_alias),
+            high: remap_alias_in_expr(high, from_alias, to_alias),
+            negated: *negated,
+        },
+        SqlCond::Like {
+            expr,
+            pattern,
+            negated,
+        } => SqlCond::Like {
+            expr: remap_alias_in_expr(expr, from_alias, to_alias),
+            pattern: remap_alias_in_expr(pattern, from_alias, to_alias),
+            negated: *negated,
+        },
+        SqlCond::InList {
+            expr,
+            values,
+            negated,
+        } => SqlCond::InList {
+            expr: remap_alias_in_expr(expr, from_alias, to_alias),
+            values: values
+                .iter()
+                .map(|v| remap_alias_in_expr(v, from_alias, to_alias))
+                .collect(),
+            negated: *negated,
+        },
+        SqlCond::IsNull { expr, negated } => SqlCond::IsNull {
+            expr: remap_alias_in_expr(expr, from_alias, to_alias),
+            negated: *negated,
+        },
+        SqlCond::IsInitial { expr, negated } => SqlCond::IsInitial {
+            expr: remap_alias_in_expr(expr, from_alias, to_alias),
+            negated: *negated,
+        },
+        SqlCond::And(a, b) => SqlCond::And(
+            Box::new(remap_alias_in_cond(a, from_alias, to_alias)),
+            Box::new(remap_alias_in_cond(b, from_alias, to_alias)),
+        ),
+        SqlCond::Or(a, b) => SqlCond::Or(
+            Box::new(remap_alias_in_cond(a, from_alias, to_alias)),
+            Box::new(remap_alias_in_cond(b, from_alias, to_alias)),
+        ),
+        SqlCond::Not(c) => SqlCond::Not(Box::new(remap_alias_in_cond(c, from_alias, to_alias))),
+        other => other.clone(),
+    }
+}
+
+fn remap_alias_in_expr(expr: &SqlExpr, from_alias: &str, to_alias: &str) -> SqlExpr {
+    match expr {
+        SqlExpr::ColumnPath { segments }
+            if segments.len() >= 2 && segments[0].name == from_alias =>
+        {
+            let mut new_segs = segments.clone();
+            new_segs[0].name = to_alias.to_string();
+            SqlExpr::ColumnPath { segments: new_segs }
         }
-        SqlCond::IsNull { expr, .. } | SqlCond::IsInitial { expr, .. } => {
-            collect_expr_assoc_refs(expr, known, out);
+        SqlExpr::Binary { op, lhs, rhs } => SqlExpr::Binary {
+            op: *op,
+            lhs: Box::new(remap_alias_in_expr(lhs, from_alias, to_alias)),
+            rhs: Box::new(remap_alias_in_expr(rhs, from_alias, to_alias)),
+        },
+        SqlExpr::Neg(inner) => {
+            SqlExpr::Neg(Box::new(remap_alias_in_expr(inner, from_alias, to_alias)))
         }
-        SqlCond::And(a, b) | SqlCond::Or(a, b) => {
-            collect_cond_assoc_refs(a, known, out);
-            collect_cond_assoc_refs(b, known, out);
-        }
-        SqlCond::Not(c) => collect_cond_assoc_refs(c, known, out),
-        SqlCond::Exists { .. } | SqlCond::True => {}
+        SqlExpr::FuncCall { name, args } => SqlExpr::FuncCall {
+            name: name.clone(),
+            args: args
+                .iter()
+                .map(|a| remap_alias_in_expr(a, from_alias, to_alias))
+                .collect(),
+        },
+        other => other.clone(),
     }
 }
 
@@ -4215,6 +5415,7 @@ fn rewrite_projection_refs_in_expr(expr: &SqlExpr, proj_map: &HashMap<String, Sq
                     segments: vec![PathSegment {
                         name: fname.clone(),
                         filter: None,
+                        join_kind: None,
                     }],
                 })
         }
@@ -4222,38 +5423,766 @@ fn rewrite_projection_refs_in_expr(expr: &SqlExpr, proj_map: &HashMap<String, Sq
     }
 }
 
-fn qualify_unqualified_cols_in_cond(cond: &SqlCond, assoc_alias: &str) -> SqlCond {
+fn qualify_cond_for_alias(cond: &SqlCond, orig_assoc_name: &str, target_alias: &str) -> SqlCond {
     match cond {
         SqlCond::Compare { op, lhs, rhs } => SqlCond::Compare {
             op: *op,
-            lhs: qualify_expr(lhs, assoc_alias),
-            rhs: qualify_expr(rhs, assoc_alias),
+            lhs: qualify_expr_for_alias(lhs, orig_assoc_name, target_alias),
+            rhs: qualify_expr_for_alias(rhs, orig_assoc_name, target_alias),
+        },
+        SqlCond::Between {
+            expr,
+            low,
+            high,
+            negated,
+        } => SqlCond::Between {
+            expr: qualify_expr_for_alias(expr, orig_assoc_name, target_alias),
+            low: qualify_expr_for_alias(low, orig_assoc_name, target_alias),
+            high: qualify_expr_for_alias(high, orig_assoc_name, target_alias),
+            negated: *negated,
+        },
+        SqlCond::Like {
+            expr,
+            pattern,
+            negated,
+        } => SqlCond::Like {
+            expr: qualify_expr_for_alias(expr, orig_assoc_name, target_alias),
+            pattern: qualify_expr_for_alias(pattern, orig_assoc_name, target_alias),
+            negated: *negated,
+        },
+        SqlCond::InList {
+            expr,
+            values,
+            negated,
+        } => SqlCond::InList {
+            expr: qualify_expr_for_alias(expr, orig_assoc_name, target_alias),
+            values: values
+                .iter()
+                .map(|v| qualify_expr_for_alias(v, orig_assoc_name, target_alias))
+                .collect(),
+            negated: *negated,
+        },
+        SqlCond::IsNull { expr, negated } => SqlCond::IsNull {
+            expr: qualify_expr_for_alias(expr, orig_assoc_name, target_alias),
+            negated: *negated,
+        },
+        SqlCond::IsInitial { expr, negated } => SqlCond::IsInitial {
+            expr: qualify_expr_for_alias(expr, orig_assoc_name, target_alias),
+            negated: *negated,
         },
         SqlCond::And(a, b) => SqlCond::And(
-            Box::new(qualify_unqualified_cols_in_cond(a, assoc_alias)),
-            Box::new(qualify_unqualified_cols_in_cond(b, assoc_alias)),
+            Box::new(qualify_cond_for_alias(a, orig_assoc_name, target_alias)),
+            Box::new(qualify_cond_for_alias(b, orig_assoc_name, target_alias)),
         ),
         SqlCond::Or(a, b) => SqlCond::Or(
-            Box::new(qualify_unqualified_cols_in_cond(a, assoc_alias)),
-            Box::new(qualify_unqualified_cols_in_cond(b, assoc_alias)),
+            Box::new(qualify_cond_for_alias(a, orig_assoc_name, target_alias)),
+            Box::new(qualify_cond_for_alias(b, orig_assoc_name, target_alias)),
         ),
+        SqlCond::Not(c) => SqlCond::Not(Box::new(qualify_cond_for_alias(
+            c,
+            orig_assoc_name,
+            target_alias,
+        ))),
+        SqlCond::PathFilter { cond, .. } => {
+            if let Some(inner) = cond {
+                qualify_cond_for_alias(inner, orig_assoc_name, target_alias)
+            } else {
+                SqlCond::True
+            }
+        }
         other => other.clone(),
     }
 }
 
-fn qualify_expr(expr: &SqlExpr, assoc_alias: &str) -> SqlExpr {
+fn qualify_expr_for_alias(expr: &SqlExpr, orig_assoc_name: &str, target_alias: &str) -> SqlExpr {
     match expr {
         SqlExpr::ColumnPath { segments } if segments.len() == 1 => SqlExpr::ColumnPath {
             segments: vec![
                 PathSegment {
-                    name: assoc_alias.to_string(),
+                    name: target_alias.to_string(),
                     filter: None,
+                    join_kind: None,
                 },
                 segments[0].clone(),
             ],
+        },
+        SqlExpr::ColumnPath { segments }
+            if segments.len() >= 2 && segments[0].name == orig_assoc_name =>
+        {
+            let mut new_segs = segments.clone();
+            new_segs[0].name = target_alias.to_string();
+            SqlExpr::ColumnPath { segments: new_segs }
+        }
+        SqlExpr::Binary { op, lhs, rhs } => SqlExpr::Binary {
+            op: *op,
+            lhs: Box::new(qualify_expr_for_alias(lhs, orig_assoc_name, target_alias)),
+            rhs: Box::new(qualify_expr_for_alias(rhs, orig_assoc_name, target_alias)),
+        },
+        SqlExpr::Neg(inner) => SqlExpr::Neg(Box::new(qualify_expr_for_alias(
+            inner,
+            orig_assoc_name,
+            target_alias,
+        ))),
+        SqlExpr::FuncCall { name, args } => SqlExpr::FuncCall {
+            name: name.clone(),
+            args: args
+                .iter()
+                .map(|a| qualify_expr_for_alias(a, orig_assoc_name, target_alias))
+                .collect(),
         },
         other => other.clone(),
     }
 }
 
 const _: Option<&CdsViewDef> = None;
+
+#[cfg(test)]
+mod gap_sql_engine_tests {
+    use abap_cloud_hir::{SourceFileInput, lower_workspace};
+
+    use crate::{ExecutionResult, RuntimeContext, Vm, VmConfig, compile_workspace, run_sources};
+
+    fn run_files(files: &[(&str, &str)]) -> ExecutionResult {
+        let hfiles: Vec<SourceFileInput> = files
+            .iter()
+            .map(|(n, c)| SourceFileInput {
+                name: (*n).into(),
+                content: (*c).into(),
+            })
+            .collect();
+        let (ws, res) = run_sources(&hfiles, VmConfig::default(), false);
+        assert!(
+            !ws.has_errors(),
+            "unexpected lowering errors: {:?}",
+            ws.diagnostics
+        );
+        let exec = res.expect("expected execution result");
+        assert!(
+            exec.runtime_error.is_none(),
+            "unexpected runtime error: {:?}",
+            exec.runtime_error
+        );
+        exec
+    }
+
+    #[test]
+    fn full_outer_join_preserves_matched_left_only_and_right_only_rows() {
+        let res = run_files(&[(
+            "zcl_full_join.clas.abap",
+            r#"
+CLASS zcl_full_join DEFINITION PUBLIC FINAL CREATE PUBLIC.
+  PUBLIC SECTION.
+    INTERFACES if_oo_adt_classrun.
+ENDCLASS.
+CLASS zcl_full_join IMPLEMENTATION.
+  METHOD if_oo_adt_classrun~main.
+    TYPES: BEGIN OF ty_l,
+             k    TYPE c LENGTH 2,
+             lval TYPE string,
+           END OF ty_l,
+           ty_l_tab TYPE STANDARD TABLE OF ty_l WITH EMPTY KEY,
+           BEGIN OF ty_r,
+             k    TYPE c LENGTH 2,
+             rval TYPE string,
+           END OF ty_r,
+           ty_r_tab TYPE STANDARD TABLE OF ty_r WITH EMPTY KEY.
+
+    DATA(lt_left) = VALUE ty_l_tab(
+      ( k = 'A' lval = 'L_A' )
+      ( k = 'B' lval = 'L_B' )
+    ).
+    DATA(lt_right) = VALUE ty_r_tab(
+      ( k = 'B' rval = 'R_B' )
+      ( k = 'C' rval = 'R_C' )
+    ).
+
+    SELECT FROM @lt_left AS l
+      FULL OUTER JOIN @lt_right AS r ON l~k = r~k
+      FIELDS
+        COALESCE( l~k, r~k ) AS key_id,
+        COALESCE( l~lval, '<NULL>' ) AS l_out,
+        COALESCE( r~rval, '<NULL>' ) AS r_out
+      ORDER BY key_id
+      INTO TABLE @DATA(lt_joined).
+
+    LOOP AT lt_joined INTO DATA(ls_j).
+      out->write( |{ ls_j-key_id }:{ ls_j-l_out }/{ ls_j-r_out }| ).
+    ENDLOOP.
+
+    " Empty left side still preserves all right rows
+    DATA lt_empty_l TYPE STANDARD TABLE OF ty_l WITH EMPTY KEY.
+    SELECT FROM @lt_empty_l AS l
+      FULL JOIN @lt_right AS r ON l~k = r~k
+      FIELDS
+        COALESCE( l~lval, 'NONE' ) AS l_out,
+        r~rval AS r_out
+      ORDER BY r_out
+      INTO TABLE @DATA(lt_empty_left_res).
+    out->write( |EMPTY_L={ lines( lt_empty_left_res ) }| ).
+  ENDMETHOD.
+ENDCLASS.
+"#,
+        )]);
+        let text = res.console.plain_text();
+        assert!(text.contains("A:L_A/<NULL>"), "got: {text}");
+        assert!(text.contains("B:L_B/R_B"), "got: {text}");
+        assert!(text.contains("C:<NULL>/R_C"), "got: {text}");
+        assert!(text.contains("EMPTY_L=2"), "got: {text}");
+    }
+
+    #[test]
+    fn decimal_shift_shifts_by_iso_currency_minor_units_and_handles_errors() {
+        let res = run_files(&[(
+            "zcl_dec_shift.clas.abap",
+            r#"
+CLASS zcl_dec_shift DEFINITION PUBLIC FINAL CREATE PUBLIC.
+  PUBLIC SECTION.
+    INTERFACES if_oo_adt_classrun.
+ENDCLASS.
+CLASS zcl_dec_shift IMPLEMENTATION.
+  METHOD if_oo_adt_classrun~main.
+    TYPES: BEGIN OF ty_amt,
+             id   TYPE i,
+             amt  TYPE p LENGTH 8 DECIMALS 2,
+             curr TYPE c LENGTH 3,
+           END OF ty_amt,
+           ty_amt_tab TYPE STANDARD TABLE OF ty_amt WITH EMPTY KEY.
+    DATA(lt_amts) = VALUE ty_amt_tab(
+      ( id = 1 amt = '100.00' curr = 'JPY' )
+      ( id = 2 amt = '123.45' curr = 'KRW' )
+      ( id = 3 amt = '100.00' curr = 'KWD' )
+      ( id = 4 amt = '123.45' curr = 'BHD' )
+      ( id = 5 amt = '123.45' curr = 'EUR' )
+      ( id = 6 amt = '99.95'  curr = 'USD' )
+    ).
+
+    SELECT FROM @lt_amts AS a
+      FIELDS
+        a~id,
+        a~curr,
+        DECIMAL_SHIFT( amount => a~amt, currency => a~curr ) AS shifted
+      ORDER BY a~id
+      INTO TABLE @DATA(lt_out).
+
+    LOOP AT lt_out INTO DATA(ls_o).
+      out->write( |{ ls_o-id }:{ ls_o-curr }={ ls_o-shifted }| ).
+    ENDLOOP.
+
+    " Test error_handling => 'SET_TO_NULL' and 'KEEP_UNCONVERTED'
+    DATA(lt_bad) = VALUE ty_amt_tab(
+      ( id = 1 amt = '50.00' curr = '' )
+    ).
+    SELECT FROM @lt_bad AS b
+      FIELDS
+        COALESCE( DECIMAL_SHIFT( amount => b~amt, currency => b~curr, error_handling => 'SET_TO_NULL' ), -1 ) AS null_fallback,
+        DECIMAL_SHIFT( amount => b~amt, currency => b~curr, error_handling => 'KEEP_UNCONVERTED' ) AS kept
+      INTO TABLE @DATA(lt_err).
+    READ TABLE lt_err INTO DATA(ls_err) INDEX 1.
+    out->write( |NULL_FB={ ls_err-null_fallback } KEPT={ ls_err-kept }| ).
+
+    " Default FAIL_ON_ERROR raises CX_SY_OPEN_SQL_DB on empty currency
+    DATA(lv_caught) = abap_false.
+    TRY.
+        SELECT FROM @lt_bad AS b
+          FIELDS DECIMAL_SHIFT( amount => b~amt, currency => b~curr, error_handling => 'FAIL_ON_ERROR' ) AS fail_val
+          INTO TABLE @DATA(lt_fail).
+      CATCH cx_sy_open_sql_db.
+        lv_caught = abap_true.
+    ENDTRY.
+    out->write( |CAUGHT_ERR={ lv_caught }| ).
+  ENDMETHOD.
+ENDCLASS.
+"#,
+        )]);
+        let text = res.console.plain_text();
+        assert!(text.contains("1:JPY=10000"), "got: {text}");
+        assert!(text.contains("2:KRW=12345"), "got: {text}");
+        assert!(text.contains("3:KWD=10.000"), "got: {text}");
+        assert!(text.contains("4:BHD=12.345"), "got: {text}");
+        assert!(text.contains("5:EUR=123.45"), "got: {text}");
+        assert!(text.contains("6:USD=99.95"), "got: {text}");
+        assert!(text.contains("NULL_FB=-1 KEPT=50.00"), "got: {text}");
+        assert!(text.contains("CAUGHT_ERR=X"), "got: {text}");
+    }
+
+    #[test]
+    fn expanded_scalar_functions_and_unknown_function_raises_error() {
+        let res = run_files(&[(
+            "zcl_sql_fns.clas.abap",
+            r#"
+CLASS zcl_sql_fns DEFINITION PUBLIC FINAL CREATE PUBLIC.
+  PUBLIC SECTION.
+    INTERFACES if_oo_adt_classrun.
+ENDCLASS.
+CLASS zcl_sql_fns IMPLEMENTATION.
+  METHOD if_oo_adt_classrun~main.
+    SELECT SINGLE FROM /dmo/carrier
+      FIELDS
+        INITCAP( 'hello WORLD-abap' ) AS ic,
+        LOCATE( 'abracadabra', 'ra' ) AS loc1,
+        LOCATE( 'abracadabra', 'ra', 4 ) AS loc2,
+        LOCATE( 'abracadabra', 'ra', 1, 2 ) AS loc3,
+        BTRIM( 'xxHelloxx', 'x' ) AS bt,
+        REVERSE( 'ABAP' ) AS rev,
+        POWER( 2, 10 ) AS pwr,
+        SQRT( 81 ) AS sq,
+        LN( 1 ) AS ln1,
+        LOG10( 1000 ) AS lg,
+        EXP( 0 ) AS ex,
+        SIN( 0 ) AS sn,
+        COS( 0 ) AS cs,
+        TAN( 0 ) AS tn,
+        GREATEST( 3, 9, 5 ) AS gr,
+        LEAST( 3, 9, 5 ) AS ls,
+        FLTP_TO_DEC( '12.345' AS DEC( 10, 2 ) ) AS ftd,
+        EXTRACT_YEAR( '20270519' ) AS yr,
+        EXTRACT_MONTH( '20270519' ) AS mo,
+        EXTRACT_DAY( '20270519' ) AS dy,
+        EXTRACT_HOUR( '143522' ) AS hr,
+        EXTRACT_MINUTE( '143522' ) AS mn,
+        EXTRACT_SECOND( '143522' ) AS sc,
+        DATS_TIMS_TO_TSTMP( '20270519', '143522' ) AS ts,
+        AS_BOOLEAN( 'X' ) AS ab
+      INTO @DATA(ls_fn).
+
+    out->write( |IC={ ls_fn-ic } LOC={ ls_fn-loc1 },{ ls_fn-loc2 },{ ls_fn-loc3 } BT={ ls_fn-bt } REV={ ls_fn-rev }| ).
+    out->write( |MATH={ ls_fn-pwr },{ ls_fn-sq },{ ls_fn-ln1 },{ ls_fn-lg },{ ls_fn-ex },{ ls_fn-sn },{ ls_fn-cs },{ ls_fn-tn }| ).
+    out->write( |EXT={ ls_fn-gr },{ ls_fn-ls },{ ls_fn-ftd },{ ls_fn-yr }-{ ls_fn-mo }-{ ls_fn-dy } { ls_fn-hr }:{ ls_fn-mn }:{ ls_fn-sc } TS={ ls_fn-ts } AB={ ls_fn-ab }| ).
+
+    " Unknown scalar function MUST raise CX_SY_OPEN_SQL_DB instead of returning empty string!
+    DATA(lv_unk_scalar) = abap_false.
+    TRY.
+        SELECT SINGLE FROM /dmo/carrier
+          FIELDS TOTALLY_BOGUS_SCALAR_FN( carrier_id ) AS x
+          INTO @DATA(ls_bad1).
+      CATCH cx_sy_open_sql_db.
+        lv_unk_scalar = abap_true.
+    ENDTRY.
+
+    " Unknown named function MUST raise CX_SY_OPEN_SQL_DB instead of returning 0!
+    DATA(lv_unk_named) = abap_false.
+    TRY.
+        SELECT SINGLE FROM /dmo/carrier
+          FIELDS TOTALLY_BOGUS_NAMED_FN( val => carrier_id ) AS y
+          INTO @DATA(ls_bad2).
+      CATCH cx_sy_open_sql_db.
+        lv_unk_named = abap_true.
+    ENDTRY.
+
+    out->write( |UNK_SCALAR={ lv_unk_scalar } UNK_NAMED={ lv_unk_named }| ).
+  ENDMETHOD.
+ENDCLASS.
+"#,
+        )]);
+        let text = res.console.plain_text();
+        assert!(
+            text.contains("IC=Hello World-Abap LOC=3,10,10 BT=Hello REV=PABA"),
+            "got: {text}"
+        );
+        assert!(
+            text.contains("MATH=1024.0,9.0,0.0,3.0,1.0,0.0,1.0,0.0"),
+            "got: {text}"
+        );
+        assert!(
+            text.contains("EXT=9,3,12.35,2027-5-19 14:35:22 TS=20270519143522 AB=X"),
+            "got: {text}"
+        );
+        assert!(text.contains("UNK_SCALAR=X UNK_NAMED=X"), "got: {text}");
+    }
+
+    #[test]
+    fn three_valued_sql_null_logic_semantics() {
+        let res = run_files(&[(
+            "zcl_sql_3vl.clas.abap",
+            r#"
+CLASS zcl_sql_3vl DEFINITION PUBLIC FINAL CREATE PUBLIC.
+  PUBLIC SECTION.
+    INTERFACES if_oo_adt_classrun.
+ENDCLASS.
+CLASS zcl_sql_3vl IMPLEMENTATION.
+  METHOD if_oo_adt_classrun~main.
+    TYPES: BEGIN OF ty_a,
+             id TYPE i,
+             k  TYPE c LENGTH 1,
+           END OF ty_a,
+           ty_a_tab TYPE STANDARD TABLE OF ty_a WITH EMPTY KEY,
+           BEGIN OF ty_b,
+             k   TYPE c LENGTH 1,
+             tag TYPE c LENGTH 1,
+           END OF ty_b,
+           ty_b_tab TYPE STANDARD TABLE OF ty_b WITH EMPTY KEY.
+
+    DATA(lt_a) = VALUE ty_a_tab(
+      ( id = 1 k = 'A' )
+      ( id = 2 k = 'B' )
+      ( id = 3 k = 'C' )
+    ).
+    DATA(lt_b) = VALUE ty_b_tab(
+      ( k = 'A' tag = 'X' )
+      ( k = 'B' tag = 'Y' )
+    ).
+    " After LEFT OUTER JOIN: id=1 has tag='X', id=2 has tag='Y', id=3 has tag=NULL!
+
+    " 1. NOT (b~tag = 'X'): for id=3, b~tag is NULL -> (NULL = 'X') is UNKNOWN -> NOT UNKNOWN is UNKNOWN -> EXCLUDED!
+    "    Only id=2 (tag='Y') survives!
+    SELECT FROM @lt_a AS a
+      LEFT OUTER JOIN @lt_b AS b ON a~k = b~k
+      FIELDS a~id
+      WHERE NOT ( b~tag = 'X' )
+      ORDER BY a~id
+      INTO TABLE @DATA(lt_not_eq).
+    out->write( |NOT_EQ={ lines( lt_not_eq ) } ID1={ lt_not_eq[ 1 ]-id }| ).
+
+    " 2. True OR Unknown -> True (id=3 survives when a~id = 3 OR b~tag = 'X')
+    SELECT FROM @lt_a AS a
+      LEFT OUTER JOIN @lt_b AS b ON a~k = b~k
+      FIELDS a~id
+      WHERE a~id = 3 OR b~tag = 'X'
+      ORDER BY a~id
+      INTO TABLE @DATA(lt_true_or_unk).
+    out->write( |TRUE_OR_UNK={ lines( lt_true_or_unk ) }| ).
+
+    " 3. False OR Unknown -> Unknown (id=3 excluded when a~id = 99 OR b~tag = 'X')
+    SELECT FROM @lt_a AS a
+      LEFT OUTER JOIN @lt_b AS b ON a~k = b~k
+      FIELDS a~id
+      WHERE a~id = 99 OR b~tag = 'X'
+      INTO TABLE @DATA(lt_false_or_unk).
+    out->write( |FALSE_OR_UNK={ lines( lt_false_or_unk ) }| ).
+
+    " 4. NOT (False AND Unknown) -> NOT False -> True! (id=3 survives!)
+    SELECT FROM @lt_a AS a
+      LEFT OUTER JOIN @lt_b AS b ON a~k = b~k
+      FIELDS a~id
+      WHERE NOT ( a~id = 99 AND b~tag = 'X' )
+      INTO TABLE @DATA(lt_not_false_and_unk).
+    out->write( |NOT_FALSE_AND_UNK={ lines( lt_not_false_and_unk ) }| ).
+
+    " 5. IS NULL / IS NOT NULL always True/False
+    SELECT FROM @lt_a AS a
+      LEFT OUTER JOIN @lt_b AS b ON a~k = b~k
+      FIELDS a~id
+      WHERE b~tag IS NULL
+      INTO TABLE @DATA(lt_is_null).
+    out->write( |IS_NULL={ lines( lt_is_null ) } ID={ lt_is_null[ 1 ]-id }| ).
+
+    " 6. x IN ('A', NULL) -> True for 'A', Unknown for 'B'/'C' -> 1 row!
+    SELECT FROM @lt_a AS a
+      FIELDS a~id
+      WHERE a~k IN ( 'A', NULL )
+      INTO TABLE @DATA(lt_in_null).
+    out->write( |IN_NULL={ lines( lt_in_null ) }| ).
+
+    " 7. x NOT IN ('A', NULL) -> False for 'A', Unknown for 'B'/'C' -> 0 rows!
+    SELECT FROM @lt_a AS a
+      FIELDS a~id
+      WHERE a~k NOT IN ( 'A', NULL )
+      INTO TABLE @DATA(lt_not_in_null).
+    out->write( |NOT_IN_NULL={ lines( lt_not_in_null ) }| ).
+
+    " 8. x NOT IN ('A', 'C') -> True for 'B' -> 1 row!
+    SELECT FROM @lt_a AS a
+      FIELDS a~id
+      WHERE a~k NOT IN ( 'A', 'C' )
+      INTO TABLE @DATA(lt_not_in_clean).
+    out->write( |NOT_IN_CLEAN={ lines( lt_not_in_clean ) } ID={ lt_not_in_clean[ 1 ]-id }| ).
+
+    " 9. NULL NOT LIKE 'X%' -> Unknown -> id=3 excluded!
+    SELECT FROM @lt_a AS a
+      LEFT OUTER JOIN @lt_b AS b ON a~k = b~k
+      FIELDS a~id
+      WHERE b~tag NOT LIKE 'X%'
+      INTO TABLE @DATA(lt_not_like).
+    out->write( |NOT_LIKE={ lines( lt_not_like ) } ID={ lt_not_like[ 1 ]-id }| ).
+
+    " 10. HAVING 3VL: group for id=3 has MAX(b~tag) = NULL -> NOT (MAX(b~tag) = 'X') is Unknown -> excluded!
+    SELECT FROM @lt_a AS a
+      LEFT OUTER JOIN @lt_b AS b ON a~k = b~k
+      FIELDS a~id, MAX( b~tag ) AS max_tag
+      GROUP BY a~id
+      HAVING NOT ( MAX( b~tag ) = 'X' )
+      INTO TABLE @DATA(lt_having_3vl).
+    out->write( |HAVING_3VL={ lines( lt_having_3vl ) } ID={ lt_having_3vl[ 1 ]-id }| ).
+
+    " 11. NOT IN subquery containing SQL NULL -> returns 0 rows!
+    SELECT FROM @lt_a AS a
+      FIELDS a~id
+      WHERE a~k NOT IN (
+        SELECT FROM @lt_a AS a2
+          LEFT OUTER JOIN @lt_b AS b2 ON a2~k = b2~k
+          FIELDS b2~k
+      )
+      INTO TABLE @DATA(lt_not_in_sub_null).
+    out->write( |NOT_IN_SUB_NULL={ lines( lt_not_in_sub_null ) }| ).
+  ENDMETHOD.
+ENDCLASS.
+"#,
+        )]);
+        let text = res.console.plain_text();
+        assert!(text.contains("NOT_EQ=1 ID1=2"), "got: {text}");
+        assert!(text.contains("TRUE_OR_UNK=2"), "got: {text}");
+        assert!(text.contains("FALSE_OR_UNK=1"), "got: {text}");
+        assert!(text.contains("NOT_FALSE_AND_UNK=3"), "got: {text}");
+        assert!(text.contains("IS_NULL=1 ID=3"), "got: {text}");
+        assert!(text.contains("IN_NULL=1"), "got: {text}");
+        assert!(text.contains("NOT_IN_NULL=0"), "got: {text}");
+        assert!(text.contains("NOT_IN_CLEAN=1 ID=2"), "got: {text}");
+        assert!(text.contains("NOT_LIKE=1 ID=2"), "got: {text}");
+        assert!(text.contains("HAVING_3VL=1 ID=2"), "got: {text}");
+        assert!(text.contains("NOT_IN_SUB_NULL=0"), "got: {text}");
+    }
+
+    #[test]
+    fn session_user_date_and_user_timezone_populated_from_context_and_defaults() {
+        let files = vec![
+            SourceFileInput {
+                name: "zi_sess_test.ddls.asddls".into(),
+                content: r#"
+@AccessControl.authorizationCheck: #NOT_REQUIRED
+define view entity ZI_SESS_TEST
+  as select from /dmo/carrier
+{
+  key carrier_id            as CarrierId,
+      $session.system_date  as SysDate,
+      $session.user_date    as UserDate,
+      $session.user_timezone as UserTz
+}
+"#
+                .into(),
+            },
+            SourceFileInput {
+                name: "zcl_sess_test.clas.abap".into(),
+                content: r#"
+CLASS zcl_sess_test DEFINITION PUBLIC FINAL CREATE PUBLIC.
+  PUBLIC SECTION.
+    INTERFACES if_oo_adt_classrun.
+ENDCLASS.
+CLASS zcl_sess_test IMPLEMENTATION.
+  METHOD if_oo_adt_classrun~main.
+    SELECT SINGLE FROM zi_sess_test
+      FIELDS SysDate, UserDate, UserTz
+      INTO @DATA(ls_s).
+    out->write( |SYS={ ls_s-sysdate } UDATE={ ls_s-userdate } UTZ={ ls_s-usertz }| ).
+  ENDMETHOD.
+ENDCLASS.
+"#
+                .into(),
+            },
+        ];
+
+        let ws = lower_workspace(&files);
+        assert!(!ws.has_errors(), "errors: {:?}", ws.diagnostics);
+        let prog = compile_workspace(&ws);
+
+        // 1. Default RuntimeContext -> user_date = sy-datum (20261227), user_timezone = 'UTC'
+        let mut vm_def = Vm::new(&prog, VmConfig::default());
+        let r1 = vm_def.execute(false);
+        assert!(r1.runtime_error.is_none(), "{:?}", r1.runtime_error);
+        let out1 = r1.console.plain_text();
+        assert!(
+            out1.contains("SYS=20261227 UDATE=20261227 UTZ=UTC"),
+            "default got: {out1}"
+        );
+
+        // 2. RuntimeContext with datum -> both system_date and user_date reflect RuntimeContext.datum
+        let ctx = RuntimeContext {
+            datum: Some("20270515".into()),
+            ..RuntimeContext::default()
+        };
+        let mut vm_ctx = Vm::with_context(&prog, VmConfig::default(), &ctx);
+        let r2 = vm_ctx.execute(false);
+        assert!(r2.runtime_error.is_none(), "{:?}", r2.runtime_error);
+        let out2 = r2.console.plain_text();
+        assert!(
+            out2.contains("SYS=20270515 UDATE=20270515 UTZ=UTC"),
+            "ctx got: {out2}"
+        );
+
+        // 3. Explicit user_date & user_timezone override on VM
+        let mut vm_tz = Vm::with_context(&prog, VmConfig::default(), &ctx);
+        vm_tz.set_user_date("20270516");
+        vm_tz.set_user_timezone("EST");
+        let r3 = vm_tz.execute(false);
+        assert!(r3.runtime_error.is_none(), "{:?}", r3.runtime_error);
+        let out3 = r3.console.plain_text();
+        assert!(
+            out3.contains("SYS=20270515 UDATE=20270516 UTZ=EST"),
+            "tz got: {out3}"
+        );
+    }
+
+    #[test]
+    fn association_paths_support_multi_filters_join_kinds_and_multihop_traversal() {
+        let res = run_files(&[
+            (
+                "zi_flight_mh.ddls.asddls",
+                r#"
+@AccessControl.authorizationCheck: #NOT_REQUIRED
+define view entity ZI_FLIGHT_MH
+  as select from /dmo/flight as Flight
+  association [1..1] to /dmo/carrier as _Carrier
+    on $projection.CarrierId = _Carrier.carrier_id
+{
+  key Flight.carrier_id    as CarrierId,
+  key Flight.connection_id as ConnectionId,
+  key Flight.flight_date   as FlightDate,
+      Flight.price         as Price,
+      _Carrier
+}
+"#,
+            ),
+            (
+                "zi_booking_mh.ddls.asddls",
+                r#"
+@AccessControl.authorizationCheck: #NOT_REQUIRED
+define view entity ZI_BOOKING_MH
+  as select from /dmo/booking as Booking
+  association [1..1] to ZI_FLIGHT_MH as _Flight
+    on  $projection.CarrierId    = _Flight.CarrierId
+    and $projection.ConnectionId = _Flight.ConnectionId
+    and $projection.FlightDate   = _Flight.FlightDate
+{
+  key Booking.travel_id     as TravelId,
+  key Booking.booking_id    as BookingId,
+      Booking.carrier_id    as CarrierId,
+      Booking.connection_id as ConnectionId,
+      Booking.flight_date   as FlightDate,
+      Booking.flight_price  as FlightPrice,
+      _Flight
+}
+"#,
+            ),
+            (
+                "zi_travel_mh.ddls.asddls",
+                r#"
+@AccessControl.authorizationCheck: #NOT_REQUIRED
+define view entity ZI_TRAVEL_MH
+  as select from /dmo/travel as Travel
+  association [0..*] to ZI_BOOKING_MH as _Booking
+    on $projection.TravelId = _Booking.TravelId
+{
+  key Travel.travel_id   as TravelId,
+      Travel.description as Description,
+      _Booking
+}
+"#,
+            ),
+            (
+                "zi_travel_multifilter.ddls.asddls",
+                r#"
+@AccessControl.authorizationCheck: #NOT_REQUIRED
+define view entity ZI_TRAVEL_MULTIFILTER
+  as select from ZI_TRAVEL_MH as T
+{
+  key T.TravelId,
+      T._Booking[1: CarrierId = 'LH'].FlightPrice  as LhPrice,
+      T._Booking[1: CarrierId = 'AA'].FlightPrice  as AaPrice,
+      T._Booking[1: CarrierId = 'LH']._Flight._Carrier.name as LhCarrierName
+}
+"#,
+            ),
+            (
+                "zcl_assoc_mh.clas.abap",
+                r#"
+CLASS zcl_assoc_mh DEFINITION PUBLIC FINAL CREATE PUBLIC.
+  PUBLIC SECTION.
+    INTERFACES if_oo_adt_classrun.
+ENDCLASS.
+CLASS zcl_assoc_mh IMPLEMENTATION.
+  METHOD if_oo_adt_classrun~main.
+    " Seed a dedicated travel with TWO bookings: one LH (price 400) and one AA (price 750)
+    " and another travel with NO bookings!
+    DATA ls_t1 TYPE /dmo/travel.
+    ls_t1-travel_id = '00990001'.
+    ls_t1-description = 'Dual Carrier Trip'.
+    INSERT /dmo/travel FROM @ls_t1.
+
+    DATA ls_t2 TYPE /dmo/travel.
+    ls_t2-travel_id = '00990002'.
+    ls_t2-description = 'No Booking Trip'.
+    INSERT /dmo/travel FROM @ls_t2.
+
+    SELECT SINGLE FROM /dmo/flight
+      FIELDS carrier_id, connection_id, flight_date
+      WHERE carrier_id = 'LH'
+      INTO @DATA(ls_fl_lh).
+    SELECT SINGLE FROM /dmo/flight
+      FIELDS carrier_id, connection_id, flight_date
+      WHERE carrier_id = 'AA'
+      INTO @DATA(ls_fl_aa).
+
+    DATA ls_b1 TYPE /dmo/booking.
+    ls_b1-travel_id = '00990001'.
+    ls_b1-booking_id = '0001'.
+    ls_b1-carrier_id = ls_fl_lh-carrier_id.
+    ls_b1-connection_id = ls_fl_lh-connection_id.
+    ls_b1-flight_date = ls_fl_lh-flight_date.
+    ls_b1-flight_price = '400.00'.
+    INSERT /dmo/booking FROM @ls_b1.
+
+    DATA ls_b2 TYPE /dmo/booking.
+    ls_b2-travel_id = '00990001'.
+    ls_b2-booking_id = '0002'.
+    ls_b2-carrier_id = ls_fl_aa-carrier_id.
+    ls_b2-connection_id = ls_fl_aa-connection_id.
+    ls_b2-flight_date = ls_fl_aa-flight_date.
+    ls_b2-flight_price = '750.00'.
+    INSERT /dmo/booking FROM @ls_b2.
+
+    " 1. Multi-filtered + 3-hop CDS view entity
+    SELECT SINGLE FROM zi_travel_multifilter
+      FIELDS TravelId, LhPrice, AaPrice, LhCarrierName
+      WHERE TravelId = '00990001'
+      INTO @DATA(ls_mf).
+    out->write( |CDS_MF: LH={ ls_mf-lhprice } AA={ ls_mf-aaprice } NAME={ ls_mf-lhcarriername }| ).
+
+    " 2. ABAP SQL: default LEFT OUTER keeps travel 00990002 (no booking),
+    "    while [ inner: ... ] excludes travel 00990002!
+    SELECT FROM zi_travel_mh
+      FIELDS TravelId, \_Booking[ CarrierId = 'AA' ]-FlightPrice AS aa_p
+      WHERE TravelId IN ( '00990001', '00990002' )
+      INTO TABLE @DATA(lt_lo).
+
+    SELECT FROM zi_travel_mh
+      FIELDS TravelId, \_Booking[ inner: CarrierId = 'AA' ]-FlightPrice AS aa_p
+      WHERE TravelId IN ( '00990001', '00990002' )
+      INTO TABLE @DATA(lt_in).
+
+    " 3. ABAP SQL 3-hop path traversal `\_Booking[ inner: CarrierId = 'AA' ]\_Flight\_Carrier-name`
+    SELECT SINGLE FROM zi_travel_mh
+      FIELDS TravelId, \_Booking[ inner: CarrierId = 'AA' ]\_Flight\_Carrier-name AS aa_cname
+      WHERE TravelId = '00990001'
+      INTO @DATA(ls_3hop).
+
+    " 4. ABAP SQL right outer path attribute preserves unmatched right rows (bookings with no matching travel)
+    DATA ls_orphan_b TYPE /dmo/booking.
+    ls_orphan_b-travel_id = '00999999'.
+    ls_orphan_b-booking_id = '0001'.
+    ls_orphan_b-carrier_id = ls_fl_aa-carrier_id.
+    ls_orphan_b-connection_id = ls_fl_aa-connection_id.
+    ls_orphan_b-flight_date = ls_fl_aa-flight_date.
+    ls_orphan_b-flight_price = '999.00'.
+    INSERT /dmo/booking FROM @ls_orphan_b.
+
+    SELECT FROM zi_travel_mh
+      FIELDS COALESCE( Description, 'ORPHAN' ) AS tid, \_Booking[ right outer: ]-TravelId AS b_tid
+      WHERE \_Booking[ right outer: ]-TravelId = '00999999'
+      INTO TABLE @DATA(lt_ro).
+
+    out->write( |LO_CNT={ lines( lt_lo ) } IN_CNT={ lines( lt_in ) } HOP3={ ls_3hop-aa_cname } RO_CNT={ lines( lt_ro ) } RO_TID={ lt_ro[ 1 ]-tid }| ).
+  ENDMETHOD.
+ENDCLASS.
+"#,
+            ),
+        ]);
+        let text = res.console.plain_text();
+        assert!(
+            text.contains("CDS_MF: LH=400.00 AA=750.00 NAME=Lufthansa"),
+            "got: {text}"
+        );
+        assert!(
+            text.contains("LO_CNT=2 IN_CNT=1 HOP3=American Airlines RO_CNT=1 RO_TID=ORPHAN"),
+            "got: {text}"
+        );
+    }
+}

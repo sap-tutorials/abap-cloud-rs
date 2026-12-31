@@ -207,6 +207,10 @@ pub enum RapHandlerKind {
         entity: String,
         action: String,
     },
+    Function {
+        entity: String,
+        function: String,
+    },
     Determination {
         entity: String,
         name: String,
@@ -217,6 +221,9 @@ pub enum RapHandlerKind {
         name: String,
     },
     Numbering {
+        entity: String,
+    },
+    GlobalFeatures {
         entity: String,
     },
     InstanceFeatures {
@@ -716,8 +723,14 @@ pub enum ReadTarget {
 
 #[derive(Debug, Clone)]
 pub enum TableLookup {
-    Index(Box<HirExpr>),
-    Keys(Vec<(String, HirExpr)>),
+    Index {
+        index: Box<HirExpr>,
+        using_key: Option<String>,
+    },
+    Keys {
+        keys: Vec<(String, HirExpr)>,
+        using_key: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -732,16 +745,32 @@ pub enum CompatibleTarget {
 
 #[derive(Debug, Clone)]
 pub enum DeleteSelector {
-    Index(HirExpr),
+    Index {
+        index: HirExpr,
+        using_key: Option<String>,
+    },
     Range {
         from: Option<HirExpr>,
         to: Option<HirExpr>,
+        using_key: Option<String>,
     },
-    Where(HirExpr),
-    AdjacentDuplicates(Vec<String>),
+    Where {
+        cond: HirExpr,
+        using_key: Option<String>,
+    },
+    TableKey {
+        keys: Vec<(String, HirExpr)>,
+        using_key: Option<String>,
+    },
+    AdjacentDuplicates {
+        fields: Vec<String>,
+        all_fields: bool,
+        using_key: Option<String>,
+    },
     Duplicates {
         fields: Vec<String>,
         all_fields: bool,
+        using_key: Option<String>,
     },
 }
 
@@ -863,11 +892,68 @@ pub enum TemplateNumberFormat {
     Environment,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TemplateSign {
+    Left,
+    LeftPlus,
+    LeftSpace,
+    Right,
+    RightPlus,
+    RightSpace,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TemplateAlpha {
+    In,
+    Out,
+    Raw,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct TemplateExtraOptions {
+    pub decimals: Option<usize>,
+    pub sign: Option<TemplateSign>,
+    pub zero: Option<bool>,
+    pub alpha: Option<TemplateAlpha>,
+    pub exponent: Option<i32>,
+    pub style: Option<String>,
+    pub currency: Option<Box<HirExpr>>,
+    pub timezone: Option<Box<HirExpr>>,
+    pub unknown_options: Vec<String>,
+}
+
+impl TemplateExtraOptions {
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.decimals.is_none()
+            && self.sign.is_none()
+            && self.zero.is_none()
+            && self.alpha.is_none()
+            && self.exponent.is_none()
+            && self.style.is_none()
+            && self.currency.is_none()
+            && self.timezone.is_none()
+            && self.unknown_options.is_empty()
+    }
+
+    #[must_use]
+    pub fn has_runtime_options(&self) -> bool {
+        self.decimals.is_some()
+            || self.sign.is_some()
+            || self.zero.is_some()
+            || self.alpha.is_some()
+            || self.exponent.is_some()
+            || self.style.is_some()
+            || self.currency.is_some()
+            || self.timezone.is_some()
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum HirTemplatePart {
     Text(String),
     Embed {
-        expr: HirExpr,
+        expr: Box<HirExpr>,
         width: Option<usize>,
         align: TemplateAlign,
         pad: char,
@@ -878,6 +964,7 @@ pub enum HirTemplatePart {
         number: Option<TemplateNumberFormat>,
         xsd: Option<bool>,
         country: Option<Box<HirExpr>>,
+        extra: Option<Box<TemplateExtraOptions>>,
     },
 }
 
@@ -1080,6 +1167,7 @@ pub enum HirExpr {
     },
     Cast {
         type_name: String,
+        type_spec: Option<AbapType>,
         expr: Box<HirExpr>,
     },
     ConstructorRef {

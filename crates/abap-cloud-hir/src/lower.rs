@@ -9,13 +9,13 @@ use abap_cloud_syntax::{LineIndex, SourceText, Span};
 use abap_cloud_value::AbapType;
 
 use crate::bdef_lower::lower_bdef_files;
-use crate::cds_lower::lower_cds_files;
+use crate::cds_lower::{check_classic_cds_view_diagnostics, lower_cds_files_with_tables};
 use crate::ddlx_lower::{collect_projection_bases, lower_ui_metadata};
 use crate::diagnostics::{CloudDiagnostic, Severity, SourceLoc, Utf16Map};
 use crate::dmo_schema::{DdicTableSchema, register_dmo_types, register_table_schemas};
 use crate::eml_lower::{
-    lower_commit_entities, lower_get_permissions, lower_modify_entities, lower_read_entities,
-    lower_set_locks,
+    lower_commit_entities, lower_commit_entities_multi, lower_get_permissions,
+    lower_modify_entities, lower_read_entities, lower_set_locks,
 };
 use crate::expr_lower::ExprParser;
 use crate::gatekeeper::check_abap_cloud_rules;
@@ -102,6 +102,10 @@ pub fn lint_file(file_name: &str, content: &str) -> Vec<CloudDiagnostic> {
         return diagnostics;
     }
 
+    if is_aff_metadata_file(file_name, src.text()) {
+        return diagnostics;
+    }
+
     if let Some(dialect) = detect_cds_dialect_with_content(file_name, src.text()) {
         let cds_parse = abap_cloud_syntax::cds::parse(&src, dialect);
         let li = LineIndex::new(src.text());
@@ -120,10 +124,20 @@ pub fn lint_file(file_name: &str, content: &str) -> Vec<CloudDiagnostic> {
                 use abap_cloud_syntax::cds::ast::AstNode as CdsAstNode;
                 if let Some(sf) = abap_cloud_syntax::cds::ast::SourceFile::cast(cds_parse.syntax())
                 {
+                    check_classic_cds_view_diagnostics(
+                        file_name,
+                        src.text(),
+                        &li,
+                        &u16_map,
+                        &sf,
+                        &mut diagnostics,
+                    );
                     for def in sf.definitions() {
                         let kind_label = match def.kind() {
                             CK::AbstractEntityDef => Some("CDS abstract entity"),
                             CK::CustomEntityDef => Some("CDS custom entity"),
+                            CK::TableEntityDef => Some("CDS table entity"),
+                            CK::TypeDef => Some("CDS type"),
                             CK::HierarchyDef => Some("CDS hierarchy"),
                             CK::TableFunctionDef => Some("CDS table function"),
                             CK::ScalarFunctionDef => Some("CDS scalar function"),
@@ -236,6 +250,11 @@ pub fn lower_workspace_with_tables(
         // ADT DDL Database Tables (`define table z... { ... }`, `.tabl.abap`, `.astabl`, `.tabl`)
         if is_ddic_table_file(&f.name, src.text()) {
             table_sources.push((f.name.clone(), src));
+            continue;
+        }
+
+        // Skip AFF JSON/XML metadata-only files (`.dtel.json`, `.doma.json`, `.msag.json`, `.srvb.json`, etc.)
+        if is_aff_metadata_file(&f.name, src.text()) {
             continue;
         }
 
@@ -424,7 +443,14 @@ pub fn lower_workspace_with_tables(
     let mut global_types: HashMap<String, AbapType> = HashMap::new();
     register_dmo_types(&mut global_types);
     register_table_schemas(&mut global_types, &all_extra_tables);
-    let cds_views = lower_cds_files(&cds_sources, &mut global_types, &mut diagnostics);
+    let (cds_views, table_entity_schemas) =
+        lower_cds_files_with_tables(&cds_sources, &mut global_types, &mut diagnostics);
+    for tes in table_entity_schemas {
+        register_table_schemas(&mut global_types, std::slice::from_ref(&tes));
+        if !all_extra_tables.iter().any(|t| t.name == tes.name) {
+            all_extra_tables.push(tes);
+        }
+    }
     let bdefs = lower_bdef_files(
         &bdef_sources,
         &cds_views,
@@ -779,6 +805,25 @@ pub fn lower_workspace_with_tables(
     }
 }
 
+fn is_aff_metadata_file(file_name: &str, content: &str) -> bool {
+    let low = file_name.to_ascii_lowercase();
+    let is_meta_ext = low.ends_with(".dtel.json")
+        || low.ends_with(".dtel.xml")
+        || low.ends_with(".doma.json")
+        || low.ends_with(".doma.xml")
+        || low.ends_with(".msag.json")
+        || low.ends_with(".msag.xml")
+        || low.ends_with(".srvb.json")
+        || low.ends_with(".srvb.xml")
+        || low.ends_with(".tabl.json")
+        || low.ends_with(".stru.json");
+    if !is_meta_ext {
+        return false;
+    }
+    let trimmed = content.trim_start();
+    trimmed.is_empty() || trimmed.starts_with('{') || trimmed.starts_with('<')
+}
+
 #[must_use]
 pub fn detect_cds_dialect(file_name: &str) -> Option<abap_cloud_syntax::cds::Dialect> {
     use abap_cloud_syntax::cds::Dialect;
@@ -871,6 +916,8 @@ fn sniff_acds_dialect(content: &str) -> abap_cloud_syntax::cds::Dialect {
             || low.starts_with("unmanaged")
             || low.starts_with("projection")
             || low.starts_with("abstract")
+            || low.starts_with("interface;")
+            || low.starts_with("interface ")
             || low.starts_with("extension")
             || low.starts_with("extend behavior")
             || low.starts_with("interface;")
@@ -1097,6 +1144,73 @@ fn lower_interface_block(
     }
 }
 
+/// Find the exclusive end token index of a multi-token `DEFAULT <expr>` in a `METHODS` / `EVENTS` signature.
+fn find_default_expr_end(toks: &[abap_cloud_syntax::abap::SyntaxToken], start: usize) -> usize {
+    let mut i = start;
+    let mut depth = 0usize;
+    while i < toks.len() {
+        let t = &toks[i];
+        match t.kind() {
+            K::LParen | K::LBracket => {
+                depth += 1;
+                i += 1;
+                continue;
+            }
+            K::RParen | K::RBracket => {
+                if depth == 0 {
+                    break;
+                }
+                depth -= 1;
+                i += 1;
+                continue;
+            }
+            K::Comma | K::Period if depth == 0 => break,
+            _ => {}
+        }
+        if depth == 0 && i > start {
+            let txt = t.text();
+            if txt.eq_ignore_ascii_case("IMPORTING")
+                || txt.eq_ignore_ascii_case("EXPORTING")
+                || txt.eq_ignore_ascii_case("CHANGING")
+                || txt.eq_ignore_ascii_case("RETURNING")
+                || txt.eq_ignore_ascii_case("RAISING")
+                || txt.eq_ignore_ascii_case("EXCEPTIONS")
+                || txt.eq_ignore_ascii_case("OPTIONAL")
+                || txt.eq_ignore_ascii_case("PREFERRED")
+                || txt.eq_ignore_ascii_case("TYPE")
+                || txt.eq_ignore_ascii_case("LIKE")
+                || txt.eq_ignore_ascii_case("FOR")
+                || txt.eq_ignore_ascii_case("FINAL")
+                || txt.eq_ignore_ascii_case("ABSTRACT")
+                || txt.eq_ignore_ascii_case("REDEFINITION")
+            {
+                break;
+            }
+            // Start of next parameter: `VALUE(p)` or `REFERENCE(p)` (distinct from `VALUE #( ... )`)
+            if (txt.eq_ignore_ascii_case("VALUE") || txt.eq_ignore_ascii_case("REFERENCE"))
+                && toks.get(i + 1).is_some_and(|nt| nt.kind() == K::LParen)
+            {
+                break;
+            }
+            // Start of next parameter: `<pname> TYPE|LIKE ...` or `!<pname> TYPE|LIKE ...`
+            if toks.get(i + 1).is_some_and(|nt| {
+                nt.text().eq_ignore_ascii_case("TYPE") || nt.text().eq_ignore_ascii_case("LIKE")
+            }) {
+                break;
+            }
+            if txt == "!"
+                && toks.get(i + 2).is_some_and(|nt| {
+                    nt.text().eq_ignore_ascii_case("TYPE") || nt.text().eq_ignore_ascii_case("LIKE")
+                })
+            {
+                break;
+            }
+        }
+        i += 1;
+    }
+    i
+}
+
 fn parse_event_decl_stmt(
     s: &Statement,
     is_static: bool,
@@ -1146,11 +1260,12 @@ fn parse_event_decl_stmt(
         } else if kw_at(&toks, cur, "DEFAULT") && cur + 1 < toks.len() {
             is_optional = true;
             cur += 1;
-            let mut ep = ExprParser::new(&toks[cur..cur + 1], scope);
+            let end = find_default_expr_end(&toks, cur);
+            let mut ep = ExprParser::new(&toks[cur..end], scope);
             if let Ok(e) = ep.parse_expr() {
                 default_expr = Some(e);
             }
-            cur += 1;
+            cur = end;
         }
         params.push(HirParam {
             name: pname,
@@ -2194,6 +2309,7 @@ fn parse_method_sig_stmt(
                     | "DETERMINE"
                     | "VALIDATE"
                     | "READ"
+                    | "FUNCTION"
                     | "LOCK"
                     | "PRECHECK"
                     | "AUGMENT"
@@ -2355,11 +2471,12 @@ fn parse_method_sig_stmt(
         {
             is_optional = true;
             cur += 1;
-            let mut ep = ExprParser::new(&toks[cur..cur + 1], scope);
+            let end = find_default_expr_end(&toks, cur);
+            let mut ep = ExprParser::new(&toks[cur..end], scope);
             if let Ok(e) = ep.parse_expr() {
                 default_expr = Some(e);
             }
-            cur += 1;
+            cur = end;
         }
 
         params.push(HirParam {
@@ -2453,6 +2570,7 @@ fn parse_rap_handler_method_sig(
         if kw_at(toks, i, "FOR") {
             i += 1;
             if kw_at(toks, i, "ACTION")
+                || kw_at(toks, i, "FUNCTION")
                 || kw_at(toks, i, "CREATE")
                 || kw_at(toks, i, "UPDATE")
                 || kw_at(toks, i, "DELETE")
@@ -2516,6 +2634,16 @@ fn parse_rap_handler_method_sig(
         ("MODIFY", _) if target_op == "DELETE" => Some(RapHandlerKind::Delete {
             entity: target_entity.clone(),
         }),
+        ("READ", _) if target_op == "FUNCTION" || !target_item.is_empty() => {
+            Some(RapHandlerKind::Function {
+                entity: target_entity.clone(),
+                function: target_item.clone(),
+            })
+        }
+        ("FUNCTION", _) => Some(RapHandlerKind::Function {
+            entity: target_entity.clone(),
+            function: target_item.clone(),
+        }),
         ("READ", _) if !target_assoc.is_empty() => Some(RapHandlerKind::ReadByAssoc {
             entity: target_entity.clone(),
             assoc: target_assoc.clone(),
@@ -2562,6 +2690,9 @@ fn parse_rap_handler_method_sig(
             name: target_item.clone(),
         }),
         ("NUMBERING", _) => Some(RapHandlerKind::Numbering {
+            entity: target_entity.clone(),
+        }),
+        ("GLOBAL", "FEATURES") => Some(RapHandlerKind::GlobalFeatures {
             entity: target_entity.clone(),
         }),
         ("INSTANCE", "FEATURES") => Some(RapHandlerKind::InstanceFeatures {
@@ -2643,6 +2774,12 @@ fn parse_rap_handler_method_sig(
             ))
             .or_else(|| scope.resolve_named(&format!("RAP::TABLE_FOR_KEY::{target_entity}")))
             .unwrap_or(AbapType::Any),
+        Some(RapHandlerKind::Function { function, .. }) => scope
+            .resolve_named(&format!(
+                "RAP::TABLE_FOR_FUNCTION_IMPORT::{target_entity}~{function}"
+            ))
+            .or_else(|| scope.resolve_named(&format!("RAP::TABLE_FOR_KEY::{target_entity}")))
+            .unwrap_or(AbapType::Any),
         _ => scope
             .resolve_named(&format!("RAP::TABLE_FOR_KEY::{target_entity}"))
             .unwrap_or(AbapType::Any),
@@ -2661,7 +2798,9 @@ fn parse_rap_handler_method_sig(
     if let Some(kp) = keys_param_name.or_else(|| {
         (!matches!(
             rap_handler,
-            Some(RapHandlerKind::GlobalAuthorization { .. })
+            Some(
+                RapHandlerKind::GlobalAuthorization { .. } | RapHandlerKind::GlobalFeatures { .. }
+            )
         ))
         .then(|| "KEYS".to_string())
     }) {
@@ -2709,10 +2848,28 @@ fn parse_rap_handler_method_sig(
                     "RAP::TABLE_FOR_INSTANCE_FEATURES::{target_entity}"
                 ))
                 .unwrap_or(AbapType::Any),
-            Some(RapHandlerKind::GlobalAuthorization { .. }) => scope
+            Some(
+                RapHandlerKind::GlobalAuthorization { .. } | RapHandlerKind::GlobalFeatures { .. },
+            ) => scope
                 .resolve_named(&format!(
                     "RAP::STRUCT_FOR_REQUESTED_FEATURES::{target_entity}"
                 ))
+                .unwrap_or(AbapType::Any),
+            Some(RapHandlerKind::Action { action, .. }) => scope
+                .resolve_named(&format!(
+                    "RAP::TABLE_FOR_ACTION_RESULT::{target_entity}~{action}"
+                ))
+                .or_else(|| {
+                    scope.resolve_named(&format!("RAP::TABLE_FOR_ACTION_RESULT::{target_entity}"))
+                })
+                .unwrap_or(AbapType::Any),
+            Some(RapHandlerKind::Function { function, .. }) => scope
+                .resolve_named(&format!(
+                    "RAP::TABLE_FOR_FUNCTION_RESULT::{target_entity}~{function}"
+                ))
+                .or_else(|| {
+                    scope.resolve_named(&format!("RAP::TABLE_FOR_ACTION_RESULT::{target_entity}"))
+                })
                 .unwrap_or(AbapType::Any),
             Some(RapHandlerKind::Read { .. }) => scope
                 .resolve_named(&format!("RAP::TABLE_FOR_READ_RESULT::{target_entity}"))
@@ -2966,6 +3123,82 @@ fn lower_body_items(items: &[BodyItem], ctx: &mut MethodLowerCtx<'_>) -> Vec<Hir
                     continue;
                 }
             }
+        }
+
+        // Handle `COMMIT ENTITIES` (including multi-response and multi-statement `COMMIT ENTITIES BEGIN ... . ... COMMIT ENTITIES END [OF ...].`)
+        if let BodyItem::Stmt(stmt) = &items[i]
+            && stmt.kind() == K::CommitEntitiesStmt
+        {
+            let loc = ctx.loc_of(stmt);
+            let toks = stmt.tokens();
+            let scope = TypeScope {
+                local_types: ctx.local_types,
+                class_types: ctx.class_types,
+                global_types: ctx.global_types,
+                known_classes_and_intfs: ctx.known_nominals,
+            };
+            let has_begin = toks.iter().any(|t| t.text().eq_ignore_ascii_case("BEGIN"));
+            let has_end = toks.iter().any(|t| t.text().eq_ignore_ascii_case("END"));
+
+            if has_begin && !has_end {
+                let mut combined_toks = toks;
+                let mut body_items: Vec<BodyItem> = Vec::new();
+                let mut j = i + 1;
+                while j < items.len() {
+                    if let BodyItem::Stmt(next_s) = &items[j] {
+                        let ntoks = next_s.tokens();
+                        if next_s.kind() == K::CommitEntitiesStmt
+                            && ntoks.iter().any(|t| t.text().eq_ignore_ascii_case("END"))
+                        {
+                            j += 1;
+                            break;
+                        }
+                        if ntoks
+                            .first()
+                            .is_some_and(|t| t.text().eq_ignore_ascii_case("RESPONSE"))
+                            && ntoks
+                                .get(1)
+                                .is_some_and(|t| t.text().eq_ignore_ascii_case("OF"))
+                        {
+                            combined_toks.extend(ntoks);
+                            j += 1;
+                            continue;
+                        }
+                    }
+                    body_items.push(items[j].clone());
+                    j += 1;
+                }
+                match lower_commit_entities_multi(&combined_toks, &scope) {
+                    Ok(commits) => {
+                        for eml in commits {
+                            out.push(HirStmt {
+                                kind: HirStmtKind::EmlCommit(Box::new(eml)),
+                                loc: loc.clone(),
+                            });
+                        }
+                    }
+                    Err(err) => ctx.report_err(loc, err),
+                }
+                if !body_items.is_empty() {
+                    out.extend(lower_body_items(&body_items, ctx));
+                }
+                i = j;
+                continue;
+            }
+
+            match lower_commit_entities_multi(&toks, &scope) {
+                Ok(commits) => {
+                    for eml in commits {
+                        out.push(HirStmt {
+                            kind: HirStmtKind::EmlCommit(Box::new(eml)),
+                            loc: loc.clone(),
+                        });
+                    }
+                }
+                Err(err) => ctx.report_err(loc, err),
+            }
+            i += 1;
+            continue;
         }
 
         match &items[i] {
@@ -3848,7 +4081,8 @@ fn lower_single_stmt(stmt: &Statement, ctx: &mut MethodLowerCtx<'_>) -> Option<H
             };
             let value = if is_cast_assign && !matches!(value, HirExpr::Cast { .. }) {
                 HirExpr::Cast {
-                    type_name: "OBJECT".into(),
+                    type_name: "#".into(),
+                    type_spec: None,
                     expr: Box::new(value),
                 }
             } else {
@@ -4771,23 +5005,31 @@ fn lower_read_table_stmt(
     loc: SourceLoc,
     scope: &TypeScope<'_>,
 ) -> Option<HirStmt> {
-    // `READ TABLE <table> (INDEX <idx> | WITH [TABLE] KEY k1 = v1 ...) (INTO <place> | ASSIGNING <fs> | TRANSPORTING NO FIELDS)`
+    // `READ TABLE <table> (INDEX <idx> | WITH [TABLE] KEY [<k> COMPONENTS] k1 = v1 ...) [USING KEY <k>] (INTO <place> | ASSIGNING <fs> | REFERENCE INTO <place> | TRANSPORTING NO FIELDS)`
     let mut ep = ExprParser::new(&toks[2..], scope);
     let table = ep.parse_expr().ok()?;
     let mut cur = 2 + ep.pos();
 
-    let mut lookup = TableLookup::Index(Box::new(HirExpr::Literal(
-        abap_cloud_value::AbapValue::Int4(1),
-    )));
+    let mut lookup = TableLookup::Index {
+        index: Box::new(HirExpr::Literal(abap_cloud_value::AbapValue::Int4(1))),
+        using_key: None,
+    };
+    let mut using_key: Option<String> = None;
     let mut target = ReadTarget::TransportingNoFields;
 
     while cur < toks.len() {
-        if kw_at(toks, cur, "INDEX") {
+        if kw_at(toks, cur, "USING") && kw_at(toks, cur + 1, "KEY") && cur + 2 < toks.len() {
+            using_key = Some(toks[cur + 2].text().to_ascii_uppercase());
+            cur += 3;
+        } else if kw_at(toks, cur, "INDEX") {
             cur += 1;
             let mut iep = ExprParser::new(&toks[cur..], scope);
             let idx_e = iep.parse_expr().ok()?;
             cur += iep.pos();
-            lookup = TableLookup::Index(Box::new(idx_e));
+            lookup = TableLookup::Index {
+                index: Box::new(idx_e),
+                using_key: None,
+            };
         } else if kw_at(toks, cur, "WITH") {
             cur += 1;
             if kw_at(toks, cur, "TABLE") {
@@ -4796,6 +5038,14 @@ fn lower_read_table_stmt(
             if kw_at(toks, cur, "KEY") {
                 cur += 1;
             }
+            // Optional secondary key specifier: `WITH [TABLE] KEY <sec_key> COMPONENTS f1 = v1 ...`
+            if cur + 1 < toks.len()
+                && toks[cur + 1].text() != "="
+                && kw_at(toks, cur + 1, "COMPONENTS")
+            {
+                using_key = Some(toks[cur].text().to_ascii_uppercase());
+                cur += 2;
+            }
             let mut keys = Vec::new();
             while cur < toks.len()
                 && !kw_at(toks, cur, "INTO")
@@ -4803,6 +5053,7 @@ fn lower_read_table_stmt(
                 && !kw_at(toks, cur, "REFERENCE")
                 && !kw_at(toks, cur, "TRANSPORTING")
                 && !kw_at(toks, cur, "BINARY")
+                && !kw_at(toks, cur, "USING")
             {
                 let fname = toks[cur].text().to_ascii_uppercase();
                 if toks.get(cur + 1).is_some_and(|t| t.text() == "=") {
@@ -4815,7 +5066,10 @@ fn lower_read_table_stmt(
                     cur += 1;
                 }
             }
-            lookup = TableLookup::Keys(keys);
+            lookup = TableLookup::Keys {
+                keys,
+                using_key: None,
+            };
         } else if kw_at(toks, cur, "REFERENCE") && kw_at(toks, cur + 1, "INTO") {
             cur += 2;
             let mut pep = ExprParser::new(&toks[cur..], scope);
@@ -4859,6 +5113,12 @@ fn lower_read_table_stmt(
             cur += 3;
         } else {
             cur += 1;
+        }
+    }
+
+    match &mut lookup {
+        TableLookup::Index { using_key: uk, .. } | TableLookup::Keys { using_key: uk, .. } => {
+            *uk = using_key;
         }
     }
 
@@ -4948,7 +5208,7 @@ fn lower_delete_table_stmt(
     loc: SourceLoc,
     scope: &TypeScope<'_>,
 ) -> Option<HirStmt> {
-    // `DELETE [ADJACENT] DUPLICATES FROM <itab> [USING KEY <k>] [COMPARING ALL FIELDS | f1 f2 ...]`
+    // `DELETE [ADJACENT] DUPLICATES FROM <itab> [USING KEY <k>] [COMPARING ALL FIELDS | f1 f2 ...] [USING KEY <k>]`
     let is_adj =
         kw_at(toks, 1, "ADJACENT") && kw_at(toks, 2, "DUPLICATES") && kw_at(toks, 3, "FROM");
     let is_non_adj = kw_at(toks, 1, "DUPLICATES") && kw_at(toks, 2, "FROM");
@@ -4957,26 +5217,40 @@ fn lower_delete_table_stmt(
         let mut tep = ExprParser::new(&toks[start..], scope);
         let table = tep.parse_place().ok()?;
         let mut cur = start + tep.pos();
-        if kw_at(toks, cur, "USING") && kw_at(toks, cur + 1, "KEY") {
-            cur += 3;
-        }
+        let mut using_key = None;
         let mut fields = Vec::new();
         let mut all_fields = false;
-        if kw_at(toks, cur, "COMPARING") {
-            cur += 1;
-            if kw_at(toks, cur, "ALL") && kw_at(toks, cur + 1, "FIELDS") {
-                all_fields = true;
-            } else {
-                while cur < toks.len() && !kw_at(toks, cur, "USING") {
-                    fields.push(toks[cur].text().to_ascii_uppercase());
-                    cur += 1;
+        while cur < toks.len() {
+            if kw_at(toks, cur, "USING") && kw_at(toks, cur + 1, "KEY") && cur + 2 < toks.len() {
+                using_key = Some(toks[cur + 2].text().to_ascii_uppercase());
+                cur += 3;
+            } else if kw_at(toks, cur, "COMPARING") {
+                cur += 1;
+                if kw_at(toks, cur, "ALL") && kw_at(toks, cur + 1, "FIELDS") {
+                    all_fields = true;
+                    cur += 2;
+                } else {
+                    while cur < toks.len() && !kw_at(toks, cur, "USING") {
+                        fields.push(toks[cur].text().to_ascii_uppercase());
+                        cur += 1;
+                    }
                 }
+            } else {
+                cur += 1;
             }
         }
         let selector = if is_adj {
-            DeleteSelector::AdjacentDuplicates(fields)
+            DeleteSelector::AdjacentDuplicates {
+                fields,
+                all_fields,
+                using_key,
+            }
         } else {
-            DeleteSelector::Duplicates { fields, all_fields }
+            DeleteSelector::Duplicates {
+                fields,
+                all_fields,
+                using_key,
+            }
         };
         return Some(HirStmt {
             kind: HirStmtKind::DeleteTable { table, selector },
@@ -4984,7 +5258,7 @@ fn lower_delete_table_stmt(
         });
     }
 
-    // `DELETE <itab> INDEX <idx> | WHERE <cond>`
+    // `DELETE [TABLE] <itab> [USING KEY <k>] (INDEX <idx> | FROM <f> [TO <t>] | WHERE <cond> | WITH TABLE KEY [<k> COMPONENTS] f1 = v1 ...) [USING KEY <k>]`
     let mut cur = 1;
     if kw_at(toks, cur, "TABLE") {
         cur += 1;
@@ -4993,24 +5267,82 @@ fn lower_delete_table_stmt(
     let table = tep.parse_place().ok()?;
     cur += tep.pos();
 
+    let mut using_key = None;
+    if kw_at(toks, cur, "USING") && kw_at(toks, cur + 1, "KEY") && cur + 2 < toks.len() {
+        using_key = Some(toks[cur + 2].text().to_ascii_uppercase());
+        cur += 3;
+    }
+
     if kw_at(toks, cur, "INDEX") {
-        let mut iep = ExprParser::new(&toks[cur + 1..], scope);
+        cur += 1;
+        let mut iep = ExprParser::new(&toks[cur..], scope);
         let idx = iep.parse_expr().ok()?;
+        cur += iep.pos();
+        if kw_at(toks, cur, "USING") && kw_at(toks, cur + 1, "KEY") && cur + 2 < toks.len() {
+            using_key = Some(toks[cur + 2].text().to_ascii_uppercase());
+        }
         return Some(HirStmt {
             kind: HirStmtKind::DeleteTable {
                 table,
-                selector: DeleteSelector::Index(idx),
+                selector: DeleteSelector::Index {
+                    index: idx,
+                    using_key,
+                },
+            },
+            loc,
+        });
+    }
+    if kw_at(toks, cur, "WITH") {
+        cur += 1;
+        if kw_at(toks, cur, "TABLE") {
+            cur += 1;
+        }
+        if kw_at(toks, cur, "KEY") {
+            cur += 1;
+        }
+        if cur + 1 < toks.len() && toks[cur + 1].text() != "=" && kw_at(toks, cur + 1, "COMPONENTS")
+        {
+            using_key = Some(toks[cur].text().to_ascii_uppercase());
+            cur += 2;
+        }
+        let mut keys = Vec::new();
+        while cur < toks.len() && !kw_at(toks, cur, "USING") {
+            let fname = toks[cur].text().to_ascii_uppercase();
+            if toks.get(cur + 1).is_some_and(|t| t.text() == "=") {
+                cur += 2;
+                let mut kep = ExprParser::new(&toks[cur..], scope);
+                let kv = kep.parse_expr().ok()?;
+                cur += kep.pos();
+                keys.push((fname, kv));
+            } else {
+                cur += 1;
+            }
+        }
+        if kw_at(toks, cur, "USING") && kw_at(toks, cur + 1, "KEY") && cur + 2 < toks.len() {
+            using_key = Some(toks[cur + 2].text().to_ascii_uppercase());
+        }
+        return Some(HirStmt {
+            kind: HirStmtKind::DeleteTable {
+                table,
+                selector: DeleteSelector::TableKey { keys, using_key },
             },
             loc,
         });
     }
     if kw_at(toks, cur, "WHERE") {
-        let mut wep = ExprParser::new(&toks[cur + 1..], scope);
+        let where_end = find_top_level_kw(toks, cur + 1, "USING").unwrap_or(toks.len());
+        let mut wep = ExprParser::new(&toks[cur + 1..where_end], scope);
         let cond = wep.parse_cond().ok()?;
+        if where_end + 2 < toks.len()
+            && kw_at(toks, where_end, "USING")
+            && kw_at(toks, where_end + 1, "KEY")
+        {
+            using_key = Some(toks[where_end + 2].text().to_ascii_uppercase());
+        }
         return Some(HirStmt {
             kind: HirStmtKind::DeleteTable {
                 table,
-                selector: DeleteSelector::Where(cond),
+                selector: DeleteSelector::Where { cond, using_key },
             },
             loc,
         });
@@ -5031,6 +5363,12 @@ fn lower_delete_table_stmt(
                 let te = tep.parse_expr().ok()?;
                 to = Some(te);
                 cur += tep.pos();
+            } else if kw_at(toks, cur, "USING")
+                && kw_at(toks, cur + 1, "KEY")
+                && cur + 2 < toks.len()
+            {
+                using_key = Some(toks[cur + 2].text().to_ascii_uppercase());
+                cur += 3;
             } else {
                 break;
             }
@@ -5038,7 +5376,11 @@ fn lower_delete_table_stmt(
         return Some(HirStmt {
             kind: HirStmtKind::DeleteTable {
                 table,
-                selector: DeleteSelector::Range { from, to },
+                selector: DeleteSelector::Range {
+                    from,
+                    to,
+                    using_key,
+                },
             },
             loc,
         });

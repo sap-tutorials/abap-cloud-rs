@@ -17,6 +17,54 @@ use serde::{Deserialize, Serialize};
 
 use crate::diagnostics::CloudDiagnostic;
 
+/// `@Metadata.layer` precedence rank for DDLX metadata extensions.
+/// Higher variants override lower variants: `#CUSTOMER` > `#PARTNER` > `#INDUSTRY` > `#LOCALIZATION` > `#CORE`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default, Serialize, Deserialize)]
+#[serde(rename_all = "UPPERCASE")]
+pub enum MetadataLayer {
+    #[default]
+    Core = 1,
+    Localization = 2,
+    Industry = 3,
+    Partner = 4,
+    Customer = 5,
+}
+
+impl MetadataLayer {
+    #[must_use]
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw
+            .trim()
+            .trim_start_matches('#')
+            .to_ascii_uppercase()
+            .as_str()
+        {
+            "CORE" => Some(Self::Core),
+            "LOCALIZATION" => Some(Self::Localization),
+            "INDUSTRY" => Some(Self::Industry),
+            "PARTNER" => Some(Self::Partner),
+            "CUSTOMER" => Some(Self::Customer),
+            _ => None,
+        }
+    }
+}
+
+/// Structured `@Consumption.filter.*` annotation metadata on a CDS element.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConsumptionFilterDef {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub selection_type: Option<String>,
+    #[serde(default)]
+    pub mandatory: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub multiple_selections: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub default_value: Option<String>,
+    #[serde(default)]
+    pub hidden: bool,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UiHeaderInfo {
@@ -98,6 +146,12 @@ pub struct UiFieldAnnotation {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub currency_code_field: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub unit_of_measure_field: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub aggregation_default: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub consumption_filter: Option<ConsumptionFilterDef>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub value_help: Option<ValueHelpDef>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub large_object: Option<LargeObjectDef>,
@@ -107,6 +161,8 @@ pub struct UiFieldAnnotation {
     pub line_item_actions: Vec<UiActionAnnotation>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub identification_actions: Vec<UiActionAnnotation>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub raw_annotations: HashMap<String, String>,
 }
 
 /// Merged Fiori UI & Semantic metadata for a CDS View Entity (combining base `DDLS`,
@@ -120,6 +176,12 @@ pub struct EntityUiMetadata {
     pub label: Option<String>,
     #[serde(default)]
     pub searchable: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub metadata_layer: Option<MetadataLayer>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub analytics_query: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub analytics_data_category: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub semantic_keys: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -128,6 +190,8 @@ pub struct EntityUiMetadata {
     pub facets: Vec<UiFacetDef>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub fields: Vec<UiFieldAnnotation>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub raw_annotations: HashMap<String, String>,
 }
 
 impl EntityUiMetadata {
@@ -148,8 +212,17 @@ impl EntityUiMetadata {
         if other.label.is_some() {
             self.label = other.label.clone();
         }
-        if other.searchable {
-            self.searchable = true;
+        if other.searchable || other.raw_annotations.contains_key("SEARCH.SEARCHABLE") {
+            self.searchable = other.searchable;
+        }
+        if other.metadata_layer.is_some() {
+            self.metadata_layer = other.metadata_layer;
+        }
+        if other.analytics_query.is_some() {
+            self.analytics_query = other.analytics_query;
+        }
+        if other.analytics_data_category.is_some() {
+            self.analytics_data_category = other.analytics_data_category.clone();
         }
         if !other.semantic_keys.is_empty() {
             self.semantic_keys = other.semantic_keys.clone();
@@ -173,9 +246,14 @@ impl EntityUiMetadata {
             }
         }
         for fac in &other.facets {
-            if !self.facets.iter().any(|f| f.id == fac.id) {
+            if let Some(existing) = self.facets.iter_mut().find(|f| f.id == fac.id) {
+                *existing = fac.clone();
+            } else {
                 self.facets.push(fac.clone());
             }
+        }
+        for (k, v) in &other.raw_annotations {
+            self.raw_annotations.insert(k.clone(), v.clone());
         }
         for of in &other.fields {
             let df = self.field_mut(&of.field_name);
@@ -194,8 +272,8 @@ impl EntityUiMetadata {
             if of.selection_field_position.is_some() {
                 df.selection_field_position = of.selection_field_position;
             }
-            if of.hidden {
-                df.hidden = true;
+            if of.hidden || of.raw_annotations.contains_key("UI.HIDDEN") {
+                df.hidden = of.hidden;
             }
             if of.text_element.is_some() {
                 df.text_element = of.text_element.clone();
@@ -206,32 +284,69 @@ impl EntityUiMetadata {
             if of.currency_code_field.is_some() {
                 df.currency_code_field = of.currency_code_field.clone();
             }
+            if of.unit_of_measure_field.is_some() {
+                df.unit_of_measure_field = of.unit_of_measure_field.clone();
+            }
+            if of.aggregation_default.is_some() {
+                df.aggregation_default = of.aggregation_default.clone();
+            }
+            if let Some(cf) = &of.consumption_filter {
+                let dst = df
+                    .consumption_filter
+                    .get_or_insert_with(ConsumptionFilterDef::default);
+                if cf.selection_type.is_some() {
+                    dst.selection_type = cf.selection_type.clone();
+                }
+                if cf.mandatory {
+                    dst.mandatory = true;
+                }
+                if cf.multiple_selections.is_some() {
+                    dst.multiple_selections = cf.multiple_selections;
+                }
+                if cf.default_value.is_some() {
+                    dst.default_value = cf.default_value.clone();
+                }
+                if cf.hidden {
+                    dst.hidden = true;
+                }
+            }
             if of.value_help.is_some() {
                 df.value_help = of.value_help.clone();
             }
             if of.large_object.is_some() {
                 df.large_object = of.large_object.clone();
             }
-            if of.default_search_element {
-                df.default_search_element = true;
+            if of.default_search_element
+                || of
+                    .raw_annotations
+                    .contains_key("SEARCH.DEFAULTSEARCHELEMENT")
+            {
+                df.default_search_element = of.default_search_element;
             }
             for act in &of.line_item_actions {
-                if !df
+                if let Some(existing) = df
                     .line_item_actions
-                    .iter()
-                    .any(|a| a.data_action.eq_ignore_ascii_case(&act.data_action))
+                    .iter_mut()
+                    .find(|a| a.data_action.eq_ignore_ascii_case(&act.data_action))
                 {
+                    *existing = act.clone();
+                } else {
                     df.line_item_actions.push(act.clone());
                 }
             }
             for act in &of.identification_actions {
-                if !df
+                if let Some(existing) = df
                     .identification_actions
-                    .iter()
-                    .any(|a| a.data_action.eq_ignore_ascii_case(&act.data_action))
+                    .iter_mut()
+                    .find(|a| a.data_action.eq_ignore_ascii_case(&act.data_action))
                 {
+                    *existing = act.clone();
+                } else {
                     df.identification_actions.push(act.clone());
                 }
+            }
+            for (k, v) in &of.raw_annotations {
+                df.raw_annotations.insert(k.clone(), v.clone());
             }
         }
     }
@@ -246,7 +361,7 @@ pub fn lower_ui_metadata(
 ) -> HashMap<String, EntityUiMetadata> {
     let mut map: HashMap<String, EntityUiMetadata> = HashMap::new();
 
-    // Pass 1: Extract annotations directly from `DDLS` view entities
+    // Pass 1: Extract annotations directly from `DDLS` entities
     for (_file_name, src) in cds_sources {
         let parse = abap_cloud_syntax::cds::parse(src, abap_cloud_syntax::cds::Dialect::Ddls);
         let Some(sf) = SourceFile::cast(parse.syntax()) else {
@@ -254,7 +369,10 @@ pub fn lower_ui_metadata(
         };
         let file_annots: Vec<Annotation> = sf.annotations().collect();
         for def in sf.definitions() {
-            if !matches!(def.kind(), K::ViewEntityDef | K::ViewDef) {
+            if !matches!(
+                def.kind(),
+                K::ViewEntityDef | K::ViewDef | K::TableEntityDef | K::CustomEntityDef
+            ) {
                 continue;
             }
             let Some(raw_name) = def.name() else {
@@ -278,21 +396,31 @@ pub fn lower_ui_metadata(
         }
     }
 
-    // Inherit base view semantic/UI annotations (e.g. `@Semantics.amount.currencyCode`, `@Semantics.largeObject`)
-    // onto `AS PROJECTION ON <BaseView>` views before applying `DDLX` overlays!
-    let base_snapshot = map.clone();
-    for (proj_name, base_name) in projection_bases {
-        if let Some(base_meta) = base_snapshot.get(base_name) {
-            let mut merged = base_meta.clone();
-            merged.entity_name = proj_name.clone();
-            if let Some(proj_own) = map.get(proj_name) {
-                merged.merge_from(proj_own);
+    // Inherit base view semantic/UI/raw annotations (e.g. `@Semantics.amount.currencyCode`,
+    // `@Semantics.quantity.unitOfMeasure`, `@Semantics.largeObject`, `raw_annotations`) onto
+    // `AS PROJECTION ON <BaseView>` views (iteratively for multi-level projection chains!)
+    // before applying `DDLX` overlays!
+    let own_snapshot = map.clone();
+    let max_depth = projection_bases.len().clamp(1, 8);
+    for _ in 0..max_depth {
+        let prev = map.clone();
+        for (proj_name, base_name) in projection_bases {
+            if let Some(base_meta) = prev.get(base_name) {
+                let mut merged = base_meta.clone();
+                merged.entity_name = proj_name.clone();
+                if let Some(proj_own) = own_snapshot.get(proj_name) {
+                    merged.merge_from(proj_own);
+                }
+                map.insert(proj_name.clone(), merged);
             }
-            map.insert(proj_name.clone(), merged);
         }
     }
 
-    // Pass 2: Overlay `DDLX` (`ANNOTATE VIEW <Target> WITH { ... }`) metadata extensions
+    // Pass 2: Collect all `DDLX` (`ANNOTATE VIEW/ENTITY <Target> WITH { ... }`) overlays,
+    // sort by `@Metadata.layer` precedence (`#CORE` < `#LOCALIZATION` < `#INDUSTRY` < `#PARTNER` < `#CUSTOMER`),
+    // and merge from lowest to highest layer so higher layers win!
+    let mut ddlx_overlays: Vec<(MetadataLayer, usize, String, EntityUiMetadata)> = Vec::new();
+    let mut seq = 0usize;
     for (_file_name, src) in ddlx_sources {
         let parse = abap_cloud_syntax::cds::parse(src, abap_cloud_syntax::cds::Dialect::Ddlx);
         let Some(sf) = SourceFile::cast(parse.syntax()) else {
@@ -320,13 +448,20 @@ pub fn lower_ui_metadata(
             apply_header_annotations(&mut overlay, &def_annots);
             extract_elements_from_definition(&mut overlay, &def);
 
-            map.entry(target_up.clone())
-                .or_insert_with(|| EntityUiMetadata {
-                    entity_name: target_up,
-                    ..Default::default()
-                })
-                .merge_from(&overlay);
+            let layer = overlay.metadata_layer.unwrap_or_default();
+            ddlx_overlays.push((layer, seq, target_up, overlay));
+            seq += 1;
         }
+    }
+
+    ddlx_overlays.sort_by_key(|(layer, idx, _, _)| (*layer, *idx));
+    for (_layer, _idx, target_up, overlay) in ddlx_overlays {
+        map.entry(target_up.clone())
+            .or_insert_with(|| EntityUiMetadata {
+                entity_name: target_up,
+                ..Default::default()
+            })
+            .merge_from(&overlay);
     }
 
     // Sort facets by position
@@ -462,25 +597,73 @@ impl AnnotVal {
     }
 }
 
-fn parse_annotation_entry(an: &Annotation) -> Option<(String, AnnotVal)> {
+fn parse_annotation_raw(an: &Annotation) -> Option<(String, String, Option<AnnotVal>)> {
     let raw = an.syntax().text().to_string();
     let stripped = strip_line_and_block_comments(&raw);
-    let s = stripped.trim().strip_prefix('@')?;
-    let (key_part, val_part) = s.split_once(':')?;
-    let key = key_part.trim().to_ascii_uppercase();
-    let val = parse_annot_value(val_part.trim())?;
-    Some((key, val))
+    let trimmed = stripped.trim();
+    let s = trimmed
+        .strip_prefix("@<")
+        .or_else(|| trimmed.strip_prefix('@'))?;
+    if let Some((key_part, val_part)) = s.split_once(':') {
+        let key = key_part.trim().to_ascii_uppercase();
+        let val_trimmed = val_part.trim().to_string();
+        let val = parse_annot_value(&val_trimmed);
+        Some((key, val_trimmed, val))
+    } else {
+        let key = s.trim().to_ascii_uppercase();
+        if key.is_empty() {
+            None
+        } else {
+            Some((key, "true".into(), Some(AnnotVal::Bool(true))))
+        }
+    }
 }
 
 fn apply_header_annotations(meta: &mut EntityUiMetadata, annots: &[Annotation]) {
     for an in annots {
-        let Some((key, val)) = parse_annotation_entry(an) else {
+        let Some((key, raw_val, opt_val)) = parse_annotation_raw(an) else {
+            continue;
+        };
+        meta.raw_annotations.insert(key.clone(), raw_val);
+        let Some(val) = opt_val else {
             continue;
         };
         match key.as_str() {
             "ENDUSERTEXT.LABEL" => {
                 if let Some(s) = val.as_str() {
                     meta.label = Some(s.to_string());
+                }
+            }
+            "METADATA.LAYER" => {
+                if let Some(s) = val.as_str()
+                    && let Some(layer) = MetadataLayer::parse(s)
+                {
+                    meta.metadata_layer = Some(layer);
+                }
+            }
+            "METADATA" => {
+                if let Some(s) = val.get("layer").and_then(AnnotVal::as_str)
+                    && let Some(layer) = MetadataLayer::parse(s)
+                {
+                    meta.metadata_layer = Some(layer);
+                }
+            }
+            "ANALYTICS.QUERY" => {
+                if let Some(b) = val.as_bool() {
+                    meta.analytics_query = Some(b);
+                }
+            }
+            "ANALYTICS.DATACATEGORY" => {
+                if let Some(s) = val.as_str() {
+                    meta.analytics_data_category = Some(s.to_ascii_uppercase());
+                }
+            }
+            "ANALYTICS" => {
+                if let Some(b) = val.get("query").and_then(AnnotVal::as_bool) {
+                    meta.analytics_query = Some(b);
+                }
+                if let Some(s) = val.get("dataCategory").and_then(AnnotVal::as_str) {
+                    meta.analytics_data_category = Some(s.to_ascii_uppercase());
                 }
             }
             "SEARCH.SEARCHABLE" => {
@@ -552,7 +735,13 @@ fn apply_header_info_obj(meta: &mut EntityUiMetadata, obj: &AnnotVal) {
 
 fn apply_element_annotations(meta: &mut EntityUiMetadata, field_name: &str, annots: &[Annotation]) {
     for an in annots {
-        let Some((key, val)) = parse_annotation_entry(an) else {
+        let Some((key, raw_val, opt_val)) = parse_annotation_raw(an) else {
+            continue;
+        };
+        meta.field_mut(field_name)
+            .raw_annotations
+            .insert(key.clone(), raw_val);
+        let Some(val) = opt_val else {
             continue;
         };
         match key.as_str() {
@@ -609,6 +798,7 @@ fn apply_element_annotations(meta: &mut EntityUiMetadata, field_name: &str, anno
                 }
                 if let Some(h) = val.get("hidden").and_then(AnnotVal::as_bool) {
                     f.hidden = h;
+                    f.raw_annotations.insert("UI.HIDDEN".into(), h.to_string());
                 }
                 if let Some(ta) = val.get("textArrangement").and_then(AnnotVal::as_str) {
                     f.text_arrangement = Some(ta.to_string());
@@ -628,17 +818,48 @@ fn apply_element_annotations(meta: &mut EntityUiMetadata, field_name: &str, anno
                 }
             }
             "OBJECTMODEL.TEXT.ELEMENT" => {
-                if let Some(arr) = val.as_array()
-                    && let Some(first) = arr.first().and_then(AnnotVal::as_str)
-                {
-                    meta.field_mut(field_name).text_element = Some(first.to_string());
-                } else if let Some(s) = val.as_str() {
-                    meta.field_mut(field_name).text_element = Some(s.to_string());
+                apply_text_element_val(meta.field_mut(field_name), &val);
+            }
+            "OBJECTMODEL" => {
+                if let Some(te) = val.get("text").and_then(|t| t.get("element")) {
+                    apply_text_element_val(meta.field_mut(field_name), te);
                 }
             }
             "SEMANTICS.AMOUNT.CURRENCYCODE" => {
                 if let Some(s) = val.as_str() {
                     meta.field_mut(field_name).currency_code_field = Some(s.to_string());
+                }
+            }
+            "SEMANTICS.QUANTITY.UNITOFMEASURE" => {
+                if let Some(s) = val.as_str() {
+                    meta.field_mut(field_name).unit_of_measure_field = Some(s.to_string());
+                }
+            }
+            "SEMANTICS" => {
+                let f = meta.field_mut(field_name);
+                if let Some(cc) = val
+                    .get("amount")
+                    .and_then(|a| a.get("currencyCode"))
+                    .and_then(AnnotVal::as_str)
+                {
+                    f.currency_code_field = Some(cc.to_string());
+                }
+                if let Some(uom) = val
+                    .get("quantity")
+                    .and_then(|q| q.get("unitOfMeasure"))
+                    .and_then(AnnotVal::as_str)
+                {
+                    f.unit_of_measure_field = Some(uom.to_string());
+                }
+            }
+            "AGGREGATION.DEFAULT" => {
+                if let Some(s) = val.as_str() {
+                    meta.field_mut(field_name).aggregation_default = Some(s.to_ascii_uppercase());
+                }
+            }
+            "AGGREGATION" => {
+                if let Some(s) = val.get("default").and_then(AnnotVal::as_str) {
+                    meta.field_mut(field_name).aggregation_default = Some(s.to_ascii_uppercase());
                 }
             }
             "SEMANTICS.LARGEOBJECT" => {
@@ -664,20 +885,47 @@ fn apply_element_annotations(meta: &mut EntityUiMetadata, field_name: &str, anno
                 meta.field_mut(field_name).large_object = Some(lo);
             }
             "CONSUMPTION.VALUEHELPDEFINITION" => {
-                let first = val.as_array().and_then(|a| a.first()).unwrap_or(&val);
-                if let Some(ent_obj) = first.get("entity")
-                    && let Some(ename) = ent_obj.get("name").and_then(AnnotVal::as_str)
-                    && let Some(elem) = ent_obj.get("element").and_then(AnnotVal::as_str)
-                {
-                    let ufv = first
-                        .get("useForValidation")
-                        .and_then(AnnotVal::as_bool)
-                        .unwrap_or(false);
-                    meta.field_mut(field_name).value_help = Some(ValueHelpDef {
-                        entity_name: ename.to_string(),
-                        element: elem.to_string(),
-                        use_for_validation: ufv,
-                    });
+                apply_value_help_val(meta.field_mut(field_name), &val);
+            }
+            "CONSUMPTION.FILTER" => {
+                apply_consumption_filter_obj(meta.field_mut(field_name), &val);
+            }
+            "CONSUMPTION" => {
+                let f = meta.field_mut(field_name);
+                if let Some(vh) = val.get("valueHelpDefinition") {
+                    apply_value_help_val(f, vh);
+                }
+                if let Some(flt) = val.get("filter") {
+                    apply_consumption_filter_obj(f, flt);
+                }
+            }
+            _ if key.starts_with("CONSUMPTION.FILTER.") => {
+                let sub = &key["CONSUMPTION.FILTER.".len()..];
+                let dst = meta
+                    .field_mut(field_name)
+                    .consumption_filter
+                    .get_or_insert_with(ConsumptionFilterDef::default);
+                match sub {
+                    "SELECTIONTYPE" => {
+                        dst.selection_type = val.as_str().map(str::to_ascii_uppercase);
+                    }
+                    "MANDATORY" => {
+                        if let Some(b) = val.as_bool() {
+                            dst.mandatory = b;
+                        }
+                    }
+                    "MULTIPLESELECTIONS" => {
+                        dst.multiple_selections = val.as_bool();
+                    }
+                    "DEFAULTVALUE" => {
+                        dst.default_value = val.as_str().map(str::to_string);
+                    }
+                    "HIDDEN" => {
+                        if let Some(b) = val.as_bool() {
+                            dst.hidden = b;
+                        }
+                    }
+                    _ => {}
                 }
             }
             "SEARCH.DEFAULTSEARCHELEMENT" => {
@@ -687,6 +935,55 @@ fn apply_element_annotations(meta: &mut EntityUiMetadata, field_name: &str, anno
             }
             _ => {}
         }
+    }
+}
+
+fn apply_text_element_val(f: &mut UiFieldAnnotation, val: &AnnotVal) {
+    if let Some(arr) = val.as_array()
+        && let Some(first) = arr.first().and_then(AnnotVal::as_str)
+    {
+        f.text_element = Some(first.to_string());
+    } else if let Some(s) = val.as_str() {
+        f.text_element = Some(s.to_string());
+    }
+}
+
+fn apply_value_help_val(f: &mut UiFieldAnnotation, val: &AnnotVal) {
+    let first = val.as_array().and_then(|a| a.first()).unwrap_or(val);
+    if let Some(ent_obj) = first.get("entity")
+        && let Some(ename) = ent_obj.get("name").and_then(AnnotVal::as_str)
+        && let Some(elem) = ent_obj.get("element").and_then(AnnotVal::as_str)
+    {
+        let ufv = first
+            .get("useForValidation")
+            .and_then(AnnotVal::as_bool)
+            .unwrap_or(false);
+        f.value_help = Some(ValueHelpDef {
+            entity_name: ename.to_string(),
+            element: elem.to_string(),
+            use_for_validation: ufv,
+        });
+    }
+}
+
+fn apply_consumption_filter_obj(f: &mut UiFieldAnnotation, val: &AnnotVal) {
+    let dst = f
+        .consumption_filter
+        .get_or_insert_with(ConsumptionFilterDef::default);
+    if let Some(s) = val.get("selectionType").and_then(AnnotVal::as_str) {
+        dst.selection_type = Some(s.to_ascii_uppercase());
+    }
+    if let Some(b) = val.get("mandatory").and_then(AnnotVal::as_bool) {
+        dst.mandatory = b;
+    }
+    if let Some(b) = val.get("multipleSelections").and_then(AnnotVal::as_bool) {
+        dst.multiple_selections = Some(b);
+    }
+    if let Some(s) = val.get("defaultValue").and_then(AnnotVal::as_str) {
+        dst.default_value = Some(s.to_string());
+    }
+    if let Some(b) = val.get("hidden").and_then(AnnotVal::as_bool) {
+        dst.hidden = b;
     }
 }
 
@@ -1010,4 +1307,138 @@ fn extract_projection_target(proj_node: &SyntaxNode) -> Option<String> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ddlx_metadata_layer_precedence_and_expanded_annotations_and_projection_propagation() {
+        let base_ddls = (
+            "zi_sales.ddls.asddls".to_string(),
+            SourceText::from_normalized(
+                r#"
+@EndUserText.label: 'Base Sales Cube'
+@Analytics.dataCategory: #CUBE
+@Analytics.query: true
+@Custom.owner: 'TeamA'
+define view entity ZI_SALES
+  as select from /dmo/travel
+{
+  @Semantics.quantity.unitOfMeasure: 'WeightUnit'
+  @Aggregation.default: #SUM
+  @ObjectModel.text.element: ['Description']
+  @Consumption.filter.selectionType: #INTERVAL
+  @Consumption.filter.mandatory: true
+  @Consumption.filter.multipleSelections: false
+  @Consumption.filter.defaultValue: '10'
+  @Custom.fieldTag: 'BASE_TAG'
+  key travel_id     as TravelId,
+      currency_code as WeightUnit,
+      description   as Description
+}
+"#,
+            ),
+        );
+        let proj_ddls = (
+            "zc_sales.ddls.asddls".to_string(),
+            SourceText::from_normalized(
+                r#"
+@EndUserText.label: 'Sales Projection'
+define view entity ZC_SALES
+  as projection on ZI_SALES
+{
+  key TravelId,
+      WeightUnit,
+      Description
+}
+"#,
+            ),
+        );
+        // Supply DDLX layers deliberately OUT OF ORDER (Customer BEFORE Partner/Industry/Localization/Core!)
+        let ddlx_customer = (
+            "zc_sales_cust.ddlx.asddlx".to_string(),
+            SourceText::from_normalized(
+                r#"
+@Metadata.layer: #CUSTOMER
+annotate view ZC_SALES with {
+  @EndUserText.label: 'Customer Travel ID'
+  @UI.hidden: false
+  TravelId;
+}
+"#,
+            ),
+        );
+        let ddlx_partner = (
+            "zc_sales_part.ddlx.asddlx".to_string(),
+            SourceText::from_normalized(
+                r#"
+@Metadata.layer: #PARTNER
+annotate view ZC_SALES with {
+  @EndUserText.label: 'Partner Travel ID'
+  @UI.lineItem: [{ position: 20 }]
+  TravelId;
+}
+"#,
+            ),
+        );
+        let ddlx_core = (
+            "zc_sales_core.ddlx.asddlx".to_string(),
+            SourceText::from_normalized(
+                r#"
+@Metadata.layer: #CORE
+annotate view ZC_SALES with {
+  @EndUserText.label: 'Core Travel ID'
+  @UI.lineItem: [{ position: 10 }]
+  @UI.hidden: true
+  TravelId;
+}
+"#,
+            ),
+        );
+
+        let cds_sources = vec![base_ddls, proj_ddls];
+        let ddlx_sources = vec![ddlx_customer, ddlx_partner, ddlx_core];
+        let proj_bases = collect_projection_bases(&cds_sources);
+        let mut diags = Vec::new();
+        let meta_map = lower_ui_metadata(&cds_sources, &ddlx_sources, &proj_bases, &mut diags);
+
+        let proj_meta = meta_map.get("ZC_SALES").expect("ZC_SALES metadata");
+        // Entity-level analytics & raw annotations propagated from ZI_SALES
+        assert_eq!(proj_meta.analytics_query, Some(true));
+        assert_eq!(proj_meta.analytics_data_category.as_deref(), Some("CUBE"));
+        assert_eq!(
+            proj_meta
+                .raw_annotations
+                .get("CUSTOM.OWNER")
+                .map(String::as_str),
+            Some("'TeamA'")
+        );
+        assert_eq!(proj_meta.metadata_layer, Some(MetadataLayer::Customer));
+
+        // Element-level expanded annotations + layer precedence (#CUSTOMER > #PARTNER > #CORE)
+        let tid = proj_meta
+            .fields
+            .iter()
+            .find(|f| f.field_upper == "TRAVELID")
+            .expect("TravelId field");
+        assert_eq!(tid.label.as_deref(), Some("Customer Travel ID"));
+        assert_eq!(tid.line_item_position, Some(20)); // Partner overrode Core (10), Customer didn't override position
+        assert!(!tid.hidden); // Customer explicitly set @UI.hidden: false overriding Core's true!
+        assert_eq!(tid.unit_of_measure_field.as_deref(), Some("WeightUnit"));
+        assert_eq!(tid.aggregation_default.as_deref(), Some("SUM"));
+        assert_eq!(tid.text_element.as_deref(), Some("Description"));
+        assert_eq!(
+            tid.raw_annotations
+                .get("CUSTOM.FIELDTAG")
+                .map(String::as_str),
+            Some("'BASE_TAG'")
+        );
+        let cf = tid.consumption_filter.as_ref().expect("consumption filter");
+        assert_eq!(cf.selection_type.as_deref(), Some("INTERVAL"));
+        assert!(cf.mandatory);
+        assert_eq!(cf.multiple_selections, Some(false));
+        assert_eq!(cf.default_value.as_deref(), Some("10"));
+    }
 }
