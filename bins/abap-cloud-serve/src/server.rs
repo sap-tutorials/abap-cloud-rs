@@ -19,7 +19,9 @@ use abap_cloud_vm::{
 };
 
 use crate::outbound::AllowlistedTcpHttpTransport;
-use crate::storage::{MemoryJsonBackend, SqliteBackend, StorageBackend};
+use crate::storage::{
+    MemoryJsonBackend, SqliteBackend, StorageBackend, collect_workspace_storage_tables,
+};
 
 const MAX_REQUEST_BODY_BYTES: usize = 4 * 1024 * 1024;
 
@@ -92,13 +94,38 @@ pub fn start_server(bind_addr: &str, cfg: ServeConfig) -> Result<RunningServer, 
         }
         return Err(msg);
     }
-    let storage: Arc<dyn StorageBackend> = if let Some(hana_spec) = &cfg.hana_url {
+
+    // Auto-provision workspace `DEFINE TABLE` schemas and BDEF `persistent_table` / `draft_table`
+    // declarations into StorageBackend so RAP persistence works out-of-the-box without `--tables`!
+    let provisioned_tables = collect_workspace_storage_tables(&ws, &cfg.extra_tables);
+    let newly_synthesized = provisioned_tables.iter().any(|t| {
+        let up = t.name.trim().to_ascii_uppercase();
+        !ws.extra_tables
+            .iter()
+            .any(|s| s.name.eq_ignore_ascii_case(&up))
+    });
+    let effective_cfg = ServeConfig {
+        extra_tables: provisioned_tables,
+        ..cfg
+    };
+    let effective_ws = if newly_synthesized {
+        let all_ddic: Vec<DdicTableSchema> = effective_cfg
+            .extra_tables
+            .iter()
+            .map(ExternalTableDef::to_ddic_schema)
+            .collect();
+        lower_workspace_with_tables(&effective_cfg.files, &all_ddic)
+    } else {
+        ws
+    };
+
+    let storage: Arc<dyn StorageBackend> = if let Some(hana_spec) = &effective_cfg.hana_url {
         #[cfg(feature = "hana")]
         {
             Arc::new(crate::storage_hana::HanaBackend::connect(
                 hana_spec,
-                &cfg.extra_tables,
-                &cfg.initial_data,
+                &effective_cfg.extra_tables,
+                &effective_cfg.initial_data,
             )?)
         }
         #[cfg(not(feature = "hana"))]
@@ -109,13 +136,13 @@ pub fn start_server(bind_addr: &str, cfg: ServeConfig) -> Result<RunningServer, 
                     .into(),
             );
         }
-    } else if let Some(pg_spec) = &cfg.postgres_url {
+    } else if let Some(pg_spec) = &effective_cfg.postgres_url {
         #[cfg(feature = "postgres")]
         {
             Arc::new(crate::storage_postgres::PostgresBackend::connect(
                 pg_spec,
-                &cfg.extra_tables,
-                &cfg.initial_data,
+                &effective_cfg.extra_tables,
+                &effective_cfg.initial_data,
             )?)
         }
         #[cfg(not(feature = "postgres"))]
@@ -126,21 +153,21 @@ pub fn start_server(bind_addr: &str, cfg: ServeConfig) -> Result<RunningServer, 
                     .into(),
             );
         }
-    } else if let Some(sqlite_path) = &cfg.sqlite_path {
+    } else if let Some(sqlite_path) = &effective_cfg.sqlite_path {
         Arc::new(SqliteBackend::open(
             sqlite_path,
-            &cfg.extra_tables,
-            &cfg.initial_data,
+            &effective_cfg.extra_tables,
+            &effective_cfg.initial_data,
         )?)
     } else {
         Arc::new(MemoryJsonBackend::new(
-            &cfg.extra_tables,
-            &cfg.initial_data,
-            cfg.persist_path.clone(),
+            &effective_cfg.extra_tables,
+            &effective_cfg.initial_data,
+            effective_cfg.persist_path.clone(),
         ))
     };
 
-    let prog = compile_workspace(&ws);
+    let prog = compile_workspace(&effective_ws);
     let meta = ServerMeta {
         storage_backend: storage.backend_name().into(),
         classes: prog.class_order.clone(),
@@ -163,11 +190,11 @@ pub fn start_server(bind_addr: &str, cfg: ServeConfig) -> Result<RunningServer, 
     let (tx, rx) = mpsc::channel::<TcpStream>();
     let rx = Arc::new(Mutex::new(rx));
 
-    let num_workers = cfg.workers.clamp(1, 32);
+    let num_workers = effective_cfg.workers.clamp(1, 32);
     let mut worker_handles = Vec::with_capacity(num_workers);
     for _ in 0..num_workers {
         let w_rx = Arc::clone(&rx);
-        let w_cfg = cfg.clone();
+        let w_cfg = effective_cfg.clone();
         let w_db = Arc::clone(&storage);
         let w_counter = Arc::clone(&req_counter);
         let w_meta = Arc::clone(&meta_arc);
@@ -1213,5 +1240,149 @@ ENDCLASS.
 
         upstream.stop();
         downstream.stop();
+    }
+
+    #[test]
+    fn auto_provisions_define_table_and_bdef_persistent_and_draft_tables_in_sqlite() {
+        let tbl = r#"
+define table zsrv_ord {
+  key order_id : abap.char(10) not null;
+  customer     : abap.char(40);
+  amount       : abap.int4;
+}
+"#;
+        let cds = r#"
+@AccessControl.authorizationCheck: #NOT_REQUIRED
+define root view entity ZI_SRV_ORD as select from zsrv_ord {
+  key order_id as OrderId,
+      customer as Customer,
+      amount   as Amount
+}
+"#;
+        let bdef = r#"
+managed implementation in class zbp_srv_ord unique;
+strict ( 2 );
+with draft;
+
+define behavior for ZI_SRV_ORD alias Order
+persistent table zsrv_ord
+draft table zsrv_dord
+lock master total etag OrderId
+authorization master ( global )
+{
+  create;
+  update;
+  delete;
+  draft action Edit;
+  draft action Activate optimized;
+  draft action Discard;
+  draft action Resume;
+  draft determine action Prepare;
+  mapping for zsrv_ord {
+    OrderId  = order_id;
+    Customer = customer;
+    Amount   = amount;
+  }
+}
+"#;
+        let srvd = r#"
+define service ZUI_SRV_ORD_O4 {
+  expose ZI_SRV_ORD as Orders;
+}
+"#;
+
+        // ZERO manual `extra_tables` supplied! Both `ZSRV_ORD` and `ZSRV_DORD` must auto-provision!
+        let srv = start_server(
+            "127.0.0.1:0",
+            ServeConfig {
+                files: vec![
+                    SourceFileInput {
+                        name: "zsrv_ord.tabl.acds".into(),
+                        content: tbl.into(),
+                    },
+                    SourceFileInput {
+                        name: "zi_srv_ord.ddls.asddls".into(),
+                        content: cds.into(),
+                    },
+                    SourceFileInput {
+                        name: "zi_srv_ord.bdef.asbdef".into(),
+                        content: bdef.into(),
+                    },
+                    SourceFileInput {
+                        name: "zui_srv_ord_o4.srvd.assrvd".into(),
+                        content: srvd.into(),
+                    },
+                ],
+                extra_tables: Vec::new(),
+                initial_data: HashMap::new(),
+                persist_path: None,
+                sqlite_path: Some(PathBuf::from(":memory:")),
+                hana_url: None,
+                postgres_url: None,
+                http_class: None,
+                max_fuel: 250_000,
+                seed_dmo: false,
+                workers: 2,
+                allow_outbound: Vec::new(),
+                destinations: HashMap::new(),
+            },
+        )
+        .expect("auto-provisioned RAP OData server started");
+
+        // 1. `/_health` reports both auto-provisioned tables
+        let health = send_raw_http(srv.addr, "GET /_health HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        assert!(health.starts_with("HTTP/1.1 200 OK"), "{health}");
+        assert!(
+            health.contains("ZSRV_ORD") && health.contains("ZSRV_DORD"),
+            "expected auto-provisioned tables in /_health: {health}"
+        );
+
+        // 2. Create draft via POST (persists into auto-provisioned SQLite `ZSRV_DORD`)
+        let draft_body =
+            r#"{"orderId":"ORD1","customer":"Contoso","amount":350,"IsActiveEntity":false}"#;
+        let post_draft = send_raw_http(
+            srv.addr,
+            &format!(
+                "POST /odata/v4/ZUI_SRV_ORD_O4/Orders HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{}",
+                draft_body.len(),
+                draft_body
+            ),
+        );
+        assert!(
+            post_draft.starts_with("HTTP/1.1 201 Created"),
+            "{post_draft}"
+        );
+        assert!(post_draft.contains("Contoso"), "{post_draft}");
+
+        // 3. Separate HTTP GET sees the draft persisted across worker VMs!
+        let get_draft = send_raw_http(
+            srv.addr,
+            "GET /odata/v4/ZUI_SRV_ORD_O4/Orders HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        );
+        assert!(get_draft.starts_with("HTTP/1.1 200 OK"), "{get_draft}");
+        assert!(
+            get_draft.contains("Contoso") && get_draft.contains(r#""IsActiveEntity":false"#),
+            "{get_draft}"
+        );
+
+        // 4. Activate draft -> persists into auto-provisioned SQLite `ZSRV_ORD`!
+        let activate = send_raw_http(
+            srv.addr,
+            "POST /odata/v4/ZUI_SRV_ORD_O4/Orders(OrderId='ORD1',IsActiveEntity=false)/draftActivate HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\n\r\n{}",
+        );
+        assert!(activate.starts_with("HTTP/1.1 200 OK"), "{activate}");
+
+        // 5. Subsequent GET sees the active persisted row in SQLite!
+        let get_active = send_raw_http(
+            srv.addr,
+            "GET /odata/v4/ZUI_SRV_ORD_O4/Orders HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        );
+        assert!(get_active.starts_with("HTTP/1.1 200 OK"), "{get_active}");
+        assert!(
+            get_active.contains("Contoso") && get_active.contains(r#""IsActiveEntity":true"#),
+            "{get_active}"
+        );
+
+        srv.stop();
     }
 }
