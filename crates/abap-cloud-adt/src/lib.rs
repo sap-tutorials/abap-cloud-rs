@@ -284,6 +284,14 @@ pub fn build_adt_router(state: AdtState) -> Router {
             post(handlers::codecompletion_elementinfo_handler),
         )
         .route(
+            "/sap/bc/adt/navigation/target",
+            post(handlers::navigation_target_handler),
+        )
+        .route(
+            "/sap/bc/adt/repository/informationsystem/usageReferences",
+            post(handlers::usage_references_handler),
+        )
+        .route(
             "/sap/bc/adt/atc/customizing",
             get(handlers::atc_customizing_handler),
         )
@@ -1309,5 +1317,160 @@ mod tests {
         let ddic_xml = read_body(ddic_dp).await;
         assert!(ddic_xml.contains("<dataPreview:name>/DMO/FLIGHT</dataPreview:name>"));
         assert!(ddic_xml.contains("<dataPreview:data>LH</dataPreview:data>"));
+    }
+
+    #[tokio::test]
+    async fn s2_wt5_adt_navigation_target_and_usage_references_work() {
+        let app = test_app();
+        let cookie = establish_session(&app).await;
+
+        // 1. Discovery advertises both navigation/target and usageReferences
+        let disc = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/sap/bc/adt/core/discovery")
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(disc.status(), StatusCode::OK);
+        let disc_xml = read_body(disc).await;
+        assert!(
+            disc_xml.contains("/sap/bc/adt/navigation/target"),
+            "missing navigation/target in discovery: {disc_xml}"
+        );
+        assert!(
+            disc_xml.contains("/sap/bc/adt/repository/informationsystem/usageReferences"),
+            "missing usageReferences in discovery: {disc_xml}"
+        );
+
+        // 2. F3 Go-to-Definition from testclasses include: `zcl_demo_hello=>greet(` (line 12, 0-based col 28)
+        //    resolves to `METHOD greet.` in `/sap/bc/adt/oo/classes/zcl_demo_hello/source/main#start=14,9`
+        let nav_greet = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/sap/bc/adt/navigation/target?uri=%2Fsap%2Fbc%2Fadt%2Foo%2Fclasses%2Fzcl_demo_hello%2Fincludes%2Ftestclasses%23start%3D12%2C28")
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(nav_greet.status(), StatusCode::OK);
+        assert!(
+            nav_greet
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .contains("application/vnd.sap.adt.navigation.target.v1+xml")
+        );
+        let nav_greet_xml = read_body(nav_greet).await;
+        assert!(
+            nav_greet_xml.contains("adtcore:objectReference"),
+            "expected objectReference XML: {nav_greet_xml}"
+        );
+        assert!(
+            nav_greet_xml.contains("/sap/bc/adt/oo/classes/zcl_demo_hello/source/main#start=14,9"),
+            "expected METHOD greet location: {nav_greet_xml}"
+        );
+        assert!(nav_greet_xml.contains("adtcore:name=\"GREET\""));
+
+        // 3. F3 Go-to-Definition with unsaved editor buffer in POST body referencing CDS view `zi_demo_flight`
+        let unsaved_src = "CLASS zcl_demo_hello DEFINITION PUBLIC FINAL CREATE PUBLIC.\n  PUBLIC SECTION.\n    INTERFACES if_oo_adt_classrun.\nENDCLASS.\nCLASS zcl_demo_hello IMPLEMENTATION.\n  METHOD if_oo_adt_classrun~main.\n    SELECT FROM zi_demo_flight FIELDS CarrierId INTO TABLE @FINAL(lt_x).\n  ENDMETHOD.\nENDCLASS.\n";
+        let nav_cds = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/sap/bc/adt/navigation/target?uri=%2Fsap%2Fbc%2Fadt%2Foo%2Fclasses%2Fzcl_demo_hello%2Fsource%2Fmain%23start%3D7%2C18")
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::from(unsaved_src))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(nav_cds.status(), StatusCode::OK);
+        let nav_cds_xml = read_body(nav_cds).await;
+        assert!(
+            nav_cds_xml
+                .contains("/sap/bc/adt/ddic/ddl/sources/zi_demo_flight/source/main#start=3,"),
+            "expected CDS view navigation target: {nav_cds_xml}"
+        );
+
+        // 4. F3 Go-to-Definition on built-in `/dmo/flight` table in starter class (line 22, 0-based col 12)
+        let nav_tbl = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/sap/bc/adt/navigation/target?uri=%2Fsap%2Fbc%2Fadt%2Foo%2Fclasses%2Fzcl_demo_hello%2Fsource%2Fmain%23start%3D22%2C12")
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(nav_tbl.status(), StatusCode::OK);
+        let nav_tbl_xml = read_body(nav_tbl).await;
+        assert!(
+            nav_tbl_xml.contains("/sap/bc/adt/ddic/tables/%2fdmo%2fflight/source/main#start=1,0"),
+            "expected /DMO/FLIGHT table target: {nav_tbl_xml}"
+        );
+
+        // 5. Ctrl+Shift+G Where-Used List on `greet` -> finds references in BOTH main AND testclasses includes!
+        let refs_resp = app
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/sap/bc/adt/repository/informationsystem/usageReferences?uri=%2Fsap%2Fbc%2Fadt%2Foo%2Fclasses%2Fzcl_demo_hello%2Fsource%2Fmain%23start%3D14%2C10")
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(refs_resp.status(), StatusCode::OK);
+        assert!(
+            refs_resp
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .contains("application/vnd.sap.adt.repository.usagereferences.result.v1+xml")
+        );
+        let refs_xml = read_body(refs_resp).await;
+        assert!(
+            refs_xml.contains("<usageReferences:usageReferenceResult"),
+            "refs_xml: {refs_xml}"
+        );
+        assert!(
+            refs_xml.contains("<usageReferences:referencedObject"),
+            "refs_xml: {refs_xml}"
+        );
+        assert!(
+            refs_xml.contains("/sap/bc/adt/oo/classes/zcl_demo_hello/source/main#start=14,9"),
+            "expected definition in main: {refs_xml}"
+        );
+        assert!(
+            refs_xml.contains("/sap/bc/adt/oo/classes/zcl_demo_hello/source/main#start=19,16"),
+            "expected call in main: {refs_xml}"
+        );
+        assert!(
+            refs_xml
+                .contains("/sap/bc/adt/oo/classes/zcl_demo_hello/includes/testclasses#start=12,28"),
+            "expected call in testclasses: {refs_xml}"
+        );
+        assert!(
+            refs_xml.contains("usageInformation=\"definition\""),
+            "expected definition marker: {refs_xml}"
+        );
     }
 }

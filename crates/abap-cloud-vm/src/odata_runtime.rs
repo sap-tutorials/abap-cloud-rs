@@ -1000,6 +1000,7 @@ impl Vm<'_> {
             up_to_rows: None,
             offset: None,
             unions: Vec::new(),
+            privileged_access: false,
         };
         self.push_host_frame("__ODATA", HashMap::new(), loc.clone());
         let rel_res = self.eval_query_plan(&plan, &HashMap::new(), &loc, 0);

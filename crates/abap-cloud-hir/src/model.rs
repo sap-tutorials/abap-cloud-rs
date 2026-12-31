@@ -11,7 +11,7 @@ use crate::dmo_schema::DdicTableSchema;
 use crate::rap_ir::{
     HirEmlCommit, HirEmlGetPermissions, HirEmlModify, HirEmlRead, HirEmlSetLocks, RapBdef,
 };
-use crate::sql_ir::{CdsViewDef, DbDmlKind, HirSelect};
+use crate::sql_ir::{CdsViewDef, DbDmlKind, HirSelect, SelectIntoTarget, SqlExpr};
 use crate::srvd_dcl_lower::{DclRoleDef, ServiceDefinition};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -42,7 +42,47 @@ pub struct HirWorkspace {
     pub ui_metadata: HashMap<String, EntityUiMetadata>,
     pub extra_tables: Vec<DdicTableSchema>,
     pub global_types: HashMap<String, AbapType>,
+    pub mesh_associations: HashMap<String, Vec<MeshAssociation>>,
     pub diagnostics: Vec<CloudDiagnostic>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MeshAssociation {
+    /// Uppercase source node field name (e.g. `NODE1`).
+    pub source_node: String,
+    /// Uppercase association name (e.g. `_TO_N2`).
+    pub name: String,
+    /// Uppercase target node field name (e.g. `NODE2`).
+    pub target_node: String,
+    /// Join condition pairs `(lhs_field, rhs_field)` from `ON k1 = k2 [AND ...]`.
+    pub on_conditions: Vec<(String, String)>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MethodDefault {
+    #[default]
+    None,
+    Ignore,
+    Fail,
+}
+
+#[derive(Debug, Clone)]
+pub struct HirEventDecl {
+    pub name: String,
+    pub is_static: bool,
+    pub params: Vec<HirParam>,
+}
+
+#[derive(Debug, Clone)]
+pub struct HirInterface {
+    pub name: String,
+    pub interfaces: Vec<String>,
+    pub methods: Vec<HirMethodSig>,
+    pub attributes: Vec<HirAttrDecl>,
+    pub constants: Vec<HirAttrDecl>,
+    pub events: Vec<HirEventDecl>,
+    pub aliases: HashMap<String, String>,
+    pub types: HashMap<String, AbapType>,
 }
 
 impl HirWorkspace {
@@ -52,15 +92,6 @@ impl HirWorkspace {
             .iter()
             .any(|d| d.severity == crate::diagnostics::Severity::Error)
     }
-}
-
-#[derive(Debug, Clone)]
-pub struct HirInterface {
-    pub name: String,
-    pub methods: Vec<HirMethodSig>,
-    pub constants: Vec<HirAttrDecl>,
-    pub aliases: HashMap<String, String>,
-    pub types: HashMap<String, AbapType>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -197,6 +228,8 @@ pub struct HirMethodSig {
     pub rap_handler: Option<RapHandlerKind>,
     /// `(event_name, source_class_or_interface)` for `METHODS m FOR EVENT <evt> OF <cls>`.
     pub event_handler: Option<(String, String)>,
+    /// Interface method default behavior (`DEFAULT IGNORE` / `DEFAULT FAIL`).
+    pub default_behavior: MethodDefault,
 }
 
 #[derive(Debug, Clone)]
@@ -211,6 +244,8 @@ pub struct HirMethod {
     pub locals: Vec<HirLocalDecl>,
     pub body: Vec<HirStmt>,
     pub loc: SourceLoc,
+    /// Location of the `METHODS <name>` / `CLASS-METHODS <name>` declaration in `CLASS ... DEFINITION`.
+    pub decl_loc: Option<SourceLoc>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -237,6 +272,26 @@ pub struct CaseTypeArm {
 }
 
 #[derive(Debug, Clone)]
+pub enum AssignCast {
+    /// Implicit `CASTING` (uses declared type of target `<fs>`).
+    Implicit,
+    /// `CASTING TYPE <ty>`
+    Type(AbapType),
+    /// `CASTING LIKE <var>`
+    Like(Box<HirExpr>),
+}
+
+#[derive(Debug, Clone)]
+pub struct CorrespondingMapping {
+    pub target_field: String,
+    pub source_field: Option<String>,
+    pub default_expr: Option<HirExpr>,
+    pub nested: Vec<CorrespondingMapping>,
+    pub nested_except_all: bool,
+    pub nested_except_fields: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
 pub enum HirStmtKind {
     Declare {
         name: String,
@@ -257,6 +312,7 @@ pub enum HirStmtKind {
     AssignFieldSymbol {
         fs_name: String,
         target: HirPlace,
+        cast: Option<AssignCast>,
     },
     AssignComponent {
         component: HirExpr,
@@ -286,7 +342,11 @@ pub enum HirStmtKind {
         fs_name: String,
     },
     Expr(HirExpr),
-    Clear(HirPlace),
+    Clear {
+        target: HirPlace,
+        with_val: Option<HirExpr>,
+        byte_mode: bool,
+    },
     If {
         branches: Vec<(HirExpr, Vec<HirStmt>)>,
         else_body: Vec<HirStmt>,
@@ -475,6 +535,18 @@ pub enum HirStmtKind {
     },
     Assert(HirExpr),
     Select(Box<HirSelect>),
+    OpenCursor {
+        cursor: HirPlace,
+        select: Box<HirSelect>,
+    },
+    FetchNextCursor {
+        cursor: HirExpr,
+        target: SelectIntoTarget,
+        package_size: Option<SqlExpr>,
+    },
+    CloseCursor {
+        cursor: HirExpr,
+    },
     DbDml(Box<DbDmlKind>),
     EmlModify(Box<HirEmlModify>),
     EmlRead(Box<HirEmlRead>),
@@ -487,6 +559,32 @@ pub enum HirStmtKind {
         event: String,
         from_expr: HirExpr,
     },
+    CommitWork,
+    RollbackWork,
+    TestSeam {
+        name: String,
+        body: Vec<HirStmt>,
+    },
+    TestInjection {
+        name: String,
+        body: Vec<HirStmt>,
+    },
+    GetBit {
+        pos: HirExpr,
+        source: HirExpr,
+        target: HirPlace,
+    },
+    SetBit {
+        pos: HirExpr,
+        target: HirPlace,
+        value: Option<HirExpr>,
+    },
+    Message {
+        spec: Box<RaiseMessageSpec>,
+        into_target: Option<HirPlace>,
+    },
+    Wait(HirExpr),
+    LogPoint,
     BreakPoint,
 }
 
@@ -656,8 +754,23 @@ pub enum BinOp {
     Le,
     Gt,
     Ge,
+    Co,
+    Cn,
+    Ca,
+    Na,
     Cs,
+    Ns,
     Cp,
+    Np,
+    ByteCo,
+    ByteCn,
+    ByteCa,
+    ByteNa,
+    ByteCs,
+    ByteNs,
+    BitO,
+    BitZ,
+    BitM,
     InRange,
     NotInRange,
     And,
@@ -889,7 +1002,7 @@ pub enum HirExpr {
         source: Box<HirExpr>,
         lookup_from: Option<Box<HirExpr>>,
         using_keys: Vec<(String, String)>,
-        mappings: Vec<(String, String)>,
+        mappings: Vec<CorrespondingMapping>,
         except_all: bool,
         except_fields: Vec<String>,
         discarding_duplicates: bool,
@@ -947,5 +1060,13 @@ pub enum HirExpr {
     Let {
         bindings: Vec<(String, HirExpr)>,
         body: Box<HirExpr>,
+    },
+    MeshPath {
+        base: Box<HirExpr>,
+        assoc: String,
+        source_row: Option<Box<HirExpr>>,
+        extra_keys: Vec<(String, HirExpr)>,
+        optional: bool,
+        default: Option<Box<HirExpr>>,
     },
 }

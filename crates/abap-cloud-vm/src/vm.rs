@@ -5,12 +5,13 @@ use std::rc::Rc;
 
 use abap_cloud_hir::model::CompatibleTarget;
 use abap_cloud_hir::{
-    AssignOp, AtBreakKind, BinOp, CallReceiver, DbDmlKind, DeleteSelector, DynamicCallTarget,
-    DynamicName, ExecutionMode, HirCallArg, HirExpr, HirForClause, HirPlace, HirStmtKind,
-    HirTemplatePart, HirValueRow, IndicatorMode, InsertSource, LoopTarget, ParamKind, QueryPlan,
-    RaiseMessageSpec, ReadTarget, SelectIntoTarget, SelectItem, SourceLoc, SqlIndicatorsSpec,
-    SqlSource, SqlSourceKind, TableLookup, TemplateAlign, TemplateCase, TemplateDateFormat,
-    TemplateNumberFormat, TemplateTimeFormat, TemplateTimestampFormat, UnaryOp,
+    AssignCast, AssignOp, AtBreakKind, BinOp, CallReceiver, CorrespondingMapping, DbDmlKind,
+    DeleteSelector, DynamicCallTarget, DynamicName, ExecutionMode, HirCallArg, HirExpr,
+    HirForClause, HirPlace, HirStmtKind, HirTemplatePart, HirValueRow, IndicatorMode, InsertSource,
+    LoopTarget, MethodDefault, ParamKind, QueryPlan, RaiseMessageSpec, ReadTarget,
+    SelectIntoTarget, SelectItem, SourceLoc, SqlIndicatorsSpec, SqlSource, SqlSourceKind,
+    TableLookup, TemplateAlign, TemplateCase, TemplateDateFormat, TemplateNumberFormat,
+    TemplateTimeFormat, TemplateTimestampFormat, UnaryOp,
 };
 use abap_cloud_value::{
     AbapType, AbapValue, HeapId, ItabData, PackedDecimal, SortSpec, StructField, StructType,
@@ -100,6 +101,8 @@ pub struct UnitMethodResult {
     pub class_name: String,
     pub method_name: String,
     pub passed: bool,
+    #[serde(default)]
+    pub skipped: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub failure_message: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -166,8 +169,28 @@ enum VmSignalKind {
         expected: Option<String>,
         actual: Option<String>,
         loc: SourceLoc,
+        quit: u8,
+    },
+    UnitSkipped {
+        message: Option<String>,
+        loc: SourceLoc,
     },
     Fatal(RuntimeError),
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct SqlCursorState {
+    pub(crate) rel: crate::sql_exec::RelationResult,
+    pub(crate) offset: usize,
+    pub(crate) single_scalar_proj: bool,
+}
+
+#[derive(Debug, Clone)]
+struct UnitFailureRecord {
+    message: String,
+    expected: Option<String>,
+    actual: Option<String>,
+    loc: SourceLoc,
 }
 
 #[derive(Debug, Clone)]
@@ -235,11 +258,29 @@ struct EventSubscription {
 enum FsBinding {
     Unassigned,
     LocalVar(String),
-    TableRow { base_var: String, row_1based: usize },
-    HeapAttr { obj_id: HeapId, attr: String },
-    StaticAttr { class_name: String, attr: String },
-    DataRefVal { obj_id: HeapId },
-    StructField { base: Box<FsBinding>, field: String },
+    TableRow {
+        base_var: String,
+        row_1based: usize,
+    },
+    HeapAttr {
+        obj_id: HeapId,
+        attr: String,
+    },
+    StaticAttr {
+        class_name: String,
+        attr: String,
+    },
+    DataRefVal {
+        obj_id: HeapId,
+    },
+    StructField {
+        base: Box<FsBinding>,
+        field: String,
+    },
+    CastView {
+        base: Box<FsBinding>,
+        cast_ty: AbapType,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -386,12 +427,18 @@ pub struct Vm<'p> {
     pub(crate) outbound_transport: Option<Box<dyn crate::http_client::OutboundHttpTransport>>,
     pub(crate) pending_http_request: Option<crate::http_client::OutboundHttpRequest>,
     pub(crate) db: InMemoryDb,
+    pub(crate) sql_cursors: HashMap<i32, SqlCursorState>,
+    next_sql_cursor_id: i32,
     pub(crate) rap_buffer: RapTransactionalBuffer,
     /// Committed RAP business events flushed on `COMMIT ENTITIES`.
     pub rap_events: Vec<RapRaisedEvent>,
     /// Uncommitted RAP business events raised in the current LUW (flushed on `COMMIT`, cleared on `ROLLBACK`).
     pub(crate) rap_pending_events: Vec<RapRaisedEvent>,
     pub(crate) test_double_backups: HashMap<HeapId, HashMap<String, Vec<StructValue>>>,
+    pub(crate) test_doubles: HashMap<HeapId, crate::stdlib_classes::TestDoubleState>,
+    pub(crate) active_test_injections: HashMap<String, Chunk>,
+    pub(crate) in_unit_test: bool,
+    unit_nonfatal_failures: Vec<UnitFailureRecord>,
     pub(crate) number_range_counters: HashMap<String, i64>,
     pub(crate) rtti_types: HashMap<HeapId, AbapType>,
     data_ref_targets: HashMap<HeapId, DataRefTarget>,
@@ -471,10 +518,16 @@ impl<'p> Vm<'p> {
             outbound_transport: None,
             pending_http_request: None,
             db,
+            sql_cursors: HashMap::new(),
+            next_sql_cursor_id: 1,
             rap_buffer: RapTransactionalBuffer::default(),
             rap_events: Vec::new(),
             rap_pending_events: Vec::new(),
             test_double_backups: HashMap::new(),
+            test_doubles: HashMap::new(),
+            active_test_injections: HashMap::new(),
+            in_unit_test: false,
+            unit_nonfatal_failures: Vec::new(),
             number_range_counters: HashMap::new(),
             rtti_types: HashMap::new(),
             data_ref_targets: HashMap::new(),
@@ -654,6 +707,9 @@ impl<'p> Vm<'p> {
             ))),
             offset: None,
             unions: Vec::new(),
+            // ADT F8 Data Preview is a developer inspection tool (no PFCG user context).
+            // ABAP SQL `SELECT` and OData V4 enforce DCL unless `WITH PRIVILEGED ACCESS` / `roles: ['*']`.
+            privileged_access: true,
         };
 
         // Ensure a dummy frame exists in case a default expression needs evaluation
@@ -754,8 +810,13 @@ impl<'p> Vm<'p> {
     fn run_all_unit_tests(&mut self) -> Vec<UnitMethodResult> {
         let mut results = Vec::new();
         let test_classes = self.program.test_classes.clone();
+        self.in_unit_test = true;
+        let mut quit_all_tests = false;
 
         for tcls in test_classes {
+            if quit_all_tests {
+                break;
+            }
             let Some(cdef) = self.program.classes.get(&tcls) else {
                 continue;
             };
@@ -763,10 +824,12 @@ impl<'p> Vm<'p> {
             if self.ensure_class_initialized(&tcls, &synth_loc).is_err() {
                 continue;
             }
+            self.active_test_injections.clear();
             // Optional `CLASS_SETUP`
             if cdef.methods.contains_key("CLASS_SETUP") {
                 let _ = self.invoke_method(None, &tcls, &tcls, "CLASS_SETUP", &[], &synth_loc);
             }
+            let class_setup_injections = self.active_test_injections.clone();
 
             let test_methods: Vec<String> = cdef
                 .method_order
@@ -780,6 +843,8 @@ impl<'p> Vm<'p> {
                 .collect();
 
             for mname in test_methods {
+                self.active_test_injections = class_setup_injections.clone();
+                self.unit_nonfatal_failures.clear();
                 let Ok(inst_id) = self.instantiate_object(&tcls, &[], &synth_loc) else {
                     continue;
                 };
@@ -801,38 +866,97 @@ impl<'p> Vm<'p> {
                         &synth_loc,
                     );
                 }
+                self.active_test_injections.clear();
 
+                let mut quit_class = false;
                 match outcome {
-                    Ok(_) => results.push(UnitMethodResult {
-                        class_name: tcls.clone(),
-                        method_name: mname,
-                        passed: true,
-                        failure_message: None,
-                        expected: None,
-                        actual: None,
-                        loc: None,
-                    }),
+                    Ok(_) => {
+                        if self.unit_nonfatal_failures.is_empty() {
+                            results.push(UnitMethodResult {
+                                class_name: tcls.clone(),
+                                method_name: mname,
+                                passed: true,
+                                skipped: false,
+                                failure_message: None,
+                                expected: None,
+                                actual: None,
+                                loc: None,
+                            });
+                        } else {
+                            let failures = std::mem::take(&mut self.unit_nonfatal_failures);
+                            let combined_msg = failures
+                                .iter()
+                                .map(|f| f.message.as_str())
+                                .collect::<Vec<_>>()
+                                .join("; ");
+                            let first = &failures[0];
+                            results.push(UnitMethodResult {
+                                class_name: tcls.clone(),
+                                method_name: mname,
+                                passed: false,
+                                skipped: false,
+                                failure_message: Some(combined_msg),
+                                expected: first.expected.clone(),
+                                actual: first.actual.clone(),
+                                loc: Some(first.loc.clone()),
+                            });
+                        }
+                    }
                     Err(sig) => match *sig.0 {
+                        VmSignalKind::UnitSkipped { message, loc } => {
+                            results.push(UnitMethodResult {
+                                class_name: tcls.clone(),
+                                method_name: mname,
+                                passed: true,
+                                skipped: true,
+                                failure_message: message,
+                                expected: None,
+                                actual: None,
+                                loc: Some(loc),
+                            });
+                        }
                         VmSignalKind::UnitAssertFailed {
                             message,
                             expected,
                             actual,
                             loc,
-                        } => results.push(UnitMethodResult {
-                            class_name: tcls.clone(),
-                            method_name: mname,
-                            passed: false,
-                            failure_message: Some(message),
-                            expected,
-                            actual,
-                            loc: Some(loc),
-                        }),
+                            quit,
+                        } => {
+                            let full_msg = if self.unit_nonfatal_failures.is_empty() {
+                                message
+                            } else {
+                                let mut msgs: Vec<String> = self
+                                    .unit_nonfatal_failures
+                                    .drain(..)
+                                    .map(|f| f.message)
+                                    .collect();
+                                msgs.push(message);
+                                msgs.join("; ")
+                            };
+                            results.push(UnitMethodResult {
+                                class_name: tcls.clone(),
+                                method_name: mname,
+                                passed: false,
+                                skipped: false,
+                                failure_message: Some(full_msg),
+                                expected,
+                                actual,
+                                loc: Some(loc),
+                            });
+                            if quit == 2 {
+                                quit_class = true;
+                            } else if quit >= 3 {
+                                quit_class = true;
+                                quit_all_tests = true;
+                            }
+                        }
                         other => {
                             let rerr = self.signal_to_runtime_error(VmSignal::from(other));
                             results.push(UnitMethodResult {
                                 class_name: tcls.clone(),
                                 method_name: mname,
                                 passed: false,
+                                skipped: false,
                                 failure_message: Some(format!(
                                     "{}: {}",
                                     rerr.exception_class, rerr.message
@@ -844,13 +968,20 @@ impl<'p> Vm<'p> {
                         }
                     },
                 }
+                self.unit_nonfatal_failures.clear();
+                if quit_class {
+                    break;
+                }
             }
 
             if cdef.methods.contains_key("CLASS_TEARDOWN") {
                 let _ = self.invoke_method(None, &tcls, &tcls, "CLASS_TEARDOWN", &[], &synth_loc);
             }
+            self.active_test_injections.clear();
         }
 
+        self.in_unit_test = false;
+        self.active_test_injections.clear();
         results
     }
 
@@ -903,6 +1034,12 @@ impl<'p> Vm<'p> {
                 loc,
                 stack_trace: self.capture_stack_trace(),
             },
+            VmSignalKind::UnitSkipped { message, loc } => RuntimeError {
+                exception_class: "CX_AUNIT_SKIPPED".into(),
+                message: message.unwrap_or_else(|| "Unit test skipped".into()),
+                loc,
+                stack_trace: self.capture_stack_trace(),
+            },
             VmSignalKind::BeforeUnwindDone { result, .. } => match result {
                 Err(inner) => self.signal_to_runtime_error(inner),
                 Ok(_) => RuntimeError {
@@ -941,6 +1078,67 @@ impl<'p> Vm<'p> {
         self.raise_system_exception(err.abap_exception_class(), err.to_string(), loc)
     }
 
+    pub(crate) fn raise_unit_assert_failed(
+        &self,
+        message: String,
+        expected: Option<String>,
+        actual: Option<String>,
+        loc: &SourceLoc,
+    ) -> VmSignal {
+        VmSignalKind::UnitAssertFailed {
+            message,
+            expected,
+            actual,
+            loc: loc.clone(),
+            quit: 1,
+        }
+        .into()
+    }
+
+    pub(crate) fn raise_exception_value(
+        &mut self,
+        exc_val: &AbapValue,
+        loc: &SourceLoc,
+    ) -> VmSignal {
+        if let Some(frame) = self.frames.last_mut() {
+            frame.current_loc.clone_from(loc);
+        }
+        match exc_val {
+            AbapValue::ObjRef {
+                class_name,
+                target: Some(obj_id),
+            } => {
+                let actual_cls = self
+                    .heap
+                    .get(*obj_id)
+                    .map_or_else(|| class_name.to_ascii_uppercase(), |o| o.class_name.clone());
+                let msg = self
+                    .heap
+                    .get(*obj_id)
+                    .and_then(|o| o.attrs.get("MV_TEXT"))
+                    .map(AbapValue::to_abap_string)
+                    .unwrap_or_else(|| actual_cls.clone());
+                VmSignalKind::AbapException {
+                    class_name: actual_cls,
+                    message: msg,
+                    obj_id: *obj_id,
+                    loc: loc.clone(),
+                    stack_trace: self.capture_stack_trace(),
+                }
+                .into()
+            }
+            other => {
+                let cls = other.to_abap_string().trim().to_ascii_uppercase();
+                let exc_cls = if cls.is_empty() {
+                    "CX_STATIC_CHECK".to_string()
+                } else {
+                    cls
+                };
+                self.raise_system_exception(&exc_cls, format!("Exception `{exc_cls}` raised"), loc)
+            }
+        }
+    }
+
     fn alloc_exception_object(&mut self, class_name: &str, msg: &str) -> HeapId {
         let mut attrs = HashMap::new();
         attrs.insert("MV_TEXT".into(), AbapValue::Str(Rc::from(msg)));
@@ -964,14 +1162,49 @@ impl<'p> Vm<'p> {
         self.initialized_classes.insert(up.clone());
 
         let Some(cls) = self.program.classes.get(&up) else {
+            // Also support initializing standalone interfaces (`zif_x=>sv_attr` / `zif_x=>c_const`)
+            if let Some(intf) = self.program.interfaces.get(&up) {
+                let parents = intf.interfaces.clone();
+                let statics: Vec<_> = intf
+                    .attributes
+                    .iter()
+                    .filter(|a| a.is_static)
+                    .chain(intf.constants.iter())
+                    .cloned()
+                    .collect();
+                for parent in parents {
+                    self.ensure_class_initialized(&parent, loc)?;
+                }
+                for attr in statics {
+                    let val = if let Some(init_e) = &attr.initial_expr {
+                        let raw = self.eval_expr_standalone(init_e, Some(&attr.ty), loc)?;
+                        raw.convert_to(&attr.ty)
+                            .map_err(|e| self.raise_value_error(e, loc))?
+                    } else {
+                        AbapValue::initial_for(&attr.ty)
+                    };
+                    self.static_attrs.insert((up.clone(), attr.name), val);
+                }
+            }
             return Ok(());
         };
         if let Some(sup) = cls.superclass.clone() {
             self.ensure_class_initialized(&sup, loc)?;
         }
+        let direct_intfs = cls.interfaces.clone();
+        for iname in self.expand_transitive_interfaces(&direct_intfs) {
+            self.ensure_class_initialized(&iname, loc)?;
+        }
         let attrs = cls.attributes.clone();
         for attr in attrs {
             if attr.is_static {
+                if let Some((iname, _)) = attr.name.split_once('~')
+                    && self.program.interfaces.contains_key(iname)
+                {
+                    // Interface `CLASS-DATA` / `CONSTANTS` live on the interface itself so
+                    // `zif_x=>sv_attr` and `zcl=>zif_x~sv_attr` share the exact same slot!
+                    continue;
+                }
                 let val = if let Some(init_e) = &attr.initial_expr {
                     let raw = self.eval_expr_standalone(init_e, Some(&attr.ty), loc)?;
                     raw.convert_to(&attr.ty)
@@ -1453,6 +1686,53 @@ impl<'p> Vm<'p> {
         let Some((defining_cls, resolved_mname)) =
             self.resolve_method(&dyn_up, static_ref_type, &m_up)
         else {
+            // Check unimplemented interface methods marked `DEFAULT IGNORE` or `DEFAULT FAIL`!
+            if let Some(intf_sig) = self
+                .find_unimplemented_intf_method_sig(&dyn_up, static_ref_type, &m_up)
+                .cloned()
+            {
+                match intf_sig.default_behavior {
+                    MethodDefault::Ignore => {
+                        // Clear any caller-side EXPORTING / RECEIVING target places to initial value
+                        for a in args {
+                            if let Some(tp) = &a.target_place
+                                && let Some(pname) = &a.name
+                                && let Some(psig) = intf_sig
+                                    .params
+                                    .iter()
+                                    .find(|p| p.name.eq_ignore_ascii_case(pname))
+                                && psig.kind == ParamKind::Exporting
+                            {
+                                let rty = self.resolve_runtime_type(&psig.ty);
+                                let _ = self.write_place_direct(
+                                    tp,
+                                    AbapValue::initial_for(&rty),
+                                    call_loc,
+                                );
+                            }
+                        }
+                        if let Some(ret_p) = intf_sig
+                            .params
+                            .iter()
+                            .find(|p| p.kind == ParamKind::Returning)
+                        {
+                            let rty = self.resolve_runtime_type(&ret_p.ty);
+                            return Ok(AbapValue::initial_for(&rty));
+                        }
+                        return Ok(AbapValue::Int4(0));
+                    }
+                    MethodDefault::Fail => {
+                        return Err(self.raise_system_exception(
+                            "CX_SY_DYN_CALL_ILLEGAL_METHOD",
+                            format!(
+                                "Unimplemented interface method `{m_up}` (DEFAULT FAIL) on `{dyn_up}`"
+                            ),
+                            call_loc,
+                        ));
+                    }
+                    MethodDefault::None => {}
+                }
+            }
             return Err(self.raise_system_exception(
                 "CX_SY_DYN_CALL_ILLEGAL_METHOD",
                 format!("Method `{m_up}` not found on `{dyn_up}`"),
@@ -1694,6 +1974,34 @@ impl<'p> Vm<'p> {
         }
     }
 
+    fn handle_unit_assert_failure(
+        &mut self,
+        quit: u8,
+        message: String,
+        expected: Option<String>,
+        actual: Option<String>,
+        loc: &SourceLoc,
+    ) -> Result<AbapValue, VmSignal> {
+        if quit == 0 {
+            self.unit_nonfatal_failures.push(UnitFailureRecord {
+                message,
+                expected,
+                actual,
+                loc: loc.clone(),
+            });
+            Ok(AbapValue::Bool(true))
+        } else {
+            Err(VmSignalKind::UnitAssertFailed {
+                message,
+                expected,
+                actual,
+                loc: loc.clone(),
+                quit,
+            }
+            .into())
+        }
+    }
+
     fn invoke_unit_assert(
         &mut self,
         method_name: &str,
@@ -1711,6 +2019,10 @@ impl<'p> Vm<'p> {
             }
         }
         let msg_opt = evaled.get("MSG").map(AbapValue::to_abap_string);
+        let quit: u8 = evaled
+            .get("QUIT")
+            .and_then(|v| v.to_i64().ok())
+            .map_or(1, |n| n.clamp(0, 3) as u8);
 
         match method_name {
             "ASSERT_EQUALS" => {
@@ -1724,34 +2036,83 @@ impl<'p> Vm<'p> {
                     .or_else(|| positional.get(1))
                     .cloned()
                     .unwrap_or(AbapValue::Int4(0));
-                if !act.abap_eq(&exp) {
+                let equal = if let Some(tol_v) = evaled.get("TOL") {
+                    if let (Ok(af), Ok(ef), Ok(tf)) = (act.to_f64(), exp.to_f64(), tol_v.to_f64()) {
+                        !af.is_nan() && !ef.is_nan() && (af - ef).abs() <= tf.abs()
+                    } else {
+                        act.abap_eq(&exp)
+                    }
+                } else {
+                    act.abap_eq(&exp)
+                };
+                if !equal {
                     let exp_s = exp.to_abap_string();
                     let act_s = act.to_abap_string();
                     let m =
                         msg_opt.unwrap_or_else(|| format!("Expected `{exp_s}`, but got `{act_s}`"));
-                    return Err(VmSignalKind::UnitAssertFailed {
-                        message: m,
-                        expected: Some(exp_s),
-                        actual: Some(act_s),
-                        loc: loc.clone(),
+                    return self.handle_unit_assert_failure(quit, m, Some(exp_s), Some(act_s), loc);
+                }
+                Ok(AbapValue::Bool(false))
+            }
+            "ASSERT_EQUALS_FLOAT" => {
+                let act = evaled
+                    .get("ACT")
+                    .or_else(|| positional.first())
+                    .cloned()
+                    .unwrap_or(AbapValue::Float(0.0));
+                let exp = evaled
+                    .get("EXP")
+                    .or_else(|| positional.get(1))
+                    .cloned()
+                    .unwrap_or(AbapValue::Float(0.0));
+                let rtol = evaled
+                    .get("RTOL")
+                    .and_then(|v| v.to_f64().ok())
+                    .unwrap_or(1e-12_f64)
+                    .abs();
+                let equal = match (act.to_f64(), exp.to_f64()) {
+                    (Ok(af), Ok(ef)) => {
+                        if af.is_nan() || ef.is_nan() {
+                            false
+                        } else if af == ef {
+                            true
+                        } else {
+                            let scale = af.abs().max(ef.abs()).max(1.0);
+                            (af - ef).abs() <= rtol * scale
+                        }
                     }
-                    .into());
+                    _ => act.abap_eq(&exp),
+                };
+                if !equal {
+                    let exp_s = exp.to_abap_string();
+                    let act_s = act.to_abap_string();
+                    let m = msg_opt.unwrap_or_else(|| {
+                        format!("Expected float `{exp_s}` (rtol {rtol}), but got `{act_s}`")
+                    });
+                    return self.handle_unit_assert_failure(quit, m, Some(exp_s), Some(act_s), loc);
                 }
                 Ok(AbapValue::Bool(false))
             }
             "ASSERT_DIFFERS" => {
-                let act = evaled.get("ACT").cloned().unwrap_or(AbapValue::Int4(0));
-                let exp = evaled.get("EXP").cloned().unwrap_or(AbapValue::Int4(0));
+                let act = evaled
+                    .get("ACT")
+                    .or_else(|| positional.first())
+                    .cloned()
+                    .unwrap_or(AbapValue::Int4(0));
+                let exp = evaled
+                    .get("EXP")
+                    .or_else(|| positional.get(1))
+                    .cloned()
+                    .unwrap_or(AbapValue::Int4(0));
                 if act.abap_eq(&exp) {
                     let s = act.to_abap_string();
-                    return Err(VmSignalKind::UnitAssertFailed {
-                        message: msg_opt
-                            .unwrap_or_else(|| format!("Expected values to differ, both `{s}`")),
-                        expected: Some(format!("<> {s}")),
-                        actual: Some(s),
-                        loc: loc.clone(),
-                    }
-                    .into());
+                    return self.handle_unit_assert_failure(
+                        quit,
+                        msg_opt.unwrap_or_else(|| format!("Expected values to differ, both `{s}`")),
+                        Some(format!("<> {s}")),
+                        Some(s),
+                        loc,
+                    );
                 }
                 Ok(AbapValue::Bool(false))
             }
@@ -1766,13 +2127,13 @@ impl<'p> Vm<'p> {
                     other => other.to_abap_string() == "X",
                 };
                 if !truthy {
-                    return Err(VmSignalKind::UnitAssertFailed {
-                        message: msg_opt.unwrap_or_else(|| "Expected `abap_true` ('X')".into()),
-                        expected: Some("X".into()),
-                        actual: Some(act.to_abap_string()),
-                        loc: loc.clone(),
-                    }
-                    .into());
+                    return self.handle_unit_assert_failure(
+                        quit,
+                        msg_opt.unwrap_or_else(|| "Expected `abap_true` ('X')".into()),
+                        Some("X".into()),
+                        Some(act.to_abap_string()),
+                        loc,
+                    );
                 }
                 Ok(AbapValue::Bool(false))
             }
@@ -1787,13 +2148,13 @@ impl<'p> Vm<'p> {
                     other => other.to_abap_string() == "X",
                 };
                 if truthy {
-                    return Err(VmSignalKind::UnitAssertFailed {
-                        message: msg_opt.unwrap_or_else(|| "Expected `abap_false` (' ')".into()),
-                        expected: Some(String::new()),
-                        actual: Some(act.to_abap_string()),
-                        loc: loc.clone(),
-                    }
-                    .into());
+                    return self.handle_unit_assert_failure(
+                        quit,
+                        msg_opt.unwrap_or_else(|| "Expected `abap_false` (' ')".into()),
+                        Some(String::new()),
+                        Some(act.to_abap_string()),
+                        loc,
+                    );
                 }
                 Ok(AbapValue::Bool(false))
             }
@@ -1804,13 +2165,13 @@ impl<'p> Vm<'p> {
                     .cloned()
                     .unwrap_or(AbapValue::Int4(0));
                 if !act.is_initial() {
-                    return Err(VmSignalKind::UnitAssertFailed {
-                        message: msg_opt.unwrap_or_else(|| "Expected initial value".into()),
-                        expected: Some("<initial>".into()),
-                        actual: Some(act.to_abap_string()),
-                        loc: loc.clone(),
-                    }
-                    .into());
+                    return self.handle_unit_assert_failure(
+                        quit,
+                        msg_opt.unwrap_or_else(|| "Expected initial value".into()),
+                        Some("<initial>".into()),
+                        Some(act.to_abap_string()),
+                        loc,
+                    );
                 }
                 Ok(AbapValue::Bool(false))
             }
@@ -1821,13 +2182,13 @@ impl<'p> Vm<'p> {
                     .cloned()
                     .unwrap_or(AbapValue::Int4(0));
                 if act.is_initial() {
-                    return Err(VmSignalKind::UnitAssertFailed {
-                        message: msg_opt.unwrap_or_else(|| "Expected non-initial value".into()),
-                        expected: Some("<not initial>".into()),
-                        actual: Some("<initial>".into()),
-                        loc: loc.clone(),
-                    }
-                    .into());
+                    return self.handle_unit_assert_failure(
+                        quit,
+                        msg_opt.unwrap_or_else(|| "Expected non-initial value".into()),
+                        Some("<not initial>".into()),
+                        Some("<initial>".into()),
+                        loc,
+                    );
                 }
                 Ok(AbapValue::Bool(false))
             }
@@ -1838,13 +2199,215 @@ impl<'p> Vm<'p> {
                     .cloned()
                     .unwrap_or(AbapValue::Int4(0));
                 if !act.is_bound() {
-                    return Err(VmSignalKind::UnitAssertFailed {
-                        message: msg_opt.unwrap_or_else(|| "Expected bound reference".into()),
-                        expected: Some("<bound>".into()),
-                        actual: Some("<unbound>".into()),
-                        loc: loc.clone(),
-                    }
-                    .into());
+                    return self.handle_unit_assert_failure(
+                        quit,
+                        msg_opt.unwrap_or_else(|| "Expected bound reference".into()),
+                        Some("<bound>".into()),
+                        Some("<unbound>".into()),
+                        loc,
+                    );
+                }
+                Ok(AbapValue::Bool(false))
+            }
+            "ASSERT_NOT_BOUND" => {
+                let act = evaled
+                    .get("ACT")
+                    .or_else(|| positional.first())
+                    .cloned()
+                    .unwrap_or(AbapValue::Int4(0));
+                if act.is_bound() {
+                    return self.handle_unit_assert_failure(
+                        quit,
+                        msg_opt.unwrap_or_else(|| "Expected unbound (initial) reference".into()),
+                        Some("<unbound>".into()),
+                        Some("<bound>".into()),
+                        loc,
+                    );
+                }
+                Ok(AbapValue::Bool(false))
+            }
+            "ASSERT_CHAR_CP" => {
+                let act = evaled
+                    .get("ACT")
+                    .or_else(|| positional.first())
+                    .cloned()
+                    .unwrap_or_else(|| AbapValue::Str(Rc::from("")));
+                let exp = evaled
+                    .get("EXP")
+                    .or_else(|| positional.get(1))
+                    .cloned()
+                    .unwrap_or_else(|| AbapValue::Str(Rc::from("")));
+                if !act.covers_pattern(&exp) {
+                    let act_s = act.to_abap_string();
+                    let exp_s = exp.to_abap_string();
+                    return self.handle_unit_assert_failure(
+                        quit,
+                        msg_opt.unwrap_or_else(|| {
+                            format!("Expected `{act_s}` to cover pattern `{exp_s}`")
+                        }),
+                        Some(exp_s),
+                        Some(act_s),
+                        loc,
+                    );
+                }
+                Ok(AbapValue::Bool(false))
+            }
+            "ASSERT_CHAR_NP" => {
+                let act = evaled
+                    .get("ACT")
+                    .or_else(|| positional.first())
+                    .cloned()
+                    .unwrap_or_else(|| AbapValue::Str(Rc::from("")));
+                let exp = evaled
+                    .get("EXP")
+                    .or_else(|| positional.get(1))
+                    .cloned()
+                    .unwrap_or_else(|| AbapValue::Str(Rc::from("")));
+                if act.covers_pattern(&exp) {
+                    let act_s = act.to_abap_string();
+                    let exp_s = exp.to_abap_string();
+                    return self.handle_unit_assert_failure(
+                        quit,
+                        msg_opt.unwrap_or_else(|| {
+                            format!("Expected `{act_s}` NOT to cover pattern `{exp_s}`")
+                        }),
+                        Some(format!("NP {exp_s}")),
+                        Some(act_s),
+                        loc,
+                    );
+                }
+                Ok(AbapValue::Bool(false))
+            }
+            "ASSERT_TABLE_CONTAINS" => {
+                let line = evaled
+                    .get("LINE")
+                    .or_else(|| positional.first())
+                    .cloned()
+                    .unwrap_or(AbapValue::Int4(0));
+                let table = evaled
+                    .get("TABLE")
+                    .or_else(|| positional.get(1))
+                    .cloned()
+                    .unwrap_or(AbapValue::Int4(0));
+                let found = match &table {
+                    AbapValue::Table(t) => t.rows.iter().any(|r| r.abap_eq(&line)),
+                    _ => false,
+                };
+                if !found {
+                    let line_s = line.to_abap_string();
+                    return self.handle_unit_assert_failure(
+                        quit,
+                        msg_opt
+                            .unwrap_or_else(|| format!("Expected table to contain row `{line_s}`")),
+                        Some(line_s),
+                        Some("<not found in table>".into()),
+                        loc,
+                    );
+                }
+                Ok(AbapValue::Bool(false))
+            }
+            "ASSERT_THAT" => {
+                let act = evaled
+                    .get("ACT")
+                    .or_else(|| positional.first())
+                    .cloned()
+                    .unwrap_or(AbapValue::Int4(0));
+                let exp = evaled
+                    .get("EXP")
+                    .or_else(|| positional.get(1))
+                    .cloned()
+                    .unwrap_or(AbapValue::Int4(0));
+                let AbapValue::ObjRef {
+                    class_name: static_ref,
+                    target: Some(constraint_id),
+                } = exp
+                else {
+                    return self.handle_unit_assert_failure(
+                        quit,
+                        msg_opt.unwrap_or_else(|| {
+                            "ASSERT_THAT expects a bound constraint object in `EXP`".into()
+                        }),
+                        Some("<constraint object>".into()),
+                        Some(exp.to_abap_string()),
+                        loc,
+                    );
+                };
+                let dyn_cls = self.heap[constraint_id].class_name.clone();
+                let is_valid_mname = if self
+                    .resolve_method(&dyn_cls, &static_ref, "IF_CONSTRAINT~IS_VALID")
+                    .is_some()
+                {
+                    "IF_CONSTRAINT~IS_VALID"
+                } else {
+                    "IS_VALID"
+                };
+                let has_data_object_param = self
+                    .resolve_method(&dyn_cls, &static_ref, is_valid_mname)
+                    .and_then(|(dcls, rm)| {
+                        self.program
+                            .classes
+                            .get(&dcls)
+                            .and_then(|c| c.methods.get(&rm))
+                    })
+                    .is_some_and(|cm| {
+                        cm.sig
+                            .params
+                            .iter()
+                            .any(|p| p.name.eq_ignore_ascii_case("DATA_OBJECT"))
+                    });
+                let call_args = vec![HirCallArg {
+                    name: has_data_object_param.then(|| "DATA_OBJECT".to_string()),
+                    expr: HirExpr::Literal(act.clone()),
+                    target_place: None,
+                }];
+                let valid_val = self.invoke_method(
+                    Some(constraint_id),
+                    &dyn_cls,
+                    &static_ref,
+                    is_valid_mname,
+                    &call_args,
+                    loc,
+                )?;
+                if !is_truthy(&valid_val) {
+                    let desc_mname = if self
+                        .resolve_method(&dyn_cls, &static_ref, "IF_CONSTRAINT~GET_DESCRIPTION")
+                        .is_some()
+                    {
+                        Some("IF_CONSTRAINT~GET_DESCRIPTION")
+                    } else if self
+                        .resolve_method(&dyn_cls, &static_ref, "GET_DESCRIPTION")
+                        .is_some()
+                    {
+                        Some("GET_DESCRIPTION")
+                    } else {
+                        None
+                    };
+                    let constraint_desc = desc_mname
+                        .and_then(|dm| {
+                            self.invoke_method(
+                                Some(constraint_id),
+                                &dyn_cls,
+                                &static_ref,
+                                dm,
+                                &[],
+                                loc,
+                            )
+                            .ok()
+                        })
+                        .map(|v| v.to_abap_string())
+                        .filter(|s| !s.is_empty());
+                    let act_s = act.to_abap_string();
+                    let default_msg = match &constraint_desc {
+                        Some(d) => format!("Constraint `{d}` failed for actual value `{act_s}`"),
+                        None => format!("Constraint `{dyn_cls}` failed for actual value `{act_s}`"),
+                    };
+                    return self.handle_unit_assert_failure(
+                        quit,
+                        msg_opt.unwrap_or(default_msg),
+                        constraint_desc.or(Some(dyn_cls)),
+                        Some(act_s),
+                        loc,
+                    );
                 }
                 Ok(AbapValue::Bool(false))
             }
@@ -1855,24 +2418,37 @@ impl<'p> Vm<'p> {
                     .and_then(|v| v.to_i64().ok())
                     .map_or(self.sy.subrc, |v| v as i32);
                 if act != exp {
-                    return Err(VmSignalKind::UnitAssertFailed {
-                        message: msg_opt
-                            .unwrap_or_else(|| format!("Expected sy-subrc = {exp}, got {act}")),
-                        expected: Some(exp.to_string()),
-                        actual: Some(act.to_string()),
-                        loc: loc.clone(),
-                    }
-                    .into());
+                    return self.handle_unit_assert_failure(
+                        quit,
+                        msg_opt.unwrap_or_else(|| format!("Expected sy-subrc = {exp}, got {act}")),
+                        Some(exp.to_string()),
+                        Some(act.to_string()),
+                        loc,
+                    );
                 }
                 Ok(AbapValue::Bool(false))
             }
-            "FAIL" => Err(VmSignalKind::UnitAssertFailed {
-                message: msg_opt.unwrap_or_else(|| "Explicit cl_abap_unit_assert=>fail( )".into()),
-                expected: None,
-                actual: None,
-                loc: loc.clone(),
+            "SKIP" => {
+                let detail_opt = evaled.get("DETAIL").map(AbapValue::to_abap_string);
+                let combined = match (msg_opt, detail_opt) {
+                    (Some(m), Some(d)) if !d.is_empty() => Some(format!("{m}: {d}")),
+                    (Some(m), _) => Some(m),
+                    (None, Some(d)) if !d.is_empty() => Some(d),
+                    _ => None,
+                };
+                Err(VmSignalKind::UnitSkipped {
+                    message: combined,
+                    loc: loc.clone(),
+                }
+                .into())
             }
-            .into()),
+            "FAIL" => self.handle_unit_assert_failure(
+                quit,
+                msg_opt.unwrap_or_else(|| "Explicit cl_abap_unit_assert=>fail( )".into()),
+                None,
+                None,
+                loc,
+            ),
             _ => Ok(AbapValue::Bool(false)),
         }
     }
@@ -2627,6 +3203,26 @@ impl<'p> Vm<'p> {
                     }
                     ip += 1;
                 }
+                Op::ExecTestSeam(tidx) => {
+                    let desc = &chunk.test_seams[*tidx as usize];
+                    let outcome = if self.in_unit_test
+                        && let Some(inj) = self.active_test_injections.get(&desc.name).cloned()
+                    {
+                        self.run_chunk(&inj)?
+                    } else {
+                        self.run_chunk(&desc.default_body)?
+                    };
+                    if !matches!(outcome, FlowOutcome::Normal) {
+                        return Ok(outcome);
+                    }
+                    ip += 1;
+                }
+                Op::RegisterTestInjection(iidx) => {
+                    let desc = &chunk.test_injections[*iidx as usize];
+                    self.active_test_injections
+                        .insert(desc.name.clone(), desc.body.clone());
+                    ip += 1;
+                }
                 Op::ExecStmt(sidx) => {
                     let outcome = self.exec_high_stmt(&chunk.stmts[*sidx as usize], loc)?;
                     if !matches!(outcome, FlowOutcome::Normal) {
@@ -2671,18 +3267,9 @@ impl<'p> Vm<'p> {
                 }
             }
             AbapValue::ObjRef {
-                target: Some(id), ..
-            } => {
-                let obj_cls = self.heap[id].class_name.clone();
-                self.check_attr_visibility(&obj_cls, field, false, loc)?;
-                self.heap[id].attrs.get(field).cloned().ok_or_else(|| {
-                    self.raise_system_exception(
-                        "CX_SY_DYN_CALL_ILLEGAL_TYPE",
-                        format!("Unknown object attribute `{field}`"),
-                        loc,
-                    )
-                })
-            }
+                class_name: ref_cls,
+                target: Some(id),
+            } => self.read_obj_attr(id, &ref_cls, field, loc),
             AbapValue::ObjRef { target: None, .. } => Err(self.raise_system_exception(
                 "CX_SY_REF_IS_INITIAL",
                 format!("Dereferencing initial reference on `->{field}`"),
@@ -3327,7 +3914,9 @@ impl<'p> Vm<'p> {
             None
         };
 
-        let table_val = if let Some(tslot) = desc.table_slot
+        let table_val = if let HirExpr::MeshPath { .. } = &desc.spec.table {
+            self.eval_mesh_path_table(&desc.spec.table, loc)?
+        } else if let Some(tslot) = desc.table_slot
             && let Some(v) = self.frames.last().unwrap().slots[tslot as usize].as_ref()
         {
             v.clone()
@@ -4668,6 +5257,22 @@ impl<'p> Vm<'p> {
                 }
                 Ok(FlowOutcome::Normal)
             }
+            HirStmtKind::OpenCursor { cursor, select } => {
+                self.exec_open_cursor(cursor, select, loc)?;
+                Ok(FlowOutcome::Normal)
+            }
+            HirStmtKind::FetchNextCursor {
+                cursor,
+                target,
+                package_size,
+            } => {
+                self.exec_fetch_next_cursor(cursor, target, package_size.as_ref(), loc)?;
+                Ok(FlowOutcome::Normal)
+            }
+            HirStmtKind::CloseCursor { cursor } => {
+                self.exec_close_cursor(cursor, loc)?;
+                Ok(FlowOutcome::Normal)
+            }
             HirStmtKind::DbDml(dml) => {
                 self.exec_db_dml(dml, loc)?;
                 Ok(FlowOutcome::Normal)
@@ -4704,6 +5309,163 @@ impl<'p> Vm<'p> {
                 self.exec_raise_entity_event(entity, event, from_expr, loc)?;
                 Ok(FlowOutcome::Normal)
             }
+            HirStmtKind::Clear {
+                target,
+                with_val,
+                byte_mode,
+            } => {
+                if let Some(we) = with_val {
+                    let fill_v = self.eval_expr(we, None, loc)?;
+                    let cur = self.read_place(target, loc)?;
+                    let filled = fill_value_with(&cur, &fill_v, *byte_mode);
+                    self.write_place_direct(target, filled, loc)?;
+                } else {
+                    self.clear_place(target, loc)?;
+                }
+                Ok(FlowOutcome::Normal)
+            }
+            HirStmtKind::AssignFieldSymbol {
+                fs_name,
+                target,
+                cast,
+            } => {
+                let base_binding = self.bind_fs_to_place(target, loc);
+                if matches!(base_binding, FsBinding::Unassigned) {
+                    self.frames
+                        .last_mut()
+                        .unwrap()
+                        .field_symbols
+                        .insert(fs_name.clone(), FsBinding::Unassigned);
+                    self.sy.subrc = 4;
+                    return Ok(FlowOutcome::Normal);
+                }
+                let final_binding = if let Some(cast_spec) = cast {
+                    let cast_ty = match cast_spec {
+                        AssignCast::Type(t) => self.resolve_runtime_type(t),
+                        AssignCast::Like(e) => self.eval_expr(e, None, loc)?.abap_type(),
+                        AssignCast::Implicit => self
+                            .frames
+                            .last()
+                            .and_then(|f| f.field_symbol_types.get(fs_name).cloned())
+                            .unwrap_or(AbapType::Any),
+                    };
+                    if cast_ty == AbapType::Any {
+                        base_binding
+                    } else {
+                        FsBinding::CastView {
+                            base: Box::new(base_binding),
+                            cast_ty,
+                        }
+                    }
+                } else {
+                    base_binding
+                };
+                self.frames
+                    .last_mut()
+                    .unwrap()
+                    .field_symbols
+                    .insert(fs_name.clone(), final_binding);
+                self.sy.subrc = 0;
+                Ok(FlowOutcome::Normal)
+            }
+            HirStmtKind::GetBit {
+                pos,
+                source,
+                target,
+            } => {
+                let pos_i = self
+                    .eval_expr(pos, None, loc)?
+                    .to_i64()
+                    .map_err(|e| self.raise_value_error(e, loc))?;
+                if pos_i <= 0 {
+                    return Err(self.raise_system_exception(
+                        "CX_SY_BIT_NEG_POS",
+                        format!("GET BIT position must be >= 1 (got {pos_i})"),
+                        loc,
+                    ));
+                }
+                let src_v = self.eval_expr(source, None, loc)?;
+                let AbapValue::XString(bytes) = src_v
+                    .convert_to(&AbapType::XString)
+                    .map_err(|e| self.raise_value_error(e, loc))?
+                else {
+                    unreachable!()
+                };
+                let byte_idx = ((pos_i - 1) / 8) as usize;
+                let bit_in_byte = ((pos_i - 1) % 8) as u32;
+                if byte_idx < bytes.len() {
+                    let mask = 0x80u8 >> bit_in_byte;
+                    let bit = i32::from((bytes[byte_idx] & mask) != 0);
+                    self.write_place_direct(target, AbapValue::Int4(bit), loc)?;
+                    self.sy.subrc = 0;
+                } else {
+                    if let HirPlace::Ident {
+                        inline_decl: true, ..
+                    } = target
+                    {
+                        self.write_place_direct(target, AbapValue::Int4(0), loc)?;
+                    }
+                    self.sy.subrc = 4;
+                }
+                Ok(FlowOutcome::Normal)
+            }
+            HirStmtKind::SetBit { pos, target, value } => {
+                let pos_i = self
+                    .eval_expr(pos, None, loc)?
+                    .to_i64()
+                    .map_err(|e| self.raise_value_error(e, loc))?;
+                if pos_i <= 0 {
+                    return Err(self.raise_system_exception(
+                        "CX_SY_BIT_NEG_POS",
+                        format!("SET BIT position must be >= 1 (got {pos_i})"),
+                        loc,
+                    ));
+                }
+                let bit_on = if let Some(ve) = value {
+                    let v = self.eval_expr(ve, None, loc)?;
+                    match v {
+                        AbapValue::Bool(b) => b,
+                        _ => v.to_i64().map_err(|e| self.raise_value_error(e, loc))? != 0,
+                    }
+                } else {
+                    true
+                };
+                let cur_v = self.read_place(target, loc)?;
+                let AbapValue::XString(mut bytes) = cur_v
+                    .convert_to(&AbapType::XString)
+                    .map_err(|e| self.raise_value_error(e, loc))?
+                else {
+                    unreachable!()
+                };
+                let byte_idx = ((pos_i - 1) / 8) as usize;
+                let bit_in_byte = ((pos_i - 1) % 8) as u32;
+                if byte_idx < bytes.len() {
+                    let mask = 0x80u8 >> bit_in_byte;
+                    if bit_on {
+                        bytes[byte_idx] |= mask;
+                    } else {
+                        bytes[byte_idx] &= !mask;
+                    }
+                    self.write_place_direct(target, AbapValue::XString(bytes), loc)?;
+                    self.sy.subrc = 0;
+                } else {
+                    self.sy.subrc = 4;
+                }
+                Ok(FlowOutcome::Normal)
+            }
+            HirStmtKind::Message { spec, into_target } => {
+                let (_, _, _, _, _, _, _, text) = self.eval_message_spec(spec, loc)?;
+                if let Some(t) = into_target {
+                    self.write_place_direct(t, AbapValue::Str(Rc::from(text)), loc)?;
+                }
+                Ok(FlowOutcome::Normal)
+            }
+            HirStmtKind::Wait(secs_e) => {
+                let _ = self.eval_expr(secs_e, None, loc)?;
+                self.sy.subrc = 0;
+                Ok(FlowOutcome::Normal)
+            }
+            HirStmtKind::LogPoint => Ok(FlowOutcome::Normal),
             HirStmtKind::Retry => Ok(FlowOutcome::Retry),
             HirStmtKind::Resume => Ok(FlowOutcome::Resume),
             HirStmtKind::SetHandler {
@@ -4829,7 +5591,20 @@ impl<'p> Vm<'p> {
                     .event_handlers
                     .iter()
                     .filter(|s| {
-                        s.event_name.eq_ignore_ascii_case(event_name)
+                        let ev_match = s.event_name.eq_ignore_ascii_case(event_name)
+                            || (!s.source_class.is_empty()
+                                && format!("{}~{}", s.source_class, s.event_name)
+                                    .eq_ignore_ascii_case(event_name))
+                            || event_name.split_once('~').is_some_and(|(e_intf, e_short)| {
+                                s.event_name.eq_ignore_ascii_case(e_short)
+                                    && (s.source_class.is_empty()
+                                        || s.source_class.eq_ignore_ascii_case(e_intf)
+                                        || self.is_subtype_of(&sender_cls, &s.source_class))
+                            })
+                            || s.event_name.split_once('~').is_some_and(|(_, s_short)| {
+                                s_short.eq_ignore_ascii_case(event_name)
+                            });
+                        ev_match
                             && (s.source_class.is_empty()
                                 || self.is_subtype_of(&sender_cls, &s.source_class))
                             && (s.sender_filter.is_none() || s.sender_filter == sender_id)
@@ -5553,6 +6328,13 @@ impl<'p> Vm<'p> {
                 }
                 Ok(FlowOutcome::Normal)
             }
+            HirStmtKind::TestSeam { body, .. } => {
+                if !body.is_empty() {
+                    let sub_chunk = self.compile_stmts_for_current_frame(body);
+                    return self.run_chunk(&sub_chunk);
+                }
+                Ok(FlowOutcome::Normal)
+            }
             _ => Ok(FlowOutcome::Normal),
         }
     }
@@ -5657,9 +6439,181 @@ impl<'p> Vm<'p> {
         Ok(FlowOutcome::Normal)
     }
 
+    fn exec_open_cursor(
+        &mut self,
+        cursor: &HirPlace,
+        select: &abap_cloud_hir::HirSelect,
+        loc: &SourceLoc,
+    ) -> Result<(), VmSignal> {
+        let rel = self.eval_query_plan(&select.query, &HashMap::new(), loc, 0)?;
+        let handle = self.next_sql_cursor_id.max(1);
+        self.next_sql_cursor_id = handle.saturating_add(1);
+        let single_scalar_proj = select.query.projections.len() == 1
+            && matches!(select.query.projections[0], SelectItem::Expr { .. });
+        self.sql_cursors.insert(
+            handle,
+            SqlCursorState {
+                rel,
+                offset: 0,
+                single_scalar_proj,
+            },
+        );
+        self.write_place(cursor, AssignOp::Assign, AbapValue::Int4(handle), loc)?;
+        self.sy.subrc = 0;
+        self.sy.dbcnt = 0;
+        Ok(())
+    }
+
+    fn exec_fetch_next_cursor(
+        &mut self,
+        cursor_expr: &HirExpr,
+        target: &SelectIntoTarget,
+        package_size: Option<&abap_cloud_hir::SqlExpr>,
+        loc: &SourceLoc,
+    ) -> Result<(), VmSignal> {
+        let handle_val = self.eval_expr(cursor_expr, None, loc)?;
+        let handle = handle_val.to_i64().unwrap_or(0) as i32;
+
+        let Some(cur_state) = self.sql_cursors.get(&handle).cloned() else {
+            return Err(self.raise_system_exception(
+                "CX_SY_OPEN_SQL_DB",
+                format!("Invalid or closed database cursor handle `{handle}`"),
+                loc,
+            ));
+        };
+
+        let total_rows = cur_state.rel.rows.len();
+        let start = cur_state.offset;
+
+        match target {
+            SelectIntoTarget::Table { appending, .. } => {
+                let pkg_n = if let Some(pkg_expr) = package_size {
+                    let v = match pkg_expr {
+                        abap_cloud_hir::SqlExpr::ColumnPath { segments } if segments.len() == 1 => {
+                            self.eval_expr(&HirExpr::Var(segments[0].name.clone()), None, loc)
+                                .unwrap_or(AbapValue::Int4(0))
+                        }
+                        other => self.eval_sql_expr_scalar(other, loc)?,
+                    };
+                    let n = v.to_i64().unwrap_or(0);
+                    if n <= 0 {
+                        total_rows.saturating_sub(start)
+                    } else {
+                        n as usize
+                    }
+                } else {
+                    total_rows.saturating_sub(start)
+                };
+
+                if start >= total_rows {
+                    // Exhausted: clear non-appending table target (or initialize inline target as empty)
+                    if !*appending {
+                        self.write_target_table_batch(
+                            target,
+                            None,
+                            &cur_state.rel.row_type,
+                            &[],
+                            &[],
+                            loc,
+                        )?;
+                    }
+                    self.sy.subrc = 4;
+                    self.sy.dbcnt = start as i32;
+                    return Ok(());
+                }
+
+                let end = (start + pkg_n).min(total_rows);
+                let batch_rows = &cur_state.rel.rows[start..end];
+                let batch_nulls = if end <= cur_state.rel.null_flags.len() {
+                    &cur_state.rel.null_flags[start..end]
+                } else {
+                    &[]
+                };
+                self.write_target_table_batch(
+                    target,
+                    None,
+                    &cur_state.rel.row_type,
+                    batch_rows,
+                    batch_nulls,
+                    loc,
+                )?;
+                if let Some(st) = self.sql_cursors.get_mut(&handle) {
+                    st.offset = end;
+                }
+                self.sy.subrc = 0;
+                self.sy.dbcnt = end as i32;
+            }
+            SelectIntoTarget::WorkArea { .. } | SelectIntoTarget::ScalarList(_) => {
+                if start >= total_rows {
+                    self.sy.subrc = 4;
+                    self.sy.dbcnt = start as i32;
+                    return Ok(());
+                }
+                let row = cur_state.rel.rows[start].clone();
+                let row_nulls = cur_state
+                    .rel
+                    .null_flags
+                    .get(start)
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
+                self.write_target_row(
+                    target,
+                    None,
+                    cur_state.single_scalar_proj,
+                    &cur_state.rel.row_type,
+                    AbapValue::Struct(Box::new(row)),
+                    row_nulls,
+                    loc,
+                )?;
+                let next_offset = start + 1;
+                if let Some(st) = self.sql_cursors.get_mut(&handle) {
+                    st.offset = next_offset;
+                }
+                self.sy.subrc = 0;
+                self.sy.dbcnt = next_offset as i32;
+            }
+        }
+
+        Ok(())
+    }
+
+    fn exec_close_cursor(
+        &mut self,
+        cursor_expr: &HirExpr,
+        loc: &SourceLoc,
+    ) -> Result<(), VmSignal> {
+        let handle_val = self.eval_expr(cursor_expr, None, loc)?;
+        let handle = handle_val.to_i64().unwrap_or(0) as i32;
+        self.sql_cursors.remove(&handle);
+        if let Some(place) = expr_to_assignable_place(cursor_expr) {
+            self.write_place(&place, AssignOp::Assign, AbapValue::Int4(0), loc)?;
+        }
+        self.sy.subrc = 0;
+        Ok(())
+    }
+
     fn write_select_table_batch(
         &mut self,
         desc: &SelectDescriptor,
+        src_row_ty: &Rc<StructType>,
+        batch_rows: &[StructValue],
+        batch_nulls: &[Vec<bool>],
+        loc: &SourceLoc,
+    ) -> Result<(), VmSignal> {
+        self.write_target_table_batch(
+            &desc.spec.target,
+            desc.spec.indicators.as_ref(),
+            src_row_ty,
+            batch_rows,
+            batch_nulls,
+            loc,
+        )
+    }
+
+    fn write_target_table_batch(
+        &mut self,
+        target: &SelectIntoTarget,
+        indicators: Option<&SqlIndicatorsSpec>,
         src_row_ty: &Rc<StructType>,
         batch_rows: &[StructValue],
         batch_nulls: &[Vec<bool>],
@@ -5669,7 +6623,7 @@ impl<'p> Vm<'p> {
             place,
             corresponding,
             appending,
-        } = &desc.spec.target
+        } = target
         else {
             return Ok(());
         };
@@ -5680,7 +6634,10 @@ impl<'p> Vm<'p> {
                 ..
             }
         );
-        if is_inline {
+        let inline_append_existing = is_inline
+            && *appending
+            && matches!(self.read_place(place, loc), Ok(AbapValue::Table(_)));
+        if is_inline && !inline_append_existing {
             let tt = Rc::new(TableType {
                 kind: TableKind::Standard,
                 row_type: AbapType::Struct(Rc::clone(src_row_ty)),
@@ -5691,7 +6648,7 @@ impl<'p> Vm<'p> {
             let mut itab = ItabData::new(tt);
             for (ridx, r) in batch_rows.iter().enumerate() {
                 let mut row_val = AbapValue::Struct(Box::new(r.clone()));
-                if let Some(ind_spec) = &desc.spec.indicators {
+                if let Some(ind_spec) = indicators {
                     let row_nulls = batch_nulls.get(ridx).map(Vec::as_slice).unwrap_or(&[]);
                     apply_indicators(&mut row_val, src_row_ty, row_nulls, ind_spec);
                 }
@@ -5741,7 +6698,7 @@ impl<'p> Vm<'p> {
                         .convert_to(&target_row_ty)
                         .map_err(|e| self.raise_value_error(e, loc))?
                 };
-                if let Some(ind_spec) = &desc.spec.indicators {
+                if let Some(ind_spec) = indicators {
                     let row_nulls = batch_nulls.get(ridx).map(Vec::as_slice).unwrap_or(&[]);
                     apply_indicators(&mut coerced, src_row_ty, row_nulls, ind_spec);
                 }
@@ -5762,7 +6719,30 @@ impl<'p> Vm<'p> {
         row_nulls: &[bool],
         loc: &SourceLoc,
     ) -> Result<(), VmSignal> {
-        let target = &desc.spec.target;
+        let single_scalar_proj = desc.spec.query.projections.len() == 1
+            && matches!(desc.spec.query.projections[0], SelectItem::Expr { .. });
+        self.write_target_row(
+            &desc.spec.target,
+            desc.spec.indicators.as_ref(),
+            single_scalar_proj,
+            src_row_ty,
+            src_row,
+            row_nulls,
+            loc,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn write_target_row(
+        &mut self,
+        target: &SelectIntoTarget,
+        indicators: Option<&SqlIndicatorsSpec>,
+        single_scalar_proj: bool,
+        src_row_ty: &StructType,
+        src_row: AbapValue,
+        row_nulls: &[bool],
+        loc: &SourceLoc,
+    ) -> Result<(), VmSignal> {
         match target {
             SelectIntoTarget::WorkArea {
                 place,
@@ -5775,8 +6755,6 @@ impl<'p> Vm<'p> {
                         ..
                     }
                 );
-                let single_scalar_proj = desc.spec.query.projections.len() == 1
-                    && matches!(desc.spec.query.projections[0], SelectItem::Expr { .. });
                 if is_inline {
                     if single_scalar_proj
                         && let AbapValue::Struct(s) = &src_row
@@ -5785,7 +6763,7 @@ impl<'p> Vm<'p> {
                         self.write_place(place, AssignOp::Assign, s.fields[0].clone(), loc)?;
                     } else {
                         let mut out_val = src_row;
-                        if let Some(ind_spec) = &desc.spec.indicators {
+                        if let Some(ind_spec) = indicators {
                             apply_indicators(&mut out_val, src_row_ty, row_nulls, ind_spec);
                         }
                         self.write_place(place, AssignOp::Assign, out_val, loc)?;
@@ -5796,13 +6774,13 @@ impl<'p> Vm<'p> {
                         let mut dst = AbapValue::initial_for(&cur.abap_type());
                         if *corresponding || dst.move_corresponding_from(&src_row, &[]).is_ok() {
                             let _ = dst.move_corresponding_from(&src_row, &[]);
-                            if let Some(ind_spec) = &desc.spec.indicators {
+                            if let Some(ind_spec) = indicators {
                                 apply_indicators(&mut dst, src_row_ty, row_nulls, ind_spec);
                             }
                             self.write_place(place, AssignOp::Assign, dst, loc)?;
                         } else {
                             let mut out_val = src_row;
-                            if let Some(ind_spec) = &desc.spec.indicators {
+                            if let Some(ind_spec) = indicators {
                                 apply_indicators(&mut out_val, src_row_ty, row_nulls, ind_spec);
                             }
                             self.write_place(place, AssignOp::Assign, out_val, loc)?;
@@ -5912,7 +6890,12 @@ impl<'p> Vm<'p> {
                 self.sy.dbcnt = affected;
                 self.sy.subrc = if had_dup || affected == 0 { 4 } else { 0 };
             }
-            DbDmlKind::Insert { table, source } | DbDmlKind::Modify { table, source } => {
+            DbDmlKind::Insert {
+                table,
+                source,
+                accepting_duplicate_keys: _,
+            }
+            | DbDmlKind::Modify { table, source } => {
                 let is_modify = matches!(dml, DbDmlKind::Modify { .. });
                 let val = self.eval_expr(source, None, loc)?;
                 let Some(store) = self.db.get_table_mut(table) else {
@@ -6047,6 +7030,7 @@ impl<'p> Vm<'p> {
                         up_to_rows: None,
                         offset: None,
                         unions: Vec::new(),
+                        privileged_access: false,
                     };
                     let matched = self.eval_query_plan(&plan, &HashMap::new(), loc, 0)?;
                     if let Some(store) = self.db.get_table_mut(table) {
@@ -6273,18 +7257,9 @@ impl<'p> Vm<'p> {
                         )
                     }),
                     AbapValue::ObjRef {
-                        target: Some(id), ..
-                    } => {
-                        let obj_cls = self.heap[id].class_name.clone();
-                        self.check_attr_visibility(&obj_cls, field, false, loc)?;
-                        self.heap[id].attrs.get(field).cloned().ok_or_else(|| {
-                            self.raise_system_exception(
-                                "CX_SY_DYN_CALL_ILLEGAL_TYPE",
-                                format!("Unknown object attribute `{field}`"),
-                                loc,
-                            )
-                        })
-                    }
+                        class_name: ref_cls,
+                        target: Some(id),
+                    } => self.read_obj_attr(id, &ref_cls, field, loc),
                     AbapValue::ObjRef { target: None, .. } => Err(self.raise_system_exception(
                         "CX_SY_REF_IS_INITIAL",
                         format!("Dereferencing initial reference on `->{field}`"),
@@ -6323,6 +7298,14 @@ impl<'p> Vm<'p> {
                     return Ok(std_v);
                 }
                 self.check_attr_visibility(class_name, member, false, loc)?;
+                let (canon_cls, canon_attr) = self.canonical_static_attr_key(class_name, member);
+                self.ensure_class_initialized(&canon_cls, loc)?;
+                if let Some(v) = self
+                    .static_attrs
+                    .get(&(canon_cls.clone(), canon_attr.clone()))
+                {
+                    return Ok(v.clone());
+                }
                 self.ensure_class_initialized(class_name, loc)?;
                 if let Some(v) = self.static_attrs.get(&(class_name.clone(), member.clone())) {
                     return Ok(v.clone());
@@ -6800,14 +7783,15 @@ impl<'p> Vm<'p> {
                             })
                         });
                         if let Some(b_row) = matched_b {
-                            drow.move_corresponding_with_options(
+                            self.apply_corresponding_value(
+                                &mut drow,
                                 b_row,
                                 mappings,
                                 *except_all,
                                 except_fields,
                                 false,
-                            )
-                            .map_err(|e| self.raise_value_error(e, loc))?;
+                                loc,
+                            )?;
                         }
                         let _ = out
                             .append(drow)
@@ -6823,15 +7807,15 @@ impl<'p> Vm<'p> {
                 } else {
                     AbapValue::initial_for(&ty)
                 };
-                dst_v
-                    .move_corresponding_with_options(
-                        &src_v,
-                        mappings,
-                        *except_all,
-                        except_fields,
-                        *discarding_duplicates,
-                    )
-                    .map_err(|e| self.raise_value_error(e, loc))?;
+                self.apply_corresponding_value(
+                    &mut dst_v,
+                    &src_v,
+                    mappings,
+                    *except_all,
+                    except_fields,
+                    *discarding_duplicates,
+                    loc,
+                )?;
                 Ok(dst_v)
             }
             HirExpr::ConstructorFilter {
@@ -7033,6 +8017,27 @@ impl<'p> Vm<'p> {
                     frame.restore_local(&k, prev);
                 }
                 res
+            }
+            HirExpr::MeshPath {
+                optional, default, ..
+            } => {
+                let tab_val = self.eval_mesh_path_table(expr, loc)?;
+                let AbapValue::Table(rc_tab) = tab_val else {
+                    unreachable!()
+                };
+                if let Some(first) = rc_tab.rows.first() {
+                    Ok(first.clone())
+                } else if let Some(def_e) = default {
+                    self.eval_expr(def_e, Some(&rc_tab.ty.row_type), loc)
+                } else if *optional {
+                    Ok(AbapValue::initial_for(&rc_tab.ty.row_type))
+                } else {
+                    Err(self.raise_system_exception(
+                        "CX_SY_ITAB_LINE_NOT_FOUND",
+                        "Mesh path expression matched no row",
+                        loc,
+                    ))
+                }
             }
         }
     }
@@ -7896,8 +8901,131 @@ impl<'p> Vm<'p> {
             BinOp::Le => Ok(AbapValue::Bool(lhs.abap_cmp(rhs).is_le())),
             BinOp::Gt => Ok(AbapValue::Bool(lhs.abap_cmp(rhs).is_gt())),
             BinOp::Ge => Ok(AbapValue::Bool(lhs.abap_cmp(rhs).is_ge())),
-            BinOp::Cs => Ok(AbapValue::Bool(lhs.contains_string(rhs))),
-            BinOp::Cp => Ok(AbapValue::Bool(lhs.covers_pattern(rhs))),
+            BinOp::Co | BinOp::Cn => {
+                let s: Vec<char> = to_abap_padded_string(lhs).chars().collect();
+                let set: Vec<char> = to_abap_padded_string(rhs).chars().collect();
+                let mismatch = s.iter().position(|c| !set.contains(c));
+                let fdpos = mismatch.unwrap_or(s.len()) as i32;
+                self.sy.fdpos = fdpos;
+                let co = mismatch.is_none();
+                Ok(AbapValue::Bool(if op == BinOp::Co { co } else { !co }))
+            }
+            BinOp::Ca | BinOp::Na => {
+                let s: Vec<char> = to_abap_padded_string(lhs).chars().collect();
+                let set: Vec<char> = to_abap_padded_string(rhs).chars().collect();
+                let found = s.iter().position(|c| set.contains(c));
+                let fdpos = found.unwrap_or(s.len()) as i32;
+                self.sy.fdpos = fdpos;
+                let ca = found.is_some();
+                Ok(AbapValue::Bool(if op == BinOp::Ca { ca } else { !ca }))
+            }
+            BinOp::Cs | BinOp::Ns => {
+                let hay: Vec<char> = lhs.to_abap_string().chars().collect();
+                let sub: Vec<char> = rhs.to_abap_string().chars().collect();
+                let found = if sub.is_empty() {
+                    Some(0)
+                } else if sub.len() > hay.len() {
+                    None
+                } else {
+                    (0..=hay.len() - sub.len()).find(|&i| {
+                        hay[i..i + sub.len()]
+                            .iter()
+                            .zip(&sub)
+                            .all(|(a, b)| a.to_lowercase().eq(b.to_lowercase()))
+                    })
+                };
+                let fdpos = found.unwrap_or(hay.len()) as i32;
+                self.sy.fdpos = fdpos;
+                let cs = found.is_some();
+                Ok(AbapValue::Bool(if op == BinOp::Cs { cs } else { !cs }))
+            }
+            BinOp::Cp | BinOp::Np => {
+                let hay: Vec<char> = lhs.to_abap_string().chars().collect();
+                let pat: Vec<char> = rhs.to_abap_string().chars().collect();
+                let found = cp_match_with_offset(&hay, &pat);
+                let fdpos = found.unwrap_or(hay.len()) as i32;
+                self.sy.fdpos = fdpos;
+                let cp = found.is_some();
+                Ok(AbapValue::Bool(if op == BinOp::Cp { cp } else { !cp }))
+            }
+            BinOp::ByteCo
+            | BinOp::ByteCn
+            | BinOp::ByteCa
+            | BinOp::ByteNa
+            | BinOp::ByteCs
+            | BinOp::ByteNs => {
+                let AbapValue::XString(a) = lhs
+                    .convert_to(&AbapType::XString)
+                    .map_err(|e| self.raise_value_error(e, loc))?
+                else {
+                    unreachable!()
+                };
+                let AbapValue::XString(b) = rhs
+                    .convert_to(&AbapType::XString)
+                    .map_err(|e| self.raise_value_error(e, loc))?
+                else {
+                    unreachable!()
+                };
+                match op {
+                    BinOp::ByteCo | BinOp::ByteCn => {
+                        let mismatch = a.iter().position(|x| !b.contains(x));
+                        self.sy.fdpos = mismatch.unwrap_or(a.len()) as i32;
+                        let co = mismatch.is_none();
+                        Ok(AbapValue::Bool(if op == BinOp::ByteCo { co } else { !co }))
+                    }
+                    BinOp::ByteCa | BinOp::ByteNa => {
+                        let found = a.iter().position(|x| b.contains(x));
+                        self.sy.fdpos = found.unwrap_or(a.len()) as i32;
+                        let ca = found.is_some();
+                        Ok(AbapValue::Bool(if op == BinOp::ByteCa { ca } else { !ca }))
+                    }
+                    BinOp::ByteCs | BinOp::ByteNs => {
+                        let found = if b.is_empty() {
+                            Some(0)
+                        } else {
+                            a.windows(b.len()).position(|w| w == b.as_slice())
+                        };
+                        self.sy.fdpos = found.unwrap_or(a.len()) as i32;
+                        let cs = found.is_some();
+                        Ok(AbapValue::Bool(if op == BinOp::ByteCs { cs } else { !cs }))
+                    }
+                    _ => unreachable!(),
+                }
+            }
+            BinOp::BitO | BinOp::BitZ | BinOp::BitM => {
+                let AbapValue::XString(a) = lhs
+                    .convert_to(&AbapType::XString)
+                    .map_err(|e| self.raise_value_error(e, loc))?
+                else {
+                    unreachable!()
+                };
+                let AbapValue::XString(b) = rhs
+                    .convert_to(&AbapType::XString)
+                    .map_err(|e| self.raise_value_error(e, loc))?
+                else {
+                    unreachable!()
+                };
+                let n = a.len().max(b.len());
+                let mut any_one = false;
+                let mut any_zero = false;
+                for i in 0..n {
+                    let ba = a.get(i).copied().unwrap_or(0);
+                    let bb = b.get(i).copied().unwrap_or(0);
+                    if (ba & bb) != 0 {
+                        any_one = true;
+                    }
+                    if (ba & bb) != bb {
+                        any_zero = true;
+                    }
+                }
+                let res = match op {
+                    BinOp::BitO => !any_zero,
+                    BinOp::BitZ => !any_one,
+                    BinOp::BitM => any_one && any_zero,
+                    _ => unreachable!(),
+                };
+                Ok(AbapValue::Bool(res))
+            }
             BinOp::InRange | BinOp::NotInRange => {
                 let AbapValue::Table(rc_tab) = rhs else {
                     return Err(self.raise_system_exception(
@@ -8182,6 +9310,10 @@ impl<'p> Vm<'p> {
                     let bval = self.read_fs_binding(base, loc)?;
                     Ok(bval.field(field).cloned().unwrap_or(AbapValue::Int4(0)))
                 }
+                FsBinding::CastView { base, cast_ty } => {
+                    let bval = self.read_fs_binding(base, loc)?;
+                    Ok(reinterpret_cast_value(&bval, cast_ty))
+                }
             };
         }
 
@@ -8196,6 +9328,15 @@ impl<'p> Vm<'p> {
         }
         if let Some(me_id) = frame.me
             && let Some(v) = self.heap[me_id].attrs.get(up)
+        {
+            return Ok(v.clone());
+        }
+        // Interface-qualified static attribute inside implementing class (`ZIF_X~SV_ATTR`)
+        if let Some((iname, short)) = up.split_once('~')
+            && self.program.interfaces.contains_key(iname)
+            && let Some(v) = self
+                .static_attrs
+                .get(&(iname.to_string(), short.to_string()))
         {
             return Ok(v.clone());
         }
@@ -8257,16 +9398,9 @@ impl<'p> Vm<'p> {
                 let rv = self.eval_expr(receiver, None, loc)?;
                 match rv {
                     AbapValue::ObjRef {
-                        target: Some(id), ..
-                    } => {
-                        let obj_cls = self.heap[id].class_name.clone();
-                        self.check_attr_visibility(&obj_cls, attr, false, loc)?;
-                        Ok(self.heap[id]
-                            .attrs
-                            .get(attr)
-                            .cloned()
-                            .unwrap_or(AbapValue::Int4(0)))
-                    }
+                        class_name: ref_cls,
+                        target: Some(id),
+                    } => self.read_obj_attr(id, &ref_cls, attr, loc),
                     AbapValue::DataRef {
                         target: Some(id), ..
                     } => {
@@ -8292,6 +9426,11 @@ impl<'p> Vm<'p> {
             }
             HirPlace::StaticAttr { class_name, attr } => {
                 self.check_attr_visibility(class_name, attr, false, loc)?;
+                let (canon_cls, canon_attr) = self.canonical_static_attr_key(class_name, attr);
+                self.ensure_class_initialized(&canon_cls, loc)?;
+                if let Some(v) = self.static_attrs.get(&(canon_cls, canon_attr)) {
+                    return Ok(v.clone());
+                }
                 self.ensure_class_initialized(class_name, loc)?;
                 Ok(self
                     .static_attrs
@@ -8429,6 +9568,12 @@ impl<'p> Vm<'p> {
                         FsBinding::StructField { base, field } => {
                             self.write_fs_struct_field(&base, &field, val, loc)
                         }
+                        FsBinding::CastView { base, cast_ty } => {
+                            let cast_val = reinterpret_cast_value(&val, &cast_ty);
+                            let orig_ty = self.read_fs_binding(&base, loc)?.abap_type();
+                            let back = reinterpret_cast_value(&cast_val, &orig_ty);
+                            self.write_fs_binding_direct(&base, back, loc)
+                        }
                     };
                 }
 
@@ -8458,6 +9603,22 @@ impl<'p> Vm<'p> {
                     return Ok(());
                 }
 
+                // Interface-qualified static attribute inside implementing class (`ZIF_X~SV_ATTR`)
+                if let Some((iname, short)) = up.split_once('~')
+                    && self.program.interfaces.contains_key(iname)
+                {
+                    self.ensure_class_initialized(iname, loc)?;
+                    let key = (iname.to_string(), short.to_string());
+                    if let Some(existing) = self.static_attrs.get(&key) {
+                        let target_ty = existing.abap_type();
+                        let coerced = val
+                            .convert_to(&target_ty)
+                            .map_err(|e| self.raise_value_error(e, loc))?;
+                        self.static_attrs.insert(key, coerced);
+                        return Ok(());
+                    }
+                }
+
                 let cur_cls = self.frames.last().unwrap().class_name.clone();
                 if let Some(existing) = self.static_attrs.get(&(cur_cls.clone(), up.clone())) {
                     let target_ty = existing.abap_type();
@@ -8476,20 +9637,9 @@ impl<'p> Vm<'p> {
                 let rv = self.eval_expr(receiver, None, loc)?;
                 match rv {
                     AbapValue::ObjRef {
-                        target: Some(id), ..
-                    } => {
-                        let obj_cls = self.heap[id].class_name.clone();
-                        self.check_attr_visibility(&obj_cls, attr, true, loc)?;
-                        let target_ty = self.heap[id]
-                            .attrs
-                            .get(attr)
-                            .map_or(AbapType::Any, AbapValue::abap_type);
-                        let coerced = val
-                            .convert_to(&target_ty)
-                            .map_err(|e| self.raise_value_error(e, loc))?;
-                        self.heap[id].attrs.insert(attr.clone(), coerced);
-                        Ok(())
-                    }
+                        class_name: ref_cls,
+                        target: Some(id),
+                    } => self.write_obj_attr(id, &ref_cls, attr, val, loc),
                     AbapValue::DataRef {
                         target: Some(id), ..
                     } => {
@@ -8522,8 +9672,9 @@ impl<'p> Vm<'p> {
             }
             HirPlace::StaticAttr { class_name, attr } => {
                 self.check_attr_visibility(class_name, attr, true, loc)?;
-                self.ensure_class_initialized(class_name, loc)?;
-                let key = (class_name.clone(), attr.clone());
+                let (canon_cls, canon_attr) = self.canonical_static_attr_key(class_name, attr);
+                self.ensure_class_initialized(&canon_cls, loc)?;
+                let key = (canon_cls, canon_attr);
                 let target_ty = self
                     .static_attrs
                     .get(&key)
@@ -8637,6 +9788,77 @@ impl<'p> Vm<'p> {
                 let bval = self.read_fs_binding(base, loc)?;
                 Ok(bval.field(field).cloned().unwrap_or(AbapValue::Int4(0)))
             }
+            FsBinding::CastView { base, cast_ty } => {
+                let bval = self.read_fs_binding(base, loc)?;
+                Ok(reinterpret_cast_value(&bval, cast_ty))
+            }
+        }
+    }
+
+    fn write_fs_binding_direct(
+        &mut self,
+        binding: &FsBinding,
+        val: AbapValue,
+        loc: &SourceLoc,
+    ) -> Result<(), VmSignal> {
+        match binding {
+            FsBinding::LocalVar(v) => self.write_place_direct(
+                &HirPlace::Ident {
+                    name: v.clone(),
+                    inline_decl: false,
+                    is_final: false,
+                },
+                val,
+                loc,
+            ),
+            FsBinding::TableRow {
+                base_var,
+                row_1based,
+            } => {
+                let mut tv = self.read_var(base_var, loc)?;
+                if let AbapValue::Table(rc_tab) = &mut tv {
+                    let tab = Rc::make_mut(rc_tab);
+                    if let Some(slot) = tab.get_1based_mut(*row_1based as i64) {
+                        *slot = val;
+                    }
+                    tab.rebuild_hash_index();
+                }
+                self.write_place_direct(
+                    &HirPlace::Ident {
+                        name: base_var.clone(),
+                        inline_decl: false,
+                        is_final: false,
+                    },
+                    tv,
+                    loc,
+                )
+            }
+            FsBinding::HeapAttr { obj_id, attr } => {
+                self.heap[*obj_id].attrs.insert(attr.clone(), val);
+                Ok(())
+            }
+            FsBinding::StaticAttr { class_name, attr } => {
+                self.static_attrs
+                    .insert((class_name.clone(), attr.clone()), val);
+                Ok(())
+            }
+            FsBinding::DataRefVal { obj_id } => self.write_data_ref(*obj_id, val, loc),
+            FsBinding::StructField {
+                base: inner_base,
+                field: inner_field,
+            } => self.write_fs_struct_field(inner_base, inner_field, val, loc),
+            FsBinding::CastView {
+                base: inner_base, ..
+            } => {
+                let orig_ty = self.read_fs_binding(inner_base, loc)?.abap_type();
+                let back = reinterpret_cast_value(&val, &orig_ty);
+                self.write_fs_binding_direct(inner_base, back, loc)
+            }
+            FsBinding::Unassigned => Err(self.raise_system_exception(
+                "CX_SY_ASSIGN_OUT_OF_RANGE",
+                "Field symbol is not assigned",
+                loc,
+            )),
         }
     }
 
@@ -8659,58 +9881,7 @@ impl<'p> Vm<'p> {
         *fslot = val
             .convert_to(&fty)
             .map_err(|e| self.raise_value_error(e, loc))?;
-        match base {
-            FsBinding::LocalVar(v) => self.write_place_direct(
-                &HirPlace::Ident {
-                    name: v.clone(),
-                    inline_decl: false,
-                    is_final: false,
-                },
-                st_val,
-                loc,
-            ),
-            FsBinding::TableRow {
-                base_var,
-                row_1based,
-            } => {
-                let mut tv = self.read_var(base_var, loc)?;
-                if let AbapValue::Table(rc_tab) = &mut tv {
-                    let tab = Rc::make_mut(rc_tab);
-                    if let Some(slot) = tab.get_1based_mut(*row_1based as i64) {
-                        *slot = st_val;
-                    }
-                    tab.rebuild_hash_index();
-                }
-                self.write_place_direct(
-                    &HirPlace::Ident {
-                        name: base_var.clone(),
-                        inline_decl: false,
-                        is_final: false,
-                    },
-                    tv,
-                    loc,
-                )
-            }
-            FsBinding::HeapAttr { obj_id, attr } => {
-                self.heap[*obj_id].attrs.insert(attr.clone(), st_val);
-                Ok(())
-            }
-            FsBinding::StaticAttr { class_name, attr } => {
-                self.static_attrs
-                    .insert((class_name.clone(), attr.clone()), st_val);
-                Ok(())
-            }
-            FsBinding::DataRefVal { obj_id } => self.write_data_ref(*obj_id, st_val, loc),
-            FsBinding::StructField {
-                base: inner_base,
-                field: inner_field,
-            } => self.write_fs_struct_field(inner_base, inner_field, st_val, loc),
-            FsBinding::Unassigned => Err(self.raise_system_exception(
-                "CX_SY_ASSIGN_OUT_OF_RANGE",
-                "Field symbol is not assigned",
-                loc,
-            )),
-        }
+        self.write_fs_binding_direct(base, st_val, loc)
     }
 
     fn bind_fs_to_place(&mut self, place: &HirPlace, loc: &SourceLoc) -> FsBinding {
@@ -9409,9 +10580,238 @@ impl<'p> Vm<'p> {
         expected_ty.cloned().filter(|t| *t != AbapType::Any)
     }
 
+    fn expand_transitive_interfaces(&self, direct: &[String]) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut seen = HashSet::new();
+        let mut stack: Vec<String> = direct.iter().rev().cloned().collect();
+        while let Some(iname) = stack.pop() {
+            let up = iname.to_ascii_uppercase();
+            if !seen.insert(up.clone()) {
+                continue;
+            }
+            out.push(up.clone());
+            if let Some(idef) = self.program.interfaces.get(&up) {
+                for parent in idef.interfaces.iter().rev() {
+                    let pup = parent.to_ascii_uppercase();
+                    if !seen.contains(&pup) {
+                        stack.push(pup);
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    fn find_unimplemented_intf_method_sig(
+        &self,
+        dyn_cls: &str,
+        static_ref_type: &str,
+        method_name: &str,
+    ) -> Option<&abap_cloud_hir::HirMethodSig> {
+        let m_up = method_name.to_ascii_uppercase();
+        let mut cur = Some(dyn_cls.to_ascii_uppercase());
+        let mut seen = HashSet::new();
+        let mut all_intfs = Vec::new();
+        while let Some(cname) = cur.take() {
+            if !seen.insert(cname.clone()) {
+                break;
+            }
+            if let Some(cdef) = self.program.classes.get(&cname) {
+                all_intfs.extend(self.expand_transitive_interfaces(&cdef.interfaces));
+                cur.clone_from(&cdef.superclass);
+            }
+        }
+        // Check qualified `INTF~METH` first
+        if let Some((iname, short)) = m_up.split_once('~') {
+            if all_intfs.iter().any(|i| i == iname)
+                && let Some(idef) = self.program.interfaces.get(iname)
+                && let Some(sig) = idef.methods.iter().find(|m| m.name == short)
+            {
+                return Some(sig);
+            }
+            return None;
+        }
+        // Check via `static_ref_type` interface (and its parents) first
+        let sref_up = static_ref_type.to_ascii_uppercase();
+        if self.program.interfaces.contains_key(&sref_up) {
+            for iname in self.expand_transitive_interfaces(&[sref_up]) {
+                if let Some(idef) = self.program.interfaces.get(&iname)
+                    && let Some(sig) = idef.methods.iter().find(|m| m.name == m_up)
+                {
+                    return Some(sig);
+                }
+            }
+        }
+        // Fallback: any transitively implemented interface declaring `m_up`
+        for iname in all_intfs {
+            if let Some(idef) = self.program.interfaces.get(&iname)
+                && let Some(sig) = idef.methods.iter().find(|m| m.name == m_up)
+            {
+                return Some(sig);
+            }
+        }
+        None
+    }
+
+    fn canonical_static_attr_key(&self, class_name: &str, attr: &str) -> (String, String) {
+        let cls_up = class_name.to_ascii_uppercase();
+        let attr_up = attr.to_ascii_uppercase();
+        if let Some((iname, short)) = attr_up.split_once('~')
+            && self.program.interfaces.contains_key(iname)
+        {
+            return (iname.to_string(), short.to_string());
+        }
+        if self.program.interfaces.contains_key(&cls_up) {
+            for iname in self.expand_transitive_interfaces(std::slice::from_ref(&cls_up)) {
+                if let Some(idef) = self.program.interfaces.get(&iname)
+                    && idef
+                        .attributes
+                        .iter()
+                        .filter(|a| a.is_static)
+                        .chain(idef.constants.iter())
+                        .any(|a| a.name == attr_up)
+                {
+                    return (iname, attr_up);
+                }
+            }
+        }
+        (cls_up, attr_up)
+    }
+
+    fn resolve_obj_instance_attr_key(
+        &self,
+        obj_id: HeapId,
+        ref_cls: &str,
+        field: &str,
+    ) -> Option<String> {
+        let f_up = field.to_ascii_uppercase();
+        if self.heap[obj_id].attrs.contains_key(&f_up) {
+            return Some(f_up);
+        }
+        let obj_cls = self.heap[obj_id].class_name.clone();
+        if let Some(cdef) = self.program.classes.get(&obj_cls)
+            && let Some(aliased) = cdef.aliases.get(&f_up)
+            && self.heap[obj_id].attrs.contains_key(aliased)
+        {
+            return Some(aliased.clone());
+        }
+        if !f_up.contains('~') {
+            let ref_up = ref_cls.to_ascii_uppercase();
+            if self.program.interfaces.contains_key(&ref_up) {
+                for iname in self.expand_transitive_interfaces(&[ref_up]) {
+                    let qual = format!("{iname}~{f_up}");
+                    if self.heap[obj_id].attrs.contains_key(&qual) {
+                        return Some(qual);
+                    }
+                }
+            }
+            if let Some(cdef) = self.program.classes.get(&obj_cls) {
+                for iname in self.expand_transitive_interfaces(&cdef.interfaces) {
+                    let qual = format!("{iname}~{f_up}");
+                    if self.heap[obj_id].attrs.contains_key(&qual) {
+                        return Some(qual);
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    fn read_obj_attr(
+        &mut self,
+        obj_id: HeapId,
+        ref_cls: &str,
+        field: &str,
+        loc: &SourceLoc,
+    ) -> Result<AbapValue, VmSignal> {
+        let obj_cls = self.heap[obj_id].class_name.clone();
+        self.check_attr_visibility(&obj_cls, field, false, loc)?;
+        if let Some(k) = self.resolve_obj_instance_attr_key(obj_id, ref_cls, field) {
+            return Ok(self.heap[obj_id].attrs[&k].clone());
+        }
+        // Also allow accessing static attributes via instance ref (`lo->zif_x~sv_attr` / `lo_intf->sv_attr`)
+        let (canon_cls, canon_attr) = self.canonical_static_attr_key(ref_cls, field);
+        self.ensure_class_initialized(&canon_cls, loc)?;
+        if let Some(v) = self.static_attrs.get(&(canon_cls, canon_attr)) {
+            return Ok(v.clone());
+        }
+        let (cls_c, cls_a) = self.canonical_static_attr_key(&obj_cls, field);
+        self.ensure_class_initialized(&cls_c, loc)?;
+        if let Some(v) = self.static_attrs.get(&(cls_c, cls_a)) {
+            return Ok(v.clone());
+        }
+        Err(self.raise_system_exception(
+            "CX_SY_DYN_CALL_ILLEGAL_TYPE",
+            format!("Unknown object attribute `{field}`"),
+            loc,
+        ))
+    }
+
+    fn write_obj_attr(
+        &mut self,
+        obj_id: HeapId,
+        ref_cls: &str,
+        attr: &str,
+        val: AbapValue,
+        loc: &SourceLoc,
+    ) -> Result<(), VmSignal> {
+        let obj_cls = self.heap[obj_id].class_name.clone();
+        self.check_attr_visibility(&obj_cls, attr, true, loc)?;
+        if let Some(k) = self.resolve_obj_instance_attr_key(obj_id, ref_cls, attr) {
+            let target_ty = self.heap[obj_id]
+                .attrs
+                .get(&k)
+                .map_or(AbapType::Any, AbapValue::abap_type);
+            let coerced = val
+                .convert_to(&target_ty)
+                .map_err(|e| self.raise_value_error(e, loc))?;
+            self.heap[obj_id].attrs.insert(k, coerced);
+            return Ok(());
+        }
+        // Static attribute write via instance ref (`lo->zif_x~sv_attr = ...`)
+        let (canon_cls, canon_attr) = self.canonical_static_attr_key(ref_cls, attr);
+        self.ensure_class_initialized(&canon_cls, loc)?;
+        let key = (canon_cls, canon_attr);
+        if let Some(existing) = self.static_attrs.get(&key) {
+            let target_ty = existing.abap_type();
+            let coerced = val
+                .convert_to(&target_ty)
+                .map_err(|e| self.raise_value_error(e, loc))?;
+            self.static_attrs.insert(key, coerced);
+            return Ok(());
+        }
+        let target_ty = self.heap[obj_id]
+            .attrs
+            .get(attr)
+            .map_or(AbapType::Any, AbapValue::abap_type);
+        let coerced = val
+            .convert_to(&target_ty)
+            .map_err(|e| self.raise_value_error(e, loc))?;
+        self.heap[obj_id]
+            .attrs
+            .insert(attr.to_ascii_uppercase(), coerced);
+        Ok(())
+    }
+
     fn is_subtype_of(&self, actual_cls: &str, target_type: &str) -> bool {
+        let actual_up = actual_cls.to_ascii_uppercase();
         let target = target_type.to_ascii_uppercase();
-        let mut cur = Some(actual_cls.to_ascii_uppercase());
+        if let Some(mocked) = actual_up.strip_prefix("__TESTDOUBLE_") {
+            return mocked == target || target == "OBJECT" || self.is_subtype_of(mocked, &target);
+        }
+        if actual_up == target {
+            return true;
+        }
+        // Interface-to-parent-interface transitive inclusion
+        if self.program.interfaces.contains_key(&actual_up)
+            && self
+                .expand_transitive_interfaces(std::slice::from_ref(&actual_up))
+                .iter()
+                .any(|i| i == &target)
+        {
+            return true;
+        }
+        let mut cur = Some(actual_up);
         let mut seen = HashSet::new();
         while let Some(c) = cur.take() {
             if c == target {
@@ -9421,7 +10821,11 @@ impl<'p> Vm<'p> {
                 break;
             }
             if let Some(cdef) = self.program.classes.get(&c) {
-                if cdef.interfaces.iter().any(|i| i == &target) {
+                if self
+                    .expand_transitive_interfaces(&cdef.interfaces)
+                    .iter()
+                    .any(|i| i == &target)
+                {
                     return true;
                 }
                 cur.clone_from(&cdef.superclass);
@@ -9436,12 +10840,24 @@ impl<'p> Vm<'p> {
         false
     }
 
-    fn apply_raise_message_to_exception(
+    #[allow(clippy::type_complexity)]
+    fn eval_message_spec(
         &mut self,
-        obj_id: HeapId,
         spec: &RaiseMessageSpec,
         loc: &SourceLoc,
-    ) -> Result<String, VmSignal> {
+    ) -> Result<
+        (
+            String,
+            String,
+            String,
+            String,
+            String,
+            String,
+            String,
+            String,
+        ),
+        VmSignal,
+    > {
         let (msgid, msgty, msgno, v1, v2, v3, v4) = match spec {
             RaiseMessageSpec::Explicit {
                 msg_id,
@@ -9493,12 +10909,26 @@ impl<'p> Vm<'p> {
             .into_iter()
             .filter(|s| !s.is_empty())
             .collect();
-        let base = format!("{msgty}{msgno}({msgid})");
-        let text = if non_empty.is_empty() {
-            base
+        let text = if msgid.is_empty() && !non_empty.is_empty() {
+            non_empty.join(" ")
         } else {
-            format!("{base}: {}", non_empty.join(" "))
+            let base = format!("{msgty}{msgno}({msgid})");
+            if non_empty.is_empty() {
+                base
+            } else {
+                format!("{base}: {}", non_empty.join(" "))
+            }
         };
+        Ok((msgid, msgty, msgno, v1, v2, v3, v4, text))
+    }
+
+    fn apply_raise_message_to_exception(
+        &mut self,
+        obj_id: HeapId,
+        spec: &RaiseMessageSpec,
+        loc: &SourceLoc,
+    ) -> Result<String, VmSignal> {
+        let (msgid, msgty, msgno, v1, v2, v3, v4, text) = self.eval_message_spec(spec, loc)?;
 
         let t100_st = Rc::new(StructType {
             name: Some("SCX_T100KEY".into()),
@@ -9782,6 +11212,293 @@ impl<'p> Vm<'p> {
             }
         }
         Err(sig)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_corresponding_value(
+        &mut self,
+        dst: &mut AbapValue,
+        src: &AbapValue,
+        mappings: &[CorrespondingMapping],
+        except_all: bool,
+        except_fields: &[String],
+        discarding_duplicates: bool,
+        loc: &SourceLoc,
+    ) -> Result<(), VmSignal> {
+        match (dst, src) {
+            (AbapValue::Table(dst_rc), AbapValue::Table(src_rc)) => {
+                let dtab = Rc::make_mut(dst_rc);
+                let row_ty = dtab.ty.row_type.clone();
+                for srow in &src_rc.rows {
+                    self.consume_fuel(loc)?;
+                    let mut drow = AbapValue::initial_for(&row_ty);
+                    self.apply_corresponding_value(
+                        &mut drow,
+                        srow,
+                        mappings,
+                        except_all,
+                        except_fields,
+                        false,
+                        loc,
+                    )?;
+                    if discarding_duplicates {
+                        let is_dup = if dtab.ty.key_fields.is_empty() {
+                            dtab.rows.iter().any(|ex| ex.abap_eq(&drow))
+                        } else {
+                            dtab.rows.iter().any(|ex| {
+                                dtab.ty.key_fields.iter().all(|kf| {
+                                    match (ex.field(kf), drow.field(kf)) {
+                                        (Some(a), Some(b)) => a.abap_eq(b),
+                                        _ => false,
+                                    }
+                                })
+                            })
+                        };
+                        if is_dup {
+                            continue;
+                        }
+                    }
+                    let _ = dtab
+                        .append(drow)
+                        .map_err(|e| self.raise_value_error(e, loc))?;
+                }
+                Ok(())
+            }
+            (AbapValue::Struct(dst_sv), AbapValue::Struct(src_sv)) => {
+                let explicit_targets: HashSet<String> = mappings
+                    .iter()
+                    .map(|m| m.target_field.to_ascii_uppercase())
+                    .collect();
+
+                if !except_all {
+                    for idx in 0..dst_sv.ty.fields.len() {
+                        let fname = dst_sv.ty.fields[idx].name.clone();
+                        let fty = dst_sv.ty.fields[idx].ty.clone();
+                        if except_fields
+                            .iter()
+                            .any(|ef| ef.eq_ignore_ascii_case(&fname))
+                            || explicit_targets.contains(&fname)
+                        {
+                            continue;
+                        }
+                        if let Some(sv) = src_sv.get(&fname) {
+                            match (&mut dst_sv.fields[idx], sv) {
+                                (AbapValue::Struct(_), AbapValue::Struct(_))
+                                | (AbapValue::Table(_), AbapValue::Table(_)) => {
+                                    self.apply_corresponding_value(
+                                        &mut dst_sv.fields[idx],
+                                        sv,
+                                        &[],
+                                        false,
+                                        &[],
+                                        false,
+                                        loc,
+                                    )?;
+                                }
+                                _ => {
+                                    dst_sv.fields[idx] = sv
+                                        .convert_to(&fty)
+                                        .map_err(|e| self.raise_value_error(e, loc))?;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                for m in mappings {
+                    let Some(dst_idx) = dst_sv.ty.field_index(&m.target_field) else {
+                        continue;
+                    };
+                    let dst_fty = dst_sv.ty.fields[dst_idx].ty.clone();
+                    if !m.nested.is_empty() {
+                        let src_sub_name =
+                            m.source_field.as_deref().unwrap_or(m.target_field.as_str());
+                        if let Some(src_sub) = src_sv.get(src_sub_name) {
+                            self.apply_corresponding_value(
+                                &mut dst_sv.fields[dst_idx],
+                                src_sub,
+                                &m.nested,
+                                m.nested_except_all,
+                                &m.nested_except_fields,
+                                false,
+                                loc,
+                            )?;
+                        }
+                    } else {
+                        let src_val_opt = m.source_field.as_deref().and_then(|sf| src_sv.get(sf));
+                        if let Some(sv) = src_val_opt
+                            && !sv.is_initial()
+                        {
+                            dst_sv.fields[dst_idx] = sv
+                                .convert_to(&dst_fty)
+                                .map_err(|e| self.raise_value_error(e, loc))?;
+                        } else if let Some(def_e) = &m.default_expr {
+                            let dv = self.eval_expr(def_e, Some(&dst_fty), loc)?;
+                            dst_sv.fields[dst_idx] = dv
+                                .convert_to(&dst_fty)
+                                .map_err(|e| self.raise_value_error(e, loc))?;
+                        } else if let Some(sv) = src_val_opt {
+                            dst_sv.fields[dst_idx] = sv
+                                .convert_to(&dst_fty)
+                                .map_err(|e| self.raise_value_error(e, loc))?;
+                        }
+                    }
+                }
+                Ok(())
+            }
+            (d, s) => d
+                .move_corresponding_from(s, &[])
+                .map_err(|e| self.raise_value_error(e, loc)),
+        }
+    }
+
+    fn eval_mesh_path_table(
+        &mut self,
+        expr: &HirExpr,
+        loc: &SourceLoc,
+    ) -> Result<AbapValue, VmSignal> {
+        let (_, _, tab) = self.eval_mesh_path_step(expr, loc)?;
+        Ok(tab)
+    }
+
+    fn eval_mesh_path_step(
+        &mut self,
+        expr: &HirExpr,
+        loc: &SourceLoc,
+    ) -> Result<(Box<StructValue>, String, AbapValue), VmSignal> {
+        let HirExpr::MeshPath {
+            base,
+            assoc,
+            source_row,
+            extra_keys,
+            ..
+        } = expr
+        else {
+            return Err(self.raise_system_exception(
+                "CX_SY_MOVE_CAST_ERROR",
+                "Expected mesh path expression",
+                loc,
+            ));
+        };
+
+        let (mesh_sv, src_node, src_rows): (Box<StructValue>, String, Vec<AbapValue>) =
+            match base.as_ref() {
+                HirExpr::Field {
+                    base: mesh_expr,
+                    field,
+                } => {
+                    let mv = self.eval_expr(mesh_expr, None, loc)?;
+                    let AbapValue::Struct(sv) = mv else {
+                        return Err(self.raise_system_exception(
+                            "CX_SY_MOVE_CAST_ERROR",
+                            "Mesh path base must be a MESH structure",
+                            loc,
+                        ));
+                    };
+                    let rows = if let Some(sr_e) = source_row {
+                        vec![self.eval_expr(sr_e, None, loc)?]
+                    } else {
+                        Vec::new()
+                    };
+                    (sv, field.to_ascii_uppercase(), rows)
+                }
+                HirExpr::MeshPath { .. } => {
+                    let (sv, prev_target, prev_tab) = self.eval_mesh_path_step(base, loc)?;
+                    let rows = match prev_tab {
+                        AbapValue::Table(t) => t.rows.clone(),
+                        _ => Vec::new(),
+                    };
+                    (sv, prev_target, rows)
+                }
+                _ => {
+                    return Err(self.raise_system_exception(
+                        "CX_SY_MOVE_CAST_ERROR",
+                        "Invalid mesh path root expression",
+                        loc,
+                    ));
+                }
+            };
+
+        let mesh_name = mesh_sv.ty.name.as_deref().unwrap_or("");
+        let caller_cls = self
+            .frames
+            .last()
+            .map(|f| f.class_name.as_str())
+            .unwrap_or("");
+        let qual_key = format!("{caller_cls}=>{mesh_name}");
+        let ma = self
+            .program
+            .mesh_associations
+            .get(&qual_key)
+            .or_else(|| self.program.mesh_associations.get(mesh_name))
+            .and_then(|list| {
+                list.iter().find(|a| {
+                    a.source_node.eq_ignore_ascii_case(&src_node)
+                        && a.name.eq_ignore_ascii_case(assoc)
+                })
+            })
+            .cloned()
+            .ok_or_else(|| {
+                self.raise_system_exception(
+                    "CX_SY_ITAB_LINE_NOT_FOUND",
+                    format!("Unknown mesh association `{src_node}\\{assoc}` on `{mesh_name}`"),
+                    loc,
+                )
+            })?;
+
+        let Some(AbapValue::Table(target_tab_rc)) = mesh_sv.get(&ma.target_node) else {
+            return Err(self.raise_system_exception(
+                "CX_SY_MOVE_CAST_ERROR",
+                format!(
+                    "Mesh target node `{}` is not an internal table",
+                    ma.target_node
+                ),
+                loc,
+            ));
+        };
+
+        let mut eval_extra = Vec::with_capacity(extra_keys.len());
+        for (ek, ev_e) in extra_keys {
+            let ev = self.eval_expr(ev_e, None, loc)?;
+            eval_extra.push((ek.clone(), ev));
+        }
+
+        let mut out_tab = ItabData::new(Rc::clone(&target_tab_rc.ty));
+        let row_matches_extra = |trow: &AbapValue| -> bool {
+            eval_extra
+                .iter()
+                .all(|(ek, ev)| trow.field(ek).is_some_and(|tv| tv.abap_eq(ev)))
+        };
+
+        if src_rows.is_empty() {
+            for trow in &target_tab_rc.rows {
+                self.consume_fuel(loc)?;
+                if row_matches_extra(trow) {
+                    let _ = out_tab.append(trow.clone());
+                }
+            }
+        } else {
+            for srow in &src_rows {
+                for trow in &target_tab_rc.rows {
+                    self.consume_fuel(loc)?;
+                    let on_ok = ma.on_conditions.iter().all(|(k1, k2)| {
+                        if let (Some(tv), Some(sv)) = (trow.field(k1), srow.field(k2)) {
+                            tv.abap_eq(sv)
+                        } else if let (Some(sv), Some(tv)) = (srow.field(k1), trow.field(k2)) {
+                            sv.abap_eq(tv)
+                        } else {
+                            false
+                        }
+                    });
+                    if on_ok && row_matches_extra(trow) {
+                        let _ = out_tab.append(trow.clone());
+                    }
+                }
+            }
+        }
+
+        let target_node = ma.target_node;
+        Ok((mesh_sv, target_node, AbapValue::Table(Rc::new(out_tab))))
     }
 
     fn exec_dynamic_call_method(
@@ -10090,6 +11807,21 @@ fn replace_substring_with_info(
     (out, count, last_off, last_len)
 }
 
+fn expr_to_assignable_place(expr: &HirExpr) -> Option<HirPlace> {
+    match expr {
+        HirExpr::Var(name) => Some(HirPlace::Ident {
+            name: name.clone(),
+            inline_decl: false,
+            is_final: false,
+        }),
+        HirExpr::Field { base, field } => Some(HirPlace::Field {
+            base: Box::new(expr_to_assignable_place(base)?),
+            field: field.clone(),
+        }),
+        _ => None,
+    }
+}
+
 fn apply_indicators(
     dst_row: &mut AbapValue,
     src_row_ty: &StructType,
@@ -10187,6 +11919,490 @@ fn is_truthy(v: &AbapValue) -> bool {
     match v {
         AbapValue::Bool(b) => *b,
         _ => !v.is_initial(),
+    }
+}
+
+/// Returns the character representation respecting fixed-length trailing blanks on `Char` fields
+/// (used by ABAP `CO` / `CN` / `CA` / `NA` where trailing blanks in `c` fields are significant).
+fn to_abap_padded_string(v: &AbapValue) -> String {
+    match v {
+        AbapValue::Char { value, len } => {
+            let cur = value.chars().count();
+            if cur < *len {
+                let mut s = value.clone();
+                for _ in cur..*len {
+                    s.push(' ');
+                }
+                s
+            } else {
+                value.clone()
+            }
+        }
+        _ => v.to_abap_string(),
+    }
+}
+
+fn cp_match_slice(text: &[char], pat: &[char]) -> bool {
+    if pat.is_empty() {
+        return text.is_empty();
+    }
+    if pat[0] == '*' {
+        for skip in 0..=text.len() {
+            if cp_match_slice(&text[skip..], &pat[1..]) {
+                return true;
+            }
+        }
+        return false;
+    }
+    if pat[0] == '#' {
+        if pat.len() < 2 || text.is_empty() {
+            return false;
+        }
+        return text[0] == pat[1] && cp_match_slice(&text[1..], &pat[2..]);
+    }
+    if text.is_empty() {
+        return false;
+    }
+    if pat[0] == '+' || text[0].to_lowercase().eq(pat[0].to_lowercase()) {
+        return cp_match_slice(&text[1..], &pat[1..]);
+    }
+    false
+}
+
+/// ABAP `CP`/`NP` matcher returning the 0-based `sy-fdpos` offset of the first matched char
+/// after any leading `*` wildcards (or `None` on mismatch).
+fn cp_match_with_offset(text: &[char], pat: &[char]) -> Option<usize> {
+    let first_non_star = pat.iter().position(|&c| c != '*');
+    match first_non_star {
+        None => Some(0), // empty or all `*`
+        Some(0) => cp_match_slice(text, pat).then_some(0),
+        Some(idx) => {
+            let rest = &pat[idx..];
+            (0..=text.len()).find(|&skip| cp_match_slice(&text[skip..], rest))
+        }
+    }
+}
+
+/// ABAP `CLEAR <place> WITH <val> [IN CHARACTER|BYTE MODE]`.
+fn fill_value_with(cur: &AbapValue, fill_v: &AbapValue, byte_mode: bool) -> AbapValue {
+    match cur {
+        AbapValue::Char { len, .. } => {
+            let ch = fill_v.to_abap_string().chars().next().unwrap_or(' ');
+            let filled: String = std::iter::repeat_n(ch, *len).collect();
+            AbapValue::Char {
+                value: filled.trim_end_matches(' ').to_string(),
+                len: *len,
+            }
+        }
+        AbapValue::Numc { len, .. } => {
+            let ch = fill_v.to_abap_string().chars().next().unwrap_or('0');
+            AbapValue::Numc {
+                digits: std::iter::repeat_n(ch, *len).collect(),
+                len: *len,
+            }
+        }
+        AbapValue::Str(s) => {
+            let ch = fill_v.to_abap_string().chars().next().unwrap_or(' ');
+            let count = s.chars().count();
+            let filled: String = std::iter::repeat_n(ch, count).collect();
+            AbapValue::Str(Rc::from(filled))
+        }
+        AbapValue::XString(bytes) => {
+            let fill_byte = if byte_mode || matches!(fill_v, AbapValue::XString(_)) {
+                fill_v
+                    .convert_to(&AbapType::XString)
+                    .ok()
+                    .and_then(|v| match v {
+                        AbapValue::XString(b) => b.first().copied(),
+                        _ => None,
+                    })
+                    .unwrap_or(0)
+            } else {
+                fill_v
+                    .convert_to(&AbapType::XString)
+                    .ok()
+                    .and_then(|v| match v {
+                        AbapValue::XString(b) => b.first().copied(),
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| {
+                        fill_v
+                            .to_abap_string()
+                            .as_bytes()
+                            .first()
+                            .copied()
+                            .unwrap_or(0)
+                    })
+            };
+            AbapValue::XString(vec![fill_byte; bytes.len()])
+        }
+        AbapValue::Bool(_) => {
+            let s = fill_v.to_abap_string();
+            AbapValue::Bool(s.starts_with('X') || s.starts_with('x'))
+        }
+        AbapValue::Struct(sv) => {
+            let new_fields = sv
+                .fields
+                .iter()
+                .map(|f| fill_value_with(f, fill_v, byte_mode))
+                .collect();
+            AbapValue::Struct(Box::new(StructValue {
+                ty: Rc::clone(&sv.ty),
+                fields: new_fields,
+            }))
+        }
+        other => AbapValue::initial_for(&other.abap_type()),
+    }
+}
+
+/// Flatten an `AbapValue` into a fixed-width character buffer for `ASSIGN ... CASTING`.
+fn flatten_to_char_buf(val: &AbapValue) -> String {
+    match val {
+        AbapValue::Struct(sv) => sv.fields.iter().map(flatten_to_char_buf).collect(),
+        AbapValue::Char { value, len } => {
+            let mut s = value.clone();
+            let cur = s.chars().count();
+            if cur < *len {
+                for _ in cur..*len {
+                    s.push(' ');
+                }
+            }
+            s.chars().take(*len).collect()
+        }
+        AbapValue::Numc { digits, len } => {
+            format!("{digits:0>len$}")
+        }
+        AbapValue::Bool(b) => if *b { "X" } else { " " }.to_string(),
+        AbapValue::XString(bytes) => String::from_utf8_lossy(bytes).into_owned(),
+        other => other.to_abap_string(),
+    }
+}
+
+/// Flatten an `AbapValue` into raw bytes for binary `ASSIGN ... CASTING`.
+fn flatten_to_byte_buf(val: &AbapValue) -> Vec<u8> {
+    match val {
+        AbapValue::XString(bytes) => bytes.clone(),
+        AbapValue::Int4(n) => n.to_be_bytes().to_vec(),
+        AbapValue::Int8(n) => n.to_be_bytes().to_vec(),
+        AbapValue::Struct(sv) => sv.fields.iter().flat_map(flatten_to_byte_buf).collect(),
+        AbapValue::Char { .. } | AbapValue::Str(_) | AbapValue::Numc { .. } => {
+            flatten_to_char_buf(val).into_bytes()
+        }
+        other => other.to_abap_string().into_bytes(),
+    }
+}
+
+fn char_width_of_type(ty: &AbapType) -> usize {
+    match ty {
+        AbapType::Char(n) | AbapType::Numc(n) => (*n).max(1),
+        AbapType::Date => 8,
+        AbapType::Time => 6,
+        AbapType::Bool => 1,
+        AbapType::Struct(st) => st.fields.iter().map(|f| char_width_of_type(&f.ty)).sum(),
+        _ => 1,
+    }
+}
+
+fn byte_width_of_type(ty: &AbapType) -> usize {
+    match ty {
+        AbapType::Hex(n) | AbapType::Char(n) | AbapType::Numc(n) => (*n).max(1),
+        AbapType::Int1 | AbapType::Bool => 1,
+        AbapType::Int2 => 2,
+        AbapType::Int4 => 4,
+        AbapType::Int8 => 8,
+        AbapType::Date => 8,
+        AbapType::Time => 6,
+        AbapType::Struct(st) => st.fields.iter().map(|f| byte_width_of_type(&f.ty)).sum(),
+        _ => 1,
+    }
+}
+
+fn slice_char_buf_into_type(chars: &[char], pos: &mut usize, ty: &AbapType) -> AbapValue {
+    match ty {
+        AbapType::Struct(st) => {
+            let fields = st
+                .fields
+                .iter()
+                .map(|f| slice_char_buf_into_type(chars, pos, &f.ty))
+                .collect();
+            AbapValue::Struct(Box::new(StructValue {
+                ty: Rc::clone(st),
+                fields,
+            }))
+        }
+        AbapType::Char(n) => {
+            let w = (*n).max(1);
+            let end = (*pos + w).min(chars.len());
+            let slice: String = if *pos < chars.len() {
+                chars[*pos..end].iter().collect()
+            } else {
+                String::new()
+            };
+            *pos += w;
+            AbapValue::Char {
+                value: slice.trim_end_matches(' ').to_string(),
+                len: w,
+            }
+        }
+        AbapType::Numc(n) => {
+            let w = (*n).max(1);
+            let end = (*pos + w).min(chars.len());
+            let slice: String = if *pos < chars.len() {
+                chars[*pos..end].iter().collect()
+            } else {
+                String::new()
+            };
+            *pos += w;
+            AbapValue::Str(Rc::from(slice))
+                .convert_to(ty)
+                .unwrap_or_else(|_| AbapValue::initial_for(ty))
+        }
+        AbapType::Date => {
+            let end = (*pos + 8).min(chars.len());
+            let slice: String = if *pos < chars.len() {
+                chars[*pos..end].iter().collect()
+            } else {
+                String::new()
+            };
+            *pos += 8;
+            AbapValue::Str(Rc::from(slice))
+                .convert_to(ty)
+                .unwrap_or_else(|_| AbapValue::initial_for(ty))
+        }
+        AbapType::Time => {
+            let end = (*pos + 6).min(chars.len());
+            let slice: String = if *pos < chars.len() {
+                chars[*pos..end].iter().collect()
+            } else {
+                String::new()
+            };
+            *pos += 6;
+            AbapValue::Str(Rc::from(slice))
+                .convert_to(ty)
+                .unwrap_or_else(|_| AbapValue::initial_for(ty))
+        }
+        AbapType::Bool => {
+            let ch = chars.get(*pos).copied().unwrap_or(' ');
+            *pos += 1;
+            AbapValue::Bool(ch == 'X' || ch == 'x')
+        }
+        AbapType::String => {
+            let rest: String = if *pos < chars.len() {
+                chars[*pos..].iter().collect()
+            } else {
+                String::new()
+            };
+            *pos = chars.len();
+            AbapValue::Str(Rc::from(rest))
+        }
+        _ => {
+            let w = char_width_of_type(ty);
+            let end = (*pos + w).min(chars.len());
+            let slice: String = if *pos < chars.len() {
+                chars[*pos..end].iter().collect()
+            } else {
+                String::new()
+            };
+            *pos += w;
+            AbapValue::Str(Rc::from(slice))
+                .convert_to(ty)
+                .unwrap_or_else(|_| AbapValue::initial_for(ty))
+        }
+    }
+}
+
+fn slice_byte_buf_into_type(bytes: &[u8], pos: &mut usize, ty: &AbapType) -> AbapValue {
+    match ty {
+        AbapType::Struct(st) => {
+            let fields = st
+                .fields
+                .iter()
+                .map(|f| slice_byte_buf_into_type(bytes, pos, &f.ty))
+                .collect();
+            AbapValue::Struct(Box::new(StructValue {
+                ty: Rc::clone(st),
+                fields,
+            }))
+        }
+        AbapType::Hex(n) => {
+            let w = (*n).max(1);
+            let mut out = vec![0u8; w];
+            for (i, slot) in out.iter_mut().enumerate() {
+                if let Some(&b) = bytes.get(*pos + i) {
+                    *slot = b;
+                }
+            }
+            *pos += w;
+            AbapValue::XString(out)
+        }
+        AbapType::XString => {
+            let out = if *pos < bytes.len() {
+                bytes[*pos..].to_vec()
+            } else {
+                Vec::new()
+            };
+            *pos = bytes.len();
+            AbapValue::XString(out)
+        }
+        AbapType::Int1 => {
+            let b = bytes.get(*pos).copied().unwrap_or(0);
+            *pos += 1;
+            AbapValue::Int4(i32::from(b))
+        }
+        AbapType::Int2 => {
+            let b0 = bytes.get(*pos).copied().unwrap_or(0);
+            let b1 = bytes.get(*pos + 1).copied().unwrap_or(0);
+            *pos += 2;
+            AbapValue::Int4(i32::from(i16::from_be_bytes([b0, b1])))
+        }
+        AbapType::Int4 => {
+            let mut arr = [0u8; 4];
+            for (i, slot) in arr.iter_mut().enumerate() {
+                if let Some(&b) = bytes.get(*pos + i) {
+                    *slot = b;
+                }
+            }
+            *pos += 4;
+            AbapValue::Int4(i32::from_be_bytes(arr))
+        }
+        AbapType::Int8 => {
+            let mut arr = [0u8; 8];
+            for (i, slot) in arr.iter_mut().enumerate() {
+                if let Some(&b) = bytes.get(*pos + i) {
+                    *slot = b;
+                }
+            }
+            *pos += 8;
+            AbapValue::Int8(i64::from_be_bytes(arr))
+        }
+        AbapType::Char(n) => {
+            let w = (*n).max(1);
+            let end = (*pos + w).min(bytes.len());
+            let s = if *pos < bytes.len() {
+                String::from_utf8_lossy(&bytes[*pos..end]).into_owned()
+            } else {
+                String::new()
+            };
+            *pos += w;
+            AbapValue::Char {
+                value: s.trim_end_matches(' ').to_string(),
+                len: w,
+            }
+        }
+        _ => {
+            let w = byte_width_of_type(ty);
+            let end = (*pos + w).min(bytes.len());
+            let slice = if *pos < bytes.len() {
+                bytes[*pos..end].to_vec()
+            } else {
+                Vec::new()
+            };
+            *pos += w;
+            AbapValue::XString(slice)
+                .convert_to(ty)
+                .unwrap_or_else(|_| AbapValue::initial_for(ty))
+        }
+    }
+}
+
+/// Reinterpret/convert `val` to `cast_ty` for `ASSIGN <src> TO <fs> CASTING [TYPE <ty> | LIKE <var>]`.
+fn reinterpret_cast_value(val: &AbapValue, cast_ty: &AbapType) -> AbapValue {
+    let is_binary_src = matches!(val, AbapValue::XString(_));
+    let is_binary_dst = matches!(cast_ty, AbapType::Hex(_) | AbapType::XString);
+    match (val, cast_ty) {
+        (_, AbapType::Any) => val.clone(),
+        // Binary -> Int4 / Int8 / Int1 / Int2 (big-endian bytes)
+        (AbapValue::XString(bytes), AbapType::Int4) => {
+            if bytes.len() == 4 {
+                AbapValue::Int4(i32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+            } else {
+                val.convert_to(cast_ty)
+                    .unwrap_or_else(|_| AbapValue::initial_for(cast_ty))
+            }
+        }
+        (AbapValue::XString(bytes), AbapType::Int8) => {
+            if bytes.len() == 8 {
+                let mut arr = [0u8; 8];
+                arr.copy_from_slice(bytes);
+                AbapValue::Int8(i64::from_be_bytes(arr))
+            } else {
+                val.convert_to(cast_ty)
+                    .unwrap_or_else(|_| AbapValue::initial_for(cast_ty))
+            }
+        }
+        // Int4/Int8 -> Hex / XString (raw big-endian bytes)
+        (AbapValue::Int4(n), AbapType::Hex(len)) => {
+            let be = n.to_be_bytes();
+            let mut out = vec![0u8; (*len).max(1)];
+            let take = out.len().min(4);
+            let src_start = 4 - take;
+            let dst_start = out.len() - take;
+            out[dst_start..].copy_from_slice(&be[src_start..]);
+            AbapValue::XString(out)
+        }
+        (AbapValue::Int4(n), AbapType::XString) => AbapValue::XString(n.to_be_bytes().to_vec()),
+        // Char/String/Struct -> Hex/XString (raw UTF-8/ASCII bytes)
+        (_, AbapType::Hex(len)) => {
+            let raw = flatten_to_byte_buf(val);
+            let mut out = vec![0u8; (*len).max(1)];
+            let copy_len = out.len().min(raw.len());
+            out[..copy_len].copy_from_slice(&raw[..copy_len]);
+            AbapValue::XString(out)
+        }
+        (_, AbapType::XString) => AbapValue::XString(flatten_to_byte_buf(val)),
+        // Binary -> Char / String (raw bytes as text)
+        (AbapValue::XString(bytes), AbapType::Char(len)) => {
+            let s = String::from_utf8_lossy(bytes).into_owned();
+            let clipped: String = s.chars().take((*len).max(1)).collect();
+            AbapValue::Char {
+                value: clipped.trim_end_matches(' ').to_string(),
+                len: (*len).max(1),
+            }
+        }
+        (AbapValue::XString(bytes), AbapType::String) => {
+            AbapValue::Str(Rc::from(String::from_utf8_lossy(bytes).into_owned()))
+        }
+        // Struct -> Char / String (flatten all flat fields!)
+        (AbapValue::Struct(_), AbapType::Char(len)) => {
+            let flat = flatten_to_char_buf(val);
+            let clipped: String = flat.chars().take((*len).max(1)).collect();
+            AbapValue::Char {
+                value: clipped.trim_end_matches(' ').to_string(),
+                len: (*len).max(1),
+            }
+        }
+        (AbapValue::Struct(_), AbapType::String) => {
+            AbapValue::Str(Rc::from(flatten_to_char_buf(val)))
+        }
+        // Anything -> Struct
+        (_, AbapType::Struct(st)) => {
+            let struct_has_binary = st.fields.iter().any(|f| {
+                matches!(
+                    f.ty,
+                    AbapType::Hex(_)
+                        | AbapType::XString
+                        | AbapType::Int1
+                        | AbapType::Int2
+                        | AbapType::Int4
+                        | AbapType::Int8
+                )
+            });
+            if is_binary_src
+                || (is_binary_dst && struct_has_binary)
+                || (struct_has_binary && matches!(val, AbapValue::XString(_)))
+            {
+                let bytes = flatten_to_byte_buf(val);
+                let mut pos = 0;
+                slice_byte_buf_into_type(&bytes, &mut pos, cast_ty)
+            } else {
+                let chars: Vec<char> = flatten_to_char_buf(val).chars().collect();
+                let mut pos = 0;
+                slice_char_buf_into_type(&chars, &mut pos, cast_ty)
+            }
+        }
+        _ => val
+            .convert_to(cast_ty)
+            .unwrap_or_else(|_| AbapValue::initial_for(cast_ty)),
     }
 }
 

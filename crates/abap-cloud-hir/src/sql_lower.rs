@@ -9,11 +9,12 @@ use abap_cloud_value::{AbapValue, PackedDecimal};
 
 use crate::cds_lower::{default_entity_alias, parse_cds_type_ref};
 use crate::expr_lower::ExprParser;
-use crate::model::{BinOp, HirExpr, HirStmt};
+use crate::model::{BinOp, HirExpr, HirPlace, HirStmt};
 use crate::sql_ir::{
-    DbDmlKind, HirSelect, IndicatorMode, JoinKind, OrderByItem, PathSegment, QueryPlan,
-    SelectIntoTarget, SelectItem, SetOpKind, SqlAggFn, SqlCond, SqlExpr, SqlIndicatorsSpec,
-    SqlJoin, SqlSource, SqlSourceKind, SqlWindowFn, UnionBranch, WindowFrame, WindowFrameBound,
+    CdsHierarchySpec, DbDmlKind, HirSelect, IndicatorMode, JoinKind, OrderByItem, PathSegment,
+    QueryPlan, SelectIntoTarget, SelectItem, SetOpKind, SqlAggFn, SqlCond, SqlExpr,
+    SqlIndicatorsSpec, SqlJoin, SqlSource, SqlSourceKind, SqlWindowFn, UnionBranch, WindowFrame,
+    WindowFrameBound,
 };
 use crate::types_lower::{TypeScope, kw_at};
 
@@ -123,7 +124,7 @@ pub fn lower_abap_select(
     is_select_loop: bool,
 ) -> Result<HirSelect, String> {
     // Split top-level `UNION [ALL] | INTERSECT | EXCEPT` branches before finding `INTO`
-    let (main_toks, set_branches, extracted_into, extracted_appending) =
+    let (main_toks, set_branches, extracted_into, extracted_appending, trailing_privileged) =
         split_set_operations_and_into(toks);
 
     if main_toks.is_empty() || !kw_at(&main_toks, 0, "SELECT") {
@@ -137,6 +138,9 @@ pub fn lower_abap_select(
 
     let core = lower_select_core(&main_toks, scope)?;
     let mut query = core.plan;
+    if trailing_privileged {
+        query.privileged_access = true;
+    }
 
     for (op, branch_toks) in set_branches {
         let mut unwrapped = branch_toks.as_slice();
@@ -145,7 +149,10 @@ pub fn lower_abap_select(
         {
             unwrapped = &unwrapped[1..unwrapped.len() - 1];
         }
-        let branch_core = lower_select_core(unwrapped, scope)?;
+        let mut branch_core = lower_select_core(unwrapped, scope)?;
+        if query.privileged_access {
+            branch_core.plan.privileged_access = true;
+        }
         query.unions.push(UnionBranch {
             op,
             query: Box::new(branch_core.plan),
@@ -175,11 +182,194 @@ pub fn lower_abap_select(
     })
 }
 
+/// Lowers `OPEN CURSOR [WITH HOLD] <cursor> FOR SELECT ...` (or `FOR WITH +cte ... SELECT ...`).
+pub fn lower_open_cursor(
+    toks: &[SyntaxToken],
+    scope: &TypeScope<'_>,
+) -> Result<(HirPlace, HirSelect), String> {
+    if !kw_at(toks, 0, "OPEN") || !kw_at(toks, 1, "CURSOR") {
+        return Err("expected OPEN CURSOR".into());
+    }
+    let mut cur = 2;
+    if kw_at(toks, cur, "WITH") && kw_at(toks, cur + 1, "HOLD") {
+        cur += 2;
+    }
+
+    // Find top-level `FOR` keyword separating cursor place from `SELECT` / `WITH`
+    let mut depth = 0i32;
+    let mut for_pos = None;
+    for (i, t) in toks.iter().enumerate().skip(cur) {
+        match t.kind() {
+            K::LParen | K::LBracket => depth += 1,
+            K::RParen | K::RBracket => depth = (depth - 1).max(0),
+            _ if depth == 0 && kw_at(toks, i, "FOR") => {
+                for_pos = Some(i);
+                break;
+            }
+            _ => {}
+        }
+    }
+    let Some(fp) = for_pos else {
+        return Err("OPEN CURSOR is missing `FOR SELECT ...`".into());
+    };
+    let mut ep = ExprParser::new(&toks[cur..fp], scope);
+    let cursor = ep.parse_place()?;
+
+    let sel_toks = &toks[fp + 1..];
+    let query = if kw_at(sel_toks, 0, "WITH") {
+        let mut wcur = 1;
+        let mut ctes: Vec<(String, QueryPlan)> = Vec::new();
+        while wcur < sel_toks.len() {
+            if kw_at(sel_toks, wcur, "SELECT") {
+                break;
+            }
+            if sel_toks[wcur].kind() == K::Comma {
+                wcur += 1;
+                continue;
+            }
+            let mut cte_name = String::new();
+            if sel_toks[wcur].text() == "+" && wcur + 1 < sel_toks.len() {
+                cte_name.push('+');
+                cte_name.push_str(&sel_toks[wcur + 1].text().to_ascii_uppercase());
+                wcur += 2;
+            } else {
+                cte_name.push_str(&sel_toks[wcur].text().to_ascii_uppercase());
+                wcur += 1;
+            }
+            if !kw_at(sel_toks, wcur, "AS") {
+                return Err(format!("expected `AS` after CTE `{cte_name}`"));
+            }
+            wcur += 1;
+            if sel_toks.get(wcur).is_none_or(|t| t.kind() != K::LParen) {
+                return Err(format!("expected `(` opening CTE `{cte_name}` subquery"));
+            }
+            let sub_start = wcur + 1;
+            let mut d = 1i32;
+            wcur += 1;
+            while wcur < sel_toks.len() && d > 0 {
+                match sel_toks[wcur].kind() {
+                    K::LParen => d += 1,
+                    K::RParen => d -= 1,
+                    _ => {}
+                }
+                if d > 0 {
+                    wcur += 1;
+                }
+            }
+            let sub_slice = &sel_toks[sub_start..wcur];
+            if wcur < sel_toks.len() && sel_toks[wcur].kind() == K::RParen {
+                wcur += 1;
+            }
+            ctes.push((cte_name, lower_subquery_plan(sub_slice, scope)?));
+        }
+        let mut plan = lower_subquery_plan(&sel_toks[wcur..], scope)?;
+        plan.ctes = ctes;
+        plan
+    } else {
+        lower_subquery_plan(sel_toks, scope)?
+    };
+
+    let select = HirSelect {
+        is_single: false,
+        query,
+        target: SelectIntoTarget::ScalarList(Vec::new()),
+        package_size: None,
+        indicators: None,
+        loop_body: Vec::new(),
+    };
+    Ok((cursor, select))
+}
+
+/// Lowers `FETCH NEXT CURSOR <c> (INTO|APPENDING) [CORRESPONDING FIELDS OF] [TABLE] <target> [PACKAGE SIZE <n>]`.
+pub fn lower_fetch_cursor(
+    toks: &[SyntaxToken],
+    scope: &TypeScope<'_>,
+) -> Result<(HirExpr, SelectIntoTarget, Option<SqlExpr>), String> {
+    if !kw_at(toks, 0, "FETCH") {
+        return Err("expected FETCH".into());
+    }
+    let mut cur = 1;
+    if kw_at(toks, cur, "NEXT") {
+        cur += 1;
+    }
+    if !kw_at(toks, cur, "CURSOR") {
+        return Err("expected CURSOR in FETCH NEXT CURSOR".into());
+    }
+    cur += 1;
+
+    let mut depth = 0i32;
+    let mut into_pos = None;
+    let mut appending = false;
+    for (i, t) in toks.iter().enumerate().skip(cur) {
+        match t.kind() {
+            K::LParen | K::LBracket => depth += 1,
+            K::RParen | K::RBracket => depth = (depth - 1).max(0),
+            _ if depth == 0 && (kw_at(toks, i, "INTO") || kw_at(toks, i, "APPENDING")) => {
+                into_pos = Some(i);
+                appending = kw_at(toks, i, "APPENDING");
+                break;
+            }
+            _ => {}
+        }
+    }
+    let Some(ip) = into_pos else {
+        return Err("FETCH NEXT CURSOR is missing an `INTO` target".into());
+    };
+
+    let mut ep = ExprParser::new(&toks[cur..ip], scope);
+    let cursor = ep.parse_expr()?;
+
+    // Check for trailing `PACKAGE SIZE <expr>` after `INTO` target
+    let mut depth2 = 0i32;
+    let mut pkg_pos = None;
+    for (i, t) in toks.iter().enumerate().skip(ip + 1) {
+        match t.kind() {
+            K::LParen | K::LBracket => depth2 += 1,
+            K::RParen | K::RBracket => depth2 = (depth2 - 1).max(0),
+            _ if depth2 == 0 && kw_at(toks, i, "PACKAGE") && kw_at(toks, i + 1, "SIZE") => {
+                pkg_pos = Some(i);
+                break;
+            }
+            _ => {}
+        }
+    }
+
+    let target_end = pkg_pos.unwrap_or(toks.len());
+    let target = parse_into_target(&toks[ip + 1..target_end], true, appending, scope)?;
+    let package_size = if let Some(pp) = pkg_pos {
+        let pkg_toks = &toks[pp + 2..];
+        if pkg_toks.is_empty() {
+            return Err("expected size expression after `PACKAGE SIZE`".into());
+        }
+        let mut sp = SqlParser::new(pkg_toks, scope);
+        Some(sp.parse_expr()?)
+    } else {
+        None
+    };
+
+    Ok((cursor, target, package_size))
+}
+
+/// Lowers `CLOSE CURSOR <c>`.
+pub fn lower_close_cursor(toks: &[SyntaxToken], scope: &TypeScope<'_>) -> Result<HirExpr, String> {
+    if !kw_at(toks, 0, "CLOSE") || !kw_at(toks, 1, "CURSOR") {
+        return Err("expected CLOSE CURSOR".into());
+    }
+    let mut ep = ExprParser::new(&toks[2..], scope);
+    ep.parse_expr()
+}
+
 fn lower_subquery_plan(toks: &[SyntaxToken], scope: &TypeScope<'_>) -> Result<QueryPlan, String> {
-    let (main_toks, set_branches, _, _) = split_set_operations_and_into(toks);
+    let (main_toks, set_branches, _, _, trailing_privileged) = split_set_operations_and_into(toks);
     let mut plan = lower_select_core(&main_toks, scope)?.plan;
+    if trailing_privileged {
+        plan.privileged_access = true;
+    }
     for (op, btoks) in set_branches {
-        let bplan = lower_select_core(&btoks, scope)?.plan;
+        let mut bplan = lower_select_core(&btoks, scope)?.plan;
+        if plan.privileged_access {
+            bplan.privileged_access = true;
+        }
         plan.unions.push(UnionBranch {
             op,
             query: Box::new(bplan),
@@ -312,6 +502,7 @@ fn lower_select_core(
         up_to_rows,
         offset,
         unions: Vec::new(),
+        privileged_access: clauses.privileged_access,
     };
 
     Ok(LoweredSelectCore {
@@ -331,6 +522,7 @@ fn split_set_operations_and_into(
     Vec<(SetOpKind, Vec<SyntaxToken>)>,
     Vec<SyntaxToken>,
     bool,
+    bool,
 ) {
     let mut main_toks = Vec::new();
     let mut branches: Vec<(SetOpKind, Vec<SyntaxToken>)> = Vec::new();
@@ -339,6 +531,7 @@ fn split_set_operations_and_into(
     let mut trailing_into: Vec<SyntaxToken> = Vec::new();
     let mut trailing_appending = false;
     let mut in_trailing_into = false;
+    let mut trailing_privileged = false;
 
     let mut depth = 0i32;
     let mut i = 0;
@@ -352,6 +545,14 @@ fn split_set_operations_and_into(
         }
 
         if depth == 0 {
+            if kw_at(toks, i, "WITH")
+                && kw_at(toks, i + 1, "PRIVILEGED")
+                && kw_at(toks, i + 2, "ACCESS")
+            {
+                trailing_privileged = true;
+                i += 3;
+                continue;
+            }
             if current_op.is_some() && (kw_at(toks, i, "INTO") || kw_at(toks, i, "APPENDING")) {
                 trailing_appending = kw_at(toks, i, "APPENDING");
                 in_trailing_into = true;
@@ -396,7 +597,13 @@ fn split_set_operations_and_into(
         branches.push((last_op, current_buf));
     }
 
-    (main_toks, branches, trailing_into, trailing_appending)
+    (
+        main_toks,
+        branches,
+        trailing_into,
+        trailing_appending,
+        trailing_privileged,
+    )
 }
 
 pub fn lower_abap_db_dml(
@@ -447,13 +654,19 @@ pub fn lower_abap_db_dml(
                     query: Box::new(plan),
                 });
             }
-            let end = toks[cur..]
+            let accepting_pos = toks[cur..]
                 .iter()
                 .position(|t| t.text().eq_ignore_ascii_case("ACCEPTING"))
-                .map_or(toks.len(), |p| cur + p);
+                .map(|p| cur + p);
+            let end = accepting_pos.unwrap_or(toks.len());
+            let accepting_duplicate_keys = accepting_pos.is_some();
             let mut ep = ExprParser::new(&toks[cur..end], scope);
             let source = ep.parse_expr()?;
-            Ok(DbDmlKind::Insert { table, source })
+            Ok(DbDmlKind::Insert {
+                table,
+                source,
+                accepting_duplicate_keys,
+            })
         }
         K::ModifyDatabaseStmt => {
             let (table, mut cur) = read_db_entity_name(toks, 1)?;
@@ -553,11 +766,32 @@ fn parse_update_set_list(
             .ok_or("expected column name in UPDATE SET")?
             .text()
             .to_ascii_uppercase();
-        if !p.peek().is_some_and(|t| t.text() == "=") {
-            return Err(format!("expected `=` after `{col}` in UPDATE SET"));
-        }
+        let compound_op = match p.peek().map(|t| t.text()) {
+            Some("=") => None,
+            Some("+=") => Some(BinOp::Add),
+            Some("-=") => Some(BinOp::Sub),
+            _ => {
+                return Err(format!(
+                    "expected `=`, `+=`, or `-=` after `{col}` in UPDATE SET"
+                ));
+            }
+        };
         p.pos += 1;
-        let val = p.parse_expr()?;
+        let rhs = p.parse_expr()?;
+        let val = if let Some(bin_op) = compound_op {
+            SqlExpr::Binary {
+                op: bin_op,
+                lhs: Box::new(SqlExpr::ColumnPath {
+                    segments: vec![PathSegment {
+                        name: col.clone(),
+                        filter: None,
+                    }],
+                }),
+                rhs: Box::new(rhs),
+            }
+        } else {
+            rhs
+        };
         list.push((col, val));
     }
     Ok(list)
@@ -580,6 +814,7 @@ struct SelectClauses {
     offset: Vec<SyntaxToken>,
     package_size: Vec<SyntaxToken>,
     indicators: Vec<SyntaxToken>,
+    privileged_access: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -693,10 +928,24 @@ fn split_select_clauses(toks: &[SyntaxToken]) -> SelectClauses {
                 i += 1;
                 continue;
             }
-            if kw_at(toks, i, "BYPASSING")
-                || kw_at(toks, i, "CLIENT")
-                || kw_at(toks, i, "PRIVILEGED")
+            if kw_at(toks, i, "WITH")
+                && kw_at(toks, i + 1, "PRIVILEGED")
+                && kw_at(toks, i + 2, "ACCESS")
             {
+                out.privileged_access = true;
+                i += 3;
+                continue;
+            }
+            if kw_at(toks, i, "PRIVILEGED") {
+                out.privileged_access = true;
+                if kw_at(toks, i + 1, "ACCESS") {
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+                continue;
+            }
+            if kw_at(toks, i, "BYPASSING") || kw_at(toks, i, "CLIENT") {
                 current = ClauseKind::IgnoredTail;
                 i += 1;
                 continue;
@@ -1057,10 +1306,26 @@ fn parse_into_target(
                 cur += 1;
                 continue;
             }
-            let end = toks[cur..]
-                .iter()
-                .position(|t| matches!(t.kind(), K::Comma | K::RParen))
-                .map_or(toks.len(), |p| cur + p);
+            let mut depth = 0i32;
+            let mut end = toks.len();
+            for (i, t) in toks.iter().enumerate().skip(cur) {
+                match t.kind() {
+                    K::LParen | K::LBracket => depth += 1,
+                    K::RParen => {
+                        if depth == 0 {
+                            end = i;
+                            break;
+                        }
+                        depth -= 1;
+                    }
+                    K::RBracket => depth = (depth - 1).max(0),
+                    K::Comma if depth == 0 => {
+                        end = i;
+                        break;
+                    }
+                    _ => {}
+                }
+            }
             let mut ep = ExprParser::new(&toks[cur..end], scope);
             places.push(ep.parse_place()?);
             cur = end;
@@ -1193,6 +1458,10 @@ impl<'a, 's> SqlParser<'a, 's> {
             });
         }
 
+        if self.at_kw("HIERARCHY") && self.peek_n(1).is_some_and(|t| t.kind() == K::LParen) {
+            return self.parse_inline_hierarchy_source();
+        }
+
         let (name, next_i) = read_db_entity_name(self.toks, self.pos)?;
         self.pos = next_i;
 
@@ -1229,6 +1498,159 @@ impl<'a, 's> SqlParser<'a, 's> {
 
         Ok(SqlSource {
             kind: SqlSourceKind::NamedEntity { name, args },
+            alias,
+        })
+    }
+
+    fn parse_inline_hierarchy_source(&mut self) -> Result<SqlSource, String> {
+        self.pos += 2; // consume `HIERARCHY` + `(`
+        let inner_start = self.pos;
+        let mut depth = 1i32;
+        while self.pos < self.toks.len() && depth > 0 {
+            match self.toks[self.pos].kind() {
+                K::LParen => depth += 1,
+                K::RParen => depth -= 1,
+                _ => {}
+            }
+            if depth > 0 {
+                self.pos += 1;
+            }
+        }
+        let inner = &self.toks[inner_start..self.pos];
+        let _ = self.eat_kind(K::RParen);
+
+        let is_hier_clause_kw = |toks: &[SyntaxToken], idx: usize| -> bool {
+            kw_at(toks, idx, "SOURCE")
+                || (kw_at(toks, idx, "CHILD")
+                    && kw_at(toks, idx + 1, "TO")
+                    && kw_at(toks, idx + 2, "PARENT"))
+                || (kw_at(toks, idx, "START") && kw_at(toks, idx + 1, "WHERE"))
+                || (kw_at(toks, idx, "SIBLINGS")
+                    && kw_at(toks, idx + 1, "ORDER")
+                    && kw_at(toks, idx + 2, "BY"))
+                || kw_at(toks, idx, "ORPHANS")
+                || kw_at(toks, idx, "MULTIPLE")
+                || kw_at(toks, idx, "CYCLES")
+                || kw_at(toks, idx, "CACHE")
+                || kw_at(toks, idx, "DIRECTORY")
+                || kw_at(toks, idx, "LOAD")
+                || kw_at(toks, idx, "DEPTH")
+                || kw_at(toks, idx, "NODETYPE")
+        };
+
+        let mut source: Option<SqlSource> = None;
+        let mut child_to_parent_assoc: Option<String> = None;
+        let mut start_where: Option<SqlCond> = None;
+        let mut siblings_order_by: Vec<OrderByItem> = Vec::new();
+        let mut orphans_as_root = false;
+
+        let mut i = 0;
+        while i < inner.len() {
+            if kw_at(inner, i, "SOURCE") {
+                i += 1;
+                let s_start = i;
+                let mut d = 0i32;
+                while i < inner.len() {
+                    match inner[i].kind() {
+                        K::LParen | K::LBracket => d += 1,
+                        K::RParen | K::RBracket => d = (d - 1).max(0),
+                        _ => {}
+                    }
+                    if d == 0 && is_hier_clause_kw(inner, i) {
+                        break;
+                    }
+                    i += 1;
+                }
+                let mut sp = SqlParser::new(&inner[s_start..i], self.scope);
+                source = Some(sp.parse_data_source()?);
+                continue;
+            }
+            if kw_at(inner, i, "CHILD")
+                && kw_at(inner, i + 1, "TO")
+                && kw_at(inner, i + 2, "PARENT")
+            {
+                i += 3;
+                if kw_at(inner, i, "ASSOCIATION") {
+                    i += 1;
+                }
+                if let Some(atok) = inner.get(i) {
+                    let clean = atok.text().trim_start_matches('\\').to_ascii_uppercase();
+                    child_to_parent_assoc = Some(clean);
+                    i += 1;
+                }
+                continue;
+            }
+            if kw_at(inner, i, "START") && kw_at(inner, i + 1, "WHERE") {
+                i += 2;
+                let w_start = i;
+                let mut d = 0i32;
+                while i < inner.len() {
+                    match inner[i].kind() {
+                        K::LParen | K::LBracket => d += 1,
+                        K::RParen | K::RBracket => d = (d - 1).max(0),
+                        _ => {}
+                    }
+                    if d == 0 && is_hier_clause_kw(inner, i) {
+                        break;
+                    }
+                    i += 1;
+                }
+                let mut sp = SqlParser::new(&inner[w_start..i], self.scope);
+                start_where = Some(sp.parse_cond()?);
+                continue;
+            }
+            if kw_at(inner, i, "SIBLINGS")
+                && kw_at(inner, i + 1, "ORDER")
+                && kw_at(inner, i + 2, "BY")
+            {
+                i += 3;
+                let o_start = i;
+                let mut d = 0i32;
+                while i < inner.len() {
+                    match inner[i].kind() {
+                        K::LParen | K::LBracket => d += 1,
+                        K::RParen | K::RBracket => d = (d - 1).max(0),
+                        _ => {}
+                    }
+                    if d == 0 && is_hier_clause_kw(inner, i) {
+                        break;
+                    }
+                    i += 1;
+                }
+                siblings_order_by = parse_order_by(&inner[o_start..i], self.scope)?;
+                continue;
+            }
+            if kw_at(inner, i, "ORPHANS") {
+                i += 1;
+                if kw_at(inner, i, "ROOT") {
+                    orphans_as_root = true;
+                    i += 1;
+                }
+                continue;
+            }
+            i += 1;
+        }
+
+        let source = source.ok_or("HIERARCHY( ... ) is missing `SOURCE <entity>`")?;
+        let child_to_parent_assoc = child_to_parent_assoc
+            .ok_or("HIERARCHY( ... ) is missing `CHILD TO PARENT ASSOCIATION <assoc>`")?;
+
+        let default_alias = source.alias.clone();
+        let alias = if self.eat_kw("AS") {
+            self.bump()
+                .map_or(default_alias, |t| t.text().to_ascii_uppercase())
+        } else {
+            default_alias
+        };
+
+        Ok(SqlSource {
+            kind: SqlSourceKind::Hierarchy(Box::new(CdsHierarchySpec {
+                source,
+                child_to_parent_assoc,
+                start_where,
+                siblings_order_by,
+                orphans_as_root,
+            })),
             alias,
         })
     }
@@ -1724,6 +2146,63 @@ impl<'a, 's> SqlParser<'a, 's> {
                 return Ok(SqlExpr::Aggregate {
                     func: SqlAggFn::Grouping,
                     arg: Some(Box::new(arg)),
+                    separator: None,
+                    order_by: Vec::new(),
+                });
+            }
+
+            // `STRING_AGG( [DISTINCT] col, sep [ORDER BY ...] )`
+            if word_up == "STRING_AGG" {
+                let _is_distinct = self.eat_kw("DISTINCT");
+                let arg = self.parse_expr()?;
+                let separator = if self.eat_kind(K::Comma) {
+                    Some(Box::new(self.parse_expr()?))
+                } else {
+                    None
+                };
+                let mut order_by = Vec::new();
+                if self.eat_kw("ORDER") && self.eat_kw("BY") {
+                    while !self.is_eof() && !self.at_kind(K::RParen) {
+                        let _ = self.eat_kind(K::Comma);
+                        if self.at_kind(K::RParen) {
+                            break;
+                        }
+                        let e = self.parse_expr()?;
+                        let mut desc = false;
+                        if self.eat_kw("DESCENDING") || self.eat_kw("DESC") {
+                            desc = true;
+                        } else {
+                            let _ = self.eat_kw("ASCENDING") || self.eat_kw("ASC");
+                        }
+                        order_by.push(OrderByItem {
+                            expr: e,
+                            descending: desc,
+                        });
+                    }
+                }
+                let _ = self.eat_kind(K::RParen);
+
+                if self.at_kw("OVER") {
+                    let (partition_by, win_order_by, frame) = self.parse_over_clause()?;
+                    return Ok(SqlExpr::Window {
+                        func: SqlWindowFn::Agg(SqlAggFn::StringAgg),
+                        arg: Some(Box::new(arg)),
+                        extra_args: separator.into_iter().map(|s| *s).collect(),
+                        partition_by,
+                        order_by: if !win_order_by.is_empty() {
+                            win_order_by
+                        } else {
+                            order_by
+                        },
+                        frame,
+                    });
+                }
+
+                return Ok(SqlExpr::Aggregate {
+                    func: SqlAggFn::StringAgg,
+                    arg: Some(Box::new(arg)),
+                    separator,
+                    order_by,
                 });
             }
 
@@ -1759,7 +2238,12 @@ impl<'a, 's> SqlParser<'a, 's> {
                     });
                 }
 
-                return Ok(SqlExpr::Aggregate { func, arg: arg_opt });
+                return Ok(SqlExpr::Aggregate {
+                    func,
+                    arg: arg_opt,
+                    separator: None,
+                    order_by: Vec::new(),
+                });
             }
 
             // Named-argument SQL functions (`CURRENCY_CONVERSION( amount = price, ... )` or `amount => price`)

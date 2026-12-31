@@ -7,10 +7,10 @@
 //! - `CL_ABAP_CONV_CODEPAGE` (`create_in` / `create_out` UTF-8 <-> `xstring`)
 //! - `CL_ABAP_CHAR_UTILITIES`, `CL_ABAP_CONTEXT_INFO`, `CL_ABAP_TSTMP`
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
-use abap_cloud_hir::{AssignOp, HirCallArg, HirExpr, HirPlace, SourceLoc};
+use abap_cloud_hir::{AssignOp, HirCallArg, HirExpr, HirMethodSig, HirPlace, ParamKind, SourceLoc};
 use abap_cloud_value::{
     AbapType, AbapValue, HeapId, ItabData, PackedDecimal, StructField, StructType, StructValue,
     TableKind, TableType,
@@ -31,6 +31,42 @@ pub fn std_rtti_superclass(cls_upper: &str) -> Option<&'static str> {
         "CL_ABAP_OBJECTDESCR" => Some("CL_ABAP_TYPEDESCR"),
         _ => None,
     }
+}
+
+#[derive(Debug, Clone)]
+pub(crate) enum CallCountExpectation {
+    Exact(usize),
+    AtLeast(usize),
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct TestDoublePendingConfig {
+    pub returning: Option<AbapValue>,
+    pub set_params: HashMap<String, AbapValue>,
+    pub raising: Option<AbapValue>,
+    pub ignored_params: HashSet<String>,
+    pub ignore_all_params: bool,
+    pub expectation: Option<CallCountExpectation>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct TestDoubleStubRule {
+    pub method_name: String,
+    pub match_args: Vec<(String, AbapValue)>,
+    pub ignore_all_params: bool,
+    pub ignored_params: HashSet<String>,
+    pub returning: Option<AbapValue>,
+    pub set_params: HashMap<String, AbapValue>,
+    pub raising: Option<AbapValue>,
+    pub expectation: Option<CallCountExpectation>,
+    pub actual_calls: usize,
+}
+
+#[derive(Debug, Clone, Default)]
+pub(crate) struct TestDoubleState {
+    pub interface_name: String,
+    pub pending_config: Option<TestDoublePendingConfig>,
+    pub rules: Vec<TestDoubleStubRule>,
 }
 
 impl Vm<'_> {
@@ -589,6 +625,63 @@ impl Vm<'_> {
             }
             ("/DMO/CM_FLIGHT_MESSAGES", textid) => Some(AbapValue::Str(Rc::from(textid))),
             ("IF_WEB_HTTP_CLIENT", mem_s) => Self::try_eval_http_client_static_member(mem_s),
+            ("IF_AUNIT_CONSTANTS", "QUIT") => {
+                let st = Rc::new(StructType {
+                    name: Some("TY_QUIT".into()),
+                    fields: vec![
+                        StructField {
+                            name: "NO".into(),
+                            ty: AbapType::Int4,
+                        },
+                        StructField {
+                            name: "METHOD".into(),
+                            ty: AbapType::Int4,
+                        },
+                        StructField {
+                            name: "CLASS".into(),
+                            ty: AbapType::Int4,
+                        },
+                        StructField {
+                            name: "TEST".into(),
+                            ty: AbapType::Int4,
+                        },
+                    ],
+                });
+                Some(AbapValue::Struct(Box::new(StructValue {
+                    ty: st,
+                    fields: vec![
+                        AbapValue::Int4(0),
+                        AbapValue::Int4(1),
+                        AbapValue::Int4(2),
+                        AbapValue::Int4(3),
+                    ],
+                })))
+            }
+            ("IF_AUNIT_CONSTANTS", "SEVERITY") => {
+                let st = Rc::new(StructType {
+                    name: Some("TY_SEVERITY".into()),
+                    fields: vec![
+                        StructField {
+                            name: "TOLERABLE".into(),
+                            ty: AbapType::Int4,
+                        },
+                        StructField {
+                            name: "CRITICAL".into(),
+                            ty: AbapType::Int4,
+                        },
+                        StructField {
+                            name: "FATAL".into(),
+                            ty: AbapType::Int4,
+                        },
+                    ],
+                });
+                Some(AbapValue::Struct(Box::new(StructValue {
+                    ty: st,
+                    fields: vec![AbapValue::Int4(0), AbapValue::Int4(1), AbapValue::Int4(2)],
+                })))
+            }
+            ("IF_AUNIT_CONSTANTS", "YES") => Some(AbapValue::Bool(true)),
+            ("IF_AUNIT_CONSTANTS", "NO") => Some(AbapValue::Bool(false)),
             _ => None,
         }
     }
@@ -641,6 +734,13 @@ impl Vm<'_> {
             }
             "CL_OSQL_TEST_ENVIRONMENT" | "IF_OSQL_TEST_ENVIRONMENT" => {
                 Some(self.invoke_osql_test_env(me_id, m_up, args, loc))
+            }
+            "CL_ABAP_TESTDOUBLE" => Some(self.invoke_abap_testdouble(m_up, args, loc)),
+            "IF_ABAP_TESTDOUBLE_CONFIG" | "IF_ABAP_TESTDOUBLE_MATCHER" => {
+                Some(self.invoke_abap_testdouble_config(me_id, m_up, args, loc))
+            }
+            _ if dyn_up.starts_with("__TESTDOUBLE_") => {
+                Some(self.invoke_testdouble_mock_call(me_id, dyn_up, m_up, args, loc))
             }
             "CL_NUMBERRANGE_RUNTIME" => Some(self.invoke_number_range_runtime(m_up, args, loc)),
             "XCO_CP" | "XCO_CP_SY" | "XCO_CP_STRING" | "XCO_CP_DATE" | "XCO_CP_TIME"
@@ -2595,6 +2695,465 @@ impl Vm<'_> {
             }
             _ => Ok(AbapValue::Int4(0)),
         }
+    }
+
+    fn invoke_abap_testdouble(
+        &mut self,
+        m_up: &str,
+        args: &[HirCallArg],
+        loc: &SourceLoc,
+    ) -> Result<AbapValue, VmSignal> {
+        let method = m_up.rsplit_once('~').map_or(m_up, |(_, tail)| tail);
+        match method {
+            "CREATE" => {
+                let raw_name = self
+                    .eval_first_or_named(args, &["OBJECT_NAME"], loc)?
+                    .map_or_else(String::new, |v| v.to_abap_string());
+                let intf = raw_name.trim().to_ascii_uppercase();
+                let mock_cls = format!("__TESTDOUBLE_{intf}");
+                let id = self.alloc_stdlib_object(&mock_cls, HashMap::new());
+                self.test_doubles.insert(
+                    id,
+                    TestDoubleState {
+                        interface_name: intf,
+                        pending_config: None,
+                        rules: Vec::new(),
+                    },
+                );
+                Ok(AbapValue::ObjRef {
+                    class_name: mock_cls,
+                    target: Some(id),
+                })
+            }
+            "CONFIGURE_CALL" => {
+                let dbl_val = self.eval_first_or_named(args, &["DOUBLE"], loc)?;
+                let Some(AbapValue::ObjRef {
+                    target: Some(target_id),
+                    ..
+                }) = dbl_val
+                else {
+                    return Err(self.raise_system_exception(
+                        "CX_SY_REF_IS_INITIAL",
+                        "CL_ABAP_TESTDOUBLE=>CONFIGURE_CALL requires a bound test double reference",
+                        loc,
+                    ));
+                };
+                if let Some(state) = self.test_doubles.get_mut(&target_id) {
+                    state.pending_config = Some(TestDoublePendingConfig {
+                        returning: None,
+                        set_params: HashMap::new(),
+                        raising: None,
+                        ignored_params: HashSet::new(),
+                        ignore_all_params: false,
+                        expectation: None,
+                    });
+                }
+                let mut attrs = HashMap::new();
+                attrs.insert("__TARGET_OBJ_ID".into(), AbapValue::Int8(target_id as i64));
+                let cfg_id = self.alloc_stdlib_object("IF_ABAP_TESTDOUBLE_CONFIG", attrs);
+                Ok(AbapValue::ObjRef {
+                    class_name: "IF_ABAP_TESTDOUBLE_CONFIG".into(),
+                    target: Some(cfg_id),
+                })
+            }
+            "VERIFY_EXPECTATIONS" => {
+                let dbl_val = self.eval_first_or_named(args, &["DOUBLE"], loc)?;
+                let Some(AbapValue::ObjRef {
+                    target: Some(target_id),
+                    ..
+                }) = dbl_val
+                else {
+                    return Err(self.raise_system_exception(
+                        "CX_SY_REF_IS_INITIAL",
+                        "CL_ABAP_TESTDOUBLE=>VERIFY_EXPECTATIONS requires a bound test double reference",
+                        loc,
+                    ));
+                };
+                let failure = self.test_doubles.get(&target_id).and_then(|state| {
+                    for rule in &state.rules {
+                        if let Some(exp) = &rule.expectation {
+                            match exp {
+                                CallCountExpectation::Exact(n) if rule.actual_calls != *n => {
+                                    return Some((
+                                        format!(
+                                            "Test double `{}` method `{}` expected {} call(s), but was called {} time(s)",
+                                            state.interface_name,
+                                            rule.method_name,
+                                            n,
+                                            rule.actual_calls
+                                        ),
+                                        Some(n.to_string()),
+                                        Some(rule.actual_calls.to_string()),
+                                    ));
+                                }
+                                CallCountExpectation::AtLeast(n) if rule.actual_calls < *n => {
+                                    return Some((
+                                        format!(
+                                            "Test double `{}` method `{}` expected at least {} call(s), but was called {} time(s)",
+                                            state.interface_name,
+                                            rule.method_name,
+                                            n,
+                                            rule.actual_calls
+                                        ),
+                                        Some(format!(">= {n}")),
+                                        Some(rule.actual_calls.to_string()),
+                                    ));
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    None
+                });
+                if let Some((msg, expected, actual)) = failure {
+                    return Err(self.raise_unit_assert_failed(msg, expected, actual, loc));
+                }
+                Ok(AbapValue::Bool(false))
+            }
+            _ => Ok(AbapValue::Int4(0)),
+        }
+    }
+
+    fn invoke_abap_testdouble_config(
+        &mut self,
+        me_id: Option<HeapId>,
+        m_up: &str,
+        args: &[HirCallArg],
+        loc: &SourceLoc,
+    ) -> Result<AbapValue, VmSignal> {
+        let method = m_up.rsplit_once('~').map_or(m_up, |(_, tail)| tail);
+        let target_id = me_id
+            .and_then(|id| self.get_stdlib_attr(id, "__TARGET_OBJ_ID"))
+            .and_then(|v| v.to_i64().ok())
+            .map(|n| n as HeapId);
+
+        let mut evaled_named: HashMap<String, AbapValue> = HashMap::new();
+        let mut positional: Vec<AbapValue> = Vec::new();
+        for a in args {
+            let v = self.eval_expr(&a.expr, None, loc)?;
+            if let Some(n) = &a.name {
+                evaled_named.insert(n.to_ascii_uppercase(), v);
+            } else {
+                positional.push(v);
+            }
+        }
+
+        if let Some(tid) = target_id
+            && let Some(state) = self.test_doubles.get_mut(&tid)
+            && let Some(pending) = state.pending_config.as_mut()
+        {
+            match method {
+                "RETURNING" => {
+                    if let Some(val) = evaled_named
+                        .get("VALUE")
+                        .or_else(|| positional.first())
+                        .cloned()
+                    {
+                        pending.returning = Some(val);
+                    }
+                }
+                "SET_PARAMETER" => {
+                    let pname = evaled_named
+                        .get("NAME")
+                        .or_else(|| positional.first())
+                        .map(|v| v.to_abap_string().trim().to_ascii_uppercase());
+                    let pval = evaled_named
+                        .get("VALUE")
+                        .or_else(|| positional.get(1))
+                        .cloned();
+                    if let (Some(n), Some(v)) = (pname, pval)
+                        && !n.is_empty()
+                    {
+                        pending.set_params.insert(n, v);
+                    }
+                }
+                "RAISING_EXCEPTION" | "RAISING" => {
+                    if let Some(exc) = evaled_named
+                        .get("EXCEPTION")
+                        .or_else(|| positional.first())
+                        .cloned()
+                    {
+                        pending.raising = Some(exc);
+                    }
+                }
+                "IGNORE_PARAMETER" => {
+                    if let Some(pname) = evaled_named
+                        .get("NAME")
+                        .or_else(|| positional.first())
+                        .map(|v| v.to_abap_string().trim().to_ascii_uppercase())
+                        && !pname.is_empty()
+                    {
+                        pending.ignored_params.insert(pname);
+                    }
+                }
+                "IGNORE_ALL_PARAMETERS" => {
+                    pending.ignore_all_params = true;
+                }
+                "IS_CALLED_TIMES" => {
+                    let n = evaled_named
+                        .get("TIMES")
+                        .or_else(|| positional.first())
+                        .and_then(|v| v.to_i64().ok())
+                        .unwrap_or(1)
+                        .max(0) as usize;
+                    pending.expectation = Some(CallCountExpectation::Exact(n));
+                }
+                "IS_CALLED_ONCE" => {
+                    pending.expectation = Some(CallCountExpectation::Exact(1));
+                }
+                "IS_NEVER_CALLED" => {
+                    pending.expectation = Some(CallCountExpectation::Exact(0));
+                }
+                "IS_CALLED_AT_LEAST_TIMES" => {
+                    let n = evaled_named
+                        .get("TIMES")
+                        .or_else(|| positional.first())
+                        .and_then(|v| v.to_i64().ok())
+                        .unwrap_or(1)
+                        .max(0) as usize;
+                    pending.expectation = Some(CallCountExpectation::AtLeast(n));
+                }
+                "AND_EXPECT" | "TIMES" | "SET_MATCHER" => {}
+                _ => {}
+            }
+        }
+
+        Ok(AbapValue::ObjRef {
+            class_name: "IF_ABAP_TESTDOUBLE_CONFIG".into(),
+            target: me_id,
+        })
+    }
+
+    fn find_testdouble_method_sig(
+        &self,
+        target_name: &str,
+        norm_method: &str,
+    ) -> Option<HirMethodSig> {
+        if let Some(intf) = self.program.interfaces.get(target_name)
+            && let Some(msig) = intf.methods.iter().find(|m| {
+                let tail = m.name.rsplit_once('~').map_or(m.name.as_str(), |(_, t)| t);
+                tail.eq_ignore_ascii_case(norm_method)
+            })
+        {
+            return Some(msig.clone());
+        }
+        if let Some(cls) = self.program.classes.get(target_name) {
+            if let Some(cm) = cls.methods.get(norm_method) {
+                return Some(cm.sig.clone());
+            }
+            for cm in cls.methods.values() {
+                let tail = cm
+                    .sig
+                    .name
+                    .rsplit_once('~')
+                    .map_or(cm.sig.name.as_str(), |(_, t)| t);
+                if tail.eq_ignore_ascii_case(norm_method) {
+                    return Some(cm.sig.clone());
+                }
+            }
+        }
+        None
+    }
+
+    fn invoke_testdouble_mock_call(
+        &mut self,
+        me_id: Option<HeapId>,
+        dyn_up: &str,
+        m_up: &str,
+        args: &[HirCallArg],
+        loc: &SourceLoc,
+    ) -> Result<AbapValue, VmSignal> {
+        let Some(obj_id) = me_id else {
+            return Ok(AbapValue::Int4(0));
+        };
+        let norm_method = m_up
+            .rsplit_once('~')
+            .map_or(m_up, |(_, tail)| tail)
+            .to_ascii_uppercase();
+        let target_name = self
+            .test_doubles
+            .get(&obj_id)
+            .map(|s| s.interface_name.clone())
+            .unwrap_or_else(|| {
+                dyn_up
+                    .strip_prefix("__TESTDOUBLE_")
+                    .unwrap_or(dyn_up)
+                    .to_string()
+            });
+        let msig = self.find_testdouble_method_sig(&target_name, &norm_method);
+        let importing_names: Vec<String> = msig
+            .as_ref()
+            .map(|s| {
+                s.params
+                    .iter()
+                    .filter(|p| p.kind == ParamKind::Importing)
+                    .map(|p| p.name.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let returning_param = msig
+            .as_ref()
+            .and_then(|s| s.params.iter().find(|p| p.kind == ParamKind::Returning))
+            .cloned();
+
+        // Evaluate input arguments (those without a writeback `target_place`).
+        let mut input_args: Vec<(String, AbapValue)> = Vec::new();
+        let mut pos_idx = 0usize;
+        for a in args {
+            if a.target_place.is_some() {
+                continue;
+            }
+            let val = self.eval_expr(&a.expr, None, loc)?;
+            let key = if let Some(n) = &a.name {
+                n.to_ascii_uppercase()
+            } else {
+                let k = importing_names
+                    .get(pos_idx)
+                    .cloned()
+                    .unwrap_or_else(|| format!("__POS_{pos_idx}"));
+                pos_idx += 1;
+                k
+            };
+            input_args.push((key, val));
+        }
+
+        // Mode 1: Consume pending configuration if `CONFIGURE_CALL( lo_dbl )` was just called.
+        let pending_opt = self
+            .test_doubles
+            .get_mut(&obj_id)
+            .and_then(|s| s.pending_config.take());
+        if let Some(pending) = pending_opt {
+            let match_args: Vec<(String, AbapValue)> = if pending.ignore_all_params {
+                Vec::new()
+            } else {
+                input_args
+                    .into_iter()
+                    .filter(|(k, _)| !pending.ignored_params.contains(k))
+                    .collect()
+            };
+            if let Some(state) = self.test_doubles.get_mut(&obj_id) {
+                state.rules.push(TestDoubleStubRule {
+                    method_name: norm_method,
+                    match_args,
+                    ignore_all_params: pending.ignore_all_params,
+                    ignored_params: pending.ignored_params,
+                    returning: pending.returning,
+                    set_params: pending.set_params,
+                    raising: pending.raising,
+                    expectation: pending.expectation,
+                    actual_calls: 0,
+                });
+            }
+            // Ensure any inline-declared dummy output vars in the config call are initialized.
+            for a in args {
+                if let Some(HirPlace::Ident {
+                    inline_decl: true, ..
+                }) = &a.target_place
+                {
+                    let pty = a
+                        .name
+                        .as_deref()
+                        .and_then(|an| {
+                            msig.as_ref().and_then(|s| {
+                                s.params
+                                    .iter()
+                                    .find(|p| p.name.eq_ignore_ascii_case(an))
+                                    .map(|p| p.ty.clone())
+                            })
+                        })
+                        .unwrap_or(AbapType::String);
+                    let init_v = AbapValue::initial_for(&pty);
+                    let _ = self.write_place(
+                        a.target_place.as_ref().unwrap(),
+                        AssignOp::Assign,
+                        init_v,
+                        loc,
+                    );
+                }
+            }
+            let init_ret = returning_param
+                .as_ref()
+                .map_or(AbapValue::Int4(0), |p| AbapValue::initial_for(&p.ty));
+            return Ok(init_ret);
+        }
+
+        // Mode 2: Execute matching stub rule (last matching rule wins).
+        let matched = self.test_doubles.get_mut(&obj_id).and_then(|state| {
+            for rule in state.rules.iter_mut().rev() {
+                if rule.method_name != norm_method {
+                    continue;
+                }
+                let args_ok = if rule.ignore_all_params {
+                    true
+                } else {
+                    let expected_ok = rule.match_args.iter().all(|(ek, ev)| {
+                        input_args.iter().any(|(ak, av)| ak == ek && av.abap_eq(ev))
+                    });
+                    let no_extra_unmatched = if rule.match_args.is_empty() {
+                        input_args
+                            .iter()
+                            .all(|(ak, _)| rule.ignored_params.contains(ak))
+                    } else {
+                        true
+                    };
+                    expected_ok && no_extra_unmatched
+                };
+                if args_ok {
+                    rule.actual_calls += 1;
+                    return Some((
+                        rule.returning.clone(),
+                        rule.set_params.clone(),
+                        rule.raising.clone(),
+                    ));
+                }
+            }
+            None
+        });
+
+        let Some((returning, set_params, raising)) = matched else {
+            let init_ret = returning_param
+                .as_ref()
+                .map_or(AbapValue::Int4(0), |p| AbapValue::initial_for(&p.ty));
+            return Ok(init_ret);
+        };
+
+        // Write EXPORTING / CHANGING output parameters configured via `SET_PARAMETER`.
+        for a in args {
+            if let (Some(place), Some(aname)) = (&a.target_place, &a.name) {
+                let up = aname.to_ascii_uppercase();
+                if let Some(raw_val) = set_params.get(&up) {
+                    let coerced = msig
+                        .as_ref()
+                        .and_then(|s| s.params.iter().find(|p| p.name == up))
+                        .and_then(|p| raw_val.convert_to(&p.ty).ok())
+                        .unwrap_or_else(|| raw_val.clone());
+                    self.write_place(place, AssignOp::Assign, coerced, loc)?;
+                }
+            }
+        }
+
+        // Raise configured exception if any.
+        if let Some(exc_val) = raising {
+            return Err(self.raise_exception_value(&exc_val, loc));
+        }
+
+        // Compute return value and also write to explicit `RECEIVING` target place if provided.
+        let ret_val = match (&returning, &returning_param) {
+            (Some(v), Some(rp)) => v.convert_to(&rp.ty).unwrap_or_else(|_| v.clone()),
+            (Some(v), None) => v.clone(),
+            (None, Some(rp)) => AbapValue::initial_for(&rp.ty),
+            (None, None) => AbapValue::Int4(0),
+        };
+        if let Some(rp) = &returning_param {
+            for a in args {
+                if let (Some(place), Some(aname)) = (&a.target_place, &a.name)
+                    && aname.eq_ignore_ascii_case(&rp.name)
+                {
+                    self.write_place(place, AssignOp::Assign, ret_val.clone(), loc)?;
+                }
+            }
+        }
+        Ok(ret_val)
     }
 
     fn clear_test_double_tables(&mut self, env_id: HeapId) {

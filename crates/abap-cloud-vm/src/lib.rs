@@ -9438,4 +9438,1775 @@ ENDCLASS.
         assert_eq!(err.exception_class, "ZCX_WT1_FATAL");
         assert_eq!(err.message, "unrecoverable_dump");
     }
+
+    #[test]
+    fn s2_wt2_quick_fixes_compile_and_execute_end_to_end_in_vm() {
+        let broken = concat!(
+            "\" Grüß Gott 🚀\r\n",
+            "CLASS lcl_base DEFINITION CREATE PUBLIC.\r\n",
+            "  PUBLIC SECTION.\r\n",
+            "    METHODS label RETURNING VALUE(rv_txt) TYPE string.\r\n",
+            "ENDCLASS.\r\n",
+            "CLASS lcl_base IMPLEMENTATION.\r\n",
+            "  METHOD label.\r\n",
+            "    rv_txt = 'base'.\r\n",
+            "  ENDMETHOD.\r\n",
+            "ENDCLASS.\r\n",
+            "CLASS lcl_sub DEFINITION INHERITING FROM lcl_base CREATE PUBLIC.\r\n",
+            "  PUBLIC SECTION.\r\n",
+            "    METHODS label.\r\n",
+            "ENDCLASS.\r\n",
+            "CLASS lcl_sub IMPLEMENTATION.\r\n",
+            "  METHOD label.\r\n",
+            "    rv_txt = 'sub'.\r\n",
+            "  ENDMETHOD.\r\n",
+            "ENDCLASS.\r\n",
+            "CLASS zcl_s2_wt2 DEFINITION PUBLIC FINAL CREATE PUBLIC.\r\n",
+            "  PUBLIC SECTION.\r\n",
+            "    INTERFACES if_oo_adt_classrun.\r\n",
+            "ENDCLASS.\r\n",
+            "CLASS zcl_s2_wt2 IMPLEMENTATION.\r\n",
+            "  METHOD if_oo_adt_classrun~main.\r\n",
+            "    RANGES lr_num FOR i.\r\n",
+            "    lr_num = VALUE #( ( sign = 'I' option = 'EQ' low = 42 ) ).\r\n",
+            "    FINAL(lv_val) = 10.\r\n",
+            "    lv_val = 42.\r\n",
+            "    DATA(lv_text) = |hello cloud world|.\r\n",
+            "    SEARCH lv_text FOR 'cloud'.\r\n",
+            "    DATA(lv_found) = sy-subrc.\r\n",
+            "    DATA(lo_sub) = NEW lcl_sub( ).\r\n",
+            "    DATA(lv_in) = COND string( WHEN lv_val IN lr_num THEN 'Y' ELSE 'N' ).\r\n",
+            "    out->write( |{ lo_sub->label( ) }:{ lv_in }:{ lv_found }:{ lv_val }| ).\r\n",
+            "  ENDMETHOD.\r\n",
+            "ENDCLASS.\r\n",
+        );
+
+        let ws = abap_cloud_hir::lower_workspace(&[SourceFileInput {
+            name: "zcl_s2_wt2.clas.abap".into(),
+            content: broken.into(),
+        }]);
+        let codes: Vec<&str> = ws.diagnostics.iter().map(|d| d.code.as_str()).collect();
+        assert!(codes.contains(&"CLOUD_OBSOLETE_RANGES"), "codes: {codes:?}");
+        assert!(codes.contains(&"CLOUD_OBSOLETE_SEARCH"), "codes: {codes:?}");
+        assert!(
+            codes.contains(&"OO_MISSING_REDEFINITION"),
+            "codes: {codes:?}"
+        );
+        assert!(codes.contains(&"SEMANTIC_FINAL_WRITE"), "codes: {codes:?}");
+
+        let (fixed, applied) = abap_cloud_hir::apply_quick_fixes(broken, &ws.diagnostics, &[]);
+        assert_eq!(applied.len(), 4, "applied: {applied:?}");
+
+        let (_, res) = run_wt1_adt("zcl_s2_wt2.clas.abap", &fixed);
+        assert!(
+            res.runtime_error.is_none(),
+            "fixed code hit runtime error: {:?}",
+            res.runtime_error
+        );
+        assert_eq!(res.console.plain_text(), "sub:Y:0:42");
+    }
+
+    // ─── Swarm 2 / WT4: DCL on SELECT, SQL Cursors, DML Polish, Inline HIERARCHY, STRING_AGG & Builtins ──
+
+    #[test]
+    fn s2_wt4_01_dcl_row_auth_on_select_and_with_privileged_access() {
+        let tbl = r#"
+@EndUserText.label : 'DCL Test Docs'
+define table zdoc_s2 {
+  key client   : abap.clnt not null;
+  key doc_id   : abap.char(4) not null;
+  owner_user   : abap.char(12);
+  status       : abap.char(1);
+  region       : abap.char(4);
+}
+"#;
+        let cds_base = r#"
+@AccessControl.authorizationCheck: #CHECK
+@EndUserText.label: 'Base Docs View'
+define view entity ZI_S2_DOC
+  as select from zdoc_s2
+{
+  key doc_id     as DocId,
+      owner_user as OwnerUser,
+      status     as Status,
+      region     as Region
+}
+"#;
+        let cds_child = r#"
+@AccessControl.authorizationCheck: #CHECK
+@EndUserText.label: 'Projected Docs View'
+define view entity ZC_S2_DOC
+  as select from ZI_S2_DOC
+{
+  key DocId,
+      OwnerUser,
+      Status,
+      Region
+}
+"#;
+        let cds_open = r#"
+@AccessControl.authorizationCheck: #NOT_REQUIRED
+@EndUserText.label: 'Unrestricted Docs View'
+define view entity ZI_S2_DOC_OPEN
+  as select from zdoc_s2
+{
+  key doc_id     as DocId,
+      owner_user as OwnerUser,
+      status     as Status
+}
+"#;
+        // DCL on ZI_S2_DOC: owner = aspect user OR (status = 'P' AND NOT status = 'X')
+        let dcl_base = r#"
+@MappingRole: true
+define role ZR_S2_DOC {
+  grant select on ZI_S2_DOC
+    where OwnerUser = aspect user or ( Status = 'P' and not ( Region = 'SEC' ) );
+}
+"#;
+        // DCL on ZC_S2_DOC: inherits ZI_S2_DOC AND requires Region = 'EMEA'
+        let dcl_child = r#"
+@MappingRole: true
+define role ZR_S2_DOC_CHILD {
+  grant select on ZC_S2_DOC
+    where inheriting conditions from entity ZI_S2_DOC and Region = 'EMEA';
+}
+"#;
+        // DCL targeting ZI_S2_DOC_OPEN (which has #NOT_REQUIRED -> must be skipped!)
+        let dcl_open = r#"
+@MappingRole: true
+define role ZR_S2_DOC_OPEN {
+  grant select on ZI_S2_DOC_OPEN
+    where Status = 'NEVER';
+}
+"#;
+        let runner = r#"
+CLASS zcl_s2_dcl_demo DEFINITION PUBLIC FINAL CREATE PUBLIC.
+  PUBLIC SECTION.
+    INTERFACES if_oo_adt_classrun.
+ENDCLASS.
+CLASS zcl_s2_dcl_demo IMPLEMENTATION.
+  METHOD if_oo_adt_classrun~main.
+    DATA lt_seed TYPE STANDARD TABLE OF zdoc_s2 WITH EMPTY KEY.
+    lt_seed = VALUE #(
+      ( doc_id = 'D1' owner_user = 'ALICE' status = 'D' region = 'EMEA' )
+      ( doc_id = 'D2' owner_user = 'BOB'   status = 'D' region = 'EMEA' )
+      ( doc_id = 'D3' owner_user = 'BOB'   status = 'P' region = 'EMEA' )
+      ( doc_id = 'D4' owner_user = 'BOB'   status = 'P' region = 'SEC'  )
+      ( doc_id = 'D5' owner_user = 'ALICE' status = 'P' region = 'AMER' )
+    ).
+    INSERT zdoc_s2 FROM TABLE @lt_seed.
+
+    " 1. DCL-filtered SELECT on ZI_S2_DOC
+    SELECT DocId FROM zi_s2_doc ORDER BY DocId INTO TABLE @FINAL(lt_base).
+    " 2. Privileged SELECT (clause right after FROM)
+    SELECT DocId FROM zi_s2_doc WITH PRIVILEGED ACCESS ORDER BY DocId INTO TABLE @FINAL(lt_priv1).
+    " 3. Privileged SELECT (clause at tail after INTO)
+    SELECT DocId FROM zi_s2_doc ORDER BY DocId INTO TABLE @FINAL(lt_priv2) WITH PRIVILEGED ACCESS.
+    " 4. Inherited DCL SELECT on ZC_S2_DOC + privileged bypass
+    SELECT DocId FROM zc_s2_doc ORDER BY DocId INTO TABLE @FINAL(lt_child).
+    SELECT DocId FROM zc_s2_doc WITH PRIVILEGED ACCESS ORDER BY DocId INTO TABLE @FINAL(lt_child_priv).
+    " 5. #NOT_REQUIRED view ignores DCL role
+    SELECT DocId FROM zi_s2_doc_open ORDER BY DocId INTO TABLE @FINAL(lt_open).
+
+    DATA(lv_base) = REDUCE string( INIT s = `` FOR r IN lt_base NEXT s = COND #( WHEN s IS INITIAL THEN r-docid ELSE |{ s },{ r-docid }| ) ).
+    DATA(lv_child) = REDUCE string( INIT s = `` FOR r IN lt_child NEXT s = COND #( WHEN s IS INITIAL THEN r-docid ELSE |{ s },{ r-docid }| ) ).
+    out->write( |user={ sy-uname } base={ lv_base } priv={ lines( lt_priv1 ) }/{ lines( lt_priv2 ) } child={ lv_child } cpriv={ lines( lt_child_priv ) } open={ lines( lt_open ) }| ).
+  ENDMETHOD.
+ENDCLASS.
+"#;
+        let files = vec![
+            SourceFileInput {
+                name: "zdoc_s2.tabl.astabl".into(),
+                content: tbl.into(),
+            },
+            SourceFileInput {
+                name: "zi_s2_doc.ddls.asddls".into(),
+                content: cds_base.into(),
+            },
+            SourceFileInput {
+                name: "zc_s2_doc.ddls.asddls".into(),
+                content: cds_child.into(),
+            },
+            SourceFileInput {
+                name: "zi_s2_doc_open.ddls.asddls".into(),
+                content: cds_open.into(),
+            },
+            SourceFileInput {
+                name: "zr_s2_doc.dcls.asdcls".into(),
+                content: dcl_base.into(),
+            },
+            SourceFileInput {
+                name: "zr_s2_doc_child.dcls.asdcls".into(),
+                content: dcl_child.into(),
+            },
+            SourceFileInput {
+                name: "zr_s2_doc_open.dcls.asdcls".into(),
+                content: dcl_open.into(),
+            },
+            SourceFileInput {
+                name: "zcl_s2_dcl_demo.clas.abap".into(),
+                content: runner.into(),
+            },
+        ];
+
+        let ws = lower_workspace(&files);
+        assert!(
+            !ws.has_errors(),
+            "DCL workspace errors: {:?}",
+            ws.diagnostics
+        );
+        let prog = compile_workspace(&ws);
+
+        // Run as ALICE: sees D1 (own), D3 (published & non-SEC), D5 (own); child (EMEA) sees D1, D3
+        let ctx_alice = RuntimeContext {
+            uname: Some("ALICE".into()),
+            ..RuntimeContext::default()
+        };
+        let mut vm_a = Vm::with_context(&prog, VmConfig::default(), &ctx_alice);
+        let res_a = vm_a.execute(false);
+        assert!(res_a.runtime_error.is_none(), "{:?}", res_a.runtime_error);
+        assert_eq!(
+            res_a.console.plain_text(),
+            "user=ALICE base=D1,D3,D5 priv=5/5 child=D1,D3 cpriv=5 open=5"
+        );
+
+        // Run as BOB: sees D2 (own), D3 (own/pub), D4 (own), D5 (pub & non-SEC); child (EMEA) sees D2, D3
+        let ctx_bob = RuntimeContext {
+            uname: Some("BOB".into()),
+            ..RuntimeContext::default()
+        };
+        let mut vm_b = Vm::with_context(&prog, VmConfig::default(), &ctx_bob);
+        let res_b = vm_b.execute(false);
+        assert!(res_b.runtime_error.is_none(), "{:?}", res_b.runtime_error);
+        assert_eq!(
+            res_b.console.plain_text(),
+            "user=BOB base=D2,D3,D4,D5 priv=5/5 child=D2,D3 cpriv=5 open=5"
+        );
+    }
+
+    #[test]
+    fn s2_wt4_02_open_fetch_close_cursor_work_area_and_package_size() {
+        let code = r#"
+CLASS zcl_s2_cursor_demo DEFINITION PUBLIC FINAL CREATE PUBLIC.
+  PUBLIC SECTION.
+    INTERFACES if_oo_adt_classrun.
+ENDCLASS.
+CLASS zcl_s2_cursor_demo IMPLEMENTATION.
+  METHOD if_oo_adt_classrun~main.
+    " 1. Work-area cursor with explicit `TYPE cursor` + `WITH HOLD`
+    DATA lv_cur TYPE cursor.
+    OPEN CURSOR WITH HOLD @lv_cur FOR
+      SELECT carrier_id, name
+        FROM /dmo/carrier
+        WHERE carrier_id IN ( 'AA', 'LH', 'SQ' )
+        ORDER BY carrier_id ASCENDING.
+    FINAL(lv_open_rc) = sy-subrc.
+    FINAL(lv_open_handle) = lv_cur.
+
+    DATA lv_wa_trace TYPE string.
+    DO.
+      FETCH NEXT CURSOR @lv_cur INTO @DATA(ls_c).
+      IF sy-subrc <> 0.
+        lv_wa_trace = |{ lv_wa_trace }EOF:{ sy-subrc }/{ sy-dbcnt }|.
+        EXIT.
+      ENDIF.
+      lv_wa_trace = |{ lv_wa_trace }{ ls_c-carrier_id }:{ sy-dbcnt };|.
+    ENDDO.
+    CLOSE CURSOR @lv_cur.
+    FINAL(lv_after_close) = lv_cur.
+
+    " 2. Inline cursor declaration + PACKAGE SIZE batching
+    OPEN CURSOR @DATA(lv_c2) FOR
+      SELECT carrier_id
+        FROM /dmo/carrier
+        WHERE carrier_id IN ( 'AA', 'BA', 'JL', 'LH', 'SQ' )
+        ORDER BY carrier_id ASCENDING.
+
+    DATA lv_pkg_trace TYPE string.
+    DATA lv_psize TYPE i VALUE 2.
+    DO.
+      FETCH NEXT CURSOR @lv_c2 INTO TABLE @DATA(lt_batch) PACKAGE SIZE @lv_psize.
+      IF sy-subrc <> 0.
+        lv_pkg_trace = |{ lv_pkg_trace }EOF:{ sy-subrc }/{ sy-dbcnt }/{ lines( lt_batch ) }|.
+        EXIT.
+      ENDIF.
+      lv_pkg_trace = |{ lv_pkg_trace }{ lines( lt_batch ) }({ sy-dbcnt });|.
+    ENDDO.
+    CLOSE CURSOR @lv_c2.
+
+    " 3. Scalar list target on FETCH NEXT CURSOR
+    OPEN CURSOR @DATA(lv_c3) FOR
+      SELECT carrier_id, currency_code
+        FROM /dmo/carrier
+        WHERE carrier_id = 'LH'.
+    FETCH NEXT CURSOR @lv_c3 INTO (@DATA(lv_cid), @DATA(lv_curr)).
+    FINAL(lv_sc_rc) = sy-subrc.
+    CLOSE CURSOR @lv_c3.
+
+    out->write( |open={ lv_open_rc }/{ COND i( WHEN lv_open_handle >= 1 THEN 1 ELSE 0 ) }/{ lv_after_close }| ).
+    out->write( |wa={ lv_wa_trace }| ).
+    out->write( |pkg={ lv_pkg_trace }/c2={ lv_c2 }| ).
+    out->write( |sc={ lv_sc_rc }/{ lv_cid }/{ lv_curr }/c3={ lv_c3 }| ).
+  ENDMETHOD.
+ENDCLASS.
+"#;
+        let (_, res) = run_wt1_adt("zcl_s2_cursor_demo.clas.abap", code);
+        assert!(res.runtime_error.is_none(), "{:?}", res.runtime_error);
+        assert_eq!(
+            res.console.plain_text(),
+            "open=0/1/0\nwa=AA:1;LH:2;SQ:3;EOF:4/3\npkg=2(2);2(4);1(5);EOF:4/5/0/c2=0\nsc=0/LH/EUR/c3=0"
+        );
+    }
+
+    #[test]
+    fn s2_wt4_03_update_set_compound_plus_minus_and_insert_accepting_duplicate_keys() {
+        let code = r#"
+CLASS zcl_s2_dml_demo DEFINITION PUBLIC FINAL CREATE PUBLIC.
+  PUBLIC SECTION.
+    INTERFACES if_oo_adt_classrun.
+ENDCLASS.
+CLASS zcl_s2_dml_demo IMPLEMENTATION.
+  METHOD if_oo_adt_classrun~main.
+    " 1. UPDATE SET col += expr, col -= expr
+    SELECT SINGLE price, seats_occupied
+      FROM /dmo/flight
+      WHERE carrier_id = 'LH' AND connection_id = '0400'
+      INTO (@FINAL(lv_p0), @FINAL(lv_s0)).
+
+    DATA lv_bump TYPE i VALUE 25.
+    UPDATE /dmo/flight
+      SET price += @lv_bump + 75,
+          seats_occupied -= 3
+      WHERE carrier_id = 'LH' AND connection_id = '0400'.
+    FINAL(lv_upd_rc) = sy-subrc.
+    FINAL(lv_upd_cnt) = sy-dbcnt.
+
+    SELECT SINGLE price, seats_occupied
+      FROM /dmo/flight
+      WHERE carrier_id = 'LH' AND connection_id = '0400'
+      INTO (@FINAL(lv_p1), @FINAL(lv_s1)).
+
+    " 2. INSERT dbtab FROM TABLE @lt ACCEPTING DUPLICATE KEYS (mixed dup + new)
+    DATA lt_mix TYPE STANDARD TABLE OF /dmo/carrier WITH EMPTY KEY.
+    lt_mix = VALUE #(
+      ( carrier_id = 'LH' name = 'DupLufthansa' currency_code = 'USD' )
+      ( carrier_id = 'Z1' name = 'Zeta One'     currency_code = 'EUR' )
+      ( carrier_id = 'AA' name = 'DupAmerican'  currency_code = 'EUR' )
+      ( carrier_id = 'Z2' name = 'Zeta Two'     currency_code = 'CHF' )
+    ).
+    INSERT /dmo/carrier FROM TABLE @lt_mix ACCEPTING DUPLICATE KEYS.
+    FINAL(lv_ins1_rc) = sy-subrc.
+    FINAL(lv_ins1_cnt) = sy-dbcnt.
+
+    " Verify LH was untouched and Z1/Z2 were inserted
+    SELECT SINGLE name FROM /dmo/carrier WHERE carrier_id = 'LH' INTO @FINAL(lv_lh).
+    SELECT SINGLE name FROM /dmo/carrier WHERE carrier_id = 'Z1' INTO @FINAL(lv_z1).
+    SELECT SINGLE name FROM /dmo/carrier WHERE carrier_id = 'Z2' INTO @FINAL(lv_z2).
+
+    " 3. INSERT ... ACCEPTING DUPLICATE KEYS with zero duplicates -> sy-subrc = 0
+    DATA lt_fresh TYPE STANDARD TABLE OF /dmo/carrier WITH EMPTY KEY.
+    lt_fresh = VALUE #(
+      ( carrier_id = 'Z3' name = 'Zeta Three' currency_code = 'USD' )
+    ).
+    INSERT /dmo/carrier FROM TABLE @lt_fresh ACCEPTING DUPLICATE KEYS.
+    FINAL(lv_ins2_rc) = sy-subrc.
+    FINAL(lv_ins2_cnt) = sy-dbcnt.
+
+    out->write( |upd={ lv_upd_rc }/{ COND i( WHEN lv_upd_cnt >= 1 THEN 1 ELSE 0 ) }/dp={ lv_p1 - lv_p0 }/ds={ lv_s1 - lv_s0 }| ).
+    out->write( |ins1={ lv_ins1_rc }/{ lv_ins1_cnt }/{ lv_lh }/{ lv_z1 }/{ lv_z2 }| ).
+    out->write( |ins2={ lv_ins2_rc }/{ lv_ins2_cnt }| ).
+  ENDMETHOD.
+ENDCLASS.
+"#;
+        let (_, res) = run_wt1_adt("zcl_s2_dml_demo.clas.abap", code);
+        assert!(res.runtime_error.is_none(), "{:?}", res.runtime_error);
+        assert_eq!(
+            res.console.plain_text(),
+            "upd=0/1/dp=100.00/ds=-3\nins1=4/2/Lufthansa/Zeta One/Zeta Two\nins2=0/1"
+        );
+    }
+
+    #[test]
+    fn s2_wt4_04_inline_from_hierarchy_traversal_and_node_attributes() {
+        let ws = lower_workspace(&[
+            SourceFileInput {
+                name: "zemp_s2_hier.tabl.astabl".into(),
+                content: r#"
+@EndUserText.label : 'Employee Org Inline Hierarchy'
+define table zemp_s2_hier {
+  key client   : abap.clnt not null;
+  key emp_id   : abap.char(4) not null;
+  mgr_id       : abap.char(4);
+  emp_name     : abap.char(20);
+}
+"#
+                .into(),
+            },
+            SourceFileInput {
+                name: "zi_s2_emp.ddls.asddls".into(),
+                content: r#"
+@AccessControl.authorizationCheck: #NOT_REQUIRED
+@EndUserText.label: 'Employee Source View'
+define view entity ZI_S2_EMP
+  as select from zemp_s2_hier
+  association [0..1] to ZI_S2_EMP as _Manager
+    on $projection.ManagerId = _Manager.EmpId
+{
+  key emp_id   as EmpId,
+      mgr_id   as ManagerId,
+      emp_name as EmpName,
+      _Manager
+}
+"#
+                .into(),
+            },
+            SourceFileInput {
+                name: "zcl_s2_inline_hier.clas.abap".into(),
+                content: r#"
+CLASS zcl_s2_inline_hier DEFINITION PUBLIC FINAL CREATE PUBLIC.
+  PUBLIC SECTION.
+    INTERFACES if_oo_adt_classrun.
+ENDCLASS.
+CLASS zcl_s2_inline_hier IMPLEMENTATION.
+  METHOD if_oo_adt_classrun~main.
+    DATA lt_seed TYPE STANDARD TABLE OF zemp_s2_hier WITH EMPTY KEY.
+    lt_seed = VALUE #(
+      ( emp_id = 'E1' mgr_id = ''   emp_name = 'CEO' )
+      ( emp_id = 'E2' mgr_id = 'E1' emp_name = 'VP_A' )
+      ( emp_id = 'E3' mgr_id = 'E1' emp_name = 'VP_B' )
+      ( emp_id = 'E4' mgr_id = 'E2' emp_name = 'DEV_1' )
+      ( emp_id = 'E9' mgr_id = 'XX' emp_name = 'ORPHAN' )
+    ).
+    INSERT zemp_s2_hier FROM TABLE @lt_seed.
+
+    SELECT h~EmpId,
+           h~EmpName,
+           h~hierarchy_rank,
+           h~hierarchy_level,
+           h~hierarchy_parent_rank,
+           h~hierarchy_tree_size,
+           h~hierarchy_is_orphan
+      FROM HIERARCHY(
+        SOURCE zi_s2_emp
+        CHILD TO PARENT ASSOCIATION _Manager
+        START WHERE ManagerId IS INITIAL
+        SIBLINGS ORDER BY EmpId ASCENDING
+        ORPHANS ROOT
+      ) AS h
+      INTO TABLE @FINAL(lt_all).
+
+    SELECT EmpId, hierarchy_level
+      FROM HIERARCHY(
+        SOURCE zi_s2_emp
+        CHILD TO PARENT ASSOCIATION \_Manager
+        START WHERE ManagerId IS INITIAL
+        SIBLINGS ORDER BY EmpId ASCENDING
+      )
+      WHERE hierarchy_level <= 2
+      INTO TABLE @FINAL(lt_top).
+
+    DATA(lv_all) = ||.
+    LOOP AT lt_all INTO FINAL(ls_r).
+      IF lv_all IS NOT INITIAL.
+        lv_all = lv_all && `;`.
+      ENDIF.
+      lv_all = lv_all && |{ ls_r-empid }({ ls_r-empname }):r{ ls_r-hierarchy_rank }/l{ ls_r-hierarchy_level }/p{ ls_r-hierarchy_parent_rank }/s{ ls_r-hierarchy_tree_size }/o{ ls_r-hierarchy_is_orphan }|.
+    ENDLOOP.
+
+    DATA(lv_top) = REDUCE string( INIT s = `` FOR r IN lt_top NEXT s = COND #( WHEN s IS INITIAL THEN r-empid ELSE |{ s },{ r-empid }| ) ).
+    out->write( lv_all ).
+    out->write( |top={ lv_top }| ).
+  ENDMETHOD.
+ENDCLASS.
+"#
+                .into(),
+            },
+        ]);
+        assert!(!ws.has_errors(), "{:?}", ws.diagnostics);
+        let prog = compile_workspace(&ws);
+        let mut vm = Vm::new(&prog, VmConfig::default());
+        let exec = vm.execute(false);
+        assert!(exec.runtime_error.is_none(), "{:?}", exec.runtime_error);
+        assert_eq!(
+            exec.console.plain_text(),
+            "E1(CEO):r1/l1/p0/s4/o0;E2(VP_A):r2/l2/p1/s2/o0;E4(DEV_1):r3/l3/p2/s1/o0;E3(VP_B):r4/l2/p1/s1/o0;E9(ORPHAN):r5/l1/p0/s1/o1\ntop=E1,E2,E3"
+        );
+    }
+
+    #[test]
+    fn s2_wt4_05_string_agg_and_timestamp_utclong_uuid_hex_sql_builtins() {
+        let code = r#"
+CLASS zcl_s2_builtins_demo DEFINITION PUBLIC FINAL CREATE PUBLIC.
+  PUBLIC SECTION.
+    INTERFACES if_oo_adt_classrun.
+ENDCLASS.
+CLASS zcl_s2_builtins_demo IMPLEMENTATION.
+  METHOD if_oo_adt_classrun~main.
+    " 1. STRING_AGG with ORDER BY ASCENDING and DESCENDING + GROUP BY
+    SELECT airport_from_id,
+           STRING_AGG( carrier_id, ',' ORDER BY carrier_id ASCENDING ) AS asc_list,
+           STRING_AGG( carrier_id, `-` ORDER BY carrier_id DESCENDING ) AS desc_list
+      FROM /dmo/connection
+      WHERE airport_from_id IN ( 'FRA', 'JFK' )
+      GROUP BY airport_from_id
+      ORDER BY airport_from_id ASCENDING
+      INTO TABLE @FINAL(lt_agg).
+
+    DATA(lv_agg) = ||.
+    LOOP AT lt_agg INTO FINAL(ls_a).
+      IF lv_agg IS NOT INITIAL.
+        lv_agg = lv_agg && `;`.
+      ENDIF.
+      lv_agg = lv_agg && |{ ls_a-airport_from_id }:{ ls_a-asc_list }/{ ls_a-desc_list }|.
+    ENDLOOP.
+
+    " 2. TSTMP_IS_VALID, TSTMP_SECONDS_BETWEEN (positional & named), TSTMP_ADD_SECONDS (positional & named)
+    SELECT SINGLE
+           TSTMP_IS_VALID( '20260615143000' ) AS v_ok,
+           TSTMP_IS_VALID( '20260230120000' ) AS v_bad_date,
+           TSTMP_IS_VALID( '20260615250000' ) AS v_bad_time,
+           TSTMP_SECONDS_BETWEEN( '20260615100000', '20260615100130' ) AS sec_pos,
+           TSTMP_SECONDS_BETWEEN( tstmp1 => '20260615100000', tstmp2 => '20260615110000' ) AS sec_named,
+           TSTMP_ADD_SECONDS( '20260615235930', 90 ) AS add_pos,
+           TSTMP_ADD_SECONDS( tstmp => '20260615100000', seconds => -60 ) AS add_named
+      FROM /dmo/carrier
+      WHERE carrier_id = 'LH'
+      INTO @FINAL(ls_ts).
+
+    " 3. UTCLONG_ADD & UTCLONG_DIFF (both named and positional)
+    SELECT SINGLE
+           UTCLONG_ADD( val => '2026-06-15T10:00:00.0000000', days => 1, hours => 2, minutes => 30, seconds => 15 ) AS u_add_n,
+           UTCLONG_ADD( '2026-06-15T10:00:00.0000000', 0, 1, 0, 0 ) AS u_add_p,
+           UTCLONG_DIFF( high => '2026-06-15T12:30:15.0000000', low => '2026-06-15T10:00:00.0000000' ) AS u_diff_n,
+           UTCLONG_DIFF( '2026-06-15T10:01:00.0000000', '2026-06-15T10:00:00.0000000' ) AS u_diff_p
+      FROM /dmo/carrier
+      WHERE carrier_id = 'LH'
+      INTO @FINAL(ls_u).
+
+    " 4. UUID(), HEXTOBIN(), BINTOHEX()
+    SELECT SINGLE
+           UUID( ) AS u1,
+           UUID( ) AS u2,
+           HEXTOBIN( '48656C6C6F' ) AS bin_hello,
+           BINTOHEX( HEXTOBIN( '48656c6c6f' ) ) AS hex_rt,
+           BINTOHEX( UUID( ) ) AS uuid_hex
+      FROM /dmo/carrier
+      WHERE carrier_id = 'LH'
+      INTO @FINAL(ls_bin).
+
+    FINAL(lv_u_distinct) = COND i( WHEN ls_bin-u1 <> ls_bin-u2 THEN 1 ELSE 0 ).
+    out->write( |agg={ lv_agg }| ).
+    out->write( |ts={ ls_ts-v_ok }/{ ls_ts-v_bad_date }/{ ls_ts-v_bad_time }/{ ls_ts-sec_pos }/{ ls_ts-sec_named }/{ ls_ts-add_pos }/{ ls_ts-add_named }| ).
+    out->write( |utc={ ls_u-u_add_n }/{ ls_u-u_add_p }/{ ls_u-u_diff_n }/{ ls_u-u_diff_p }| ).
+    out->write( |bin={ xstrlen( ls_bin-u1 ) }/{ lv_u_distinct }/{ xstrlen( ls_bin-bin_hello ) }/{ ls_bin-hex_rt }/{ strlen( ls_bin-uuid_hex ) }| ).
+  ENDMETHOD.
+ENDCLASS.
+"#;
+        let (ws, res) = run_wt1_adt("zcl_s2_builtins_demo.clas.abap", code);
+        assert!(res.runtime_error.is_none(), "{:?}", res.runtime_error);
+        assert_eq!(
+            res.console.plain_text(),
+            concat!(
+                "agg=FRA:JL,LH,SQ/SQ-LH-JL;JFK:AA,LH/LH-AA\n",
+                "ts=1/0/0/90/3600/20260616000100/20260615095900\n",
+                "utc=2026-06-16T12:30:15.0000000/2026-06-15T11:00:00.0000000/9015/60\n",
+                "bin=16/1/5/48656C6C6F/32"
+            )
+        );
+
+        // 5. Verify multi-dialect SQL compilation of STRING_AGG, UUID, HEXTOBIN, BINTOHEX!
+        let main_stmts = &ws.classes[0].methods[0].body;
+        let agg_plan = match &main_stmts[0].kind {
+            abap_cloud_hir::HirStmtKind::Select(s) => &s.query,
+            other => panic!("expected Select, got {other:?}"),
+        };
+        let empty = std::collections::HashMap::new();
+        let hana_sql = compile_query_plan_to_sql(agg_plan, SqlDialect::Hana, &empty).unwrap();
+        let pg_sql = compile_query_plan_to_sql(agg_plan, SqlDialect::Postgres, &empty).unwrap();
+        let sqlite_sql = compile_query_plan_to_sql(agg_plan, SqlDialect::Sqlite, &empty).unwrap();
+        assert!(
+            hana_sql.sql.contains("STRING_AGG("),
+            "HANA SQL: {}",
+            hana_sql.sql
+        );
+        assert!(
+            pg_sql.sql.contains("STRING_AGG("),
+            "Postgres SQL: {}",
+            pg_sql.sql
+        );
+        assert!(
+            sqlite_sql.sql.contains("GROUP_CONCAT("),
+            "SQLite SQL: {}",
+            sqlite_sql.sql
+        );
+
+        // Also check UUID / HEXTOBIN / BINTOHEX SQL compilation across dialects
+        let bin_plan = main_stmts
+            .iter()
+            .filter_map(|st| match &st.kind {
+                abap_cloud_hir::HirStmtKind::Select(s) => Some(&s.query),
+                _ => None,
+            })
+            .next_back()
+            .expect("expected bin Select");
+        let hana_bin = compile_query_plan_to_sql(bin_plan, SqlDialect::Hana, &empty).unwrap();
+        let pg_bin = compile_query_plan_to_sql(bin_plan, SqlDialect::Postgres, &empty).unwrap();
+        let sqlite_bin = compile_query_plan_to_sql(bin_plan, SqlDialect::Sqlite, &empty).unwrap();
+        assert!(
+            hana_bin.sql.contains("SYSUUID")
+                && hana_bin.sql.contains("HEXTOBIN(")
+                && hana_bin.sql.contains("BINTOHEX("),
+            "HANA bin SQL: {}",
+            hana_bin.sql
+        );
+        assert!(
+            pg_bin.sql.contains("GEN_RANDOM_UUID()")
+                && pg_bin.sql.contains("DECODE(")
+                && pg_bin.sql.contains("UPPER(ENCODE("),
+            "Postgres bin SQL: {}",
+            pg_bin.sql
+        );
+        assert!(
+            sqlite_bin.sql.contains("RANDOMBLOB(16)")
+                && sqlite_bin.sql.contains("UNHEX(")
+                && sqlite_bin.sql.contains("HEX("),
+            "SQLite bin SQL: {}",
+            sqlite_bin.sql
+        );
+    }
+
+    #[test]
+    fn s2_wt3_aunit_assertions_not_bound_float_tol_cp_np_table_that() {
+        let code = r#"
+CLASS lcl_dummy DEFINITION.
+ENDCLASS.
+CLASS lcl_dummy IMPLEMENTATION.
+ENDCLASS.
+
+CLASS lcl_positive_constraint DEFINITION.
+  PUBLIC SECTION.
+    INTERFACES if_constraint.
+    METHODS if_constraint~is_valid
+      IMPORTING data_object TYPE any
+      RETURNING VALUE(result) TYPE abap_bool.
+    METHODS if_constraint~get_description
+      RETURNING VALUE(result) TYPE string.
+ENDCLASS.
+
+CLASS lcl_positive_constraint IMPLEMENTATION.
+  METHOD if_constraint~is_valid.
+    DATA lv_n TYPE i.
+    lv_n = data_object.
+    result = xsdbool( lv_n > 0 ).
+  ENDMETHOD.
+
+  METHOD if_constraint~get_description.
+    result = 'value must be positive'.
+  ENDMETHOD.
+ENDCLASS.
+
+CLASS ltcl_assert_suite DEFINITION FOR TESTING RISK LEVEL HARMLESS DURATION SHORT.
+  PRIVATE SECTION.
+    METHODS test_all_passing FOR TESTING.
+    METHODS test_not_bound_fails_obj FOR TESTING.
+    METHODS test_not_bound_fails_dref FOR TESTING.
+    METHODS test_float_fails FOR TESTING.
+    METHODS test_tol_fails FOR TESTING.
+    METHODS test_cp_fails FOR TESTING.
+    METHODS test_np_fails FOR TESTING.
+    METHODS test_table_contains_fails FOR TESTING.
+    METHODS test_that_fails FOR TESTING.
+ENDCLASS.
+
+CLASS ltcl_assert_suite IMPLEMENTATION.
+  METHOD test_all_passing.
+    " 1. ASSERT_NOT_BOUND on unbound ObjRef and unbound DataRef
+    DATA lo_empty TYPE REF TO lcl_dummy.
+    DATA lr_empty TYPE REF TO i.
+    cl_abap_unit_assert=>assert_not_bound( act = lo_empty ).
+    cl_abap_unit_assert=>assert_not_bound( act = lr_empty ).
+
+    " 2. ASSERT_EQUALS_FLOAT (default rtol=1e-12 & custom rtol)
+    DATA lv_f1 TYPE f VALUE '1.0'.
+    DATA lv_f2 TYPE f VALUE '1.0000000000001'.
+    cl_abap_unit_assert=>assert_equals_float( act = lv_f2 exp = lv_f1 ).
+    cl_abap_unit_assert=>assert_equals_float( act = '100.5' exp = '100.0' rtol = '0.01' ).
+
+    " 3. ASSERT_EQUALS with optional TOL
+    cl_abap_unit_assert=>assert_equals( act = '10.05' exp = '10.00' tol = '0.1' ).
+
+    " 4. ASSERT_CHAR_CP & ASSERT_CHAR_NP
+    cl_abap_unit_assert=>assert_char_cp( act = 'Hello ABAP Cloud' exp = '*ABAP*' ).
+    cl_abap_unit_assert=>assert_char_cp( act = 'A7Z' exp = 'A+Z' ).
+    cl_abap_unit_assert=>assert_char_np( act = 'Hello ABAP Cloud' exp = '*COBOL*' ).
+
+    " 5. ASSERT_TABLE_CONTAINS (structured and scalar tables)
+    TYPES: BEGIN OF ty_item,
+             id   TYPE string,
+             qty  TYPE i,
+           END OF ty_item,
+           tt_items TYPE STANDARD TABLE OF ty_item WITH EMPTY KEY.
+    DATA(lt_items) = VALUE tt_items(
+      ( id = 'A' qty = 3 )
+      ( id = 'B' qty = 7 ) ).
+    cl_abap_unit_assert=>assert_table_contains(
+      line  = VALUE ty_item( id = 'B' qty = 7 )
+      table = lt_items ).
+
+    TYPES tt_str TYPE STANDARD TABLE OF string WITH EMPTY KEY.
+    DATA(lt_names) = VALUE tt_str( ( `alpha` ) ( `beta` ) ).
+    cl_abap_unit_assert=>assert_table_contains( line = `beta` table = lt_names ).
+
+    " 6. ASSERT_THAT with IF_CONSTRAINT object
+    DATA(lo_pos) = NEW lcl_positive_constraint( ).
+    cl_abap_unit_assert=>assert_that( act = 42 exp = lo_pos ).
+  ENDMETHOD.
+
+  METHOD test_not_bound_fails_obj.
+    DATA(lo_obj) = NEW lcl_dummy( ).
+    cl_abap_unit_assert=>assert_not_bound( act = lo_obj msg = 'obj should be unbound' ).
+  ENDMETHOD.
+
+  METHOD test_not_bound_fails_dref.
+    DATA lv_x TYPE i VALUE 5.
+    DATA(lr_x) = REF #( lv_x ).
+    cl_abap_unit_assert=>assert_not_bound( act = lr_x msg = 'dref should be unbound' ).
+  ENDMETHOD.
+
+  METHOD test_float_fails.
+    cl_abap_unit_assert=>assert_equals_float( act = '1.01' exp = '1.00' ).
+  ENDMETHOD.
+
+  METHOD test_tol_fails.
+    cl_abap_unit_assert=>assert_equals( act = '10.50' exp = '10.00' tol = '0.1' ).
+  ENDMETHOD.
+
+  METHOD test_cp_fails.
+    cl_abap_unit_assert=>assert_char_cp( act = 'Hello' exp = '*WORLD*' ).
+  ENDMETHOD.
+
+  METHOD test_np_fails.
+    cl_abap_unit_assert=>assert_char_np( act = 'Hello World' exp = '*WORLD*' ).
+  ENDMETHOD.
+
+  METHOD test_table_contains_fails.
+    TYPES tt_i TYPE STANDARD TABLE OF i WITH EMPTY KEY.
+    DATA(lt_nums) = VALUE tt_i( ( 1 ) ( 2 ) ( 3 ) ).
+    cl_abap_unit_assert=>assert_table_contains( line = 99 table = lt_nums ).
+  ENDMETHOD.
+
+  METHOD test_that_fails.
+    DATA(lo_pos) = NEW lcl_positive_constraint( ).
+    cl_abap_unit_assert=>assert_that( act = -5 exp = lo_pos ).
+  ENDMETHOD.
+ENDCLASS.
+"#;
+        let (ws, res) = run_sources(
+            &[SourceFileInput {
+                name: "zcl_s2_assert.clas.abap".into(),
+                content: code.into(),
+            }],
+            VmConfig::default(),
+            true,
+        );
+        assert!(
+            !ws.has_errors(),
+            "unexpected diagnostics: {:?}",
+            ws.diagnostics
+        );
+        let exec = res.unwrap();
+        assert!(exec.runtime_error.is_none());
+        assert_eq!(exec.unit_tests.len(), 9);
+
+        let by_name = |name: &str| {
+            exec.unit_tests
+                .iter()
+                .find(|t| t.method_name == name)
+                .unwrap_or_else(|| panic!("missing test {name}"))
+        };
+        assert!(
+            by_name("TEST_ALL_PASSING").passed,
+            "passing test failed: {:?}",
+            by_name("TEST_ALL_PASSING")
+        );
+        assert!(!by_name("TEST_ALL_PASSING").skipped);
+        assert!(!by_name("TEST_NOT_BOUND_FAILS_OBJ").passed);
+        assert_eq!(
+            by_name("TEST_NOT_BOUND_FAILS_OBJ")
+                .failure_message
+                .as_deref(),
+            Some("obj should be unbound")
+        );
+        assert!(!by_name("TEST_NOT_BOUND_FAILS_DREF").passed);
+        assert!(!by_name("TEST_FLOAT_FAILS").passed);
+        assert!(!by_name("TEST_TOL_FAILS").passed);
+        assert!(!by_name("TEST_CP_FAILS").passed);
+        assert!(!by_name("TEST_NP_FAILS").passed);
+        assert!(!by_name("TEST_TABLE_CONTAINS_FAILS").passed);
+        assert!(!by_name("TEST_THAT_FAILS").passed);
+        assert!(
+            by_name("TEST_THAT_FAILS")
+                .failure_message
+                .as_deref()
+                .unwrap_or("")
+                .contains("value must be positive"),
+            "expected constraint description in failure message: {:?}",
+            by_name("TEST_THAT_FAILS").failure_message
+        );
+    }
+
+    #[test]
+    fn s2_wt3_aunit_skip_and_quit_modes() {
+        let code = r#"
+CLASS lcl_log DEFINITION.
+  PUBLIC SECTION.
+    CLASS-DATA gv_trace TYPE string.
+ENDCLASS.
+CLASS lcl_log IMPLEMENTATION.
+ENDCLASS.
+
+CLASS ltcl_quit_and_skip DEFINITION FOR TESTING RISK LEVEL HARMLESS DURATION SHORT.
+  PRIVATE SECTION.
+    METHODS test_skip FOR TESTING.
+    METHODS test_quit_no FOR TESTING.
+    METHODS test_quit_class FOR TESTING.
+    METHODS test_should_not_run_after_quit_class FOR TESTING.
+ENDCLASS.
+
+CLASS ltcl_quit_and_skip IMPLEMENTATION.
+  METHOD test_skip.
+    cl_abap_unit_assert=>skip( msg = 'Feature gated' detail = 'Requires HANA Cloud' ).
+    " Must not reach this line
+    cl_abap_unit_assert=>fail( msg = 'unreachable after skip' ).
+  ENDMETHOD.
+
+  METHOD test_quit_no.
+    DATA(lv_failed1) = cl_abap_unit_assert=>assert_equals(
+      act  = 1
+      exp  = 2
+      msg  = 'first soft failure'
+      quit = if_aunit_constants=>quit-no ).
+    IF lv_failed1 = abap_true.
+      lcl_log=>gv_trace = |{ lcl_log=>gv_trace }AFTER_SOFT1;|.
+    ENDIF.
+    cl_abap_unit_assert=>assert_equals(
+      act  = 'a'
+      exp  = 'b'
+      msg  = 'second soft failure'
+      quit = if_aunit_constants=>quit-no ).
+    lcl_log=>gv_trace = |{ lcl_log=>gv_trace }AFTER_SOFT2;|.
+  ENDMETHOD.
+
+  METHOD test_quit_class.
+    cl_abap_unit_assert=>fail(
+      msg  = 'aborting class'
+      quit = if_aunit_constants=>quit-class ).
+  ENDMETHOD.
+
+  METHOD test_should_not_run_after_quit_class.
+    lcl_log=>gv_trace = |{ lcl_log=>gv_trace }BAD_CLASS_CONT;|.
+  ENDMETHOD.
+ENDCLASS.
+
+CLASS ltcl_second_class DEFINITION FOR TESTING RISK LEVEL HARMLESS DURATION SHORT.
+  PRIVATE SECTION.
+    METHODS test_quit_test FOR TESTING.
+ENDCLASS.
+
+CLASS ltcl_second_class IMPLEMENTATION.
+  METHOD test_quit_test.
+    cl_abap_unit_assert=>assert_equals(
+      act = lcl_log=>gv_trace
+      exp = 'AFTER_SOFT1;AFTER_SOFT2;' ).
+    lcl_log=>gv_trace = |{ lcl_log=>gv_trace }SECOND_CLASS_RAN;|.
+    cl_abap_unit_assert=>fail(
+      msg  = 'aborting whole test run'
+      quit = if_aunit_constants=>quit-test ).
+  ENDMETHOD.
+ENDCLASS.
+
+CLASS ltcl_third_class DEFINITION FOR TESTING RISK LEVEL HARMLESS DURATION SHORT.
+  PRIVATE SECTION.
+    METHODS test_must_be_aborted FOR TESTING.
+ENDCLASS.
+
+CLASS ltcl_third_class IMPLEMENTATION.
+  METHOD test_must_be_aborted.
+    cl_abap_unit_assert=>assert_true( abap_true ).
+  ENDMETHOD.
+ENDCLASS.
+"#;
+        let (ws, res) = run_sources(
+            &[SourceFileInput {
+                name: "zcl_s2_quit.clas.abap".into(),
+                content: code.into(),
+            }],
+            VmConfig::default(),
+            true,
+        );
+        assert!(
+            !ws.has_errors(),
+            "unexpected diagnostics: {:?}",
+            ws.diagnostics
+        );
+        let exec = res.unwrap();
+        assert!(exec.runtime_error.is_none());
+
+        // Expected methods run: TEST_SKIP, TEST_QUIT_NO, TEST_QUIT_CLASS (skips 4th method in class 1),
+        // TEST_QUIT_TEST (in class 2, aborts class 3).
+        let names: Vec<&str> = exec
+            .unit_tests
+            .iter()
+            .map(|u| u.method_name.as_str())
+            .collect();
+        assert_eq!(
+            names,
+            vec![
+                "TEST_SKIP",
+                "TEST_QUIT_NO",
+                "TEST_QUIT_CLASS",
+                "TEST_QUIT_TEST"
+            ]
+        );
+
+        // 1. SKIP
+        assert!(exec.unit_tests[0].passed);
+        assert!(exec.unit_tests[0].skipped);
+        assert_eq!(
+            exec.unit_tests[0].failure_message.as_deref(),
+            Some("Feature gated: Requires HANA Cloud")
+        );
+
+        // 2. QUIT-NO: ran both assertions AND failed overall with both messages
+        assert!(!exec.unit_tests[1].passed);
+        assert!(!exec.unit_tests[1].skipped);
+        let qn_msg = exec.unit_tests[1].failure_message.as_deref().unwrap_or("");
+        assert!(qn_msg.contains("first soft failure"), "msg: {qn_msg}");
+        assert!(qn_msg.contains("second soft failure"), "msg: {qn_msg}");
+
+        // 3. QUIT-CLASS & QUIT-TEST
+        assert!(!exec.unit_tests[2].passed);
+        assert!(!exec.unit_tests[3].passed);
+        assert_eq!(
+            exec.unit_tests[3].failure_message.as_deref(),
+            Some("aborting whole test run")
+        );
+    }
+
+    #[test]
+    fn s2_wt3_testdouble_stubbing_params_raising_and_verify() {
+        let code = r#"
+INTERFACE zif_s2_price_svc.
+  METHODS get_price
+    IMPORTING iv_id TYPE string
+    RETURNING VALUE(rv_price) TYPE i
+    RAISING cx_sy_zerodivide.
+  METHODS fetch_details
+    IMPORTING iv_id TYPE string
+    EXPORTING ev_label TYPE string
+    CHANGING cv_hits TYPE i.
+  METHODS audit_ping
+    IMPORTING iv_code TYPE string.
+ENDINTERFACE.
+
+INTERFACE zif_s2_other.
+  METHODS noop.
+ENDINTERFACE.
+
+CLASS zcx_s2_price_err DEFINITION PUBLIC INHERITING FROM cx_dynamic_check CREATE PUBLIC.
+ENDCLASS.
+CLASS zcx_s2_price_err IMPLEMENTATION.
+ENDCLASS.
+
+CLASS zcl_s2_order_calc DEFINITION PUBLIC FINAL CREATE PUBLIC.
+  PUBLIC SECTION.
+    METHODS constructor IMPORTING io_svc TYPE REF TO zif_s2_price_svc.
+    METHODS total_for_pair
+      IMPORTING iv_a TYPE string iv_b TYPE string
+      RETURNING VALUE(rv_sum) TYPE i.
+  PRIVATE SECTION.
+    DATA mo_svc TYPE REF TO zif_s2_price_svc.
+ENDCLASS.
+
+CLASS zcl_s2_order_calc IMPLEMENTATION.
+  METHOD constructor.
+    mo_svc = io_svc.
+  ENDMETHOD.
+  METHOD total_for_pair.
+    rv_sum = mo_svc->get_price( iv_id = iv_a ) + mo_svc->zif_s2_price_svc~get_price( iv_b ).
+  ENDMETHOD.
+ENDCLASS.
+
+CLASS ltcl_td_suite DEFINITION FOR TESTING RISK LEVEL HARMLESS DURATION SHORT.
+  PRIVATE SECTION.
+    METHODS test_stub_match_export_raise_and_verify_pass FOR TESTING.
+    METHODS test_verify_fails_on_wrong_count FOR TESTING.
+    METHODS test_verify_fails_on_never_called FOR TESTING.
+    METHODS test_verify_fails_on_at_least FOR TESTING.
+ENDCLASS.
+
+CLASS ltcl_td_suite IMPLEMENTATION.
+  METHOD test_stub_match_export_raise_and_verify_pass.
+    DATA lo_dbl TYPE REF TO zif_s2_price_svc.
+    lo_dbl ?= cl_abap_testdouble=>create( 'ZIF_S2_PRICE_SVC' ).
+
+    " Check IS INSTANCE OF & CAST compatibility
+    cl_abap_unit_assert=>assert_true( xsdbool( lo_dbl IS INSTANCE OF zif_s2_price_svc ) ).
+    cl_abap_unit_assert=>assert_true( xsdbool( lo_dbl IS INSTANCE OF object ) ).
+    cl_abap_unit_assert=>assert_false( xsdbool( lo_dbl IS INSTANCE OF zif_s2_other ) ).
+
+    DATA lv_cast_err TYPE abap_bool.
+    TRY.
+        DATA(lo_bad) = CAST zif_s2_other( lo_dbl ).
+      CATCH cx_sy_move_cast_error.
+        lv_cast_err = abap_true.
+    ENDTRY.
+    cl_abap_unit_assert=>assert_true( lv_cast_err ).
+
+    " Named OBJECT_NAME + CAST works too
+    DATA(lo_dbl2) = CAST zif_s2_price_svc( cl_abap_testdouble=>create( object_name = 'ZIF_S2_PRICE_SVC' ) ).
+    cl_abap_unit_assert=>assert_bound( lo_dbl2 ).
+
+    " Configure stub rules: last matching rule wins, exact arg matching + expectations
+    cl_abap_testdouble=>configure_call( lo_dbl )->returning( 50 ).
+    lo_dbl->get_price( iv_id = 'A' ).
+
+    " Override 'A' with 100 and expect called once
+    cl_abap_testdouble=>configure_call( lo_dbl )->returning( 100 )->and_expect( )->is_called_once( ).
+    lo_dbl->get_price( iv_id = 'A' ).
+
+    " 'B' -> 250, expected called once
+    cl_abap_testdouble=>configure_call( lo_dbl )->returning( value = 250 )->and_expect( )->is_called_times( 1 ).
+    lo_dbl->get_price( iv_id = 'B' ).
+
+    " 'ERR' -> raises custom exception
+    cl_abap_testdouble=>configure_call( lo_dbl )->raising_exception( NEW zcx_s2_price_err( ) ).
+    lo_dbl->get_price( iv_id = 'ERR' ).
+
+    " EXPORTING & CHANGING via SET_PARAMETER + IGNORE_PARAMETER
+    cl_abap_testdouble=>configure_call( lo_dbl
+      )->ignore_parameter( name = 'IV_ID'
+      )->set_parameter( name = 'EV_LABEL' value = 'Widget'
+      )->set_parameter( name = 'CV_HITS' value = 7
+      )->and_expect( )->is_called_at_least_times( 2 ).
+    DATA lv_dummy_lbl TYPE string.
+    DATA lv_dummy_hits TYPE i.
+    lo_dbl->fetch_details(
+      EXPORTING iv_id    = 'IGNORED'
+      IMPORTING ev_label = lv_dummy_lbl
+      CHANGING  cv_hits  = lv_dummy_hits ).
+
+    " IS_NEVER_CALLED + IGNORE_ALL_PARAMETERS
+    cl_abap_testdouble=>configure_call( lo_dbl )->ignore_all_parameters( )->and_expect( )->is_never_called( ).
+    lo_dbl->audit_ping( iv_code = 'ANY' ).
+
+    " Exercise production class using mock
+    DATA(lo_calc) = NEW zcl_s2_order_calc( lo_dbl ).
+    cl_abap_unit_assert=>assert_equals( act = lo_calc->total_for_pair( iv_a = 'A' iv_b = 'B' ) exp = 350 ).
+    " Unmatched argument returns typed initial value (0)
+    cl_abap_unit_assert=>assert_equals( act = lo_dbl->get_price( iv_id = 'UNKNOWN' ) exp = 0 ).
+
+    " Exercise configured EXPORTING/CHANGING twice (with different ignored iv_id)
+    DATA lv_lbl TYPE string.
+    DATA lv_hits TYPE i VALUE 1.
+    lo_dbl->fetch_details( EXPORTING iv_id = 'X1' IMPORTING ev_label = lv_lbl CHANGING cv_hits = lv_hits ).
+    cl_abap_unit_assert=>assert_equals( act = lv_lbl exp = 'Widget' ).
+    cl_abap_unit_assert=>assert_equals( act = lv_hits exp = 7 ).
+    lo_dbl->fetch_details( EXPORTING iv_id = 'X2' IMPORTING ev_label = lv_lbl CHANGING cv_hits = lv_hits ).
+
+    " Exercise configured exception
+    DATA lv_raised TYPE abap_bool.
+    TRY.
+        lo_dbl->get_price( iv_id = 'ERR' ).
+      CATCH zcx_s2_price_err.
+        lv_raised = abap_true.
+    ENDTRY.
+    cl_abap_unit_assert=>assert_true( lv_raised ).
+
+    " All expectations satisfied -> passes!
+    cl_abap_testdouble=>verify_expectations( lo_dbl ).
+  ENDMETHOD.
+
+  METHOD test_verify_fails_on_wrong_count.
+    DATA(lo_dbl) = CAST zif_s2_price_svc( cl_abap_testdouble=>create( 'ZIF_S2_PRICE_SVC' ) ).
+    cl_abap_testdouble=>configure_call( lo_dbl )->returning( 10 )->and_expect( )->is_called_times( 2 ).
+    lo_dbl->get_price( iv_id = 'A' ).
+    lo_dbl->get_price( iv_id = 'A' ).
+    cl_abap_testdouble=>verify_expectations( lo_dbl ).
+  ENDMETHOD.
+
+  METHOD test_verify_fails_on_never_called.
+    DATA(lo_dbl) = CAST zif_s2_price_svc( cl_abap_testdouble=>create( 'ZIF_S2_PRICE_SVC' ) ).
+    cl_abap_testdouble=>configure_call( lo_dbl )->ignore_all_parameters( )->and_expect( )->is_never_called( ).
+    lo_dbl->audit_ping( iv_code = 'X' ).
+    lo_dbl->audit_ping( iv_code = 'Y' ).
+    cl_abap_testdouble=>verify_expectations( lo_dbl ).
+  ENDMETHOD.
+
+  METHOD test_verify_fails_on_at_least.
+    DATA(lo_dbl) = CAST zif_s2_price_svc( cl_abap_testdouble=>create( 'ZIF_S2_PRICE_SVC' ) ).
+    cl_abap_testdouble=>configure_call( lo_dbl )->returning( 1 )->and_expect( )->is_called_at_least_times( 3 ).
+    lo_dbl->get_price( iv_id = 'Z' ).
+    lo_dbl->get_price( iv_id = 'Z' ).
+    cl_abap_testdouble=>verify_expectations( lo_dbl ).
+  ENDMETHOD.
+ENDCLASS.
+"#;
+        let (ws, res) = run_sources(
+            &[SourceFileInput {
+                name: "zcl_s2_td.clas.abap".into(),
+                content: code.into(),
+            }],
+            VmConfig::default(),
+            true,
+        );
+        assert!(
+            !ws.has_errors(),
+            "unexpected diagnostics: {:?}",
+            ws.diagnostics
+        );
+        let exec = res.unwrap();
+        assert!(exec.runtime_error.is_none());
+        assert_eq!(exec.unit_tests.len(), 4);
+
+        assert!(
+            exec.unit_tests[0].passed,
+            "passing testdouble test failed: {:?}",
+            exec.unit_tests[0]
+        );
+        assert!(!exec.unit_tests[1].passed);
+        assert_eq!(exec.unit_tests[1].expected.as_deref(), Some("2"));
+        assert_eq!(exec.unit_tests[1].actual.as_deref(), Some("1"));
+
+        assert!(!exec.unit_tests[2].passed);
+        assert_eq!(exec.unit_tests[2].expected.as_deref(), Some("0"));
+        assert_eq!(exec.unit_tests[2].actual.as_deref(), Some("1"));
+
+        assert!(!exec.unit_tests[3].passed);
+        assert_eq!(exec.unit_tests[3].expected.as_deref(), Some(">= 3"));
+        assert_eq!(exec.unit_tests[3].actual.as_deref(), Some("1"));
+    }
+
+    #[test]
+    fn s2_wt3_test_seam_and_test_injection() {
+        let code = r#"
+CLASS zcl_s2_tax_engine DEFINITION PUBLIC FINAL CREATE PUBLIC.
+  PUBLIC SECTION.
+    INTERFACES if_oo_adt_classrun.
+    DATA mv_audit TYPE string.
+    METHODS compute_total
+      IMPORTING iv_base TYPE i
+      RETURNING VALUE(rv_total) TYPE i.
+ENDCLASS.
+
+CLASS zcl_s2_tax_engine IMPLEMENTATION.
+  METHOD if_oo_adt_classrun~main.
+    DATA(lv_res) = compute_total( 100 ).
+    out->write( |prod={ lv_res };audit={ mv_audit }| ).
+  ENDMETHOD.
+
+  METHOD compute_total.
+    DATA lv_tax TYPE i.
+    TEST-SEAM calc_tax.
+      lv_tax = iv_base * 20 / 100.
+    END-TEST-SEAM.
+
+    TEST-SEAM audit_log.
+      mv_audit = 'DEFAULT_AUDIT'.
+    END-TEST-SEAM.
+
+    rv_total = iv_base + lv_tax.
+  ENDMETHOD.
+ENDCLASS.
+
+CLASS ltcl_seam_test DEFINITION FOR TESTING RISK LEVEL HARMLESS DURATION SHORT.
+  PRIVATE SECTION.
+    METHODS test_default_seam FOR TESTING.
+    METHODS test_injected_and_empty_noop FOR TESTING.
+    METHODS test_cleared_between_methods FOR TESTING.
+    METHODS test_injection_with_loop_synthetics FOR TESTING.
+ENDCLASS.
+
+CLASS ltcl_seam_test IMPLEMENTATION.
+  METHOD test_default_seam.
+    DATA(lo_cut) = NEW zcl_s2_tax_engine( ).
+    cl_abap_unit_assert=>assert_equals( act = lo_cut->compute_total( 100 ) exp = 120 ).
+    cl_abap_unit_assert=>assert_equals( act = lo_cut->mv_audit exp = 'DEFAULT_AUDIT' ).
+  ENDMETHOD.
+
+  METHOD test_injected_and_empty_noop.
+    TEST-INJECTION calc_tax.
+      lv_tax = 99.
+    END-TEST-INJECTION.
+    TEST-INJECTION audit_log.
+    END-TEST-INJECTION.
+
+    DATA(lo_cut) = NEW zcl_s2_tax_engine( ).
+    cl_abap_unit_assert=>assert_equals( act = lo_cut->compute_total( 100 ) exp = 199 ).
+    cl_abap_unit_assert=>assert_initial( act = lo_cut->mv_audit ).
+  ENDMETHOD.
+
+  METHOD test_cleared_between_methods.
+    DATA(lo_cut) = NEW zcl_s2_tax_engine( ).
+    cl_abap_unit_assert=>assert_equals( act = lo_cut->compute_total( 100 ) exp = 120 ).
+    cl_abap_unit_assert=>assert_equals( act = lo_cut->mv_audit exp = 'DEFAULT_AUDIT' ).
+  ENDMETHOD.
+
+  METHOD test_injection_with_loop_synthetics.
+    TEST-INJECTION calc_tax.
+      DO 3 TIMES.
+        lv_tax += 10.
+      ENDDO.
+    END-TEST-INJECTION.
+
+    DATA(lo_cut) = NEW zcl_s2_tax_engine( ).
+    cl_abap_unit_assert=>assert_equals( act = lo_cut->compute_total( 100 ) exp = 130 ).
+  ENDMETHOD.
+ENDCLASS.
+"#;
+        let (ws, res) = run_sources(
+            &[SourceFileInput {
+                name: "zcl_s2_tax_engine.clas.abap".into(),
+                content: code.into(),
+            }],
+            VmConfig::default(),
+            true,
+        );
+        assert!(
+            !ws.has_errors(),
+            "unexpected diagnostics: {:?}",
+            ws.diagnostics
+        );
+        let exec = res.unwrap();
+        assert!(
+            exec.runtime_error.is_none(),
+            "runtime error: {:?}",
+            exec.runtime_error
+        );
+        // Normal classrun executes default seam!
+        assert_eq!(exec.console.plain_text(), "prod=120;audit=DEFAULT_AUDIT");
+        assert_eq!(exec.unit_tests.len(), 4);
+        for ut in &exec.unit_tests {
+            assert!(
+                ut.passed,
+                "seam test {} failed: {:?}",
+                ut.method_name, ut.failure_message
+            );
+        }
+    }
+
+    #[test]
+    fn s2_wt1_string_byte_bit_ops_fdpos_and_get_set_bit() {
+        let code = r#"
+CLASS zcl_s2_ops DEFINITION PUBLIC FINAL CREATE PUBLIC.
+  PUBLIC SECTION.
+    INTERFACES if_oo_adt_classrun.
+ENDCLASS.
+
+CLASS zcl_s2_ops IMPLEMENTATION.
+  METHOD if_oo_adt_classrun~main.
+    " 1. String comparison operators + sy-fdpos
+    DATA(lv_co1) = xsdbool( '12345' CO '0123456789' ).
+    DATA(lv_fp_co1) = sy-fdpos.
+    DATA(lv_co2) = xsdbool( '123a5' CO '0123456789' ).
+    DATA(lv_fp_co2) = sy-fdpos.
+    DATA(lv_cn1) = xsdbool( '123a5' CN '0123456789' ).
+    DATA(lv_fp_cn1) = sy-fdpos.
+    DATA(lv_co_sp) = xsdbool( 'hi me' CO 'hime ' ).
+
+    DATA(lv_ca1) = xsdbool( 'abcdef' CA 'xd' ).
+    DATA(lv_fp_ca1) = sy-fdpos.
+    DATA(lv_na1) = xsdbool( 'abcdef' NA 'xyz' ).
+    DATA(lv_fp_na1) = sy-fdpos.
+
+    DATA(lv_cs1) = xsdbool( 'Hello World' CS 'world' ).
+    DATA(lv_fp_cs1) = sy-fdpos.
+    DATA(lv_ns1) = xsdbool( 'Hello World' NS 'xyz' ).
+    DATA(lv_fp_ns1) = sy-fdpos.
+
+    DATA(lv_cp1) = xsdbool( 'Hello World' CP '*world' ).
+    DATA(lv_fp_cp1) = sy-fdpos.
+    DATA(lv_cp_esc) = xsdbool( 'A*B' CP 'a#*b' ).
+    DATA(lv_np1) = xsdbool( 'Hello' NP 'z*' ).
+    DATA(lv_fp_np1) = sy-fdpos.
+
+    " 2. Byte comparison operators + sy-fdpos
+    DATA lv_x1 TYPE xstring VALUE '01020304'.
+    DATA lv_xset TYPE xstring VALUE '010203'.
+    DATA(lv_bco) = xsdbool( lv_x1 BYTE-CO lv_xset ).
+    DATA(lv_fp_bco) = sy-fdpos.
+    DATA(lv_bcn) = xsdbool( lv_x1 BYTE-CN lv_xset ).
+    DATA(lv_bca) = xsdbool( lv_x1 BYTE-CA 'FF03' ).
+    DATA(lv_fp_bca) = sy-fdpos.
+    DATA(lv_bna) = xsdbool( lv_x1 BYTE-NA 'AAFF' ).
+    DATA(lv_bcs) = xsdbool( lv_x1 BYTE-CS '0203' ).
+    DATA(lv_fp_bcs) = sy-fdpos.
+    DATA(lv_bns) = xsdbool( lv_x1 BYTE-NS '0302' ).
+
+    " 3. Bit-mask comparison operators O / Z / M
+    DATA lv_bits TYPE xstring VALUE 'F0'.
+    DATA(lv_o1) = xsdbool( lv_bits O 'C0' ).
+    DATA(lv_o2) = xsdbool( lv_bits O 'FF' ).
+    DATA(lv_z1) = xsdbool( lv_bits Z '0F' ).
+    DATA(lv_z2) = xsdbool( lv_bits Z '80' ).
+    DATA(lv_m1) = xsdbool( lv_bits M '81' ).
+    DATA(lv_m2) = xsdbool( lv_bits M 'C0' ).
+
+    " Ensure identifiers named o / z / m are NOT misparsed as operators!
+    TYPES: BEGIN OF ty_ozm,
+             o TYPE i,
+             z TYPE i,
+             m TYPE i,
+           END OF ty_ozm.
+    DATA(o) = 1.
+    DATA(z) = 2.
+    DATA(m) = 3.
+    DATA(ls_ozm) = VALUE ty_ozm( o = o z = z m = m ).
+
+    " 4. GET BIT / SET BIT (1-based MSB-first, matching bit-set())
+    DATA lv_bs TYPE x LENGTH 2.
+    SET BIT 1 OF lv_bs.
+    SET BIT 9 OF lv_bs TO 1.
+    SET BIT 16 OF lv_bs TO 1.
+    GET BIT 1 OF lv_bs INTO DATA(lv_b1).
+    GET BIT 2 OF lv_bs INTO DATA(lv_b2).
+    GET BIT 9 OF lv_bs INTO DATA(lv_b9).
+    GET BIT 16 OF lv_bs INTO DATA(lv_b16).
+    SET BIT 1 OF lv_bs TO 0.
+    GET BIT 1 OF lv_bs INTO DATA(lv_b1_after).
+    GET BIT 17 OF lv_bs INTO DATA(lv_oob).
+    DATA(lv_oob_rc) = sy-subrc.
+
+    DATA(lv_from_bitset) = bit-set( 9 ).
+    GET BIT 9 OF lv_from_bitset INTO FINAL(lv_bs9).
+
+    out->write( |str={ lv_co1 }:{ lv_fp_co1 }/{ lv_co2 }:{ lv_fp_co2 }/{ lv_cn1 }:{ lv_fp_cn1 }/{ lv_co_sp }/{ lv_ca1 }:{ lv_fp_ca1 }/{ lv_na1 }:{ lv_fp_na1 }/{ lv_cs1 }:{ lv_fp_cs1 }/{ lv_ns1 }:{ lv_fp_ns1 }/{ lv_cp1 }:{ lv_fp_cp1 }/{ lv_cp_esc }/{ lv_np1 }:{ lv_fp_np1 }| ).
+    out->write( |byte={ lv_bco }:{ lv_fp_bco }/{ lv_bcn }/{ lv_bca }:{ lv_fp_bca }/{ lv_bna }/{ lv_bcs }:{ lv_fp_bcs }/{ lv_bns }| ).
+    out->write( |bit={ lv_o1 }/{ lv_o2 }/{ lv_z1 }/{ lv_z2 }/{ lv_m1 }/{ lv_m2 } ozm={ ls_ozm-o + ls_ozm-z + ls_ozm-m }| ).
+    out->write( |gs={ lv_b1 }{ lv_b2 }{ lv_b9 }{ lv_b16 }/{ lv_b1_after }/{ lv_oob_rc }/{ lv_bs9 }/{ lv_bs }| ).
+  ENDMETHOD.
+ENDCLASS.
+"#;
+        let (_, res) = run_wt1_adt("zcl_s2_ops.clas.abap", code);
+        assert!(
+            res.runtime_error.is_none(),
+            "unexpected runtime error: {:?}",
+            res.runtime_error
+        );
+        assert_eq!(
+            res.console.plain_text(),
+            "str=X:5/:3/X:3/X/X:3/X:6/X:6/X:11/X:6/X/X:5\nbyte=:3/X/X:2/X/X:1/X\nbit=X//X//X/ ozm=6\ngs=1011/0/4/1/0081"
+        );
+    }
+
+    #[test]
+    fn s2_wt1_interface_composition_attributes_events_and_defaults() {
+        let code = r#"
+INTERFACE zif_s2_grand.
+  CONSTANTS gc_grand TYPE string VALUE 'GRAND_C'.
+  METHODS get_grand RETURNING VALUE(rv_res) TYPE string.
+ENDINTERFACE.
+
+INTERFACE zif_s2_parent.
+  INTERFACES zif_s2_grand.
+  DATA mv_tag TYPE string VALUE 'init_tag'.
+  CLASS-DATA sv_counter TYPE i VALUE 10.
+  EVENTS changed EXPORTING VALUE(iv_new) TYPE string.
+  METHODS opt_ignore DEFAULT IGNORE
+    IMPORTING iv_x TYPE i
+    EXPORTING ev_out TYPE i
+    RETURNING VALUE(rv_val) TYPE i.
+  METHODS opt_fail DEFAULT FAIL
+    RETURNING VALUE(rv_val) TYPE string.
+ENDINTERFACE.
+
+INTERFACE zif_s2_child.
+  INTERFACES zif_s2_parent.
+  DATA mv_child TYPE i VALUE 7.
+  METHODS do_work RETURNING VALUE(rv_out) TYPE string.
+ENDINTERFACE.
+
+CLASS zcl_s2_impl DEFINITION PUBLIC FINAL CREATE PUBLIC.
+  PUBLIC SECTION.
+    INTERFACES zif_s2_child.
+    METHODS fire IMPORTING iv_val TYPE string.
+ENDCLASS.
+
+CLASS zcl_s2_impl IMPLEMENTATION.
+  METHOD zif_s2_grand~get_grand.
+    rv_res = |{ zif_s2_grand~gc_grand }:{ zif_s2_parent~mv_tag }|.
+  ENDMETHOD.
+
+  METHOD zif_s2_child~do_work.
+    zif_s2_parent~sv_counter += 5.
+    rv_out = |child:{ zif_s2_child~mv_child }/cnt:{ zif_s2_parent~sv_counter }|.
+  ENDMETHOD.
+
+  METHOD fire.
+    zif_s2_parent~mv_tag = iv_val.
+    RAISE EVENT zif_s2_parent~changed EXPORTING iv_new = iv_val.
+  ENDMETHOD.
+ENDCLASS.
+
+CLASS zcl_s2_listener DEFINITION PUBLIC FINAL CREATE PUBLIC.
+  PUBLIC SECTION.
+    DATA mv_log TYPE string.
+    METHODS on_cls_evt FOR EVENT zif_s2_parent~changed OF zcl_s2_impl
+      IMPORTING iv_new.
+    METHODS on_intf_evt FOR EVENT changed OF zif_s2_parent
+      IMPORTING iv_new.
+ENDCLASS.
+
+CLASS zcl_s2_listener IMPLEMENTATION.
+  METHOD on_cls_evt.
+    mv_log &&= |cls:{ iv_new };|.
+  ENDMETHOD.
+
+  METHOD on_intf_evt.
+    mv_log &&= |intf:{ iv_new };|.
+  ENDMETHOD.
+ENDCLASS.
+
+CLASS zcl_s2_runner DEFINITION PUBLIC FINAL CREATE PUBLIC.
+  PUBLIC SECTION.
+    INTERFACES if_oo_adt_classrun.
+ENDCLASS.
+
+CLASS zcl_s2_runner IMPLEMENTATION.
+  METHOD if_oo_adt_classrun~main.
+    DATA(lo_impl) = NEW zcl_s2_impl( ).
+    DATA lo_child TYPE REF TO zif_s2_child.
+    lo_child = lo_impl.
+
+    " Transitive interface checks: upcast, IS INSTANCE OF, CAST
+    DATA lo_parent TYPE REF TO zif_s2_parent.
+    lo_parent = lo_child.
+    DATA(lo_grand) = CAST zif_s2_grand( lo_child ).
+    DATA(lv_is_g) = xsdbool( lo_impl IS INSTANCE OF zif_s2_grand ).
+    DATA(lv_is_p) = xsdbool( lo_impl IS INSTANCE OF zif_s2_parent ).
+
+    " Interface DATA & CLASS-DATA attribute access (qualified, interface-ref, and static)
+    lo_impl->zif_s2_parent~mv_tag = 'alpha'.
+    DATA(lv_via_p) = lo_parent->mv_tag.
+    zif_s2_parent=>sv_counter = 20.
+    DATA(lv_work) = lo_child->do_work( ).
+    DATA(lv_stat_after) = zif_s2_parent=>sv_counter.
+    DATA(lv_grand_res) = lo_grand->get_grand( ).
+
+    " Interface EVENTS + SET HANDLER (both qualified on class and unqualified on interface)
+    DATA(lo_lst) = NEW zcl_s2_listener( ).
+    SET HANDLER lo_lst->on_cls_evt lo_lst->on_intf_evt FOR lo_impl.
+    lo_impl->fire( 'beta' ).
+
+    " DEFAULT IGNORE returns initial value without raising
+    DATA lv_ign_out TYPE i VALUE 99.
+    DATA(lv_ign_ret) = lo_parent->opt_ignore( EXPORTING iv_x = 12 IMPORTING ev_out = lv_ign_out ).
+
+    " DEFAULT FAIL raises CX_SY_DYN_CALL_ILLEGAL_METHOD
+    DATA lv_fail_caught TYPE string.
+    TRY.
+        DATA(lv_never) = lo_parent->opt_fail( ).
+        lv_fail_caught = lv_never.
+      CATCH cx_sy_dyn_call_illegal_method.
+        lv_fail_caught = 'CAUGHT_FAIL'.
+    ENDTRY.
+
+    out->write( |inst={ lv_is_g }/{ lv_is_p } tag={ lv_via_p }/{ lo_parent->mv_tag } work={ lv_work } stat={ lv_stat_after }| ).
+    out->write( |grand={ lv_grand_res } ev={ lo_lst->mv_log }| ).
+    out->write( |def={ lv_ign_ret }/{ lv_ign_out }/{ lv_fail_caught }| ).
+  ENDMETHOD.
+ENDCLASS.
+"#;
+        let (_, res) = run_wt1_adt("zcl_s2_intf.clas.abap", code);
+        assert!(
+            res.runtime_error.is_none(),
+            "unexpected runtime error: {:?}",
+            res.runtime_error
+        );
+        assert_eq!(
+            res.console.plain_text(),
+            "inst=X/X tag=alpha/beta work=child:7/cnt:25 stat=25\ngrand=GRAND_C:alpha ev=cls:beta;intf:beta;\ndef=0/0/CAUGHT_FAIL"
+        );
+
+        // Verify unimplemented mandatory method on transitive parent interface still emits OO_UNIMPLEMENTED_METHOD
+        let bad_code = r#"
+INTERFACE zif_req_base.
+  METHODS must_impl.
+  METHODS can_skip DEFAULT IGNORE.
+ENDINTERFACE.
+INTERFACE zif_req_sub.
+  INTERFACES zif_req_base.
+ENDINTERFACE.
+CLASS zcl_missing DEFINITION PUBLIC FINAL CREATE PUBLIC.
+  PUBLIC SECTION.
+    INTERFACES zif_req_sub.
+ENDCLASS.
+CLASS zcl_missing IMPLEMENTATION.
+ENDCLASS.
+"#;
+        let ws = lower_workspace(&[SourceFileInput {
+            name: "zcl_missing.clas.abap".into(),
+            content: bad_code.into(),
+        }]);
+        let unimpl: Vec<&str> = ws
+            .diagnostics
+            .iter()
+            .filter(|d| d.code == "OO_UNIMPLEMENTED_METHOD")
+            .map(|d| d.message.as_str())
+            .collect();
+        assert_eq!(
+            unimpl.len(),
+            1,
+            "expected exactly 1 unimplemented diag: {unimpl:?}"
+        );
+        assert!(unimpl[0].contains("ZIF_REQ_BASE~MUST_IMPL"));
+    }
+
+    #[test]
+    fn s2_wt1_clear_with_free_assign_casting_message_into_wait_assert_logpoint() {
+        let code = r#"
+CLASS zcl_s2_stmts DEFINITION PUBLIC FINAL CREATE PUBLIC.
+  PUBLIC SECTION.
+    INTERFACES if_oo_adt_classrun.
+ENDCLASS.
+
+CLASS zcl_s2_stmts IMPLEMENTATION.
+  METHOD if_oo_adt_classrun~main.
+    " 1. CLEAR ... WITH <val> [IN CHARACTER|BYTE MODE] & FREE
+    DATA lv_stars TYPE c LENGTH 5 VALUE 'hello'.
+    CLEAR lv_stars WITH '*'.
+    DATA lv_flag TYPE abap_bool VALUE abap_false.
+    CLEAR lv_flag WITH abap_true.
+    DATA lv_raw TYPE x LENGTH 3 VALUE '010203'.
+    CLEAR lv_raw WITH 'AB' IN BYTE MODE.
+    DATA lt_nums TYPE STANDARD TABLE OF i WITH EMPTY KEY.
+    APPEND 1 TO lt_nums.
+    APPEND 2 TO lt_nums.
+    FREE lt_nums.
+    DATA lv_n TYPE i VALUE 42.
+    FREE lv_n.
+
+    " 2. ASSIGN ... TO <fs> CASTING [TYPE <ty> | LIKE <var>]
+    TYPES: BEGIN OF ty_full,
+             code TYPE c LENGTH 6,
+           END OF ty_full.
+    TYPES: BEGIN OF ty_split,
+             p1 TYPE c LENGTH 2,
+             p2 TYPE c LENGTH 4,
+           END OF ty_split.
+    DATA(ls_full) = VALUE ty_full( code = 'AB1234' ).
+    ASSIGN ls_full TO FIELD-SYMBOL(<fs_split>) CASTING TYPE ty_split.
+    DATA(lv_before) = |{ <fs_split>-p1 }-{ <fs_split>-p2 }|.
+    <fs_split>-p1 = 'ZZ'.
+
+    DATA ls_like TYPE ty_split.
+    ASSIGN ls_full TO FIELD-SYMBOL(<fs_like>) CASTING LIKE ls_like.
+    DATA(lv_like_res) = |{ <fs_like>-p1 }:{ <fs_like>-p2 }|.
+
+    FIELD-SYMBOLS <fs_flat> TYPE c LENGTH 6.
+    ASSIGN ls_full TO <fs_flat> CASTING.
+
+    DATA lv_ab TYPE c LENGTH 2 VALUE 'AB'.
+    ASSIGN lv_ab TO FIELD-SYMBOL(<fs_hex>) CASTING TYPE x LENGTH 2.
+
+    " 3. Standalone MESSAGE ... INTO DATA(...) / FINAL(...) + sy-msg*
+    MESSAGE e001(zmsg) WITH 'ORD' '42' INTO DATA(lv_msg1).
+    DATA(lv_sy1) = |{ sy-msgid }/{ sy-msgty }/{ sy-msgno }/{ sy-msgv1 }/{ sy-msgv2 }|.
+    MESSAGE ID 'ZAPP' TYPE 'W' NUMBER '099' WITH 'WARN' INTO FINAL(lv_msg2).
+    DATA(lv_sy2) = |{ sy-msgid }/{ sy-msgty }/{ sy-msgno }/{ sy-msgv1 }|.
+
+    " 4. WAIT UP TO <n> SECONDS
+    sy-subrc = 4.
+    WAIT UP TO 1 SECONDS.
+    DATA(lv_wait_rc) = sy-subrc.
+
+    " 5. ASSERT [ID <group>] [CONDITION] <expr> & LOG-POINT
+    ASSERT lv_wait_rc = 0.
+    ASSERT ID zchk CONDITION lv_n = 0.
+    LOG-POINT ID zlog SUBKEY 'test' FIELDS lv_stars lv_n.
+
+    out->write( |clr={ lv_stars }/{ lv_flag }/{ lv_raw }/{ lines( lt_nums ) }/{ lv_n }| ).
+    out->write( |cast={ lv_before }->{ ls_full-code }/{ lv_like_res }/{ <fs_flat> }/{ <fs_hex> }| ).
+    out->write( |m1={ lv_msg1 } [{ lv_sy1 }] m2={ lv_msg2 } [{ lv_sy2 }] w={ lv_wait_rc }| ).
+  ENDMETHOD.
+ENDCLASS.
+"#;
+        let (_, res) = run_wt1_adt("zcl_s2_stmts.clas.abap", code);
+        assert!(
+            res.runtime_error.is_none(),
+            "unexpected runtime error: {:?}",
+            res.runtime_error
+        );
+        assert_eq!(
+            res.console.plain_text(),
+            "clr=*****/X/ABABAB/0/0\ncast=AB-1234->ZZ1234/ZZ:1234/ZZ1234/4142\nm1=E001(ZMSG): ORD 42 [ZMSG/E/001/ORD/42] m2=W099(ZAPP): WARN [ZAPP/W/099/WARN] w=0"
+        );
+    }
+
+    #[test]
+    fn s2_wt1_constructor_let_in_cond_switch_and_corresponding_nested_default() {
+        let code = r#"
+CLASS zcl_s2_ctors DEFINITION PUBLIC FINAL CREATE PUBLIC.
+  PUBLIC SECTION.
+    INTERFACES if_oo_adt_classrun.
+ENDCLASS.
+
+CLASS zcl_s2_ctors IMPLEMENTATION.
+  METHOD if_oo_adt_classrun~main.
+    " 1. COND #( LET ... IN WHEN ... THEN ... ELSE ... )
+    DATA(lv_cond) = COND string(
+      LET base = 10 bonus = base * 2 IN
+      WHEN bonus > 25 THEN 'high'
+      WHEN bonus = 20 THEN |exact:{ bonus }|
+      ELSE 'low'
+    ).
+
+    " 2. SWITCH #( LET ... IN <operand> WHEN ... THEN ... ELSE ... )
+    DATA(lv_sw) = SWITCH string(
+      LET code = 'B' prefix = 'tier_' IN
+      code
+      WHEN 'A' THEN prefix && '1'
+      WHEN 'B' THEN prefix && '2'
+      ELSE 'other'
+    ).
+
+    " 3. Nested CORRESPONDING sub-mappings & DEFAULT
+    TYPES: BEGIN OF ty_sub_src,
+             keep TYPE i,
+             b    TYPE string,
+           END OF ty_sub_src.
+    TYPES: BEGIN OF ty_src,
+             sub TYPE ty_sub_src,
+             d   TYPE string,
+             f   TYPE string,
+           END OF ty_src.
+    TYPES: BEGIN OF ty_sub_dst,
+             keep TYPE i,
+             a    TYPE string,
+           END OF ty_sub_dst.
+    TYPES: BEGIN OF ty_dst,
+             sub TYPE ty_sub_dst,
+             c   TYPE string,
+             e   TYPE string,
+           END OF ty_dst.
+
+    DATA(ls_src) = VALUE ty_src(
+      sub = VALUE #( keep = 7 b = 'inner_b' )
+      d   = ''
+      f   = 'present'
+    ).
+    DATA(ls_dst) = CORRESPONDING ty_dst(
+      ls_src
+      MAPPING ( sub = ( a = b ) )
+              c = d DEFAULT 'X'
+              e = f DEFAULT 'UNUSED'
+    ).
+
+    out->write( |cond={ lv_cond } sw={ lv_sw } corr={ ls_dst-sub-keep }/{ ls_dst-sub-a }/{ ls_dst-c }/{ ls_dst-e }| ).
+  ENDMETHOD.
+ENDCLASS.
+"#;
+        let (_, res) = run_wt1_adt("zcl_s2_ctors.clas.abap", code);
+        assert!(
+            res.runtime_error.is_none(),
+            "unexpected runtime error: {:?}",
+            res.runtime_error
+        );
+        assert_eq!(
+            res.console.plain_text(),
+            "cond=exact:20 sw=tier_2 corr=7/inner_b/X/present"
+        );
+    }
+
+    #[test]
+    fn s2_wt1_mesh_types_and_mesh_path_read_and_loop() {
+        let code = r#"
+CLASS zcl_s2_mesh DEFINITION PUBLIC FINAL CREATE PUBLIC.
+  PUBLIC SECTION.
+    INTERFACES if_oo_adt_classrun.
+ENDCLASS.
+
+CLASS zcl_s2_mesh IMPLEMENTATION.
+  METHOD if_oo_adt_classrun~main.
+    TYPES: BEGIN OF ty_flight,
+             carrid TYPE string,
+             connid TYPE string,
+           END OF ty_flight,
+           tt_flights TYPE STANDARD TABLE OF ty_flight WITH NON-UNIQUE KEY carrid connid.
+
+    TYPES: BEGIN OF ty_booking,
+             carrid  TYPE string,
+             connid  TYPE string,
+             bookid  TYPE i,
+             pass_id TYPE i,
+             price   TYPE i,
+           END OF ty_booking,
+           tt_bookings TYPE STANDARD TABLE OF ty_booking WITH NON-UNIQUE KEY carrid connid.
+
+    TYPES: BEGIN OF ty_passenger,
+             pass_id TYPE i,
+             name    TYPE string,
+           END OF ty_passenger,
+           tt_passengers TYPE STANDARD TABLE OF ty_passenger WITH NON-UNIQUE KEY pass_id.
+
+    TYPES: BEGIN OF MESH ty_travel_mesh,
+             flights    TYPE tt_flights
+               ASSOCIATION _to_bookings TO bookings ON carrid = carrid AND connid = connid,
+             bookings   TYPE tt_bookings
+               ASSOCIATION _to_passengers TO passengers ON pass_id = pass_id,
+             passengers TYPE tt_passengers,
+           END OF MESH ty_travel_mesh.
+
+    DATA ls_mesh TYPE ty_travel_mesh.
+    ls_mesh-flights = VALUE #(
+      ( carrid = 'LH' connid = '0400' )
+      ( carrid = 'UA' connid = '0900' )
+    ).
+    ls_mesh-bookings = VALUE #(
+      ( carrid = 'LH' connid = '0400' bookid = 101 pass_id = 1 price = 500 )
+      ( carrid = 'LH' connid = '0400' bookid = 102 pass_id = 2 price = 750 )
+      ( carrid = 'UA' connid = '0900' bookid = 201 pass_id = 3 price = 600 )
+    ).
+    ls_mesh-passengers = VALUE #(
+      ( pass_id = 1 name = 'Alice' )
+      ( pass_id = 2 name = 'Bob' )
+      ( pass_id = 3 name = 'Carol' )
+    ).
+
+    DATA(ls_fl) = ls_mesh-flights[ 1 ].
+
+    " 1. Single-row mesh path read expression + component access
+    DATA(ls_first_b) = ls_mesh-flights\_to_bookings[ ls_fl ].
+    DATA(lv_b1_price) = ls_mesh-flights\_to_bookings[ ls_fl ]-price.
+    DATA(ls_miss) = VALUE #( ls_mesh-flights\_to_bookings[ VALUE ty_flight( carrid = 'XX' connid = '0000' ) ] OPTIONAL ).
+
+    " 2. LOOP AT mesh path iterating all matching rows
+    DATA lv_sum TYPE i VALUE 0.
+    DATA lv_ids TYPE string.
+    LOOP AT ls_mesh-flights\_to_bookings[ ls_fl ] INTO DATA(ls_b).
+      lv_sum += ls_b-price.
+      lv_ids &&= |{ ls_b-bookid },|.
+    ENDLOOP.
+
+    " 3. Chained 2-hop mesh path: flights -> bookings -> passengers
+    DATA lv_names TYPE string.
+    LOOP AT ls_mesh-flights\_to_bookings[ ls_fl ]\_to_passengers[ ] INTO DATA(ls_p).
+      lv_names &&= |{ ls_p-name },|.
+    ENDLOOP.
+
+    out->write( |first={ ls_first_b-bookid }/{ lv_b1_price } miss={ ls_miss-bookid } sum={ lv_sum } ids={ lv_ids } names={ lv_names }| ).
+  ENDMETHOD.
+ENDCLASS.
+"#;
+        let (_, res) = run_wt1_adt("zcl_s2_mesh.clas.abap", code);
+        assert!(
+            res.runtime_error.is_none(),
+            "unexpected runtime error: {:?}",
+            res.runtime_error
+        );
+        assert_eq!(
+            res.console.plain_text(),
+            "first=101/500 miss=0 sum=1250 ids=101,102, names=Alice,Bob,"
+        );
+    }
 }

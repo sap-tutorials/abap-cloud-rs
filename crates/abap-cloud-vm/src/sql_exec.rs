@@ -21,7 +21,7 @@ use abap_cloud_value::{
     datetime::{abap_int_to_dats, dats_to_abap_int},
 };
 
-use crate::stdlib::eval_in_range_table;
+use crate::stdlib::{eval_in_range_table, format_utclong_epoch_secs, parse_utclong_epoch_secs};
 use crate::vm::{CallFrame, Vm, VmSignal};
 
 /// Evaluated relation returned by any `SELECT`, CTE, nested CDS View Entity, or `F8` Data Preview.
@@ -127,6 +127,16 @@ impl JoinedTuple {
 }
 
 #[derive(Debug, Clone)]
+struct TraversedHierarchyNode {
+    src_idx: usize,
+    rank: i32,
+    level: i32,
+    parent_rank: i32,
+    tree_size: i32,
+    is_orphan: i32,
+}
+
+#[derive(Debug, Clone)]
 struct WindowSpec {
     func: SqlWindowFn,
     arg: Option<SqlExpr>,
@@ -157,7 +167,15 @@ impl Vm<'_> {
         loc: &SourceLoc,
         recursion_depth: usize,
     ) -> Result<RelationResult, VmSignal> {
-        self.eval_query_plan_ctx(plan, params, &HashMap::new(), None, loc, recursion_depth)
+        self.eval_query_plan_ctx(
+            plan,
+            params,
+            &HashMap::new(),
+            None,
+            loc,
+            recursion_depth,
+            plan.privileged_access,
+        )
     }
 
     /// Execute `UPDATE dbtab SET col1 = expr1, col2 = expr2 [WHERE cond]` in-place!
@@ -231,6 +249,7 @@ impl Vm<'_> {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn eval_query_plan_ctx(
         &mut self,
         plan: &QueryPlan,
@@ -239,6 +258,7 @@ impl Vm<'_> {
         outer_tuple: Option<&Rc<JoinedTuple>>,
         loc: &SourceLoc,
         recursion_depth: usize,
+        inherited_privileged: bool,
     ) -> Result<RelationResult, VmSignal> {
         if recursion_depth > 16 {
             return Err(self.raise_system_exception(
@@ -247,6 +267,8 @@ impl Vm<'_> {
                 loc,
             ));
         }
+
+        let privileged = inherited_privileged || plan.privileged_access;
 
         // 0a. Materialize `WITH +cte AS ( SELECT ... )` definitions in declaration order!
         let mut active_ctes = inherited_ctes.clone();
@@ -258,6 +280,7 @@ impl Vm<'_> {
                 outer_tuple,
                 loc,
                 recursion_depth + 1,
+                privileged,
             )?;
             active_ctes.insert(cte_name.to_ascii_uppercase(), cte_rel);
         }
@@ -272,12 +295,19 @@ impl Vm<'_> {
                 outer_tuple,
                 loc,
                 recursion_depth,
+                privileged,
             );
         }
 
         // 1. Evaluate primary `FROM` source
-        let base_rel =
-            self.load_sql_source(&plan.from, params, &active_ctes, loc, recursion_depth)?;
+        let base_rel = self.load_sql_source(
+            &plan.from,
+            params,
+            &active_ctes,
+            loc,
+            recursion_depth,
+            privileged,
+        )?;
         let primary_alias = plan.from.alias.clone();
 
         let mut associations = plan.associations.clone();
@@ -356,8 +386,14 @@ impl Vm<'_> {
 
         // 3. Execute `JOIN`s
         for join in &effective_joins {
-            let right_rel =
-                self.load_sql_source(&join.source, params, &active_ctes, loc, recursion_depth)?;
+            let right_rel = self.load_sql_source(
+                &join.source,
+                params,
+                &active_ctes,
+                loc,
+                recursion_depth,
+                privileged,
+            )?;
             let r_alias = join.source.alias.clone();
             schema_by_alias.insert(r_alias.clone(), Rc::clone(&right_rel.row_type));
 
@@ -511,6 +547,7 @@ impl Vm<'_> {
                 outer_tuple,
                 loc,
                 recursion_depth + 1,
+                privileged,
             )?;
             let mut coerced_branch = Vec::with_capacity(sub_rel.rows.len());
             let mut coerced_nulls = Vec::with_capacity(sub_rel.rows.len());
@@ -614,6 +651,7 @@ impl Vm<'_> {
         outer_tuple: Option<&Rc<JoinedTuple>>,
         loc: &SourceLoc,
         recursion_depth: usize,
+        privileged: bool,
     ) -> Result<RelationResult, VmSignal> {
         let fae_val = self.eval_expr(fae_expr, None, loc)?;
         let AbapValue::Table(fae_tab) = fae_val else {
@@ -627,14 +665,25 @@ impl Vm<'_> {
         // Safe ABAP Cloud `FOR ALL ENTRIES` semantics:
         // an empty driver table ALWAYS returns 0 rows (`sy-subrc = 4`, NEVER a full table scan!).
         if fae_tab.is_empty() {
-            let base_rel =
-                self.load_sql_source(&plan.from, params, active_ctes, loc, recursion_depth)?;
+            let base_rel = self.load_sql_source(
+                &plan.from,
+                params,
+                active_ctes,
+                loc,
+                recursion_depth,
+                privileged,
+            )?;
             let mut schema_by_alias: HashMap<String, Rc<StructType>> = HashMap::new();
             schema_by_alias.insert(plan.from.alias.clone(), Rc::clone(&base_rel.row_type));
             for j in &plan.joins {
-                if let Ok(rrel) =
-                    self.load_sql_source(&j.source, params, active_ctes, loc, recursion_depth)
-                {
+                if let Ok(rrel) = self.load_sql_source(
+                    &j.source,
+                    params,
+                    active_ctes,
+                    loc,
+                    recursion_depth,
+                    privileged,
+                ) {
                     schema_by_alias.insert(j.source.alias.clone(), rrel.row_type);
                 }
             }
@@ -682,6 +731,7 @@ impl Vm<'_> {
                 outer_tuple,
                 loc,
                 recursion_depth + 1,
+                privileged,
             ) {
                 Ok(part_rel) => {
                     if out_ty.is_none() {
@@ -832,6 +882,7 @@ impl Vm<'_> {
         Ok((out_rows, out_nulls))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn load_sql_source(
         &mut self,
         src: &SqlSource,
@@ -839,6 +890,7 @@ impl Vm<'_> {
         active_ctes: &HashMap<String, RelationResult>,
         loc: &SourceLoc,
         recursion_depth: usize,
+        privileged_access: bool,
     ) -> Result<RelationResult, VmSignal> {
         match &src.kind {
             SqlSourceKind::HostTable(hir_expr) => {
@@ -879,6 +931,14 @@ impl Vm<'_> {
                     associations: Vec::new(),
                 })
             }
+            SqlSourceKind::Hierarchy(hspec) => self.eval_inline_hierarchy(
+                hspec,
+                outer_params,
+                active_ctes,
+                loc,
+                recursion_depth + 1,
+                privileged_access,
+            ),
             SqlSourceKind::NamedEntity { name, args } => {
                 // 0. Check materialized Common Table Expressions (`WITH +cte AS (...)`)!
                 if let Some(cte_rel) = active_ctes.get(name) {
@@ -912,47 +972,74 @@ impl Vm<'_> {
                     }
 
                     // 1a. `DEFINE CUSTOM ENTITY` with `@ObjectModel.query.implementedBy: 'ABAP:ZCL_...'`
-                    if cds_view.is_custom_entity {
+                    let mut rel = if cds_view.is_custom_entity {
                         if let Some(provider_cls) = &cds_view.custom_query_provider {
-                            return self.exec_custom_entity_provider(
+                            self.exec_custom_entity_provider(
                                 &cds_view,
                                 provider_cls,
                                 &bound_params,
                                 loc,
-                            );
+                            )?
+                        } else {
+                            RelationResult {
+                                row_type: Rc::clone(&cds_view.row_type),
+                                rows: Vec::new(),
+                                null_flags: Vec::new(),
+                                associations: Vec::new(),
+                            }
                         }
-                        return Ok(RelationResult {
-                            row_type: Rc::clone(&cds_view.row_type),
-                            rows: Vec::new(),
-                            null_flags: Vec::new(),
-                            associations: Vec::new(),
-                        });
-                    }
-
-                    // 1b. `DEFINE HIERARCHY ... AS PARENT CHILD HIERARCHY (...)`
-                    if let Some(hspec) = &cds_view.hierarchy {
-                        return self.eval_cds_hierarchy(
+                    } else if let Some(hspec) = &cds_view.hierarchy {
+                        // 1b. `DEFINE HIERARCHY ... AS PARENT CHILD HIERARCHY (...)`
+                        self.eval_cds_hierarchy(
                             &cds_view,
                             hspec,
                             &bound_params,
                             active_ctes,
                             loc,
                             recursion_depth + 1,
-                        );
+                            privileged_access,
+                        )?
+                    } else {
+                        // 1c. Regular CDS View Entity (+ `@ObjectModel.virtualElementCalculatedBy` post-pass!)
+                        let mut r = self.eval_query_plan_ctx(
+                            &cds_view.query,
+                            &bound_params,
+                            active_ctes,
+                            None,
+                            loc,
+                            recursion_depth + 1,
+                            privileged_access,
+                        )?;
+                        if !cds_view.virtual_elements.is_empty() && !r.rows.is_empty() {
+                            self.apply_virtual_elements(&cds_view, &mut r, loc)?;
+                        }
+                        r
+                    };
+
+                    // 1d. Enforce CDS DCL row-level authorization unless bypassed via
+                    //     `SELECT ... WITH PRIVILEGED ACCESS` or `@AccessControl.authorizationCheck: #NOT_REQUIRED`!
+                    if !privileged_access
+                        && !cds_view.authorization_check_not_required
+                        && self
+                            .program
+                            .dcl_roles
+                            .iter()
+                            .any(|r| r.target_entity.eq_ignore_ascii_case(&cds_view.name))
+                    {
+                        let mut filtered_rows = Vec::with_capacity(rel.rows.len());
+                        let mut filtered_nulls = Vec::with_capacity(rel.null_flags.len());
+                        for (idx, row) in rel.rows.into_iter().enumerate() {
+                            if self.is_row_authorized_by_dcl(&cds_view.name, &row) {
+                                filtered_rows.push(row);
+                                if let Some(nf) = rel.null_flags.get(idx) {
+                                    filtered_nulls.push(nf.clone());
+                                }
+                            }
+                        }
+                        rel.rows = filtered_rows;
+                        rel.null_flags = filtered_nulls;
                     }
 
-                    // 1c. Regular CDS View Entity (+ `@ObjectModel.virtualElementCalculatedBy` post-pass!)
-                    let mut rel = self.eval_query_plan_ctx(
-                        &cds_view.query,
-                        &bound_params,
-                        active_ctes,
-                        None,
-                        loc,
-                        recursion_depth + 1,
-                    )?;
-                    if !cds_view.virtual_elements.is_empty() && !rel.rows.is_empty() {
-                        self.apply_virtual_elements(&cds_view, &mut rel, loc)?;
-                    }
                     return Ok(rel);
                 }
 
@@ -1254,21 +1341,22 @@ impl Vm<'_> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn eval_cds_hierarchy(
+    fn compute_hierarchy_traversal(
         &mut self,
-        cds_view: &CdsViewDef,
         hspec: &CdsHierarchySpec,
         bound_params: &HashMap<String, AbapValue>,
         active_ctes: &HashMap<String, RelationResult>,
         loc: &SourceLoc,
         recursion_depth: usize,
-    ) -> Result<RelationResult, VmSignal> {
+        privileged_access: bool,
+    ) -> Result<(RelationResult, Vec<TraversedHierarchyNode>), VmSignal> {
         let src_rel = self.load_sql_source(
             &hspec.source,
             bound_params,
             active_ctes,
             loc,
             recursion_depth,
+            privileged_access,
         )?;
         let src_alias = hspec.source.alias.clone();
 
@@ -1386,15 +1474,6 @@ impl Vm<'_> {
 
         // DFS preorder traversal computing SAP HANA hierarchy attributes:
         // `hierarchy_rank`, `hierarchy_level`, `hierarchy_parent_rank`, `hierarchy_tree_size`, `hierarchy_is_orphan`
-        struct TraversedNode {
-            src_idx: usize,
-            rank: i32,
-            level: i32,
-            parent_rank: i32,
-            tree_size: i32,
-            is_orphan: i32,
-        }
-
         fn dfs(
             node: usize,
             level: i32,
@@ -1403,7 +1482,7 @@ impl Vm<'_> {
             children_of: &[Vec<usize>],
             path_visited: &mut HashSet<usize>,
             globally_visited: &mut HashSet<usize>,
-            out: &mut Vec<TraversedNode>,
+            out: &mut Vec<TraversedHierarchyNode>,
         ) -> i32 {
             if !path_visited.insert(node) {
                 return 0;
@@ -1411,7 +1490,7 @@ impl Vm<'_> {
             globally_visited.insert(node);
             let my_pos = out.len();
             let my_rank = (my_pos + 1) as i32;
-            out.push(TraversedNode {
+            out.push(TraversedHierarchyNode {
                 src_idx: node,
                 rank: my_rank,
                 level,
@@ -1437,7 +1516,7 @@ impl Vm<'_> {
             subtree
         }
 
-        let mut traversed: Vec<TraversedNode> = Vec::with_capacity(n);
+        let mut traversed: Vec<TraversedHierarchyNode> = Vec::with_capacity(n);
         let mut globally_visited: HashSet<usize> = HashSet::new();
         let mut path_visited: HashSet<usize> = HashSet::new();
         for r in &roots {
@@ -1468,6 +1547,109 @@ impl Vm<'_> {
                 }
             }
         }
+
+        Ok((src_rel, traversed))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn eval_inline_hierarchy(
+        &mut self,
+        hspec: &CdsHierarchySpec,
+        bound_params: &HashMap<String, AbapValue>,
+        active_ctes: &HashMap<String, RelationResult>,
+        loc: &SourceLoc,
+        recursion_depth: usize,
+        privileged_access: bool,
+    ) -> Result<RelationResult, VmSignal> {
+        let (src_rel, traversed) = self.compute_hierarchy_traversal(
+            hspec,
+            bound_params,
+            active_ctes,
+            loc,
+            recursion_depth,
+            privileged_access,
+        )?;
+
+        let mut fields = src_rel.row_type.fields.clone();
+        let extra_names = [
+            "HIERARCHY_RANK",
+            "HIERARCHY_LEVEL",
+            "HIERARCHY_PARENT_RANK",
+            "HIERARCHY_TREE_SIZE",
+            "HIERARCHY_IS_ORPHAN",
+        ];
+        let mut added_extras = Vec::new();
+        for ename in extra_names {
+            if !fields.iter().any(|f| f.name == ename) {
+                fields.push(StructField {
+                    name: ename.into(),
+                    ty: AbapType::Int4,
+                });
+                added_extras.push(ename);
+            }
+        }
+        let out_ty = Rc::new(StructType {
+            name: Some("HIERARCHY".into()),
+            fields,
+        });
+
+        let mut out_rows = Vec::with_capacity(traversed.len());
+        let mut out_nulls = Vec::with_capacity(traversed.len());
+        for tn in traversed {
+            self.consume_fuel(loc)?;
+            let mut row_vals = src_rel.rows[tn.src_idx].fields.clone();
+            let mut row_nulls = src_rel
+                .null_flags
+                .get(tn.src_idx)
+                .cloned()
+                .unwrap_or_else(|| vec![false; row_vals.len()]);
+            for &ename in &added_extras {
+                let v = match ename {
+                    "HIERARCHY_RANK" => tn.rank,
+                    "HIERARCHY_LEVEL" => tn.level,
+                    "HIERARCHY_PARENT_RANK" => tn.parent_rank,
+                    "HIERARCHY_TREE_SIZE" => tn.tree_size,
+                    "HIERARCHY_IS_ORPHAN" => tn.is_orphan,
+                    _ => 0,
+                };
+                row_vals.push(AbapValue::Int4(v));
+                row_nulls.push(false);
+            }
+            out_rows.push(StructValue {
+                ty: Rc::clone(&out_ty),
+                fields: row_vals,
+            });
+            out_nulls.push(row_nulls);
+        }
+
+        Ok(RelationResult {
+            row_type: out_ty,
+            rows: out_rows,
+            null_flags: out_nulls,
+            associations: src_rel.associations,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn eval_cds_hierarchy(
+        &mut self,
+        cds_view: &CdsViewDef,
+        hspec: &CdsHierarchySpec,
+        bound_params: &HashMap<String, AbapValue>,
+        active_ctes: &HashMap<String, RelationResult>,
+        loc: &SourceLoc,
+        recursion_depth: usize,
+        privileged_access: bool,
+    ) -> Result<RelationResult, VmSignal> {
+        let src_alias = hspec.source.alias.clone();
+        let (src_rel, traversed) = self.compute_hierarchy_traversal(
+            hspec,
+            bound_params,
+            active_ctes,
+            loc,
+            recursion_depth,
+            privileged_access,
+        )?;
 
         let hnode_st = Rc::new(StructType {
             name: Some("$NODE".into()),
@@ -1975,6 +2157,8 @@ impl Vm<'_> {
                             let agg_expr = SqlExpr::Aggregate {
                                 func: agg_fn,
                                 arg: spec.arg.clone().map(Box::new),
+                                separator: spec.extra_args.first().cloned().map(Box::new),
+                                order_by: Vec::new(),
                             };
                             col[orig_i] = self
                                 .eval_group_expr(
@@ -2178,7 +2362,12 @@ impl Vm<'_> {
         loc: &SourceLoc,
     ) -> Result<(AbapValue, bool), VmSignal> {
         match expr {
-            SqlExpr::Aggregate { func, arg } => match func {
+            SqlExpr::Aggregate {
+                func,
+                arg,
+                separator,
+                order_by,
+            } => match func {
                 SqlAggFn::Grouping => {
                     let col = arg.as_deref().and_then(infer_default_col_name);
                     let is_subtotal = match (active_group_cols, col) {
@@ -2286,6 +2475,55 @@ impl Vm<'_> {
                         });
                     }
                     Ok((best.unwrap_or(AbapValue::Int4(0)), false))
+                }
+                SqlAggFn::StringAgg => {
+                    let Some(inner) = arg else {
+                        return Ok((AbapValue::Str(Rc::from("")), false));
+                    };
+                    let sep_str = if let Some(sep_expr) = separator {
+                        let sep_tuple = group.first().copied();
+                        let empty = JoinedTuple::empty();
+                        let t = sep_tuple.unwrap_or(&empty);
+                        self.eval_sql_expr(sep_expr, t, params, active_ctes, None, loc)?
+                            .0
+                            .to_abap_string()
+                    } else {
+                        String::new()
+                    };
+                    let mut entries: Vec<(Vec<(AbapValue, bool)>, String)> =
+                        Vec::with_capacity(group.len());
+                    for t in group {
+                        let (v, is_null) =
+                            self.eval_sql_expr(inner, t, params, active_ctes, None, loc)?;
+                        if is_null {
+                            continue;
+                        }
+                        let mut keys = Vec::with_capacity(order_by.len());
+                        for ob in order_by {
+                            let kv = self
+                                .eval_sql_expr(&ob.expr, t, params, active_ctes, None, loc)?
+                                .0;
+                            keys.push((kv, ob.descending));
+                        }
+                        entries.push((keys, v.to_abap_string()));
+                    }
+                    if !order_by.is_empty() {
+                        entries.sort_by(|(ka, _), (kb, _)| {
+                            for ((va, desc), (vb, _)) in ka.iter().zip(kb.iter()) {
+                                let ord = va.abap_cmp(vb);
+                                if ord != Ordering::Equal {
+                                    return if *desc { ord.reverse() } else { ord };
+                                }
+                            }
+                            Ordering::Equal
+                        });
+                    }
+                    let joined: String = entries
+                        .into_iter()
+                        .map(|(_, s)| s)
+                        .collect::<Vec<_>>()
+                        .join(&sep_str);
+                    Ok((AbapValue::Str(Rc::from(joined)), false))
                 }
             },
             SqlExpr::Binary { op, lhs, rhs } => {
@@ -2561,6 +2799,7 @@ impl Vm<'_> {
                     Some(&outer_rc),
                     loc,
                     1,
+                    subquery.privileged_access,
                 )?;
                 let hit = sub_rel
                     .rows
@@ -2577,6 +2816,7 @@ impl Vm<'_> {
                     Some(&outer_rc),
                     loc,
                     1,
+                    subquery.privileged_access,
                 )?;
                 let non_empty = !sub_rel.rows.is_empty();
                 Ok(non_empty ^ *negated)
@@ -3090,7 +3330,42 @@ impl Vm<'_> {
             "TSTMP_CURRENT_UTCTIMESTAMP" => {
                 AbapValue::Str(Rc::from(format!("{}{}", self.sy.datum, self.sy.uzeit)))
             }
+            "TSTMP_IS_VALID" => AbapValue::Int4(i32::from(is_valid_tstmp(&s0()))),
+            "TSTMP_SECONDS_BETWEEN" => {
+                let t1 = parse_utclong_epoch_secs(&s0());
+                let t2 = parse_utclong_epoch_secs(&s1());
+                AbapValue::Int8((t2 - t1).round() as i64)
+            }
+            "TSTMP_ADD_SECONDS" => {
+                let base = parse_utclong_epoch_secs(&s0());
+                let secs = evaled.get(1).and_then(|v| v.to_f64().ok()).unwrap_or(0.0);
+                AbapValue::Str(Rc::from(format_tstmp_epoch_secs(base + secs)))
+            }
             "UTCLONG_CURRENT" => AbapValue::Str(Rc::from(self.sy.format_utclong())),
+            "UTCLONG_ADD" => {
+                let raw = s0();
+                let days = evaled.get(1).and_then(|v| v.to_i64().ok()).unwrap_or(0);
+                let hours = evaled.get(2).and_then(|v| v.to_i64().ok()).unwrap_or(0);
+                let minutes = evaled.get(3).and_then(|v| v.to_i64().ok()).unwrap_or(0);
+                let secs = evaled.get(4).and_then(|v| v.to_f64().ok()).unwrap_or(0.0);
+                let total_secs = parse_utclong_epoch_secs(&raw)
+                    + (days * 86_400 + hours * 3_600 + minutes * 60) as f64
+                    + secs;
+                AbapValue::Str(Rc::from(format_utclong_epoch_secs(total_secs)))
+            }
+            "UTCLONG_DIFF" => {
+                let high = s0();
+                let low = s1();
+                let diff = parse_utclong_epoch_secs(&high) - parse_utclong_epoch_secs(&low);
+                if diff.fract() == 0.0 {
+                    AbapValue::Int8(diff as i64)
+                } else {
+                    AbapValue::Float(diff)
+                }
+            }
+            "UUID" => AbapValue::XString(self.next_deterministic_uuid_bytes().to_vec()),
+            "HEXTOBIN" => eval_hextobin(&s0()),
+            "BINTOHEX" => eval_bintohex(evaled.first().unwrap_or(&AbapValue::XString(Vec::new()))),
             _ => AbapValue::Str(Rc::from(s0())),
         };
         Ok((val, false))
@@ -3181,6 +3456,83 @@ impl Vm<'_> {
                     _ => 0,
                 };
                 Ok((AbapValue::Int4(diff as i32), false))
+            }
+            "TSTMP_IS_VALID" => {
+                let raw = map
+                    .get("TSTMP")
+                    .or_else(|| map.get("VAL"))
+                    .map_or_else(String::new, AbapValue::to_abap_string);
+                Ok((AbapValue::Int4(i32::from(is_valid_tstmp(&raw))), false))
+            }
+            "TSTMP_SECONDS_BETWEEN" => {
+                let t1 = map
+                    .get("TSTMP1")
+                    .map_or_else(String::new, AbapValue::to_abap_string);
+                let t2 = map
+                    .get("TSTMP2")
+                    .map_or_else(String::new, AbapValue::to_abap_string);
+                let diff = parse_utclong_epoch_secs(&t2) - parse_utclong_epoch_secs(&t1);
+                Ok((AbapValue::Int8(diff.round() as i64), false))
+            }
+            "TSTMP_ADD_SECONDS" => {
+                let raw = map
+                    .get("TSTMP")
+                    .map_or_else(String::new, AbapValue::to_abap_string);
+                let secs = map
+                    .get("SECONDS")
+                    .and_then(|v| v.to_f64().ok())
+                    .unwrap_or(0.0);
+                let out = format_tstmp_epoch_secs(parse_utclong_epoch_secs(&raw) + secs);
+                Ok((AbapValue::Str(Rc::from(out)), false))
+            }
+            "UTCLONG_ADD" => {
+                let raw = map
+                    .get("VAL")
+                    .map_or_else(String::new, AbapValue::to_abap_string);
+                let days = map.get("DAYS").and_then(|v| v.to_i64().ok()).unwrap_or(0);
+                let hours = map.get("HOURS").and_then(|v| v.to_i64().ok()).unwrap_or(0);
+                let minutes = map
+                    .get("MINUTES")
+                    .and_then(|v| v.to_i64().ok())
+                    .unwrap_or(0);
+                let secs = map
+                    .get("SECONDS")
+                    .and_then(|v| v.to_f64().ok())
+                    .unwrap_or(0.0);
+                let total_secs = parse_utclong_epoch_secs(&raw)
+                    + (days * 86_400 + hours * 3_600 + minutes * 60) as f64
+                    + secs;
+                Ok((
+                    AbapValue::Str(Rc::from(format_utclong_epoch_secs(total_secs))),
+                    false,
+                ))
+            }
+            "UTCLONG_DIFF" => {
+                let high = map
+                    .get("HIGH")
+                    .map_or_else(String::new, AbapValue::to_abap_string);
+                let low = map
+                    .get("LOW")
+                    .map_or_else(String::new, AbapValue::to_abap_string);
+                let diff = parse_utclong_epoch_secs(&high) - parse_utclong_epoch_secs(&low);
+                if diff.fract() == 0.0 {
+                    Ok((AbapValue::Int8(diff as i64), false))
+                } else {
+                    Ok((AbapValue::Float(diff), false))
+                }
+            }
+            "HEXTOBIN" => {
+                let raw = map
+                    .get("VAL")
+                    .map_or_else(String::new, AbapValue::to_abap_string);
+                Ok((eval_hextobin(&raw), false))
+            }
+            "BINTOHEX" => {
+                let val = map
+                    .get("VAL")
+                    .cloned()
+                    .unwrap_or_else(|| AbapValue::XString(Vec::new()));
+                Ok((eval_bintohex(&val), false))
             }
             _ => Ok((AbapValue::Int4(0), false)),
         }
@@ -3326,6 +3678,64 @@ fn convert_unit_value(qty: f64, src: &str, dst: &str) -> f64 {
         return qty * sv / dv;
     }
     qty
+}
+
+fn is_valid_tstmp(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    let int_part = trimmed.split_once('.').map_or(trimmed, |(a, _)| a);
+    if int_part.len() != 14 || !int_part.chars().all(|c| c.is_ascii_digit()) {
+        return false;
+    }
+    if !is_valid_dats(&int_part[0..8]) {
+        return false;
+    }
+    int_part[8..10].parse::<u32>().is_ok_and(|h| h < 24)
+        && int_part[10..12].parse::<u32>().is_ok_and(|m| m < 60)
+        && int_part[12..14].parse::<u32>().is_ok_and(|s| s < 60)
+}
+
+fn format_tstmp_epoch_secs(total_secs: f64) -> String {
+    let whole_secs = total_secs.round() as i64;
+    let day_int = whole_secs.div_euclid(86_400);
+    let rem = whole_secs.rem_euclid(86_400);
+    let hh = rem / 3_600;
+    let mm = (rem % 3_600) / 60;
+    let ss = rem % 60;
+    let dats = abap_int_to_dats(day_int);
+    let ds = std::str::from_utf8(&dats).unwrap_or("20261227");
+    format!("{ds}{hh:02}{mm:02}{ss:02}")
+}
+
+fn eval_hextobin(raw: &str) -> AbapValue {
+    let chars: Vec<char> = raw.chars().filter(|c| !c.is_whitespace()).collect();
+    let mut bytes = Vec::with_capacity(chars.len().div_ceil(2));
+    let mut i = 0;
+    while i < chars.len() {
+        let hi = chars[i].to_digit(16).unwrap_or(0) as u8;
+        let lo = chars.get(i + 1).and_then(|c| c.to_digit(16)).unwrap_or(0) as u8;
+        bytes.push((hi << 4) | lo);
+        i += 2;
+    }
+    AbapValue::XString(bytes)
+}
+
+fn eval_bintohex(val: &AbapValue) -> AbapValue {
+    let bytes = match val {
+        AbapValue::XString(b) => b.clone(),
+        other => other
+            .convert_to(&AbapType::XString)
+            .ok()
+            .and_then(|v| match v {
+                AbapValue::XString(b) => Some(b),
+                _ => None,
+            })
+            .unwrap_or_else(|| other.to_abap_string().into_bytes()),
+    };
+    let mut hex = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        let _ = std::fmt::Write::write_fmt(&mut hex, format_args!("{b:02X}"));
+    }
+    AbapValue::Str(Rc::from(hex))
 }
 
 fn is_valid_dats(raw: &str) -> bool {
@@ -3688,8 +4098,21 @@ fn collect_expr_assoc_refs(
             }
         }
         SqlExpr::Aggregate {
-            arg: Some(inner), ..
-        } => collect_expr_assoc_refs(inner, known, out),
+            arg,
+            separator,
+            order_by,
+            ..
+        } => {
+            if let Some(inner) = arg {
+                collect_expr_assoc_refs(inner, known, out);
+            }
+            if let Some(sep) = separator {
+                collect_expr_assoc_refs(sep, known, out);
+            }
+            for ob in order_by {
+                collect_expr_assoc_refs(&ob.expr, known, out);
+            }
+        }
         SqlExpr::CaseSearched {
             branches,
             else_expr,

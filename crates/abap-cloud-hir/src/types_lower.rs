@@ -58,7 +58,7 @@ pub fn builtin_type_by_name(up: &str) -> Option<AbapType> {
     match up {
         "INT1" => Some(AbapType::Int1),
         "INT2" => Some(AbapType::Int2),
-        "I" | "INT4" => Some(AbapType::Int4),
+        "I" | "INT4" | "CURSOR" => Some(AbapType::Int4),
         "INT8" => Some(AbapType::Int8),
         "F" => Some(AbapType::Float),
         "DECFLOAT16" => Some(AbapType::DecFloat16),
@@ -854,6 +854,7 @@ pub fn try_parse_begin_of_struct(
         || !toks[1].text().eq_ignore_ascii_case("BEGIN")
         || !toks[2].text().eq_ignore_ascii_case("OF")
         || toks[3].text().eq_ignore_ascii_case("ENUM")
+        || toks[3].text().eq_ignore_ascii_case("MESH")
     {
         return None;
     }
@@ -937,6 +938,117 @@ pub fn try_parse_begin_of_struct(
         fields,
     }));
     Some((struct_name, st_ty, i))
+}
+
+/// Consumes a `TYPES BEGIN OF MESH <name> ... TYPES END OF MESH <name>` sequence from `stmts[start..]`.
+/// Returns `Some((mesh_name_upper, AbapType::Struct, associations, next_stmt_idx))`.
+pub fn try_parse_begin_of_mesh(
+    stmts: &[Statement],
+    start: usize,
+    scope: &TypeScope<'_>,
+) -> Option<(String, AbapType, Vec<crate::model::MeshAssociation>, usize)> {
+    let stmt = stmts.get(start)?;
+    let toks = stmt.tokens();
+    if toks.len() < 5
+        || !toks[0].text().eq_ignore_ascii_case("TYPES")
+        || !toks[1].text().eq_ignore_ascii_case("BEGIN")
+        || !toks[2].text().eq_ignore_ascii_case("OF")
+        || !toks[3].text().eq_ignore_ascii_case("MESH")
+    {
+        return None;
+    }
+    let mesh_name = toks[4].text().to_ascii_uppercase();
+    let mut fields = Vec::new();
+    let mut associations = Vec::new();
+    let mut i = start + 1;
+
+    while i < stmts.len() {
+        let st = stmts[i].tokens();
+        if st.len() >= 4
+            && st[0].text().eq_ignore_ascii_case("TYPES")
+            && st[1].text().eq_ignore_ascii_case("END")
+            && st[2].text().eq_ignore_ascii_case("OF")
+        {
+            i += 1;
+            break;
+        }
+        if st.len() >= 2 && st[0].text().eq_ignore_ascii_case("TYPES") {
+            let (fname, mut cur) = read_component_ident(&st, 1);
+            let node_name = fname.to_ascii_uppercase();
+            let fty = if kw_at(&st, cur, "TYPE") {
+                let (ty, next_c) = parse_type_spec_tokens(&st, cur + 1, scope);
+                cur = next_c;
+                ty
+            } else {
+                AbapType::Any
+            };
+            if !node_name.is_empty() {
+                fields.push(StructField {
+                    name: node_name.clone(),
+                    ty: fty,
+                });
+                // Parse zero or more `ASSOCIATION <_assoc> TO <target_node> ON <k1> = <k2> [AND ...] [USING KEY <k>]`
+                while cur < st.len() {
+                    if kw_at(&st, cur, "ASSOCIATION") && cur + 1 < st.len() {
+                        let assoc_name = st[cur + 1].text().to_ascii_uppercase();
+                        cur += 2;
+                        let target_node = if kw_at(&st, cur, "TO") && cur + 1 < st.len() {
+                            let tn = st[cur + 1].text().to_ascii_uppercase();
+                            cur += 2;
+                            tn
+                        } else {
+                            String::new()
+                        };
+                        let mut on_conditions = Vec::new();
+                        if kw_at(&st, cur, "ON") {
+                            cur += 1;
+                            while cur < st.len()
+                                && !kw_at(&st, cur, "ASSOCIATION")
+                                && !kw_at(&st, cur, "USING")
+                            {
+                                if kw_at(&st, cur, "AND") {
+                                    cur += 1;
+                                    continue;
+                                }
+                                let lhs = st[cur].text().to_ascii_uppercase();
+                                cur += 1;
+                                if cur < st.len() && st[cur].text() == "=" {
+                                    cur += 1;
+                                } else {
+                                    break;
+                                }
+                                if cur < st.len() {
+                                    let rhs = st[cur].text().to_ascii_uppercase();
+                                    cur += 1;
+                                    on_conditions.push((lhs, rhs));
+                                }
+                            }
+                        }
+                        if kw_at(&st, cur, "USING") && kw_at(&st, cur + 1, "KEY") {
+                            cur = (cur + 3).min(st.len());
+                        }
+                        if !assoc_name.is_empty() && !target_node.is_empty() {
+                            associations.push(crate::model::MeshAssociation {
+                                source_node: node_name.clone(),
+                                name: assoc_name,
+                                target_node,
+                                on_conditions,
+                            });
+                        }
+                    } else {
+                        cur += 1;
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+
+    let st_ty = AbapType::Struct(Rc::new(StructType {
+        name: Some(mesh_name.clone()),
+        fields,
+    }));
+    Some((mesh_name, st_ty, associations, i))
 }
 
 /// Parsed ABAP Cloud `TYPES BEGIN OF ENUM <name> [STRUCTURE <struc>] [BASE TYPE <ty>] ... END OF ENUM <name>`.
@@ -1112,4 +1224,5 @@ fn is_decl_terminator(toks: &[SyntaxToken], idx: usize) -> bool {
         || kw_at(toks, idx, "EXPORTING")
         || kw_at(toks, idx, "CHANGING")
         || kw_at(toks, idx, "RETURNING")
+        || kw_at(toks, idx, "ASSOCIATION")
 }

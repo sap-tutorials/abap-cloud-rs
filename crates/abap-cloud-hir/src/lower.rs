@@ -20,18 +20,23 @@ use crate::eml_lower::{
 use crate::expr_lower::ExprParser;
 use crate::gatekeeper::check_abap_cloud_rules;
 use crate::model::{
-    AssignOp, AtBreakKind, DeleteSelector, DynamicCallTarget, DynamicName, ExecutionMode,
-    HirAttrDecl, HirCallArg, HirCatch, HirClass, HirExpr, HirInterface, HirLocalDecl, HirLoopAt,
-    HirMethod, HirMethodSig, HirParam, HirPlace, HirStmt, HirStmtKind, HirWorkspace, InsertSource,
-    LoopGroupBySpec, LoopTarget, ParamKind, RapHandlerKind, RapPrecheckOp, ReadTarget,
+    AssignCast, AssignOp, AtBreakKind, DeleteSelector, DynamicCallTarget, DynamicName,
+    ExecutionMode, HirAttrDecl, HirCallArg, HirCatch, HirClass, HirEventDecl, HirExpr,
+    HirInterface, HirLocalDecl, HirLoopAt, HirMethod, HirMethodSig, HirParam, HirPlace, HirStmt,
+    HirStmtKind, HirWorkspace, InsertSource, LoopGroupBySpec, LoopTarget, MeshAssociation,
+    MethodDefault, ParamKind, RaiseMessageSpec, RapHandlerKind, RapPrecheckOp, ReadTarget,
     SourceFileInput, TableLookup, Visibility,
 };
-use crate::sql_lower::{lower_abap_db_dml, lower_abap_select, lower_abap_with_select};
+use crate::sql_lower::{
+    lower_abap_db_dml, lower_abap_select, lower_abap_with_select, lower_close_cursor,
+    lower_fetch_cursor, lower_open_cursor,
+};
 use crate::srvd_dcl_lower::{lower_dcl_files, lower_srvd_files};
 use crate::table_lower::{is_ddic_table_file, lower_table_files};
 use crate::types_lower::{
     ParsedEnumType, TypeScope, kw_at, parse_type_spec_tokens, read_component_ident,
-    read_qualified_name, try_parse_begin_of_enum, try_parse_begin_of_struct,
+    read_qualified_name, try_parse_begin_of_enum, try_parse_begin_of_mesh,
+    try_parse_begin_of_struct,
 };
 
 pub const SCRATCHPAD_CLASS_NAME: &str = "__SCRATCHPAD";
@@ -51,6 +56,7 @@ enum BodyItem {
 struct ParsedUnit {
     name: String,
     source: SourceText,
+    u16_map: Utf16Map,
     parse: abap_cloud_syntax::abap::Parse,
 }
 
@@ -68,6 +74,7 @@ fn empty_error_workspace(diag: CloudDiagnostic) -> HirWorkspace {
         ui_metadata: HashMap::new(),
         extra_tables: Vec::new(),
         global_types: HashMap::new(),
+        mesh_associations: HashMap::new(),
         diagnostics: vec![diag],
     }
 }
@@ -283,6 +290,7 @@ pub fn lower_workspace_with_tables(
         units.push(ParsedUnit {
             name: f.name.clone(),
             source: src,
+            u16_map,
             parse,
         });
     }
@@ -301,6 +309,11 @@ pub fn lower_workspace_with_tables(
         "CX_WEB_HTTP_CLIENT_ERROR",
         "CX_HTTP_DEST_PROVIDER_ERROR",
         "CL_ABAP_UNIT_ASSERT",
+        "IF_AUNIT_CONSTANTS",
+        "IF_CONSTRAINT",
+        "CL_ABAP_TESTDOUBLE",
+        "IF_ABAP_TESTDOUBLE_CONFIG",
+        "IF_ABAP_TESTDOUBLE_MATCHER",
         "CX_ROOT",
         "CX_STATIC_CHECK",
         "CX_DYNAMIC_CHECK",
@@ -453,6 +466,7 @@ pub fn lower_workspace_with_tables(
     let mut interfaces: Vec<HirInterface> = Vec::new();
     let mut class_defs: HashMap<String, HirClass> = HashMap::new();
     let mut class_order: Vec<String> = Vec::new();
+    let mut mesh_associations: HashMap<String, Vec<MeshAssociation>> = HashMap::new();
 
     // Collect interfaces & class definitions first so cross-class types & signatures exist
     let mut local_friends_map: HashMap<String, Vec<String>> = HashMap::new();
@@ -469,6 +483,7 @@ pub fn lower_workspace_with_tables(
                 low.starts_with("zbp_") || low.starts_with("ybp_")
             })
             .map(str::to_ascii_uppercase);
+        let li = LineIndex::new(u.source.text());
         let items = collect_body_items(u.parse.source_file().syntax());
         let mut unit_classes: Vec<String> = Vec::new();
         let mut unit_behavior_root: Option<String> = None;
@@ -476,11 +491,24 @@ pub fn lower_workspace_with_tables(
             match item {
                 BodyItem::Block(blk) => match blk.kind() {
                     K::InterfaceBlock => {
-                        let intf = lower_interface_block(blk, &mut global_types, &known_nominals);
+                        let intf = lower_interface_block(
+                            blk,
+                            &mut global_types,
+                            &mut mesh_associations,
+                            &known_nominals,
+                        );
                         interfaces.push(intf);
                     }
                     K::ClassDefinitionBlock => {
-                        let cls = lower_class_def_block(blk, &mut global_types, &known_nominals);
+                        let cls = lower_class_def_block(
+                            &u.name,
+                            &li,
+                            &u.u16_map,
+                            blk,
+                            &mut global_types,
+                            &mut mesh_associations,
+                            &known_nominals,
+                        );
                         if unit_behavior_root.is_none() && cls.behavior_pool_for.is_some() {
                             unit_behavior_root = cls.behavior_pool_for.clone();
                         }
@@ -549,10 +577,12 @@ pub fn lower_workspace_with_tables(
                         lower_class_impl_block(
                             &u.name,
                             &li,
+                            &u.u16_map,
                             blk,
                             &mut class_defs,
                             &interfaces,
                             &global_types,
+                            &mut mesh_associations,
                             &known_nominals,
                             &mut diagnostics,
                         );
@@ -619,9 +649,11 @@ pub fn lower_workspace_with_tables(
             let mut ctx = MethodLowerCtx {
                 file_name: &u.name,
                 line_index: &li,
+                u16_map: &u.u16_map,
                 local_types: &mut local_types,
                 class_types: &HashMap::new(),
                 global_types: &global_types,
+                mesh_associations: &mut mesh_associations,
                 known_nominals: &known_nominals,
                 locals: &mut locals,
                 diagnostics: &mut diagnostics,
@@ -652,10 +684,12 @@ pub fn lower_workspace_with_tables(
                 raising: Vec::new(),
                 rap_handler: None,
                 event_handler: None,
+                default_behavior: MethodDefault::None,
             },
             locals,
             body,
             loc: SourceLoc::synthetic(&first_file),
+            decl_loc: None,
         };
 
         classes.push(HirClass {
@@ -683,7 +717,16 @@ pub fn lower_workspace_with_tables(
     };
 
     // Static ABAP OO visibility & semantic enforcement (`PRIVATE`/`PROTECTED`/`READ-ONLY`/`CREATE PRIVATE`/`ABSTRACT`/`FINAL`/mandatory & unknown params/types/fields/CX_STATIC_CHECK)
-    crate::visibility::check_oo_visibility(&classes, &interfaces, &global_types, &mut diagnostics);
+    let sources: HashMap<&str, &SourceText> =
+        units.iter().map(|u| (u.name.as_str(), &u.source)).collect();
+    crate::visibility::check_oo_visibility(
+        &classes,
+        &interfaces,
+        &global_types,
+        &sources,
+        &mesh_associations,
+        &mut diagnostics,
+    );
 
     let test_classes = classes
         .iter()
@@ -704,6 +747,7 @@ pub fn lower_workspace_with_tables(
         ui_metadata,
         extra_tables: all_extra_tables,
         global_types,
+        mesh_associations,
         diagnostics,
     }
 }
@@ -840,15 +884,19 @@ fn collect_body_items(container: &SyntaxNode) -> Vec<BodyItem> {
 fn lower_interface_block(
     blk: &Block,
     global_types: &mut HashMap<String, AbapType>,
+    mesh_associations: &mut HashMap<String, Vec<MeshAssociation>>,
     known_nominals: &HashSet<String>,
 ) -> HirInterface {
     let intf_name = blk
         .name()
         .unwrap_or_else(|| "ZIF_ANON".into())
         .to_ascii_uppercase();
+    let mut interfaces = Vec::new();
     let mut types: HashMap<String, AbapType> = HashMap::new();
     let mut methods = Vec::new();
+    let mut attributes = Vec::new();
     let mut constants = Vec::new();
+    let mut events = Vec::new();
     let mut aliases: HashMap<String, String> = HashMap::new();
 
     let stmts = blk.body_statements();
@@ -860,23 +908,113 @@ fn lower_interface_block(
             global_types,
             known_classes_and_intfs: known_nominals,
         };
+        if let Some((mname, mty, massocs, next_i)) = try_parse_begin_of_mesh(&stmts, i, &scope) {
+            global_types.insert(format!("{intf_name}=>{mname}"), mty.clone());
+            mesh_associations.insert(format!("{intf_name}=>{mname}"), massocs.clone());
+            mesh_associations.insert(mname.clone(), massocs);
+            types.insert(mname, mty);
+            i = next_i;
+            continue;
+        }
         if let Some((sname, sty, next_i)) = try_parse_begin_of_struct(&stmts, i, "TYPES", &scope) {
             global_types.insert(format!("{intf_name}=>{sname}"), sty.clone());
             types.insert(sname, sty);
             i = next_i;
             continue;
         }
+        if let Some((dname, dty, next_i)) =
+            try_parse_begin_of_struct(&stmts, i, "CONSTANTS", &scope)
+        {
+            let init_expr =
+                extract_begin_of_struct_init(&stmts[i + 1..next_i.saturating_sub(1)], &dty, &scope);
+            constants.push(HirAttrDecl {
+                name: dname,
+                ty: dty,
+                is_static: true,
+                is_constant: true,
+                is_read_only: true,
+                visibility: Visibility::Public,
+                initial_expr: init_expr,
+            });
+            i = next_i;
+            continue;
+        }
+        if let Some((dname, dty, next_i)) =
+            try_parse_begin_of_struct(&stmts, i, "CLASS-DATA", &scope)
+        {
+            let is_ro = stmts[i]
+                .tokens()
+                .iter()
+                .any(|t| t.text().eq_ignore_ascii_case("READ-ONLY"));
+            let init_expr =
+                extract_begin_of_struct_init(&stmts[i + 1..next_i.saturating_sub(1)], &dty, &scope);
+            attributes.push(HirAttrDecl {
+                name: dname,
+                ty: dty,
+                is_static: true,
+                is_constant: false,
+                is_read_only: is_ro,
+                visibility: Visibility::Public,
+                initial_expr: init_expr,
+            });
+            i = next_i;
+            continue;
+        }
+        if let Some((dname, dty, next_i)) = try_parse_begin_of_struct(&stmts, i, "DATA", &scope) {
+            let is_ro = stmts[i]
+                .tokens()
+                .iter()
+                .any(|t| t.text().eq_ignore_ascii_case("READ-ONLY"));
+            let init_expr =
+                extract_begin_of_struct_init(&stmts[i + 1..next_i.saturating_sub(1)], &dty, &scope);
+            attributes.push(HirAttrDecl {
+                name: dname,
+                ty: dty,
+                is_static: false,
+                is_constant: false,
+                is_read_only: is_ro,
+                visibility: Visibility::Public,
+                initial_expr: init_expr,
+            });
+            i = next_i;
+            continue;
+        }
         let s = &stmts[i];
         match s.kind() {
+            K::InterfacesStmt => {
+                let toks = s.tokens();
+                if toks.len() >= 2 {
+                    let parent = toks[1].text().to_ascii_uppercase();
+                    if !interfaces.contains(&parent) {
+                        interfaces.push(parent);
+                    }
+                }
+            }
             K::TypesStmt => {
                 if let Some((tname, ty)) = parse_single_types_stmt(s, &scope) {
                     global_types.insert(format!("{intf_name}=>{tname}"), ty.clone());
                     types.insert(tname, ty);
                 }
             }
+            K::DataStmt => {
+                if let Some(attr) = parse_attr_decl_stmt(s, false, false, &scope) {
+                    attributes.push(attr);
+                }
+            }
+            K::ClassDataStmt => {
+                if let Some(attr) = parse_attr_decl_stmt(s, true, false, &scope) {
+                    attributes.push(attr);
+                }
+            }
             K::ConstantsStmt => {
                 if let Some(attr) = parse_attr_decl_stmt(s, true, true, &scope) {
                     constants.push(attr);
+                }
+            }
+            K::EventsStmt | K::ClassEventsStmt => {
+                let is_static = s.kind() == K::ClassEventsStmt;
+                if let Some(ev) = parse_event_decl_stmt(s, is_static, &scope) {
+                    events.push(ev);
                 }
             }
             K::AliasesStmt => {
@@ -897,16 +1035,93 @@ fn lower_interface_block(
 
     HirInterface {
         name: intf_name,
+        interfaces,
         methods,
+        attributes,
         constants,
+        events,
         aliases,
         types,
     }
 }
 
+fn parse_event_decl_stmt(
+    s: &Statement,
+    is_static: bool,
+    scope: &TypeScope<'_>,
+) -> Option<HirEventDecl> {
+    let toks = s.tokens();
+    if toks.len() < 2 {
+        return None;
+    }
+    let name = toks[1].text().to_ascii_uppercase();
+    let mut params = Vec::new();
+    let mut cur = 2;
+    while cur < toks.len() {
+        if kw_at(&toks, cur, "EXPORTING") {
+            cur += 1;
+            continue;
+        }
+        let pname = if (kw_at(&toks, cur, "VALUE") || kw_at(&toks, cur, "REFERENCE"))
+            && cur + 3 < toks.len()
+            && toks[cur + 1].kind() == K::LParen
+            && toks[cur + 3].kind() == K::RParen
+        {
+            let p = toks[cur + 2].text().to_ascii_uppercase();
+            cur += 4;
+            p
+        } else {
+            let (p, next_c) = read_component_ident(&toks, cur);
+            if p.is_empty() {
+                cur += 1;
+                continue;
+            }
+            cur = next_c;
+            p.to_ascii_uppercase()
+        };
+        let pty = if kw_at(&toks, cur, "TYPE") {
+            let (t, next_c) = parse_type_spec_tokens(&toks, cur + 1, scope);
+            cur = next_c;
+            t
+        } else {
+            AbapType::Any
+        };
+        let mut is_optional = false;
+        let mut default_expr = None;
+        if kw_at(&toks, cur, "OPTIONAL") {
+            is_optional = true;
+            cur += 1;
+        } else if kw_at(&toks, cur, "DEFAULT") && cur + 1 < toks.len() {
+            is_optional = true;
+            cur += 1;
+            let mut ep = ExprParser::new(&toks[cur..cur + 1], scope);
+            if let Ok(e) = ep.parse_expr() {
+                default_expr = Some(e);
+            }
+            cur += 1;
+        }
+        params.push(HirParam {
+            name: pname,
+            ty: pty,
+            kind: ParamKind::Exporting,
+            is_optional,
+            default_expr,
+        });
+    }
+    Some(HirEventDecl {
+        name,
+        is_static,
+        params,
+    })
+}
+
 fn lower_class_def_block(
+    file_name: &str,
+    line_index: &LineIndex<'_>,
+    u16_map: &Utf16Map,
     blk: &Block,
     global_types: &mut HashMap<String, AbapType>,
+    mesh_associations: &mut HashMap<String, Vec<MeshAssociation>>,
     known_nominals: &HashSet<String>,
 ) -> HirClass {
     let cls_name = blk
@@ -998,7 +1213,7 @@ fn lower_class_def_block(
     let mut interfaces = Vec::new();
     let mut aliases: HashMap<String, String> = HashMap::new();
     let mut attributes = Vec::new();
-    let mut method_sigs: Vec<HirMethodSig> = Vec::new();
+    let mut method_sigs: Vec<(HirMethodSig, SourceLoc)> = Vec::new();
     let mut types: HashMap<String, AbapType> = HashMap::new();
 
     // Collect statements from optional body AND any clauses
@@ -1045,6 +1260,15 @@ fn lower_class_def_block(
                 &mut attributes,
             );
             i = parsed_enum.next_idx;
+            continue;
+        }
+        if let Some((mname, mty, massocs, next_i)) = try_parse_begin_of_mesh(&all_stmts, i, &scope)
+        {
+            global_types.insert(format!("{cls_name}=>{mname}"), mty.clone());
+            mesh_associations.insert(format!("{cls_name}=>{mname}"), massocs.clone());
+            mesh_associations.insert(mname.clone(), massocs);
+            types.insert(mname, mty);
+            i = next_i;
             continue;
         }
         if let Some((sname, sty, next_i)) =
@@ -1162,11 +1386,24 @@ fn lower_class_def_block(
             }
             K::MethodsStmt | K::ClassMethodsStmt => {
                 let is_static = s.kind() == K::ClassMethodsStmt;
+                let r = s.trimmed_range();
+                let end_b: u32 = if s.chain().is_some() {
+                    r.end().into()
+                } else {
+                    s.period()
+                        .map_or_else(|| r.end().into(), |p| p.text_range().end().into())
+                };
+                let decl_loc = SourceLoc::from_span_utf16(
+                    file_name,
+                    line_index,
+                    u16_map,
+                    Span::new(r.start().into(), end_b),
+                );
                 for mut sig in parse_method_sig_stmt(s, is_static, &scope) {
                     if !sig.name.contains('~') {
                         sig.visibility = current_vis;
                     }
-                    method_sigs.push(sig);
+                    method_sigs.push((sig, decl_loc.clone()));
                 }
             }
             _ => {}
@@ -1176,11 +1413,12 @@ fn lower_class_def_block(
 
     let methods = method_sigs
         .into_iter()
-        .map(|sig| HirMethod {
+        .map(|(sig, decl_loc)| HirMethod {
             sig,
             locals: Vec::new(),
             body: Vec::new(),
-            loc: SourceLoc::synthetic("class_def"),
+            loc: decl_loc.clone(),
+            decl_loc: Some(decl_loc),
         })
         .collect();
 
@@ -1205,10 +1443,12 @@ fn lower_class_def_block(
 fn lower_class_impl_block(
     file_name: &str,
     line_index: &LineIndex<'_>,
+    u16_map: &Utf16Map,
     blk: &Block,
     class_defs: &mut HashMap<String, HirClass>,
     interfaces: &[HirInterface],
     global_types: &HashMap<String, AbapType>,
+    mesh_associations: &mut HashMap<String, Vec<MeshAssociation>>,
     known_nominals: &HashSet<String>,
     diagnostics: &mut Vec<CloudDiagnostic>,
 ) {
@@ -1265,9 +1505,10 @@ fn lower_class_impl_block(
         let mname = raw_mname.to_ascii_uppercase();
 
         let range = opener.trimmed_range();
-        let loc = SourceLoc::from_span(
+        let loc = SourceLoc::from_span_utf16(
             file_name,
             line_index,
+            u16_map,
             Span::new(range.start().into(), range.end().into()),
         );
 
@@ -1282,9 +1523,11 @@ fn lower_class_impl_block(
         let mut ctx = MethodLowerCtx {
             file_name,
             line_index,
+            u16_map,
             local_types: &mut local_types,
             class_types: &class_types,
             global_types,
+            mesh_associations,
             known_nominals,
             locals: &mut locals,
             diagnostics,
@@ -1335,9 +1578,30 @@ fn lower_class_impl_block(
                 locals,
                 body: stmts,
                 loc,
+                decl_loc: None,
             });
         }
     }
+}
+
+fn collect_transitive_interfaces(direct: &[String], interfaces: &[HirInterface]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    let mut stack: Vec<String> = direct.iter().rev().cloned().collect();
+    while let Some(iname) = stack.pop() {
+        if !seen.insert(iname.clone()) {
+            continue;
+        }
+        out.push(iname.clone());
+        if let Some(idef) = interfaces.iter().find(|i| i.name == iname) {
+            for parent in idef.interfaces.iter().rev() {
+                if !seen.contains(parent) {
+                    stack.push(parent.clone());
+                }
+            }
+        }
+    }
+    out
 }
 
 fn collect_inherited_sigs(
@@ -1349,9 +1613,9 @@ fn collect_inherited_sigs(
     let Some(cls) = class_defs.get(cls_name) else {
         return map;
     };
-    // Interfaces on this class
-    for intf_name in &cls.interfaces {
-        if let Some(intf) = interfaces.iter().find(|i| &i.name == intf_name) {
+    // Interfaces on this class (including transitively composed parent interfaces!)
+    for intf_name in collect_transitive_interfaces(&cls.interfaces, interfaces) {
+        if let Some(intf) = interfaces.iter().find(|i| i.name == intf_name) {
             for msig in &intf.methods {
                 let mut qual = msig.clone();
                 qual.name = format!("{intf_name}~{}", msig.name);
@@ -1371,8 +1635,8 @@ fn collect_inherited_sigs(
                 map.entry(m.sig.name.clone())
                     .or_insert_with(|| m.sig.clone());
             }
-            for intf_name in &scls.interfaces {
-                if let Some(intf) = interfaces.iter().find(|i| &i.name == intf_name) {
+            for intf_name in collect_transitive_interfaces(&scls.interfaces, interfaces) {
+                if let Some(intf) = interfaces.iter().find(|i| i.name == intf_name) {
                     for msig in &intf.methods {
                         let qname = format!("{intf_name}~{}", msig.name);
                         let mut qual = msig.clone();
@@ -1433,6 +1697,7 @@ fn default_rap_saver_sig(mname: &str) -> Option<HirMethodSig> {
         raising: Vec::new(),
         rap_handler: None,
         event_handler: None,
+        default_behavior: MethodDefault::None,
     })
 }
 
@@ -1456,6 +1721,7 @@ fn default_known_interface_sig(mname: &str) -> HirMethodSig {
             raising: Vec::new(),
             rap_handler: None,
             event_handler: None,
+            default_behavior: MethodDefault::None,
         };
     }
     if mname == "IF_HTTP_SERVICE_EXTENSION~HANDLE_REQUEST" {
@@ -1486,6 +1752,7 @@ fn default_known_interface_sig(mname: &str) -> HirMethodSig {
             raising: Vec::new(),
             rap_handler: None,
             event_handler: None,
+            default_behavior: MethodDefault::None,
         };
     }
     if mname == "IF_RAP_QUERY_PROVIDER~SELECT" {
@@ -1516,6 +1783,7 @@ fn default_known_interface_sig(mname: &str) -> HirMethodSig {
             raising: Vec::new(),
             rap_handler: None,
             event_handler: None,
+            default_behavior: MethodDefault::None,
         };
     }
     if mname == "IF_SADL_EXIT_CALC_ELEMENT_READ~CALCULATE" {
@@ -1546,6 +1814,7 @@ fn default_known_interface_sig(mname: &str) -> HirMethodSig {
             raising: Vec::new(),
             rap_handler: None,
             event_handler: None,
+            default_behavior: MethodDefault::None,
         };
     }
     if mname == "IF_SADL_EXIT_CALC_ELEMENT_READ~GET_CALCULATION_INFO" {
@@ -1583,6 +1852,7 @@ fn default_known_interface_sig(mname: &str) -> HirMethodSig {
             raising: Vec::new(),
             rap_handler: None,
             event_handler: None,
+            default_behavior: MethodDefault::None,
         };
     }
     if mname == "GET_TEXT" || mname == "IF_MESSAGE~GET_TEXT" {
@@ -1604,6 +1874,7 @@ fn default_known_interface_sig(mname: &str) -> HirMethodSig {
             raising: Vec::new(),
             rap_handler: None,
             event_handler: None,
+            default_behavior: MethodDefault::None,
         };
     }
     HirMethodSig {
@@ -1618,6 +1889,7 @@ fn default_known_interface_sig(mname: &str) -> HirMethodSig {
         raising: Vec::new(),
         rap_handler: None,
         event_handler: None,
+        default_behavior: MethodDefault::None,
     }
 }
 
@@ -1868,20 +2140,32 @@ fn parse_method_sig_stmt(
     let mut is_abstract = false;
     let mut is_final = false;
     let mut is_redefinition = false;
+    let mut default_behavior = MethodDefault::None;
     let mut event_handler = None;
     let mut params = Vec::new();
     let mut raising = Vec::new();
     let mut current_kind = ParamKind::Importing;
 
     while cur < toks.len() {
+        if kw_at(&toks, cur, "DEFAULT") && kw_at(&toks, cur + 1, "IGNORE") {
+            default_behavior = MethodDefault::Ignore;
+            cur += 2;
+            continue;
+        }
+        if kw_at(&toks, cur, "DEFAULT") && kw_at(&toks, cur + 1, "FAIL") {
+            default_behavior = MethodDefault::Fail;
+            cur += 2;
+            continue;
+        }
         if kw_at(&toks, cur, "FOR") && kw_at(&toks, cur + 1, "TESTING") {
             is_for_testing = true;
             cur += 2;
             continue;
         }
         if kw_at(&toks, cur, "FOR") && kw_at(&toks, cur + 1, "EVENT") && cur + 2 < toks.len() {
-            let evt = toks[cur + 2].text().to_ascii_uppercase();
-            cur += 3;
+            let (raw_evt, next_evt) = read_qualified_name(&toks, cur + 2);
+            let evt = raw_evt.to_ascii_uppercase();
+            cur = next_evt;
             let src_cls = if kw_at(&toks, cur, "OF") && cur + 1 < toks.len() {
                 let (c, next_c) = read_qualified_name(&toks, cur + 1);
                 cur = next_c;
@@ -1981,7 +2265,11 @@ fn parse_method_sig_stmt(
         if kw_at(&toks, cur, "OPTIONAL") {
             is_optional = true;
             cur += 1;
-        } else if kw_at(&toks, cur, "DEFAULT") && cur + 1 < toks.len() {
+        } else if kw_at(&toks, cur, "DEFAULT")
+            && cur + 1 < toks.len()
+            && !kw_at(&toks, cur + 1, "IGNORE")
+            && !kw_at(&toks, cur + 1, "FAIL")
+        {
             is_optional = true;
             cur += 1;
             let mut ep = ExprParser::new(&toks[cur..cur + 1], scope);
@@ -2012,6 +2300,7 @@ fn parse_method_sig_stmt(
         raising,
         rap_handler: None,
         event_handler,
+        default_behavior,
     }]
 }
 
@@ -2397,15 +2686,18 @@ fn parse_rap_handler_method_sig(
         raising: Vec::new(),
         rap_handler,
         event_handler: None,
+        default_behavior: MethodDefault::None,
     }
 }
 
 struct MethodLowerCtx<'a> {
     file_name: &'a str,
     line_index: &'a LineIndex<'a>,
+    u16_map: &'a Utf16Map,
     local_types: &'a mut HashMap<String, AbapType>,
     class_types: &'a HashMap<String, AbapType>,
     global_types: &'a HashMap<String, AbapType>,
+    mesh_associations: &'a mut HashMap<String, Vec<MeshAssociation>>,
     known_nominals: &'a HashSet<String>,
     locals: &'a mut Vec<HirLocalDecl>,
     diagnostics: &'a mut Vec<CloudDiagnostic>,
@@ -2414,12 +2706,16 @@ struct MethodLowerCtx<'a> {
 impl MethodLowerCtx<'_> {
     fn loc_of(&self, stmt: &Statement) -> SourceLoc {
         let r = stmt.trimmed_range();
-        let end_b = stmt
-            .period()
-            .map_or_else(|| r.end().into(), |p| p.text_range().end().into());
-        SourceLoc::from_span(
+        let end_b: u32 = if stmt.chain().is_some() {
+            r.end().into()
+        } else {
+            stmt.period()
+                .map_or_else(|| r.end().into(), |p| p.text_range().end().into())
+        };
+        SourceLoc::from_span_utf16(
             self.file_name,
             self.line_index,
+            self.u16_map,
             Span::new(r.start().into(), end_b),
         )
     }
@@ -2527,6 +2823,15 @@ fn lower_body_items(items: &[BodyItem], ctx: &mut MethodLowerCtx<'_>) -> Vec<Hir
                         }
                     }
                     i += parsed_enum.next_idx;
+                    continue;
+                }
+                if head == "TYPES"
+                    && let Some((mname, mty, massocs, consumed)) =
+                        try_parse_begin_of_mesh(&flat_stmts, 0, &scope)
+                {
+                    ctx.local_types.insert(mname.clone(), mty);
+                    ctx.mesh_associations.insert(mname, massocs);
+                    i += consumed;
                     continue;
                 }
                 if let Some((sname, sty, consumed)) =
@@ -2830,6 +3135,38 @@ fn lower_control_block(blk: &Block, ctx: &mut MethodLowerCtx<'_>) -> Option<HirS
             let body = lower_body_items(&b_items, ctx);
             Some(HirStmt {
                 kind: HirStmtKind::AtBreak { kind, body },
+                loc,
+            })
+        }
+        K::TestSeamBlock => {
+            let name = opener
+                .tokens()
+                .get(1)
+                .map(|t| t.text().to_ascii_uppercase())
+                .unwrap_or_default();
+            let b_items = blk
+                .body()
+                .map(|b| collect_body_items(&b))
+                .unwrap_or_default();
+            let body = lower_body_items(&b_items, ctx);
+            Some(HirStmt {
+                kind: HirStmtKind::TestSeam { name, body },
+                loc,
+            })
+        }
+        K::TestInjectionBlock => {
+            let name = opener
+                .tokens()
+                .get(1)
+                .map(|t| t.text().to_ascii_uppercase())
+                .unwrap_or_default();
+            let b_items = blk
+                .body()
+                .map(|b| collect_body_items(&b))
+                .unwrap_or_default();
+            let body = lower_body_items(&b_items, ctx);
+            Some(HirStmt {
+                kind: HirStmtKind::TestInjection { name, body },
                 loc,
             })
         }
@@ -3288,9 +3625,24 @@ fn lower_single_stmt(stmt: &Statement, ctx: &mut MethodLowerCtx<'_>) -> Option<H
                 .position(|t| t.text().eq_ignore_ascii_case("TO"))?;
             let mut dst_ep = ExprParser::new(&toks[to_pos + 1..], &scope);
             let fs_place = dst_ep.parse_place().ok()?;
+            let after_fs = to_pos + 1 + dst_ep.pos();
             let fs_name = match fs_place {
                 HirPlace::Ident { name, .. } => name,
                 _ => return None,
+            };
+            // Optional `CASTING [TYPE <ty> | LIKE <var>]`
+            let cast = if kw_at(&toks, after_fs, "CASTING") {
+                if kw_at(&toks, after_fs + 1, "TYPE") && after_fs + 2 < toks.len() {
+                    let (cty, _) = parse_type_spec_tokens(&toks, after_fs + 2, &scope);
+                    Some(AssignCast::Type(cty))
+                } else if kw_at(&toks, after_fs + 1, "LIKE") && after_fs + 2 < toks.len() {
+                    let mut lep = ExprParser::new(&toks[after_fs + 2..], &scope);
+                    lep.parse_expr().ok().map(|e| AssignCast::Like(Box::new(e)))
+                } else {
+                    Some(AssignCast::Implicit)
+                }
+            } else {
+                None
             };
             if kw_at(&toks, 1, "COMPONENT")
                 && let Some(of_pos) = toks[2..to_pos]
@@ -3321,11 +3673,15 @@ fn lower_single_stmt(stmt: &Statement, ctx: &mut MethodLowerCtx<'_>) -> Option<H
             {
                 return Some(dyn_stmt);
             }
-            // 3. Static `ASSIGN <place> TO <fs>` or `ASSIGN <place> TO FIELD-SYMBOL(<fs>)`
+            // 3. Static `ASSIGN <place> TO <fs> [CASTING ...]` or `ASSIGN <place> TO FIELD-SYMBOL(<fs>) [CASTING ...]`
             let mut src_ep = ExprParser::new(&toks[1..to_pos], &scope);
             let target = src_ep.parse_place().ok()?;
             Some(HirStmt {
-                kind: HirStmtKind::AssignFieldSymbol { fs_name, target },
+                kind: HirStmtKind::AssignFieldSymbol {
+                    fs_name,
+                    target,
+                    cast,
+                },
                 loc,
             })
         }
@@ -3408,11 +3764,45 @@ fn lower_single_stmt(stmt: &Statement, ctx: &mut MethodLowerCtx<'_>) -> Option<H
             }
         },
         K::CreateObjectStmt => lower_create_object_stmt(&toks, loc, &scope),
-        K::ClearStmt | K::RefreshStmt | K::FreeStmt => {
+        K::ClearStmt => {
             let mut ep = ExprParser::new(&toks[1..], &scope);
-            let place = ep.parse_place().ok()?;
+            let target = ep.parse_place().ok()?;
+            let cur = 1 + ep.pos();
+            let mut with_val = None;
+            let mut byte_mode = false;
+            if kw_at(&toks, cur, "WITH") {
+                let mut val_end = toks.len();
+                for idx in (cur + 1)..toks.len() {
+                    if kw_at(&toks, idx, "IN")
+                        && (kw_at(&toks, idx + 1, "CHARACTER") || kw_at(&toks, idx + 1, "BYTE"))
+                        && kw_at(&toks, idx + 2, "MODE")
+                    {
+                        byte_mode = kw_at(&toks, idx + 1, "BYTE");
+                        val_end = idx;
+                        break;
+                    }
+                }
+                let mut wep = ExprParser::new(&toks[cur + 1..val_end], &scope);
+                with_val = wep.parse_expr().ok();
+            }
             Some(HirStmt {
-                kind: HirStmtKind::Clear(place),
+                kind: HirStmtKind::Clear {
+                    target,
+                    with_val,
+                    byte_mode,
+                },
+                loc,
+            })
+        }
+        K::RefreshStmt | K::FreeStmt => {
+            let mut ep = ExprParser::new(&toks[1..], &scope);
+            let target = ep.parse_place().ok()?;
+            Some(HirStmt {
+                kind: HirStmtKind::Clear {
+                    target,
+                    with_val: None,
+                    byte_mode: false,
+                },
                 loc,
             })
         }
@@ -3444,9 +3834,166 @@ fn lower_single_stmt(stmt: &Statement, ctx: &mut MethodLowerCtx<'_>) -> Option<H
             })
         }
         K::AssertStmt => {
-            let cond = parse_stmt_cond_slice(stmt, 1, None, ctx)?;
+            // `ASSERT [ID <group>] [SUBKEY <expr>] [FIELDS <f1> ...] [CONDITION] <expr>.`
+            let mut cur = 1;
+            if kw_at(&toks, cur, "ID") && cur + 1 < toks.len() {
+                cur += 2;
+            }
+            if kw_at(&toks, cur, "SUBKEY") {
+                cur += 1;
+                while cur < toks.len()
+                    && !kw_at(&toks, cur, "FIELDS")
+                    && !kw_at(&toks, cur, "CONDITION")
+                {
+                    cur += 1;
+                }
+            }
+            if kw_at(&toks, cur, "FIELDS") {
+                cur += 1;
+                while cur < toks.len() && !kw_at(&toks, cur, "CONDITION") {
+                    cur += 1;
+                }
+            }
+            if kw_at(&toks, cur, "CONDITION") {
+                cur += 1;
+            }
+            let cond = parse_stmt_cond_slice(stmt, cur, None, ctx)?;
             Some(HirStmt {
                 kind: HirStmtKind::Assert(cond),
+                loc,
+            })
+        }
+        K::LogPointStmt => Some(HirStmt {
+            kind: HirStmtKind::LogPoint,
+            loc,
+        }),
+        K::WaitStmt => {
+            // `WAIT UP TO <n> SECONDS.`
+            let mut cur = 1;
+            if kw_at(&toks, cur, "UP") {
+                cur += 1;
+            }
+            if kw_at(&toks, cur, "TO") {
+                cur += 1;
+            }
+            let end = toks[cur..]
+                .iter()
+                .position(|t| t.text().eq_ignore_ascii_case("SECONDS"))
+                .map_or(toks.len(), |p| cur + p);
+            let secs = if cur < end {
+                let mut ep = ExprParser::new(&toks[cur..end], &scope);
+                ep.parse_expr()
+                    .unwrap_or(HirExpr::Literal(abap_cloud_value::AbapValue::Int4(0)))
+            } else {
+                HirExpr::Literal(abap_cloud_value::AbapValue::Int4(0))
+            };
+            Some(HirStmt {
+                kind: HirStmtKind::Wait(secs),
+                loc,
+            })
+        }
+        K::GetBitStmt => {
+            // `GET BIT <pos> OF <xstr> INTO <target>.`
+            let of_pos = toks[2..]
+                .iter()
+                .position(|t| t.text().eq_ignore_ascii_case("OF"))
+                .map(|p| 2 + p)?;
+            let into_pos = toks[of_pos + 1..]
+                .iter()
+                .position(|t| t.text().eq_ignore_ascii_case("INTO"))
+                .map(|p| of_pos + 1 + p)?;
+            let mut pos_ep = ExprParser::new(&toks[2..of_pos], &scope);
+            let pos = pos_ep.parse_expr().ok()?;
+            let mut src_ep = ExprParser::new(&toks[of_pos + 1..into_pos], &scope);
+            let source = src_ep.parse_expr().ok()?;
+            let mut dst_ep = ExprParser::new(&toks[into_pos + 1..], &scope);
+            let target = dst_ep.parse_place().ok()?;
+            Some(HirStmt {
+                kind: HirStmtKind::GetBit {
+                    pos,
+                    source,
+                    target,
+                },
+                loc,
+            })
+        }
+        K::SetBitStmt => {
+            // `SET BIT <pos> OF <xstr> [TO <val>].`
+            let of_pos = toks[2..]
+                .iter()
+                .position(|t| t.text().eq_ignore_ascii_case("OF"))
+                .map(|p| 2 + p)?;
+            let to_pos = toks[of_pos + 1..]
+                .iter()
+                .position(|t| t.text().eq_ignore_ascii_case("TO"))
+                .map(|p| of_pos + 1 + p);
+            let mut pos_ep = ExprParser::new(&toks[2..of_pos], &scope);
+            let pos = pos_ep.parse_expr().ok()?;
+            let target_end = to_pos.unwrap_or(toks.len());
+            let mut dst_ep = ExprParser::new(&toks[of_pos + 1..target_end], &scope);
+            let target = dst_ep.parse_place().ok()?;
+            let value = if let Some(tp) = to_pos {
+                let mut vep = ExprParser::new(&toks[tp + 1..], &scope);
+                vep.parse_expr().ok()
+            } else {
+                None
+            };
+            Some(HirStmt {
+                kind: HirStmtKind::SetBit { pos, target, value },
+                loc,
+            })
+        }
+        K::MessageStmt => {
+            // `MESSAGE <e001(zmsg) | ID id TYPE ty NUMBER num> [WITH v1..v4] [INTO <target>].`
+            // Also handles `MESSAGE <text_expr> TYPE <ty> [INTO <target>].`
+            let is_t100_form = kw_at(&toks, 1, "ID")
+                || (toks
+                    .get(1)
+                    .is_some_and(|t| matches!(t.kind(), K::Word | K::Ident | K::Keyword))
+                    && !kw_at(&toks, 2, "TYPE"));
+            let mut ep = ExprParser::new(&toks, &scope);
+            let spec = if is_t100_form && let Ok(sp) = ep.parse_raise_message_spec() {
+                sp
+            } else {
+                // Fallback: `MESSAGE <text> TYPE <ty> [INTO <target>]`
+                let mut tep = ExprParser::new(&toks[1..], &scope);
+                let txt_e = tep.parse_expr().ok()?;
+                let mut cur = 1 + tep.pos();
+                let ty_e = if kw_at(&toks, cur, "TYPE") {
+                    cur += 1;
+                    let mut tyep = ExprParser::new(&toks[cur..], &scope);
+                    let t = tyep.parse_expr().unwrap_or_else(|_| {
+                        HirExpr::Literal(abap_cloud_value::AbapValue::Str(std::rc::Rc::from("I")))
+                    });
+                    cur += tyep.pos();
+                    t
+                } else {
+                    HirExpr::Literal(abap_cloud_value::AbapValue::Str(std::rc::Rc::from("I")))
+                };
+                ep.set_pos(cur);
+                RaiseMessageSpec::Explicit {
+                    msg_id: Box::new(HirExpr::Literal(abap_cloud_value::AbapValue::Str(
+                        std::rc::Rc::from(""),
+                    ))),
+                    msg_ty: Box::new(ty_e),
+                    msg_no: Box::new(HirExpr::Literal(abap_cloud_value::AbapValue::Str(
+                        std::rc::Rc::from("000"),
+                    ))),
+                    with_args: vec![txt_e],
+                }
+            };
+            let after_spec = ep.pos();
+            let into_target = if kw_at(&toks, after_spec, "INTO") {
+                let mut iep = ExprParser::new(&toks[after_spec + 1..], &scope);
+                iep.parse_place().ok()
+            } else {
+                None
+            };
+            Some(HirStmt {
+                kind: HirStmtKind::Message {
+                    spec: Box::new(spec),
+                    into_target,
+                },
                 loc,
             })
         }
@@ -3566,6 +4113,43 @@ fn lower_single_stmt(stmt: &Statement, ctx: &mut MethodLowerCtx<'_>) -> Option<H
                 None
             }
         },
+        K::OpenCursorStmt => match lower_open_cursor(&toks, &scope) {
+            Ok((cursor, sel)) => Some(HirStmt {
+                kind: HirStmtKind::OpenCursor {
+                    cursor,
+                    select: Box::new(sel),
+                },
+                loc,
+            }),
+            Err(err) => {
+                ctx.report_err(loc, err);
+                None
+            }
+        },
+        K::FetchCursorStmt => match lower_fetch_cursor(&toks, &scope) {
+            Ok((cursor, target, package_size)) => Some(HirStmt {
+                kind: HirStmtKind::FetchNextCursor {
+                    cursor,
+                    target,
+                    package_size,
+                },
+                loc,
+            }),
+            Err(err) => {
+                ctx.report_err(loc, err);
+                None
+            }
+        },
+        K::CloseCursorStmt => match lower_close_cursor(&toks, &scope) {
+            Ok(cursor) => Some(HirStmt {
+                kind: HirStmtKind::CloseCursor { cursor },
+                loc,
+            }),
+            Err(err) => {
+                ctx.report_err(loc, err);
+                None
+            }
+        },
         K::InsertDatabaseStmt
         | K::ModifyDatabaseStmt
         | K::UpdateDatabaseStmt
@@ -3637,6 +4221,14 @@ fn lower_single_stmt(stmt: &Statement, ctx: &mut MethodLowerCtx<'_>) -> Option<H
         K::CreateDataStmt => lower_create_data_stmt(&toks, loc, &scope),
         K::GetReferenceStmt => lower_get_reference_stmt(&toks, loc, &scope),
         K::CallTransformationStmt => lower_call_transformation_stmt(&toks, loc, &scope),
+        K::CommitWorkStmt => Some(HirStmt {
+            kind: HirStmtKind::CommitWork,
+            loc,
+        }),
+        K::RollbackWorkStmt => Some(HirStmt {
+            kind: HirStmtKind::RollbackWork,
+            loc,
+        }),
         K::BreakPointStmt | K::BreakStmt => Some(HirStmt {
             kind: HirStmtKind::BreakPoint,
             loc,
@@ -3651,8 +4243,20 @@ fn lower_single_stmt(stmt: &Statement, ctx: &mut MethodLowerCtx<'_>) -> Option<H
         | K::ReportStmt
         | K::ProgramStmt
         | K::FormStmt
+        | K::FormDefinitionStmt
+        | K::EndFormStmt
         | K::PerformStmt
         | K::TablesStmt
+        | K::NodesStmt
+        | K::ParametersStmt
+        | K::SelectOptionsStmt
+        | K::SelectionScreenStmt
+        | K::CallScreenStmt
+        | K::CallSelectionScreenStmt
+        | K::CallTransactionStmt
+        | K::SetScreenStmt
+        | K::SetPfStatusStmt
+        | K::SetTitlebarStmt
         | K::MoveStmt
         | K::MoveCorrespondingStmt
         | K::ComputeStmt
@@ -3661,8 +4265,31 @@ fn lower_single_stmt(stmt: &Statement, ctx: &mut MethodLowerCtx<'_>) -> Option<H
         | K::MultiplyStmt
         | K::DivideStmt
         | K::ExecSqlStmt
+        | K::EndExecStmt
         | K::DefineStmt
-        | K::MacroCallStmt => None,
+        | K::EndOfDefinitionStmt
+        | K::MacroCallStmt
+        | K::CallFunctionStmt
+        | K::SubmitStmt
+        | K::LeaveStmt
+        | K::OpenDatasetStmt
+        | K::ReadDatasetStmt
+        | K::TransferStmt
+        | K::CloseDatasetStmt
+        | K::DeleteDatasetStmt
+        | K::ExportStmt
+        | K::ImportStmt
+        | K::FieldGroupsStmt
+        | K::ExtractStmt
+        | K::OnChangeOfStmt
+        | K::EndOnStmt
+        | K::RangesStmt
+        | K::SearchStmt
+        | K::OverlayStmt
+        | K::GenerateSubroutinePoolStmt
+        | K::InsertReportStmt
+        | K::ReadReportStmt
+        | K::SystemCallStmt => None,
         other => {
             // Check if statement is an unknown standalone call/assignment or unsupported statement
             if stmt.has_error() {
@@ -4690,12 +5317,12 @@ fn lower_raise_event_stmt(
     loc: SourceLoc,
     scope: &TypeScope<'_>,
 ) -> Option<HirStmt> {
-    // `RAISE EVENT <evt> [EXPORTING p1 = v1 ...]`
+    // `RAISE EVENT <evt | zif_x~evt> [EXPORTING p1 = v1 ...]`
     if toks.len() < 3 {
         return None;
     }
-    let event_name = toks[2].text().to_ascii_uppercase();
-    let mut cur = 3;
+    let (raw_evt, mut cur) = read_qualified_name(toks, 2);
+    let event_name = raw_evt.to_ascii_uppercase();
     if kw_at(toks, cur, "EXPORTING") {
         cur += 1;
     }
@@ -4747,21 +5374,26 @@ fn lower_set_handler_stmt(
     let mut cur = 2; // skip `SET HANDLER`
     let mut handlers: Vec<(crate::model::CallReceiver, String)> = Vec::new();
     while cur < toks.len() && !kw_at(toks, cur, "FOR") && !kw_at(toks, cur, "ACTIVATION") {
-        if cur + 2 < toks.len() && toks[cur + 1].kind() == K::Selector {
+        if cur + 2 < toks.len()
+            && toks[cur + 1].kind() == K::Selector
+            && matches!(toks[cur + 1].text(), "->" | "=>")
+        {
             let lhs = toks[cur].text().to_ascii_uppercase();
             let sel = toks[cur + 1].text();
-            let meth = toks[cur + 2].text().to_ascii_uppercase();
+            let (raw_meth, next_c) = read_qualified_name(toks, cur + 2);
+            let meth = raw_meth.to_ascii_uppercase();
             let recv = if sel == "=>" {
                 crate::model::CallReceiver::Static(lhs)
             } else {
                 crate::model::CallReceiver::Expr(Box::new(HirExpr::Var(lhs)))
             };
             handlers.push((recv, meth));
-            cur += 3;
+            cur = next_c;
         } else {
-            let meth = toks[cur].text().to_ascii_uppercase();
+            let (raw_meth, next_c) = read_qualified_name(toks, cur);
+            let meth = raw_meth.to_ascii_uppercase();
             handlers.push((crate::model::CallReceiver::ImplicitMe, meth));
-            cur += 1;
+            cur = next_c.max(cur + 1);
         }
     }
 

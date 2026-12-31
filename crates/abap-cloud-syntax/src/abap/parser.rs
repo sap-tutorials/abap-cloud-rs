@@ -22,19 +22,30 @@ const HYPHENATED_KEYWORDS: &[&str] = &[
     "BIT-XOR",
     "BREAK-POINT",
     "BYPASSING-BUFFER",
+    "BYTE-CA",
+    "BYTE-CN",
+    "BYTE-CO",
+    "BYTE-CS",
+    "BYTE-NA",
+    "BYTE-NS",
     "CLASS-DATA",
     "CLASS-EVENTS",
     "CLASS-METHODS",
     "CLIENT-SPECIFIED",
     "END-OF-DEFINITION",
     "END-OF-SELECTION",
+    "END-TEST-INJECTION",
+    "END-TEST-SEAM",
     "EXCEPTION-TABLE",
+    "FIELD-GROUPS",
     "FIELD-SYMBOL",
     "FIELD-SYMBOLS",
     "LEFT-DELETED",
     "LEFT-JUSTIFIED",
     "LINE-COUNT",
     "LINE-SIZE",
+    "LIST-PROCESSING",
+    "LOG-POINT",
     "MOVE-CORRESPONDING",
     "NEW-LINE",
     "NEW-PAGE",
@@ -51,6 +62,9 @@ const HYPHENATED_KEYWORDS: &[&str] = &[
     "SELECT-OPTIONS",
     "SELECTION-SCREEN",
     "START-OF-SELECTION",
+    "SYSTEM-CALL",
+    "TEST-INJECTION",
+    "TEST-SEAM",
 ];
 
 /// Tokens representing a parsed statement before block-nesting.
@@ -339,6 +353,43 @@ fn has_top_level_assignment(src: &str, sig: &[RawToken]) -> bool {
     false
 }
 
+/// Returns `true` if `sig` starts like an assignment LHS (`var = ...`, `var-f = ...`, `var->a = ...`, `var[ 1 ] = ...`).
+fn is_assignment_lhs_start(src: &str, sig: &[RawToken]) -> bool {
+    let Some(t1) = sig.get(1) else {
+        return false;
+    };
+    if t1.kind == SyntaxKind::Operator
+        && matches!(t1.text(src), "=" | "+=" | "-=" | "*=" | "/=" | "&&=" | "?=")
+    {
+        return true;
+    }
+    matches!(
+        t1.kind,
+        SyntaxKind::Dash | SyntaxKind::Selector | SyntaxKind::LBracket
+    ) && has_top_level_assignment(src, sig)
+}
+
+/// Returns `true` if `sig` starts with a glued functional call (`name(...)`) or selector (`name->...` / `name=>...`).
+fn is_call_or_member_start(first: &RawToken, sig: &[RawToken]) -> bool {
+    sig.get(1).is_some_and(|t| {
+        matches!(t.kind, SyntaxKind::Selector | SyntaxKind::Dash)
+            || (t.kind == SyntaxKind::LParen && first.end == t.start)
+    })
+}
+
+fn has_abap_memory_clause(src: &str, sig: &[RawToken], prep: &str) -> bool {
+    sig.windows(2).any(|w| {
+        w[0].text(src).eq_ignore_ascii_case(prep)
+            && (w[1].text(src).eq_ignore_ascii_case("MEMORY")
+                || w[1].text(src).eq_ignore_ascii_case("DATABASE"))
+    }) || sig.windows(3).any(|w| {
+        w[0].text(src).eq_ignore_ascii_case(prep)
+            && w[1].text(src).eq_ignore_ascii_case("SHARED")
+            && (w[2].text(src).eq_ignore_ascii_case("BUFFER")
+                || w[2].text(src).eq_ignore_ascii_case("MEMORY"))
+    })
+}
+
 fn classify_statement(src: &str, sig: &[RawToken]) -> SyntaxKind {
     let Some(first) = sig.first() else {
         return SyntaxKind::EmptyStmt;
@@ -456,11 +507,19 @@ fn classify_statement(src: &str, sig: &[RawToken]) -> SyntaxKind {
         "ASSERT" => SyntaxKind::AssertStmt,
         "BREAK-POINT" => SyntaxKind::BreakPointStmt,
         "BREAK" => SyntaxKind::BreakStmt,
+        "TEST-SEAM" => SyntaxKind::TestSeamStmt,
+        "END-TEST-SEAM" => SyntaxKind::EndTestSeamStmt,
+        "TEST-INJECTION" => SyntaxKind::TestInjectionStmt,
+        "END-TEST-INJECTION" => SyntaxKind::EndTestInjectionStmt,
+        "LOG-POINT" => SyntaxKind::LogPointStmt,
+        "MESSAGE" => SyntaxKind::MessageStmt,
+        "WAIT" => SyntaxKind::WaitStmt,
 
         // OO, dynamic & memory
         "CALL" => match w1.as_deref() {
             Some("METHOD") => SyntaxKind::CallMethodStmt,
             Some("TRANSFORMATION") => SyntaxKind::CallTransformationStmt,
+            Some("FUNCTION") => SyntaxKind::CallFunctionStmt,
             Some("SCREEN") => SyntaxKind::CallScreenStmt,
             Some("SELECTION-SCREEN") => SyntaxKind::CallSelectionScreenStmt,
             Some("TRANSACTION") => SyntaxKind::CallTransactionStmt,
@@ -473,6 +532,7 @@ fn classify_statement(src: &str, sig: &[RawToken]) -> SyntaxKind {
         "GET" if w1.as_deref() == Some("REFERENCE") => SyntaxKind::GetReferenceStmt,
         "GET" if w1.as_deref() == Some("TIME") => SyntaxKind::GetTimeStampStmt,
         "GET" if w1.as_deref() == Some("PERMISSIONS") => SyntaxKind::GetPermissionsStmt,
+        "GET" if w1.as_deref() == Some("BIT") => SyntaxKind::GetBitStmt,
         "ASSIGN" => SyntaxKind::AssignStmt,
         "UNASSIGN" => SyntaxKind::UnassignStmt,
         "CLEAR" => SyntaxKind::ClearStmt,
@@ -483,6 +543,8 @@ fn classify_statement(src: &str, sig: &[RawToken]) -> SyntaxKind {
         "APPEND" => SyntaxKind::AppendStmt,
         "READ" => match w1.as_deref() {
             Some("ENTITIES" | "ENTITY") => SyntaxKind::ReadEntitiesStmt,
+            Some("DATASET") => SyntaxKind::ReadDatasetStmt,
+            Some("REPORT") => SyntaxKind::ReadReportStmt,
             _ => SyntaxKind::ReadTableStmt,
         },
         "SORT" => SyntaxKind::SortStmt,
@@ -500,6 +562,14 @@ fn classify_statement(src: &str, sig: &[RawToken]) -> SyntaxKind {
         "ENDSELECT" => SyntaxKind::EndSelectStmt,
         "WITH" => SyntaxKind::WithStmt,
         "ENDWITH" => SyntaxKind::EndWithStmt,
+        "OPEN" if w1.as_deref() == Some("CURSOR") => SyntaxKind::OpenCursorStmt,
+        "FETCH"
+            if (w1.as_deref() == Some("NEXT") && w2.as_deref() == Some("CURSOR"))
+                || w1.as_deref() == Some("CURSOR") =>
+        {
+            SyntaxKind::FetchCursorStmt
+        }
+        "CLOSE" if w1.as_deref() == Some("CURSOR") => SyntaxKind::CloseCursorStmt,
         "INSERT" => classify_insert(src, sig),
         "UPDATE" => SyntaxKind::UpdateDatabaseStmt,
         "MODIFY" => classify_modify(src, sig),
@@ -533,6 +603,7 @@ fn classify_statement(src: &str, sig: &[RawToken]) -> SyntaxKind {
         "SET" => match w1.as_deref() {
             Some("HANDLER") => SyntaxKind::SetHandlerStmt,
             Some("LOCKS") => SyntaxKind::SetLocksStmt,
+            Some("BIT") => SyntaxKind::SetBitStmt,
             Some("SCREEN") => SyntaxKind::SetScreenStmt,
             Some("PF-STATUS") => SyntaxKind::SetPfStatusStmt,
             Some("TITLEBAR") => SyntaxKind::SetTitlebarStmt,
@@ -549,6 +620,88 @@ fn classify_statement(src: &str, sig: &[RawToken]) -> SyntaxKind {
         "END-OF-DEFINITION" => SyntaxKind::EndOfDefinitionStmt,
         "EXEC" if w1.as_deref() == Some("SQL") => SyntaxKind::ExecSqlStmt,
         "ENDEXEC" => SyntaxKind::EndExecStmt,
+        "SUBMIT"
+            if sig.len() >= 2
+                && !is_assignment_lhs_start(src, sig)
+                && !is_call_or_member_start(first, sig) =>
+        {
+            SyntaxKind::SubmitStmt
+        }
+        "LEAVE"
+            if matches!(
+                w1.as_deref(),
+                Some("PROGRAM" | "LIST-PROCESSING" | "SCREEN")
+            ) || (w1.as_deref() == Some("TO")
+                && matches!(
+                    w2.as_deref(),
+                    Some("TRANSACTION" | "LIST-PROCESSING" | "SCREEN")
+                )) =>
+        {
+            SyntaxKind::LeaveStmt
+        }
+        "OPEN" if w1.as_deref() == Some("DATASET") => SyntaxKind::OpenDatasetStmt,
+        "CLOSE" if w1.as_deref() == Some("DATASET") => SyntaxKind::CloseDatasetStmt,
+        "TRANSFER"
+            if !is_assignment_lhs_start(src, sig)
+                && !is_call_or_member_start(first, sig)
+                && contains_word(src, sig, "TO") =>
+        {
+            SyntaxKind::TransferStmt
+        }
+        "EXPORT"
+            if !is_assignment_lhs_start(src, sig)
+                && !is_call_or_member_start(first, sig)
+                && has_abap_memory_clause(src, sig, "TO") =>
+        {
+            SyntaxKind::ExportStmt
+        }
+        "IMPORT"
+            if !is_assignment_lhs_start(src, sig)
+                && !is_call_or_member_start(first, sig)
+                && has_abap_memory_clause(src, sig, "FROM") =>
+        {
+            SyntaxKind::ImportStmt
+        }
+        "FIELD-GROUPS" => SyntaxKind::FieldGroupsStmt,
+        "EXTRACT"
+            if sig.len() >= 2
+                && !is_assignment_lhs_start(src, sig)
+                && !is_call_or_member_start(first, sig) =>
+        {
+            SyntaxKind::ExtractStmt
+        }
+        "ON" if w1.as_deref() == Some("CHANGE") && w2.as_deref() == Some("OF") => {
+            SyntaxKind::OnChangeOfStmt
+        }
+        "ENDON" => SyntaxKind::EndOnStmt,
+        "RANGES"
+            if sig.len() >= 2
+                && !is_assignment_lhs_start(src, sig)
+                && !is_call_or_member_start(first, sig) =>
+        {
+            SyntaxKind::RangesStmt
+        }
+        "SEARCH"
+            if sig.len() >= 2
+                && !is_assignment_lhs_start(src, sig)
+                && !is_call_or_member_start(first, sig) =>
+        {
+            SyntaxKind::SearchStmt
+        }
+        "OVERLAY"
+            if sig.len() >= 2
+                && !is_assignment_lhs_start(src, sig)
+                && !is_call_or_member_start(first, sig) =>
+        {
+            SyntaxKind::OverlayStmt
+        }
+        "GENERATE"
+            if (w1.as_deref() == Some("SUBROUTINE") && w2.as_deref() == Some("POOL"))
+                || w1.as_deref() == Some("REPORT") =>
+        {
+            SyntaxKind::GenerateSubroutinePoolStmt
+        }
+        "SYSTEM-CALL" => SyntaxKind::SystemCallStmt,
 
         _ => {
             if has_top_level_assignment(src, sig) {
@@ -563,6 +716,10 @@ fn classify_statement(src: &str, sig: &[RawToken]) -> SyntaxKind {
 }
 
 fn classify_insert(src: &str, sig: &[RawToken]) -> SyntaxKind {
+    // Classic dynamic report generation: `INSERT REPORT <prog> FROM <itab>.`
+    if word_eq(src, sig.get(1), "REPORT") {
+        return SyntaxKind::InsertReportStmt;
+    }
     // Database INSERT forms:
     // - `INSERT INTO <dbtab> VALUES ...`
     // - `INSERT <dbtab> FROM [TABLE] ...`
@@ -618,6 +775,10 @@ fn classify_modify(src: &str, sig: &[RawToken]) -> SyntaxKind {
 }
 
 fn classify_delete(src: &str, sig: &[RawToken]) -> SyntaxKind {
+    // Classic dataset deletion: `DELETE DATASET <dsn>.`
+    if word_eq(src, sig.get(1), "DATASET") {
+        return SyntaxKind::DeleteDatasetStmt;
+    }
     // `DELETE FROM <dbtab> [WHERE ...]` -> database DML
     if word_eq(src, sig.get(1), "FROM") {
         return SyntaxKind::DeleteDatabaseStmt;
@@ -723,6 +884,8 @@ enum StopContext {
     Try,
     Select,
     With,
+    TestSeam,
+    TestInjection,
 }
 
 fn is_stop_for(kind: SyntaxKind, ctx: StopContext) -> bool {
@@ -748,6 +911,8 @@ fn is_stop_for(kind: SyntaxKind, ctx: StopContext) -> bool {
         ),
         StopContext::Select => kind == SyntaxKind::EndSelectStmt,
         StopContext::With => kind == SyntaxKind::EndWithStmt,
+        StopContext::TestSeam => kind == SyntaxKind::EndTestSeamStmt,
+        StopContext::TestInjection => kind == SyntaxKind::EndTestInjectionStmt,
     }
 }
 
@@ -860,6 +1025,28 @@ fn emit_sequence(
                 builder,
                 errors,
             ),
+            SyntaxKind::TestSeamStmt => emit_simple_block(
+                src,
+                units,
+                idx,
+                SyntaxKind::TestSeamBlock,
+                StopContext::TestSeam,
+                SyntaxKind::EndTestSeamStmt,
+                "END-TEST-SEAM",
+                builder,
+                errors,
+            ),
+            SyntaxKind::TestInjectionStmt => emit_simple_block(
+                src,
+                units,
+                idx,
+                SyntaxKind::TestInjectionBlock,
+                StopContext::TestInjection,
+                SyntaxKind::EndTestInjectionStmt,
+                "END-TEST-INJECTION",
+                builder,
+                errors,
+            ),
             SyntaxKind::IfStmt => emit_if_block(src, units, idx, builder, errors),
             SyntaxKind::CaseStmt | SyntaxKind::CaseTypeStmt => {
                 emit_case_block(src, units, idx, builder, errors)
@@ -907,6 +1094,8 @@ fn emit_sequence(
             | SyntaxKind::EndTryStmt
             | SyntaxKind::EndSelectStmt
             | SyntaxKind::EndWithStmt
+            | SyntaxKind::EndTestSeamStmt
+            | SyntaxKind::EndTestInjectionStmt
             | SyntaxKind::ElseIfStmt
             | SyntaxKind::ElseStmt
             | SyntaxKind::WhenStmt
@@ -1486,6 +1675,8 @@ fn emit_classified_tokens(
                     | SyntaxKind::ClassMethodsStmt
                     | SyntaxKind::SelectStmt
                     | SyntaxKind::WithStmt
+                    | SyntaxKind::OpenCursorStmt
+                    | SyntaxKind::FetchCursorStmt
             )
         {
             roles[ti] = Role::Ident;
@@ -1679,9 +1870,11 @@ fn is_contextual_keyword(
             | "DO" | "TIMES" | "ENDDO" | "WHILE" | "ENDWHILE" | "LOOP" | "AT" | "ENDLOOP"
             | "ENDAT" | "GROUP" | "GROUPS" | "BY" | "ASCENDING" | "DESCENDING" | "MEMBERS" | "TRY"
             | "CATCH" | "BEFORE" | "UNWIND" | "CLEANUP" | "ENDTRY" | "CHECK" | "EXIT" | "CONTINUE" | "RETURN"
-            | "RAISE" | "EXCEPTION" | "SHORTDUMP" | "THROW" | "RESUME" | "RETRY" | "MESSAGE" | "ASSERT" | "BREAK-POINT"
+            | "RAISE" | "EXCEPTION" | "SHORTDUMP" | "THROW" | "RESUME" | "RETRY" | "MESSAGE" | "ASSERT" | "BREAK-POINT" | "LOG-POINT" | "WAIT" | "SECONDS" | "CONDITION"
             | "AND" | "OR" | "EQUIV" | "EQ" | "NE" | "LT" | "LE" | "GT" | "GE" | "BETWEEN"
-            | "IN" | "CS" | "NS" | "CP" | "NP" | "CA" | "NA" | "CO" | "CN" | "DIV" | "MOD"
+            | "IN" | "CS" | "NS" | "CP" | "NP" | "CA" | "NA" | "CO" | "CN"
+            | "BYTE-CS" | "BYTE-NS" | "BYTE-CA" | "BYTE-NA" | "BYTE-CO" | "BYTE-CN"
+            | "DIV" | "MOD" | "BIT" | "MESH" | "ASSOCIATION"
             | "BIT-AND" | "BIT-OR" | "BIT-XOR" | "BIT-NOT"
         // Expressions & comprehensions
             | "LET" | "THEN" | "INIT" | "NEXT" | "UNTIL" | "WHERE" | "EXCEPT" | "MAPPING"
@@ -1702,6 +1895,9 @@ fn is_contextual_keyword(
             | "ORDER" | "HAVING" | "UNION" | "INTERSECT" | "EXISTS" | "ESCAPE"
             | "NULL" | "ENTRIES" | "SET" | "VALUES" | "UPDATE" | "OVER" | "PARTITION"
             | "ACCEPTING" | "CLIENT" | "SPECIFIED" | "PRIVILEGED" | "ACCESS"
+            | "OPEN" | "FETCH" | "CLOSE" | "CURSOR" | "HOLD" | "PACKAGE" | "SIZE"
+            | "HIERARCHY" | "SIBLINGS" | "ORPHANS" | "ROOT" | "CHILD" | "PARENT"
+            | "START"
         // RAP EML & Behavior handlers
             | "ENTITIES" | "ENTITY" | "COMMIT" | "ROLLBACK" | "EXECUTE" | "MAPPED" | "FAILED"
             | "REPORTED" | "LINK" | "FULL" | "REQUEST" | "RESPONSE" | "LOCK"
@@ -1721,4 +1917,16 @@ fn is_contextual_keyword(
             up,
             "COUNT" | "SUM" | "AVG" | "MIN" | "MAX" | "COALESCE" | "CAST"
         ))
+        || (matches!(
+            stmt_kind,
+            SyntaxKind::OpenDatasetStmt
+                | SyntaxKind::ReadDatasetStmt
+                | SyntaxKind::CloseDatasetStmt
+                | SyntaxKind::DeleteDatasetStmt
+        ) && up == "DATASET")
+        || (stmt_kind == SyntaxKind::LeaveStmt && up == "LIST-PROCESSING")
+        || (stmt_kind == SyntaxKind::GenerateSubroutinePoolStmt
+            && matches!(up, "SUBROUTINE" | "POOL"))
+        || (matches!(stmt_kind, SyntaxKind::ExportStmt | SyntaxKind::ImportStmt)
+            && matches!(up, "MEMORY" | "DATABASE" | "SHARED" | "BUFFER"))
 }

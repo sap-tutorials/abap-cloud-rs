@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use abap_cloud_hir::{
     CloudDiagnostic, Severity, SourceFileInput, builtin_dmo_schemas, complete_at, document_symbols,
-    format_source, hover_at, lower_workspace,
+    find_definition_at, find_references_at, format_source, hover_at, lower_workspace,
 };
 use abap_cloud_vm::{Vm, VmConfig, compile_workspace};
 use axum::body::Bytes;
@@ -19,19 +19,20 @@ use uuid::Uuid;
 use crate::store::{
     AdtObject, AdtObjectType, AtcStoredFinding, DEFAULT_CLIENT, DEFAULT_LANGUAGE, DEFAULT_PACKAGE,
     DEFAULT_SYSTEM_ID, DEFAULT_USER, DEFAULT_USER_FULL_NAME, IncludeKind, SessionStore,
-    validate_object_name,
+    parse_aff_filename, validate_object_name,
 };
 use crate::xml::{
-    abapunit_result_xml, activation_xml, atc_background_run_status_xml, atc_customizing_xml,
-    atc_run_xml, atc_variants_xml, atc_worklist_xml, check_reporters_xml, checkruns_xml,
-    compatibility_graph_xml, completion_proposals_xml, datapreview_xml, discovery_xml,
-    dmo_table_ddl_source, dmo_table_metadata_xml, elementinfo_xml, empty_feeds_xml,
+    UsageReferenceEntry, abapunit_result_xml, activation_xml, atc_background_run_status_xml,
+    atc_customizing_xml, atc_run_xml, atc_variants_xml, atc_worklist_xml, check_reporters_xml,
+    checkruns_xml, compatibility_graph_xml, completion_proposals_xml, datapreview_xml,
+    discovery_xml, dmo_table_ddl_source, dmo_table_metadata_xml, elementinfo_xml, empty_feeds_xml,
     extract_all_xml_attrs, extract_xml_attr, extract_xml_tag_text, http_session_xml,
-    inactive_objects_xml, lock_result_xml, nodestructure_dmo_tables_xml, nodestructure_objects_xml,
-    nodestructure_packages_xml, object_metadata_xml, objectstructure_xml, package_metadata_xml,
-    prettyprinter_settings_xml, quickfix_evaluation_xml, quickfix_mutation_xml, quicksearch_xml,
-    repository_nodepath_xml, repository_typestructure_xml, srvd_sourcetypes_xml,
-    syntax_check_result_xml, transportchecks_xml, validation_ok_xml, xml_unescape,
+    inactive_objects_xml, lock_result_xml, navigation_target_xml, nodestructure_dmo_tables_xml,
+    nodestructure_objects_xml, nodestructure_packages_xml, object_metadata_xml,
+    objectstructure_xml, package_metadata_xml, prettyprinter_settings_xml, quickfix_evaluation_xml,
+    quickfix_mutation_xml, quicksearch_xml, repository_nodepath_xml, repository_typestructure_xml,
+    srvd_sourcetypes_xml, syntax_check_result_xml, transportchecks_xml, usage_references_xml,
+    validation_ok_xml, xml_unescape,
 };
 
 /// Shared ADT server state.
@@ -1998,6 +1999,230 @@ pub async fn codecompletion_elementinfo_handler(
         ),
         None => plain_response(StatusCode::OK, String::new(), &csrf, None),
     }
+}
+
+/// `POST /sap/bc/adt/navigation/target?uri=...#start=L,C` — `F3` Go-to-Definition.
+pub async fn navigation_target_handler(
+    State(state): State<AdtState>,
+    headers: HeaderMap,
+    Query(params): Query<HashMap<String, String>>,
+    body: Bytes,
+) -> Response {
+    let cookie_sid = extract_session_cookie(&headers);
+    let body_str = String::from_utf8_lossy(&body).into_owned();
+    let raw_uri = params
+        .get("uri")
+        .cloned()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| extract_xml_attr(&body_str, "uri"))
+        .unwrap_or_default();
+    let (base_uri, line_1based, col_0based) = parse_adt_uri_position(&raw_uri);
+
+    let (csrf, mut files, active_file) =
+        state.store.with_session(cookie_sid.as_deref(), |session| {
+            let active = resolve_active_aff_name(session, &base_uri);
+            (
+                session.csrf_token.clone(),
+                session.collect_source_files(true),
+                active,
+            )
+        });
+
+    // If the POST body carries an unsaved plain-text editor buffer, overlay it onto `active_file`.
+    let trimmed_body = body_str.trim_start();
+    if !trimmed_body.is_empty() && !trimmed_body.starts_with('<') {
+        override_workspace_file(&mut files, &active_file, body_str);
+    }
+
+    let Ok(_permit) = state.exec_semaphore.clone().acquire_owned().await else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    let line = line_1based.max(1) as u32;
+    let col_1based = (col_0based + 1) as u32;
+    let def_opt = tokio::task::spawn_blocking(move || {
+        find_definition_at(&files, &active_file, line, col_1based)
+    })
+    .await
+    .ok()
+    .flatten();
+
+    let Some(def) = def_opt else {
+        return plain_response(
+            StatusCode::NOT_FOUND,
+            "No navigation target found at cursor position.".to_owned(),
+            &csrf,
+            None,
+        );
+    };
+
+    let (source_uri, _obj_uri, adt_type, _obj_name, package) =
+        state.store.with_session(cookie_sid.as_deref(), |session| {
+            aff_file_to_adt_meta(session, &def.file, &def.symbol, &def.kind)
+        });
+    let uri_with_frag = format!(
+        "{source_uri}#start={},{};end={},{}",
+        def.line.max(1),
+        def.column.saturating_sub(1),
+        def.end_line.max(1),
+        def.end_column.saturating_sub(1),
+    );
+    let desc = def.detail.as_deref().unwrap_or(&def.kind);
+
+    xml_response(
+        StatusCode::OK,
+        "application/vnd.sap.adt.navigation.target.v1+xml; charset=utf-8",
+        navigation_target_xml(&uri_with_frag, &adt_type, &def.symbol, &package, desc),
+        &csrf,
+        None,
+    )
+}
+
+/// `POST /sap/bc/adt/repository/informationsystem/usageReferences?uri=...#start=L,C` — `Ctrl+Shift+G` Where-Used List.
+pub async fn usage_references_handler(
+    State(state): State<AdtState>,
+    headers: HeaderMap,
+    Query(params): Query<HashMap<String, String>>,
+    body: Bytes,
+) -> Response {
+    let cookie_sid = extract_session_cookie(&headers);
+    let body_str = String::from_utf8_lossy(&body).into_owned();
+    let raw_uri = params
+        .get("uri")
+        .cloned()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| extract_xml_attr(&body_str, "uri"))
+        .unwrap_or_default();
+    let (base_uri, line_1based, col_0based) = parse_adt_uri_position(&raw_uri);
+
+    let (csrf, mut files, active_file) =
+        state.store.with_session(cookie_sid.as_deref(), |session| {
+            let active = resolve_active_aff_name(session, &base_uri);
+            (
+                session.csrf_token.clone(),
+                session.collect_source_files(true),
+                active,
+            )
+        });
+
+    let trimmed_body = body_str.trim_start();
+    if !trimmed_body.is_empty() && !trimmed_body.starts_with('<') {
+        override_workspace_file(&mut files, &active_file, body_str);
+    }
+
+    let Ok(_permit) = state.exec_semaphore.clone().acquire_owned().await else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    let line = line_1based.max(1) as u32;
+    let col_1based = (col_0based + 1) as u32;
+    let refs = tokio::task::spawn_blocking(move || {
+        find_references_at(&files, &active_file, line, col_1based)
+    })
+    .await
+    .unwrap_or_default();
+
+    let entries: Vec<UsageReferenceEntry> =
+        state.store.with_session(cookie_sid.as_deref(), |session| {
+            refs.into_iter()
+                .map(|r| {
+                    let (src_base, obj_uri, adt_type, obj_name, pkg) =
+                        aff_file_to_adt_meta(session, &r.file, &r.symbol, "");
+                    let source_uri = format!(
+                        "{src_base}#start={},{};end={},{}",
+                        r.line.max(1),
+                        r.column.saturating_sub(1),
+                        r.end_line.max(1),
+                        r.end_column.saturating_sub(1),
+                    );
+                    UsageReferenceEntry {
+                        source_uri,
+                        object_uri: obj_uri,
+                        adt_type,
+                        object_name: obj_name,
+                        package: pkg,
+                        symbol: r.symbol,
+                        line_preview: r.line_preview,
+                        is_definition: r.is_definition,
+                    }
+                })
+                .collect()
+        });
+
+    xml_response(
+        StatusCode::OK,
+        "application/vnd.sap.adt.repository.usagereferences.result.v1+xml; charset=utf-8",
+        usage_references_xml(&entries),
+        &csrf,
+        None,
+    )
+}
+
+/// Map an AFF workspace filename (or built-in `/DMO/*` table) to its canonical ADT URIs and metadata:
+/// `(source_uri, object_uri, adt_type, object_name, package)`.
+fn aff_file_to_adt_meta(
+    session: &crate::store::AdtSession,
+    file: &str,
+    symbol: &str,
+    kind: &str,
+) -> (String, String, String, String, String) {
+    if let Some((obj_type, obj_name, include)) = parse_aff_filename(file) {
+        let obj_uri = obj_type.object_uri(&obj_name);
+        let source_uri = match include {
+            IncludeKind::Main => format!("{obj_uri}/source/main"),
+            IncludeKind::TestClasses => format!("{obj_uri}/includes/testclasses"),
+            IncludeKind::LocalsDef => format!("{obj_uri}/includes/definitions"),
+            IncludeKind::LocalsImp => format!("{obj_uri}/includes/implementations"),
+        };
+        let pkg = session
+            .get_object(obj_type, &obj_name)
+            .map(|o| o.package.clone())
+            .unwrap_or_else(|| DEFAULT_PACKAGE.to_owned());
+        return (
+            source_uri,
+            obj_uri,
+            obj_type.adt_type().to_owned(),
+            obj_name,
+            pkg,
+        );
+    }
+
+    let low = file.to_ascii_lowercase();
+    if kind == "table" || low.ends_with(".tabl.abap") || low.ends_with(".astabl") {
+        let tbl_name = if !symbol.is_empty() && kind == "table" {
+            symbol.to_ascii_uppercase()
+        } else {
+            low.trim_end_matches(".tabl.abap")
+                .trim_end_matches(".astabl")
+                .to_ascii_uppercase()
+        };
+        let encoded = tbl_name.to_ascii_lowercase().replace('/', "%2f");
+        let obj_uri = format!("/sap/bc/adt/ddic/tables/{encoded}");
+        let pkg = if tbl_name.starts_with("/DMO/") {
+            "/DMO/FLIGHT".to_owned()
+        } else {
+            DEFAULT_PACKAGE.to_owned()
+        };
+        return (
+            format!("{obj_uri}/source/main"),
+            obj_uri,
+            "TABL/DT".to_owned(),
+            tbl_name,
+            pkg,
+        );
+    }
+
+    let fallback_name = file
+        .split('.')
+        .next()
+        .unwrap_or(symbol)
+        .to_ascii_uppercase();
+    let obj_uri = AdtObjectType::Clas.object_uri(&fallback_name);
+    (
+        format!("{obj_uri}/source/main"),
+        obj_uri,
+        "CLAS/OC".to_owned(),
+        fallback_name,
+        DEFAULT_PACKAGE.to_owned(),
+    )
 }
 
 /// `GET /sap/bc/adt/oo/classes/{name}/objectstructure`

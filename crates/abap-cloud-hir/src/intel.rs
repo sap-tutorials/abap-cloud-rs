@@ -4,24 +4,26 @@
 //! - Context-aware code completion with parameter tab-stop snippets (`complete_at`)
 //! - Rich hover type & structure-field cards (`hover_at`)
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
-use abap_cloud_syntax::SourceText;
 use abap_cloud_syntax::abap::SyntaxKind as AK;
 use abap_cloud_syntax::cds::SyntaxKind as CK;
+use abap_cloud_syntax::{LineIndex, SourceText, Span};
 use abap_cloud_value::{AbapType, StructField, StructType};
 use rowan::NodeOrToken;
 use serde::{Deserialize, Serialize};
 
 use crate::cds_lower::{infer_default_col_name, infer_sql_expr_type};
 use crate::diagnostics::{Utf16Map, utf16_to_byte_offset};
+use crate::dmo_schema::builtin_dmo_schemas;
 use crate::lower::{SCRATCHPAD_CLASS_NAME, detect_cds_dialect_with_content, lower_workspace};
 use crate::model::{
     CallReceiver, HirClass, HirExpr, HirMethod, HirMethodSig, HirPlace, HirStmt, HirStmtKind,
     HirWorkspace, LoopTarget, ParamKind, ReadTarget, SourceFileInput,
 };
 use crate::sql_ir::{QueryPlan, SelectIntoTarget, SelectItem, SqlSourceKind};
+use crate::table_lower::is_ddic_table_file;
 use crate::types_lower::builtin_type_by_name;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -100,6 +102,42 @@ pub struct DocumentSymbol {
     pub detail: Option<String>,
     pub line: u32,
     pub col: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DefinitionLocation {
+    pub file: String,
+    pub symbol: String,
+    /// `"class"` | `"interface"` | `"method"` | `"attribute"` | `"constant"` | `"type"` | `"variable"` | `"parameter"` | `"cds_view"` | `"bdef"` | `"table"`
+    pub kind: String,
+    /// 1-based start line.
+    pub line: u32,
+    /// 1-based start UTF-16 column.
+    pub column: u32,
+    /// 1-based end line.
+    pub end_line: u32,
+    /// 1-based end UTF-16 column.
+    pub end_column: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReferenceLocation {
+    pub file: String,
+    pub symbol: String,
+    /// 1-based start line.
+    pub line: u32,
+    /// 1-based start UTF-16 column.
+    pub column: u32,
+    /// 1-based end line.
+    pub end_line: u32,
+    /// 1-based end UTF-16 column.
+    pub end_column: u32,
+    pub line_preview: String,
+    pub is_definition: bool,
 }
 
 // ─── 1. Semantic Token Highlighting (ABAP + 5 CDS Dialects) ──────────────────
@@ -579,8 +617,16 @@ fn infer_stmts_symbols(stmts: &[HirStmt], ws: &HirWorkspace, env: &mut MethodEnv
                     },
                 );
             }
-            HirStmtKind::AssignFieldSymbol { fs_name, target } => {
-                let ty = infer_place_static_type(target, env);
+            HirStmtKind::AssignFieldSymbol {
+                fs_name,
+                target,
+                cast,
+            } => {
+                let ty = match cast {
+                    Some(crate::model::AssignCast::Type(cty)) => cty.clone(),
+                    Some(crate::model::AssignCast::Like(e)) => infer_expr_type(e, ws, env),
+                    _ => infer_place_static_type(target, env),
+                };
                 env.symbols.insert(
                     fs_name.clone(),
                     SymbolEntry {
@@ -707,7 +753,9 @@ fn infer_stmts_symbols(stmts: &[HirStmt], ws: &HirWorkspace, env: &mut MethodEnv
                 }
                 infer_stmts_symbols(others_body, ws, env);
             }
-            HirStmtKind::Do { body, .. } | HirStmtKind::While { body, .. } => {
+            HirStmtKind::Do { body, .. }
+            | HirStmtKind::While { body, .. }
+            | HirStmtKind::TestSeam { body, .. } => {
                 infer_stmts_symbols(body, ws, env);
             }
             HirStmtKind::Try {
@@ -1031,6 +1079,40 @@ fn infer_select_row_type(query: &QueryPlan, ws: &HirWorkspace, env: &MethodEnv) 
                 },
                 _ => None,
             },
+            SqlSourceKind::Hierarchy(hspec) => {
+                let mut fields = match &hspec.source.kind {
+                    SqlSourceKind::NamedEntity { name, .. } => match ws.global_types.get(name) {
+                        Some(AbapType::Struct(st)) => st.fields.clone(),
+                        _ => Vec::new(),
+                    },
+                    SqlSourceKind::HostTable(hexpr) => match infer_expr_type(hexpr, ws, env) {
+                        AbapType::Table(tt) => match &tt.row_type {
+                            AbapType::Struct(st) => st.fields.clone(),
+                            _ => Vec::new(),
+                        },
+                        _ => Vec::new(),
+                    },
+                    SqlSourceKind::Hierarchy(_) => Vec::new(),
+                };
+                for hcol in [
+                    "HIERARCHY_RANK",
+                    "HIERARCHY_LEVEL",
+                    "HIERARCHY_PARENT_RANK",
+                    "HIERARCHY_TREE_SIZE",
+                    "HIERARCHY_IS_ORPHAN",
+                ] {
+                    if !fields.iter().any(|f| f.name == hcol) {
+                        fields.push(abap_cloud_value::StructField {
+                            name: hcol.into(),
+                            ty: AbapType::Int4,
+                        });
+                    }
+                }
+                Some(Rc::new(StructType {
+                    name: Some("HIERARCHY".into()),
+                    fields,
+                }))
+            }
         }
     };
 
@@ -1267,6 +1349,23 @@ fn infer_expr_type(expr: &HirExpr, ws: &HirWorkspace, env: &MethodEnv) -> AbapTy
         },
         HirExpr::Throw { .. } => AbapType::Any,
         HirExpr::Let { body, .. } => infer_expr_type(body, ws, env),
+        HirExpr::MeshPath { base, assoc, .. } => {
+            if let HirExpr::Field {
+                base: mesh_base,
+                field,
+            } = base.as_ref()
+                && let AbapType::Struct(st) = infer_expr_type(mesh_base, ws, env)
+                && let Some(mname) = st.name.as_deref()
+                && let Some(assocs) = ws.mesh_associations.get(mname)
+                && let Some(ma) = assocs.iter().find(|a| {
+                    a.source_node.eq_ignore_ascii_case(field) && a.name.eq_ignore_ascii_case(assoc)
+                })
+                && let Some(AbapType::Table(tt)) = st.field_type(&ma.target_node)
+            {
+                return tt.row_type.clone();
+            }
+            AbapType::Any
+        }
     }
 }
 
@@ -3171,4 +3270,3109 @@ fn find_ident_word(haystack_upper: &str, needle_upper: &str) -> Option<usize> {
         start = abs + 1;
     }
     None
+}
+
+// ─── 6. Workspace-Wide Go-to-Definition (`F3`) & Where-Used (`Ctrl+Shift+G`) ─
+
+#[derive(Debug, Clone)]
+struct ParamDeclInfo {
+    name: String,
+    span: Span,
+    kind_label: &'static str,
+}
+
+#[derive(Debug, Clone)]
+struct MethodDeclInfo {
+    owner: String,
+    name: String,
+    file: String,
+    span: Span,
+    params: Vec<ParamDeclInfo>,
+}
+
+#[derive(Debug, Clone)]
+struct MethodImplInfo {
+    owner: String,
+    name: String,
+    file: String,
+    name_span: Span,
+    block_span: Span,
+}
+
+#[derive(Debug, Clone)]
+struct MemberDeclInfo {
+    owner: String,
+    name: String,
+    kind: &'static str, // "attribute" | "constant" | "type"
+    file: String,
+    span: Span,
+    detail: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+struct StructFieldDeclInfo {
+    struct_name: String,
+    field_name: String,
+    file: String,
+    span: Span,
+}
+
+#[derive(Debug, Clone)]
+struct TopDeclInfo {
+    name: String,
+    kind: &'static str, // "class" | "interface" | "cds_view" | "bdef" | "table"
+    file: String,
+    span: Span,
+    detail: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+struct LocalDeclInfo {
+    name: String,
+    kind: &'static str, // "variable" | "constant" | "type"
+    span: Span,
+    detail: Option<String>,
+}
+
+struct ParsedAbapFile {
+    name: String,
+    src: SourceText,
+    root: abap_cloud_syntax::abap::SyntaxNode,
+}
+
+struct ParsedCdsFile {
+    name: String,
+    src: SourceText,
+    root: abap_cloud_syntax::cds::SyntaxNode,
+}
+
+struct WorkspaceNavIndex {
+    abap_files: Vec<ParsedAbapFile>,
+    cds_files: Vec<ParsedCdsFile>,
+    top_decls: Vec<TopDeclInfo>,
+    method_decls: Vec<MethodDeclInfo>,
+    method_impls: Vec<MethodImplInfo>,
+    member_decls: Vec<MemberDeclInfo>,
+    struct_fields: Vec<StructFieldDeclInfo>,
+    bdef_aliases: Vec<TopDeclInfo>,
+}
+
+impl WorkspaceNavIndex {
+    fn build(files: &[SourceFileInput]) -> Self {
+        let mut idx = Self {
+            abap_files: Vec::new(),
+            cds_files: Vec::new(),
+            top_decls: Vec::new(),
+            method_decls: Vec::new(),
+            method_impls: Vec::new(),
+            member_decls: Vec::new(),
+            struct_fields: Vec::new(),
+            bdef_aliases: Vec::new(),
+        };
+
+        for file in files {
+            let src = SourceText::from_normalized(&file.content);
+            if is_ddic_table_file(&file.name, src.text()) {
+                idx.index_ddic_table_file(&file.name, &src);
+                continue;
+            }
+            if let Some(dialect) = detect_cds_dialect_with_content(&file.name, src.text()) {
+                let parse = abap_cloud_syntax::cds::parse(&src, dialect);
+                let root = parse.syntax();
+                idx.index_cds_file(&file.name, &root);
+                idx.cds_files.push(ParsedCdsFile {
+                    name: file.name.clone(),
+                    src,
+                    root,
+                });
+                continue;
+            }
+            let parse = abap_cloud_syntax::abap::parse(&src);
+            let root = parse.syntax();
+            idx.index_abap_file(&file.name, &root);
+            idx.abap_files.push(ParsedAbapFile {
+                name: file.name.clone(),
+                src,
+                root,
+            });
+        }
+
+        idx
+    }
+
+    fn source_text(&self, file_name: &str) -> Option<&str> {
+        if let Some(f) = self
+            .abap_files
+            .iter()
+            .find(|f| f.name.eq_ignore_ascii_case(file_name))
+        {
+            return Some(f.src.text());
+        }
+        if let Some(f) = self
+            .cds_files
+            .iter()
+            .find(|f| f.name.eq_ignore_ascii_case(file_name))
+        {
+            return Some(f.src.text());
+        }
+        None
+    }
+
+    fn make_def_loc(
+        &self,
+        file: &str,
+        symbol: String,
+        kind: &str,
+        span: Span,
+        detail: Option<String>,
+        files: &[SourceFileInput],
+    ) -> DefinitionLocation {
+        let text = self
+            .source_text(file)
+            .or_else(|| {
+                files
+                    .iter()
+                    .find(|f| f.name.eq_ignore_ascii_case(file))
+                    .map(|f| f.content.as_str())
+            })
+            .unwrap_or("");
+        let li = LineIndex::new(text);
+        let s = li.position(span.start);
+        let e = li.position(span.end);
+        DefinitionLocation {
+            file: file.to_owned(),
+            symbol,
+            kind: kind.to_owned(),
+            line: s.line,
+            column: s.column,
+            end_line: e.line,
+            end_column: e.column,
+            detail,
+        }
+    }
+
+    fn index_ddic_table_file(&mut self, file_name: &str, src: &SourceText) {
+        let parse = abap_cloud_syntax::cds::parse(src, abap_cloud_syntax::cds::Dialect::Ddls);
+        let root = parse.syntax();
+        let tokens = collect_cds_sig_tokens(&root);
+        for w in tokens.windows(3) {
+            if w[0].text().eq_ignore_ascii_case("DEFINE")
+                && w[1].text().eq_ignore_ascii_case("TABLE")
+                && !w[2].text().eq_ignore_ascii_case("FUNCTION")
+            {
+                let r = w[2].text_range();
+                self.top_decls.push(TopDeclInfo {
+                    name: w[2].text().to_ascii_uppercase(),
+                    kind: "table",
+                    file: file_name.to_owned(),
+                    span: Span::new(r.start().into(), r.end().into()),
+                    detail: Some("DDIC Database Table".into()),
+                });
+                break;
+            }
+        }
+        self.cds_files.push(ParsedCdsFile {
+            name: file_name.to_owned(),
+            src: src.clone(),
+            root,
+        });
+    }
+
+    fn index_cds_file(&mut self, file_name: &str, root: &abap_cloud_syntax::cds::SyntaxNode) {
+        for node in root.descendants() {
+            match node.kind() {
+                CK::ViewEntityDef
+                | CK::ViewDef
+                | CK::AbstractEntityDef
+                | CK::CustomEntityDef
+                | CK::HierarchyDef
+                | CK::TableFunctionDef
+                | CK::ScalarFunctionDef => {
+                    if let Some((name, span)) = first_cds_child_name(&node, CK::Name) {
+                        self.top_decls.push(TopDeclInfo {
+                            name,
+                            kind: "cds_view",
+                            file: file_name.to_owned(),
+                            span,
+                            detail: Some("CDS View Entity".into()),
+                        });
+                    }
+                }
+                CK::BehaviorDef => {
+                    if let Some((name, span)) = first_cds_child_name(&node, CK::Name) {
+                        self.top_decls.push(TopDeclInfo {
+                            name: name.clone(),
+                            kind: "bdef",
+                            file: file_name.to_owned(),
+                            span,
+                            detail: Some("RAP Behavior Definition".into()),
+                        });
+                        if let Some((alias, aspan)) = first_cds_child_name(&node, CK::Alias) {
+                            self.bdef_aliases.push(TopDeclInfo {
+                                name: alias,
+                                kind: "bdef",
+                                file: file_name.to_owned(),
+                                span: aspan,
+                                detail: Some(format!("RAP BDEF alias for {name}")),
+                            });
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn index_abap_file(&mut self, file_name: &str, root: &abap_cloud_syntax::abap::SyntaxNode) {
+        for node in root.descendants() {
+            match node.kind() {
+                AK::ClassDefinitionBlock => {
+                    let Some((cls_name, cls_span)) =
+                        extract_header_name(&node, AK::ClassDefinitionStmt, "CLASS")
+                    else {
+                        continue;
+                    };
+                    self.top_decls.push(TopDeclInfo {
+                        name: cls_name.clone(),
+                        kind: "class",
+                        file: file_name.to_owned(),
+                        span: cls_span,
+                        detail: Some(format!("CLASS {}", cls_name.to_ascii_lowercase())),
+                    });
+                    self.index_container_declarations(file_name, &cls_name, &node);
+                }
+                AK::InterfaceBlock => {
+                    let Some((intf_name, intf_span)) =
+                        extract_header_name(&node, AK::InterfaceStmt, "INTERFACE")
+                    else {
+                        continue;
+                    };
+                    self.top_decls.push(TopDeclInfo {
+                        name: intf_name.clone(),
+                        kind: "interface",
+                        file: file_name.to_owned(),
+                        span: intf_span,
+                        detail: Some(format!("INTERFACE {}", intf_name.to_ascii_lowercase())),
+                    });
+                    self.index_container_declarations(file_name, &intf_name, &node);
+                }
+                AK::ClassImplementationBlock => {
+                    let Some((cls_name, _)) =
+                        extract_header_name(&node, AK::ClassImplementationStmt, "CLASS")
+                    else {
+                        continue;
+                    };
+                    for child in node.descendants() {
+                        if child.kind() == AK::MethodBlock
+                            && let Some((mname, mspan)) = extract_method_impl_name(&child)
+                        {
+                            let br = child.text_range();
+                            self.method_impls.push(MethodImplInfo {
+                                owner: cls_name.clone(),
+                                name: mname,
+                                file: file_name.to_owned(),
+                                name_span: mspan,
+                                block_span: Span::new(br.start().into(), br.end().into()),
+                            });
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn index_container_declarations(
+        &mut self,
+        file_name: &str,
+        owner: &str,
+        container: &abap_cloud_syntax::abap::SyntaxNode,
+    ) {
+        let mut struct_stack: Vec<String> = Vec::new();
+        for stmt in direct_or_body_statements(container) {
+            let tokens = collect_abap_sig_tokens(&stmt);
+            let Some(first) = tokens.first() else {
+                continue;
+            };
+            let head = first.text().to_ascii_uppercase();
+            match head.as_str() {
+                "METHODS" | "CLASS-METHODS" => {
+                    for entry_tokens in split_chain_entries(&tokens[1..]) {
+                        if let Some(mdecl) = parse_method_decl_entry(owner, file_name, entry_tokens)
+                        {
+                            self.method_decls.push(mdecl);
+                        }
+                    }
+                }
+                "DATA" | "CLASS-DATA" | "CONSTANTS" | "TYPES" => {
+                    let decl_kind = match head.as_str() {
+                        "CONSTANTS" => "constant",
+                        "TYPES" => "type",
+                        _ => "attribute",
+                    };
+                    for entry_tokens in split_chain_entries(&tokens[1..]) {
+                        index_data_or_type_entry(
+                            owner,
+                            file_name,
+                            decl_kind,
+                            entry_tokens,
+                            &mut struct_stack,
+                            &mut self.member_decls,
+                            &mut self.struct_fields,
+                        );
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+fn line_col_1based_to_byte_offset(text: &str, line: u32, column: u32) -> usize {
+    let target_line = line.max(1) as usize;
+    let target_col_u16 = column.saturating_sub(1) as usize;
+    let mut byte_off = 0usize;
+    for (idx, raw_line) in text.split('\n').enumerate() {
+        let cur_line = idx + 1;
+        if cur_line == target_line {
+            let clean_line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+            let mut u16_acc = 0usize;
+            for (rel_byte, ch) in clean_line.char_indices() {
+                if u16_acc >= target_col_u16 {
+                    return byte_off + rel_byte;
+                }
+                u16_acc += ch.len_utf16();
+            }
+            return byte_off + clean_line.len();
+        }
+        byte_off += raw_line.len() + 1; // +1 for '\n'
+    }
+    text.len()
+}
+
+fn line_preview_at(text: &str, line_1based: u32) -> String {
+    let idx = line_1based.saturating_sub(1) as usize;
+    text.split('\n')
+        .nth(idx)
+        .map(|l| l.strip_suffix('\r').unwrap_or(l).trim().to_owned())
+        .unwrap_or_default()
+}
+
+fn collect_cds_sig_tokens(
+    node: &abap_cloud_syntax::cds::SyntaxNode,
+) -> Vec<abap_cloud_syntax::cds::SyntaxToken> {
+    node.descendants_with_tokens()
+        .filter_map(|e| match e {
+            NodeOrToken::Token(t) if !t.kind().is_trivia() => Some(t),
+            _ => None,
+        })
+        .collect()
+}
+
+fn first_cds_child_name(
+    node: &abap_cloud_syntax::cds::SyntaxNode,
+    kind: CK,
+) -> Option<(String, Span)> {
+    let child = node.children().find(|c| c.kind() == kind)?;
+    let tok = child.descendants_with_tokens().find_map(|e| match e {
+        NodeOrToken::Token(t) if matches!(t.kind(), CK::Ident | CK::Keyword) => Some(t),
+        _ => None,
+    })?;
+    let r = tok.text_range();
+    Some((
+        tok.text().to_ascii_uppercase(),
+        Span::new(r.start().into(), r.end().into()),
+    ))
+}
+
+fn collect_abap_sig_tokens(
+    node: &abap_cloud_syntax::abap::SyntaxNode,
+) -> Vec<abap_cloud_syntax::abap::SyntaxToken> {
+    node.descendants_with_tokens()
+        .filter_map(|e| match e {
+            NodeOrToken::Token(t) if !t.kind().is_trivia() => Some(t),
+            _ => None,
+        })
+        .collect()
+}
+
+fn direct_or_body_statements(
+    container: &abap_cloud_syntax::abap::SyntaxNode,
+) -> Vec<abap_cloud_syntax::abap::SyntaxNode> {
+    let mut out = Vec::new();
+    for child in container.children() {
+        if child.kind() == AK::Body {
+            for stmt in child.children() {
+                if stmt.kind() == AK::ChainStmt || stmt.kind().is_statement() {
+                    out.push(stmt);
+                }
+            }
+        } else if child.kind() == AK::ChainStmt || child.kind().is_statement() {
+            out.push(child);
+        }
+    }
+    out
+}
+
+fn extract_header_name(
+    block: &abap_cloud_syntax::abap::SyntaxNode,
+    stmt_kind: AK,
+    kw_upper: &str,
+) -> Option<(String, Span)> {
+    let stmt = block.children().find(|c| c.kind() == stmt_kind)?;
+    let tokens = collect_abap_sig_tokens(&stmt);
+    let mut iter = tokens.iter();
+    while let Some(t) = iter.next() {
+        if t.text().eq_ignore_ascii_case(kw_upper)
+            && let Some(name_tok) = iter.next()
+            && matches!(name_tok.kind(), AK::Ident | AK::Word)
+        {
+            let r = name_tok.text_range();
+            return Some((
+                name_tok.text().to_ascii_uppercase(),
+                Span::new(r.start().into(), r.end().into()),
+            ));
+        }
+    }
+    None
+}
+
+fn extract_method_impl_name(
+    method_block: &abap_cloud_syntax::abap::SyntaxNode,
+) -> Option<(String, Span)> {
+    let stmt = method_block
+        .children()
+        .find(|c| c.kind() == AK::MethodStmt)?;
+    let tokens = collect_abap_sig_tokens(&stmt);
+    let mut i = 0;
+    while i < tokens.len() {
+        if tokens[i].text().eq_ignore_ascii_case("METHOD") && i + 1 < tokens.len() {
+            let first = &tokens[i + 1];
+            if !matches!(first.kind(), AK::Ident | AK::Word | AK::Keyword) {
+                return None;
+            }
+            if i + 3 < tokens.len()
+                && tokens[i + 2].kind() == AK::Selector
+                && tokens[i + 2].text() == "~"
+            {
+                let second = &tokens[i + 3];
+                let name = format!(
+                    "{}~{}",
+                    first.text().to_ascii_uppercase(),
+                    second.text().to_ascii_uppercase()
+                );
+                let span = Span::new(
+                    first.text_range().start().into(),
+                    second.text_range().end().into(),
+                );
+                return Some((name, span));
+            }
+            let r = first.text_range();
+            return Some((
+                first.text().to_ascii_uppercase(),
+                Span::new(r.start().into(), r.end().into()),
+            ));
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Split tokens following a statement keyword (e.g. `DATA`, `METHODS`, `TYPES`) into
+/// individual entries, handling both single statements and `:` / `,` chained statements.
+fn split_chain_entries(
+    tokens: &[abap_cloud_syntax::abap::SyntaxToken],
+) -> Vec<&[abap_cloud_syntax::abap::SyntaxToken]> {
+    let slice = if tokens.first().is_some_and(|t| t.kind() == AK::Colon) {
+        &tokens[1..]
+    } else {
+        tokens
+    };
+    let slice = if slice.last().is_some_and(|t| t.kind() == AK::Period) {
+        &slice[..slice.len() - 1]
+    } else {
+        slice
+    };
+    if !tokens.first().is_some_and(|t| t.kind() == AK::Colon) {
+        return if slice.is_empty() {
+            Vec::new()
+        } else {
+            vec![slice]
+        };
+    }
+
+    let mut entries = Vec::new();
+    let mut start = 0usize;
+    let mut paren = 0i32;
+    let mut bracket = 0i32;
+    for (i, t) in slice.iter().enumerate() {
+        match t.kind() {
+            AK::LParen => paren += 1,
+            AK::RParen => paren = (paren - 1).max(0),
+            AK::LBracket => bracket += 1,
+            AK::RBracket => bracket = (bracket - 1).max(0),
+            AK::Comma if paren == 0 && bracket == 0 => {
+                if start < i {
+                    entries.push(&slice[start..i]);
+                }
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    if start < slice.len() {
+        entries.push(&slice[start..]);
+    }
+    entries
+}
+
+fn parse_method_decl_entry(
+    owner: &str,
+    file_name: &str,
+    tokens: &[abap_cloud_syntax::abap::SyntaxToken],
+) -> Option<MethodDeclInfo> {
+    let first = tokens.first()?;
+    if !matches!(first.kind(), AK::Ident | AK::Word | AK::Keyword) {
+        return None;
+    }
+    let (name, name_span, mut i) =
+        if tokens.len() >= 3 && tokens[1].kind() == AK::Selector && tokens[1].text() == "~" {
+            let n = format!(
+                "{}~{}",
+                first.text().to_ascii_uppercase(),
+                tokens[2].text().to_ascii_uppercase()
+            );
+            let sp = Span::new(
+                first.text_range().start().into(),
+                tokens[2].text_range().end().into(),
+            );
+            (n, sp, 3usize)
+        } else {
+            let r = first.text_range();
+            (
+                first.text().to_ascii_uppercase(),
+                Span::new(r.start().into(), r.end().into()),
+                1usize,
+            )
+        };
+
+    let mut params = Vec::new();
+    let mut cur_kind: Option<&'static str> = None;
+
+    while i < tokens.len() {
+        let up = tokens[i].text().to_ascii_uppercase();
+        match up.as_str() {
+            "IMPORTING" => {
+                cur_kind = Some("IMPORTING");
+                i += 1;
+                continue;
+            }
+            "EXPORTING" => {
+                cur_kind = Some("EXPORTING");
+                i += 1;
+                continue;
+            }
+            "CHANGING" => {
+                cur_kind = Some("CHANGING");
+                i += 1;
+                continue;
+            }
+            "RETURNING" => {
+                cur_kind = Some("RETURNING");
+                i += 1;
+                continue;
+            }
+            "RAISING" | "EXCEPTIONS" => {
+                break;
+            }
+            "VALUE" | "REFERENCE" if cur_kind.is_some() => {
+                if i + 3 < tokens.len()
+                    && tokens[i + 1].kind() == AK::LParen
+                    && tokens[i + 3].kind() == AK::RParen
+                {
+                    let ptok = &tokens[i + 2];
+                    let pr = ptok.text_range();
+                    params.push(ParamDeclInfo {
+                        name: ptok.text().to_ascii_uppercase(),
+                        span: Span::new(pr.start().into(), pr.end().into()),
+                        kind_label: cur_kind.unwrap_or("IMPORTING"),
+                    });
+                    i += 4;
+                    continue;
+                }
+            }
+            "RESULT" | "FAILED" | "REPORTED" | "MAPPED" | "LINK"
+                if cur_kind.is_some()
+                    && i + 1 < tokens.len()
+                    && matches!(tokens[i + 1].kind(), AK::Ident | AK::Word) =>
+            {
+                let ptok = &tokens[i + 1];
+                let pr = ptok.text_range();
+                params.push(ParamDeclInfo {
+                    name: ptok.text().to_ascii_uppercase(),
+                    span: Span::new(pr.start().into(), pr.end().into()),
+                    kind_label: if up == "RESULT" { "RESULT" } else { "CHANGING" },
+                });
+                i += 2;
+                continue;
+            }
+            _ => {}
+        }
+
+        if let Some(pk) = cur_kind
+            && matches!(tokens[i].kind(), AK::Ident | AK::Word)
+            && !is_method_param_clause_kw(&up)
+        {
+            let next_up = tokens
+                .get(i + 1)
+                .map(|t| t.text().to_ascii_uppercase())
+                .unwrap_or_default();
+            let prev_up = i
+                .checked_sub(1)
+                .and_then(|p| tokens.get(p))
+                .map(|t| t.text().to_ascii_uppercase())
+                .unwrap_or_default();
+            let prev_is_type_or_sel = matches!(
+                prev_up.as_str(),
+                "TYPE" | "LIKE" | "OF" | "TO" | "DEFAULT" | "FOR" | "~" | "=>" | "KEY"
+            );
+            if !prev_is_type_or_sel && matches!(next_up.as_str(), "TYPE" | "LIKE" | "FOR") {
+                let pr = tokens[i].text_range();
+                params.push(ParamDeclInfo {
+                    name: up,
+                    span: Span::new(pr.start().into(), pr.end().into()),
+                    kind_label: pk,
+                });
+            }
+        }
+        i += 1;
+    }
+
+    Some(MethodDeclInfo {
+        owner: owner.to_owned(),
+        name,
+        file: file_name.to_owned(),
+        span: name_span,
+        params,
+    })
+}
+
+fn is_method_param_clause_kw(up: &str) -> bool {
+    matches!(
+        up,
+        "PREFERRED"
+            | "PARAMETER"
+            | "OPTIONAL"
+            | "DEFAULT"
+            | "TYPE"
+            | "LIKE"
+            | "REF"
+            | "TO"
+            | "TABLE"
+            | "OF"
+            | "STANDARD"
+            | "SORTED"
+            | "HASHED"
+            | "ANY"
+            | "INDEX"
+            | "WITH"
+            | "EMPTY"
+            | "UNIQUE"
+            | "NON"
+            | "KEY"
+            | "LENGTH"
+            | "DECIMALS"
+            | "LINE"
+            | "FOR"
+            | "ACTION"
+            | "MODIFY"
+            | "READ"
+            | "UPDATE"
+            | "CREATE"
+            | "DELETE"
+            | "LOCK"
+            | "FEATURES"
+            | "AUTHORIZATION"
+            | "PRECHECK"
+            | "EVENT"
+            | "TESTING"
+            | "REDEFINITION"
+            | "ABSTRACT"
+            | "FINAL"
+    )
+}
+
+fn index_data_or_type_entry(
+    owner: &str,
+    file_name: &str,
+    decl_kind: &'static str,
+    tokens: &[abap_cloud_syntax::abap::SyntaxToken],
+    struct_stack: &mut Vec<String>,
+    member_decls: &mut Vec<MemberDeclInfo>,
+    struct_fields: &mut Vec<StructFieldDeclInfo>,
+) {
+    if tokens.is_empty() {
+        return;
+    }
+    let first_up = tokens[0].text().to_ascii_uppercase();
+    if first_up == "BEGIN"
+        && tokens
+            .get(1)
+            .is_some_and(|t| t.text().eq_ignore_ascii_case("OF"))
+        && let Some(name_tok) = tokens.get(2)
+    {
+        let sname = name_tok.text().to_ascii_uppercase();
+        let r = name_tok.text_range();
+        let sp = Span::new(r.start().into(), r.end().into());
+        if let Some(parent) = struct_stack.last() {
+            struct_fields.push(StructFieldDeclInfo {
+                struct_name: parent.clone(),
+                field_name: sname.clone(),
+                file: file_name.to_owned(),
+                span: sp,
+            });
+        } else {
+            member_decls.push(MemberDeclInfo {
+                owner: owner.to_owned(),
+                name: sname.clone(),
+                kind: decl_kind,
+                file: file_name.to_owned(),
+                span: sp,
+                detail: Some(format!("BEGIN OF {}", sname.to_ascii_lowercase())),
+            });
+        }
+        struct_stack.push(sname);
+        return;
+    }
+    if first_up == "END"
+        && tokens
+            .get(1)
+            .is_some_and(|t| t.text().eq_ignore_ascii_case("OF"))
+    {
+        struct_stack.pop();
+        return;
+    }
+    if first_up == "INCLUDE" {
+        return;
+    }
+
+    let name_tok = &tokens[0];
+    if !matches!(name_tok.kind(), AK::Ident | AK::Word | AK::Keyword) {
+        return;
+    }
+    let name = name_tok.text().to_ascii_uppercase();
+    let r = name_tok.text_range();
+    let sp = Span::new(r.start().into(), r.end().into());
+
+    if let Some(parent) = struct_stack.last() {
+        struct_fields.push(StructFieldDeclInfo {
+            struct_name: parent.clone(),
+            field_name: name,
+            file: file_name.to_owned(),
+            span: sp,
+        });
+    } else {
+        member_decls.push(MemberDeclInfo {
+            owner: owner.to_owned(),
+            name,
+            kind: decl_kind,
+            file: file_name.to_owned(),
+            span: sp,
+            detail: None,
+        });
+    }
+}
+
+/// Extract all local variable / inline `DATA(...)` / `FINAL(...)` / `FIELD-SYMBOL(<...>)` / `TYPES` / `FOR` / `LET` / `INIT` declarations inside a method (or scratchpad file).
+fn collect_local_declarations(
+    scope_node: &abap_cloud_syntax::abap::SyntaxNode,
+) -> Vec<LocalDeclInfo> {
+    let mut locals: Vec<LocalDeclInfo> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+
+    let mut push_local = |name: String, kind: &'static str, span: Span, detail: Option<String>| {
+        if seen.insert(name.clone()) {
+            locals.push(LocalDeclInfo {
+                name,
+                kind,
+                span,
+                detail,
+            });
+        }
+    };
+
+    // 1. Explicit DATA / CONSTANTS / STATICS / FIELD-SYMBOLS / TYPES statements
+    let mut struct_depth = 0usize;
+    for node in scope_node.descendants() {
+        if !matches!(
+            node.kind(),
+            AK::DataStmt
+                | AK::ConstantsStmt
+                | AK::StaticsStmt
+                | AK::FieldSymbolStmt
+                | AK::TypesStmt
+                | AK::ChainStmt
+        ) {
+            continue;
+        }
+        // Skip statements inside nested Class/Interface blocks when scope is SourceFile
+        if scope_node.kind() == AK::SourceFile
+            && node.ancestors().skip(1).any(|a| {
+                matches!(
+                    a.kind(),
+                    AK::ClassDefinitionBlock | AK::ClassImplementationBlock | AK::InterfaceBlock
+                )
+            })
+        {
+            continue;
+        }
+        let tokens = collect_abap_sig_tokens(&node);
+        let Some(first) = tokens.first() else {
+            continue;
+        };
+        let head = first.text().to_ascii_uppercase();
+        let (decl_kind, kw_skip) = match head.as_str() {
+            "DATA" | "STATICS" => ("variable", 1usize),
+            "CONSTANTS" => ("constant", 1usize),
+            "TYPES" => ("type", 1usize),
+            "FIELD-SYMBOLS" => ("variable", 1usize),
+            "FIELD"
+                if tokens.get(1).is_some_and(|t| t.kind() == AK::Dash)
+                    && tokens
+                        .get(2)
+                        .is_some_and(|t| t.text().eq_ignore_ascii_case("SYMBOLS")) =>
+            {
+                ("variable", 3usize)
+            }
+            _ => continue,
+        };
+        for entry in split_chain_entries(&tokens[kw_skip..]) {
+            if entry.is_empty() {
+                continue;
+            }
+            let e0 = entry[0].text().to_ascii_uppercase();
+            if e0 == "BEGIN"
+                && entry
+                    .get(1)
+                    .is_some_and(|t| t.text().eq_ignore_ascii_case("OF"))
+                && let Some(nt) = entry.get(2)
+            {
+                if struct_depth == 0 {
+                    let r = nt.text_range();
+                    push_local(
+                        nt.text().to_ascii_uppercase(),
+                        decl_kind,
+                        Span::new(r.start().into(), r.end().into()),
+                        Some(format!("local {decl_kind}")),
+                    );
+                }
+                struct_depth += 1;
+                continue;
+            }
+            if e0 == "END"
+                && entry
+                    .get(1)
+                    .is_some_and(|t| t.text().eq_ignore_ascii_case("OF"))
+            {
+                struct_depth = struct_depth.saturating_sub(1);
+                continue;
+            }
+            if struct_depth > 0 || e0 == "INCLUDE" {
+                continue;
+            }
+            let r = entry[0].text_range();
+            push_local(
+                e0,
+                decl_kind,
+                Span::new(r.start().into(), r.end().into()),
+                Some(format!("local {decl_kind}")),
+            );
+        }
+    }
+
+    // 2. Inline declarations: DATA(x), FINAL(x), FIELD-SYMBOL(<fs>), FOR x IN/=, LET x =, INIT x =
+    let all_tokens = collect_abap_sig_tokens(scope_node);
+    let mut i = 0usize;
+    while i < all_tokens.len() {
+        let up = all_tokens[i].text().to_ascii_uppercase();
+
+        // DATA(var) or FINAL(var)
+        if (up == "DATA" || up == "FINAL")
+            && i + 3 < all_tokens.len()
+            && all_tokens[i + 1].kind() == AK::LParen
+            && all_tokens[i + 3].kind() == AK::RParen
+            && matches!(all_tokens[i + 2].kind(), AK::Ident | AK::Word | AK::Keyword)
+        {
+            let vtok = &all_tokens[i + 2];
+            let r = vtok.text_range();
+            let detail = if up == "FINAL" {
+                Some("inline FINAL(...)".into())
+            } else {
+                Some("inline DATA(...)".into())
+            };
+            push_local(
+                vtok.text().to_ascii_uppercase(),
+                "variable",
+                Span::new(r.start().into(), r.end().into()),
+                detail,
+            );
+            i += 4;
+            continue;
+        }
+
+        // FIELD-SYMBOL(<fs>) -> `FIELD` `-` `SYMBOL` `(` `<fs>` `)`
+        if up == "FIELD"
+            && i + 5 < all_tokens.len()
+            && all_tokens[i + 1].kind() == AK::Dash
+            && all_tokens[i + 2].text().eq_ignore_ascii_case("SYMBOL")
+            && all_tokens[i + 3].kind() == AK::LParen
+            && all_tokens[i + 5].kind() == AK::RParen
+        {
+            let vtok = &all_tokens[i + 4];
+            let r = vtok.text_range();
+            push_local(
+                vtok.text().to_ascii_uppercase(),
+                "variable",
+                Span::new(r.start().into(), r.end().into()),
+                Some("inline FIELD-SYMBOL(...)".into()),
+            );
+            i += 6;
+            continue;
+        }
+
+        // Constructor expression bindings: `FOR x IN ...`, `FOR x = ...`, `INIT x = ...`, `LET x = ...`
+        if matches!(up.as_str(), "FOR" | "INIT" | "LET")
+            && i + 2 < all_tokens.len()
+            && matches!(all_tokens[i + 1].kind(), AK::Ident | AK::Word)
+        {
+            let next_txt = all_tokens[i + 2].text().to_ascii_uppercase();
+            if next_txt == "IN" || next_txt == "=" {
+                let vtok = &all_tokens[i + 1];
+                let r = vtok.text_range();
+                push_local(
+                    vtok.text().to_ascii_uppercase(),
+                    "variable",
+                    Span::new(r.start().into(), r.end().into()),
+                    Some(format!("{up} expression variable")),
+                );
+                i += 2;
+                continue;
+            }
+        }
+
+        i += 1;
+    }
+
+    locals
+}
+
+#[derive(Debug, Clone)]
+enum NavTokenContext {
+    InstanceMember {
+        receiver_before_byte: usize,
+    },
+    StaticMember {
+        owner: String,
+    },
+    InterfaceMember {
+        interface_name: String,
+        receiver_before_byte: Option<usize>,
+    },
+    StructField {
+        base_before_byte: usize,
+    },
+    Bare {
+        followed_by_lparen: bool,
+        followed_by_tilde: bool,
+    },
+}
+
+#[derive(Debug, Clone)]
+struct CursorAbapToken {
+    text_upper: String,
+    context: NavTokenContext,
+    enclosing_class: Option<String>,
+    enclosing_method: Option<String>,
+    enclosing_method_block: Option<abap_cloud_syntax::abap::SyntaxNode>,
+    in_method_decl_header: Option<(String, String)>, // (owner, method_name) if inside METHODS ...
+    in_method_impl_header: bool,
+    in_class_impl_header: bool,
+}
+
+fn find_abap_token_at(
+    root: &abap_cloud_syntax::abap::SyntaxNode,
+    byte_pos: usize,
+) -> Option<abap_cloud_syntax::abap::SyntaxToken> {
+    let mut best_exact: Option<abap_cloud_syntax::abap::SyntaxToken> = None;
+    let mut best_touch_end: Option<abap_cloud_syntax::abap::SyntaxToken> = None;
+
+    for elem in root.descendants_with_tokens() {
+        let NodeOrToken::Token(tok) = elem else {
+            continue;
+        };
+        let s: usize = tok.text_range().start().into();
+        let e: usize = tok.text_range().end().into();
+        if s <= byte_pos && byte_pos < e {
+            best_exact = Some(tok);
+            break;
+        }
+        if e == byte_pos && matches!(tok.kind(), AK::Ident | AK::Word | AK::Keyword) {
+            best_touch_end = Some(tok);
+        }
+    }
+
+    if let Some(tok) = best_exact {
+        if matches!(tok.kind(), AK::Ident | AK::Word | AK::Keyword) {
+            return Some(tok);
+        }
+        // Reject comments and string literals outright (don't fall back to touching ident!)
+        if is_comment_or_string_abap(tok.kind()) {
+            return None;
+        }
+        // Cursor right after an identifier before `(`, `)`, `.`, `,`, whitespace, `->`, etc.
+        if let Some(prev_id) = best_touch_end {
+            return Some(prev_id);
+        }
+        return None;
+    }
+
+    best_touch_end
+}
+
+fn is_comment_or_string_abap(kind: AK) -> bool {
+    matches!(
+        kind,
+        AK::StarComment
+            | AK::QuoteComment
+            | AK::DocComment
+            | AK::PseudoComment
+            | AK::CharLiteral
+            | AK::StringLiteral
+            | AK::TemplateFull
+            | AK::TemplateHead
+            | AK::TemplateMiddle
+            | AK::TemplateTail
+    )
+}
+
+fn is_structural_abap_keyword(up: &str) -> bool {
+    matches!(
+        up,
+        "CLASS"
+            | "ENDCLASS"
+            | "INTERFACE"
+            | "ENDINTERFACE"
+            | "DEFINITION"
+            | "IMPLEMENTATION"
+            | "PUBLIC"
+            | "PROTECTED"
+            | "PRIVATE"
+            | "SECTION"
+            | "METHODS"
+            | "CLASS-METHODS"
+            | "METHOD"
+            | "ENDMETHOD"
+            | "INTERFACES"
+            | "ALIASES"
+            | "INHERITING"
+            | "CREATE"
+            | "FINAL"
+            | "ABSTRACT"
+            | "TESTING"
+            | "DATA"
+            | "CLASS-DATA"
+            | "CONSTANTS"
+            | "TYPES"
+            | "STATICS"
+            | "FIELD-SYMBOLS"
+            | "TYPE"
+            | "LIKE"
+            | "REF"
+            | "TO"
+            | "TABLE"
+            | "OF"
+            | "STANDARD"
+            | "SORTED"
+            | "HASHED"
+            | "WITH"
+            | "EMPTY"
+            | "UNIQUE"
+            | "KEY"
+            | "VALUE"
+            | "REFERENCE"
+            | "IMPORTING"
+            | "EXPORTING"
+            | "CHANGING"
+            | "RETURNING"
+            | "RAISING"
+            | "OPTIONAL"
+            | "DEFAULT"
+            | "IF"
+            | "ELSEIF"
+            | "ELSE"
+            | "ENDIF"
+            | "CASE"
+            | "WHEN"
+            | "OTHERS"
+            | "ENDCASE"
+            | "LOOP"
+            | "AT"
+            | "ENDLOOP"
+            | "DO"
+            | "TIMES"
+            | "ENDDO"
+            | "WHILE"
+            | "ENDWHILE"
+            | "TRY"
+            | "CATCH"
+            | "CLEANUP"
+            | "ENDTRY"
+            | "RETURN"
+            | "EXIT"
+            | "CONTINUE"
+            | "CHECK"
+            | "CLEAR"
+            | "APPEND"
+            | "INSERT"
+            | "MODIFY"
+            | "DELETE"
+            | "READ"
+            | "SORT"
+            | "SELECT"
+            | "FROM"
+            | "FIELDS"
+            | "WHERE"
+            | "INTO"
+            | "ORDER"
+            | "BY"
+            | "GROUP"
+            | "HAVING"
+            | "UP"
+            | "ROWS"
+            | "SINGLE"
+            | "JOIN"
+            | "INNER"
+            | "LEFT"
+            | "OUTER"
+            | "ON"
+            | "AS"
+            | "AND"
+            | "OR"
+            | "NOT"
+            | "IS"
+            | "INITIAL"
+            | "BOUND"
+            | "ASSIGNED"
+            | "NEW"
+            | "CONV"
+            | "COND"
+            | "SWITCH"
+            | "REDUCE"
+            | "FILTER"
+            | "CORRESPONDING"
+            | "CAST"
+            | "EXACT"
+            | "LET"
+            | "INIT"
+            | "NEXT"
+            | "FOR"
+            | "IN"
+            | "THEN"
+            | "ENTITIES"
+            | "ENTITY"
+            | "LOCAL"
+            | "MODE"
+            | "COMMIT"
+            | "ROLLBACK"
+            | "RAISE"
+            | "EXCEPTION"
+            | "ASSIGN"
+            | "ASSIGNING"
+            | "UNASSIGN"
+            | "BEGIN"
+            | "END"
+            | "LENGTH"
+            | "DECIMALS"
+    )
+}
+
+fn inspect_abap_cursor_token(
+    root: &abap_cloud_syntax::abap::SyntaxNode,
+    byte_pos: usize,
+) -> Option<CursorAbapToken> {
+    let tok = find_abap_token_at(root, byte_pos)?;
+    let up = tok.text().to_ascii_uppercase();
+    let r = tok.text_range();
+    let span = Span::new(r.start().into(), r.end().into());
+
+    // Determine selector context from immediate adjacent tokens (no trivia skipped for selectors).
+    let prev_imm = tok.prev_token();
+    let next_imm = tok.next_token();
+
+    let context = if let Some(ref pt) = prev_imm
+        && pt.kind() == AK::Selector
+        && pt.text() == "~"
+        && let Some(intf_tok) = pt.prev_token()
+        && matches!(intf_tok.kind(), AK::Ident | AK::Word | AK::Keyword)
+    {
+        let receiver_before_byte = intf_tok.prev_token().and_then(|before_intf| {
+            if before_intf.kind() == AK::Selector && before_intf.text() == "->" {
+                Some(usize::from(before_intf.text_range().start()))
+            } else {
+                None
+            }
+        });
+        NavTokenContext::InterfaceMember {
+            interface_name: intf_tok.text().to_ascii_uppercase(),
+            receiver_before_byte,
+        }
+    } else if let Some(ref pt) = prev_imm
+        && pt.kind() == AK::Selector
+        && pt.text() == "->"
+    {
+        NavTokenContext::InstanceMember {
+            receiver_before_byte: pt.text_range().start().into(),
+        }
+    } else if let Some(ref pt) = prev_imm
+        && pt.kind() == AK::Selector
+        && pt.text() == "=>"
+        && let Some(cls_tok) = pt.prev_token()
+    {
+        NavTokenContext::StaticMember {
+            owner: cls_tok.text().to_ascii_uppercase(),
+        }
+    } else if let Some(ref pt) = prev_imm
+        && pt.kind() == AK::Dash
+        && pt
+            .prev_token()
+            .is_some_and(|before_dash| !before_dash.kind().is_trivia())
+    {
+        NavTokenContext::StructField {
+            base_before_byte: pt.text_range().start().into(),
+        }
+    } else {
+        NavTokenContext::Bare {
+            followed_by_lparen: next_imm.as_ref().is_some_and(|n| n.kind() == AK::LParen),
+            followed_by_tilde: next_imm
+                .as_ref()
+                .is_some_and(|n| n.kind() == AK::Selector && n.text() == "~"),
+        }
+    };
+
+    // If token is a pure structural keyword in bare position (not after -> / => / ~ / -), skip it!
+    if tok.kind() == AK::Keyword
+        && matches!(context, NavTokenContext::Bare { .. })
+        && is_structural_abap_keyword(&up)
+    {
+        return None;
+    }
+
+    // Find enclosing class / interface / method block from CST ancestors.
+    let mut enclosing_class = None;
+    let mut enclosing_method = None;
+    let mut enclosing_method_block = None;
+    let mut in_method_decl_header = None;
+    let mut in_method_impl_header = false;
+    let mut in_class_impl_header = false;
+
+    for anc in tok.parent_ancestors() {
+        match anc.kind() {
+            AK::MethodStmt => {
+                in_method_impl_header = true;
+            }
+            AK::ClassImplementationStmt => {
+                in_class_impl_header = true;
+            }
+            AK::MethodBlock if enclosing_method_block.is_none() => {
+                enclosing_method = extract_method_impl_name(&anc).map(|(n, _)| n);
+                enclosing_method_block = Some(anc);
+            }
+            AK::ClassImplementationBlock if enclosing_class.is_none() => {
+                enclosing_class =
+                    extract_header_name(&anc, AK::ClassImplementationStmt, "CLASS").map(|(n, _)| n);
+            }
+            AK::ClassDefinitionBlock if enclosing_class.is_none() => {
+                enclosing_class =
+                    extract_header_name(&anc, AK::ClassDefinitionStmt, "CLASS").map(|(n, _)| n);
+            }
+            AK::InterfaceBlock if enclosing_class.is_none() => {
+                enclosing_class =
+                    extract_header_name(&anc, AK::InterfaceStmt, "INTERFACE").map(|(n, _)| n);
+            }
+            _ => {}
+        }
+    }
+
+    // Check if cursor is inside a `METHODS` / `CLASS-METHODS` statement (for param/method F3/Where-Used).
+    if let Some(ref owner) = enclosing_class {
+        for anc in tok.parent_ancestors() {
+            if matches!(
+                anc.kind(),
+                AK::MethodsStmt | AK::ClassMethodsStmt | AK::ChainStmt
+            ) {
+                let stoks = collect_abap_sig_tokens(&anc);
+                if stoks.first().is_some_and(|t| {
+                    t.text().eq_ignore_ascii_case("METHODS")
+                        || t.text().eq_ignore_ascii_case("CLASS-METHODS")
+                }) {
+                    for entry in split_chain_entries(&stoks[1..]) {
+                        let e_start: u32 =
+                            entry.first().map_or(0, |t| t.text_range().start().into());
+                        let e_end: u32 = entry.last().map_or(0, |t| t.text_range().end().into());
+                        if span.start >= e_start
+                            && span.end <= e_end
+                            && let Some(md) = parse_method_decl_entry(owner, "", entry)
+                        {
+                            in_method_decl_header = Some((owner.clone(), md.name));
+                            break;
+                        }
+                    }
+                }
+                break;
+            }
+        }
+    }
+
+    Some(CursorAbapToken {
+        text_upper: up,
+        context,
+        enclosing_class,
+        enclosing_method,
+        enclosing_method_block,
+        in_method_decl_header,
+        in_method_impl_header,
+        in_class_impl_header,
+    })
+}
+
+fn find_cds_token_at(
+    root: &abap_cloud_syntax::cds::SyntaxNode,
+    byte_pos: usize,
+) -> Option<(String, Span)> {
+    let mut best_exact: Option<abap_cloud_syntax::cds::SyntaxToken> = None;
+    let mut best_touch: Option<abap_cloud_syntax::cds::SyntaxToken> = None;
+    for elem in root.descendants_with_tokens() {
+        let NodeOrToken::Token(tok) = elem else {
+            continue;
+        };
+        let s: usize = tok.text_range().start().into();
+        let e: usize = tok.text_range().end().into();
+        if s <= byte_pos && byte_pos < e {
+            best_exact = Some(tok);
+            break;
+        }
+        if e == byte_pos && tok.kind() == CK::Ident {
+            best_touch = Some(tok);
+        }
+    }
+    let chosen = if let Some(tok) = best_exact {
+        if tok.kind() == CK::Ident {
+            tok
+        } else if matches!(tok.kind(), CK::LineComment | CK::BlockComment | CK::String) {
+            return None;
+        } else {
+            best_touch?
+        }
+    } else {
+        best_touch?
+    };
+    let r = chosen.text_range();
+    Some((
+        chosen.text().to_ascii_uppercase(),
+        Span::new(r.start().into(), r.end().into()),
+    ))
+}
+
+fn build_method_env_exact(
+    ws: &HirWorkspace,
+    active_file: &str,
+    cursor_byte: u32,
+    enclosing_class: Option<&str>,
+    enclosing_method: Option<&str>,
+) -> MethodEnv {
+    if let (Some(cn), Some(mn)) = (enclosing_class, enclosing_method)
+        && let Some(cls) = ws.classes.iter().find(|c| c.name == cn)
+        && let Some(m) = cls.methods.iter().find(|m| m.sig.name == mn)
+    {
+        return build_method_env_for_pair(ws, cls, m);
+    }
+    build_method_env(ws, active_file, cursor_byte)
+}
+
+fn build_method_env_for_pair(ws: &HirWorkspace, cls: &HirClass, method: &HirMethod) -> MethodEnv {
+    let mut symbols = HashMap::new();
+    let mut local_types = ws.global_types.clone();
+
+    symbols.insert(
+        "SY".into(),
+        SymbolEntry {
+            name: "sy".into(),
+            category: "system structure",
+            ty: build_syst_type(),
+            doc: None,
+        },
+    );
+
+    for (k, v) in &cls.types {
+        local_types.insert(k.clone(), v.clone());
+    }
+
+    if cls.name != SCRATCHPAD_CLASS_NAME && !method.sig.is_static {
+        symbols.insert(
+            "ME".into(),
+            SymbolEntry {
+                name: "me".into(),
+                category: "self reference",
+                ty: AbapType::ObjRef(cls.name.clone()),
+                doc: None,
+            },
+        );
+        if let Some(sup) = &cls.superclass {
+            symbols.insert(
+                "SUPER".into(),
+                SymbolEntry {
+                    name: "super".into(),
+                    category: "super reference",
+                    ty: AbapType::ObjRef(sup.clone()),
+                    doc: None,
+                },
+            );
+        }
+    }
+
+    let mut cur_cls = Some(cls.name.clone());
+    while let Some(cname) = cur_cls.take() {
+        if let Some(cdef) = ws.classes.iter().find(|c| c.name == cname) {
+            for attr in &cdef.attributes {
+                symbols
+                    .entry(attr.name.clone())
+                    .or_insert_with(|| SymbolEntry {
+                        name: attr.name.to_ascii_lowercase(),
+                        category: if attr.is_constant {
+                            "constant"
+                        } else if attr.is_static {
+                            "static attribute"
+                        } else {
+                            "attribute"
+                        },
+                        ty: attr.ty.clone(),
+                        doc: None,
+                    });
+            }
+            cur_cls.clone_from(&cdef.superclass);
+        }
+    }
+
+    for p in &method.sig.params {
+        symbols.insert(
+            p.name.clone(),
+            SymbolEntry {
+                name: p.name.to_ascii_lowercase(),
+                category: "parameter",
+                ty: p.ty.clone(),
+                doc: None,
+            },
+        );
+    }
+
+    for loc_decl in &method.locals {
+        symbols.insert(
+            loc_decl.name.clone(),
+            SymbolEntry {
+                name: loc_decl.name.to_ascii_lowercase(),
+                category: "local variable",
+                ty: loc_decl.ty.clone(),
+                doc: None,
+            },
+        );
+    }
+
+    let mut env = MethodEnv {
+        current_class: cls.name.clone(),
+        symbols,
+        local_types,
+    };
+    infer_stmts_symbols(&method.body, ws, &mut env);
+    env
+}
+
+fn resolve_receiver_type_nav(
+    ws: &HirWorkspace,
+    env: &MethodEnv,
+    text: &str,
+    before_byte: usize,
+) -> AbapType {
+    let prefix = text[..before_byte.min(text.len())].trim_end();
+    if prefix.is_empty() {
+        return AbapType::Any;
+    }
+
+    // Handle constructor or method call ending with `)`: `NEW zcl( )`, `lo->get_b( )`, `zcl=>create( )`, `get_b( )`
+    if let Some(before_rparen) = prefix.strip_suffix(')')
+        && let Some(lparen_idx) = find_matching_lparen(before_rparen)
+    {
+        let before_lparen = prefix[..lparen_idx].trim_end();
+        let ident = extract_trailing_ident_nav(before_lparen);
+        if !ident.is_empty() {
+            let ident_start = before_lparen.len() - ident.len();
+            let before_ident = &before_lparen[..ident_start];
+            let before_ident_trim = before_ident.trim_end();
+            let up_before = before_ident_trim.to_ascii_uppercase();
+            if up_before.ends_with("NEW") || up_before.ends_with("CAST") {
+                let kw_len = if up_before.ends_with("CAST") { 4 } else { 3 };
+                let kw_start = before_ident_trim.len() - kw_len;
+                let kw_boundary = kw_start == 0
+                    || !before_ident_trim.as_bytes()[kw_start - 1].is_ascii_alphanumeric();
+                if kw_boundary {
+                    return AbapType::ObjRef(ident.to_ascii_uppercase());
+                }
+            }
+            if let Some(lhs_end) = before_ident.strip_suffix("->") {
+                if let AbapType::ObjRef(own) =
+                    resolve_receiver_type_nav(ws, env, text, lhs_end.len())
+                    && let Some(ret) = find_method_returning_type(ws, &own, &ident)
+                {
+                    return ret;
+                }
+            } else if let Some(lhs_end) = before_ident.strip_suffix("=>") {
+                let cls_name = extract_trailing_ident_nav(lhs_end).to_ascii_uppercase();
+                if !cls_name.is_empty()
+                    && let Some(ret) = find_method_returning_type(ws, &cls_name, &ident)
+                {
+                    return ret;
+                }
+            } else if let Some(ret) = find_method_returning_type(ws, &env.current_class, &ident) {
+                return ret;
+            }
+        }
+    }
+
+    // Handle `lo->attr` chained member access
+    let chain = extract_trailing_chain_nav(prefix);
+    if let Some((lhs_str, rhs_attr)) = chain.rsplit_once("->") {
+        let lhs_len = prefix.len() - rhs_attr.len() - 2;
+        if let AbapType::ObjRef(own) = resolve_receiver_type_nav(ws, env, text, lhs_len)
+            && let Some(aty) = find_class_attr_type(ws, &own, rhs_attr)
+        {
+            return aty;
+        }
+        let _ = lhs_str;
+    }
+
+    resolve_chain_type(&chain, env)
+}
+
+fn find_matching_lparen(before_rparen: &str) -> Option<usize> {
+    let mut depth = 1i32;
+    for (idx, b) in before_rparen.bytes().enumerate().rev() {
+        match b {
+            b')' => depth += 1,
+            b'(' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(idx);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn extract_trailing_ident_nav(before: &str) -> String {
+    let bytes = before.as_bytes();
+    let mut i = bytes.len();
+    while i > 0
+        && (bytes[i - 1].is_ascii_alphanumeric()
+            || matches!(bytes[i - 1], b'_' | b'/' | b'<' | b'>' | b'%'))
+    {
+        i -= 1;
+    }
+    before[i..].to_owned()
+}
+
+fn extract_trailing_chain_nav(before: &str) -> String {
+    let bytes = before.as_bytes();
+    let mut i = bytes.len();
+    let mut bracket_depth = 0i32;
+    let mut paren_depth = 0i32;
+    while i > 0 {
+        let b = bytes[i - 1];
+        match b {
+            b']' => bracket_depth += 1,
+            b'[' => {
+                if bracket_depth == 0 {
+                    break;
+                }
+                bracket_depth -= 1;
+            }
+            b')' => paren_depth += 1,
+            b'(' => {
+                if paren_depth == 0 {
+                    break;
+                }
+                paren_depth -= 1;
+            }
+            _ if bracket_depth > 0 || paren_depth > 0 => {}
+            _ if b.is_ascii_alphanumeric()
+                || matches!(b, b'_' | b'-' | b'<' | b'>' | b'~' | b'%' | b'/') => {}
+            _ => break,
+        }
+        i -= 1;
+    }
+    before[i..].trim().to_owned()
+}
+
+fn resolve_method_def(
+    ws: &HirWorkspace,
+    idx: &WorkspaceNavIndex,
+    files: &[SourceFileInput],
+    nominal: &str,
+    method_up: &str,
+) -> Option<(DefinitionLocation, String, String)> {
+    let nominal_up = nominal.to_ascii_uppercase();
+    let m_up = method_up.to_ascii_uppercase();
+
+    // 1. Interface target -> METHODS / CLASS-METHODS declaration (walking interface aliases)
+    if let Some(intf) = ws.interfaces.iter().find(|i| i.name == nominal_up) {
+        let target_short = m_up.rsplit_once('~').map_or(m_up.as_str(), |(_, r)| r);
+        if let Some(decl) = idx
+            .method_decls
+            .iter()
+            .find(|d| d.owner == intf.name && d.name == target_short)
+        {
+            let detail = intf
+                .methods
+                .iter()
+                .find(|m| m.name == target_short)
+                .map(format_method_sig);
+            return Some((
+                idx.make_def_loc(
+                    &decl.file,
+                    decl.name.clone(),
+                    "method",
+                    decl.span,
+                    detail,
+                    files,
+                ),
+                intf.name.clone(),
+                decl.name.clone(),
+            ));
+        }
+        if let Some(aliased) = intf.aliases.get(target_short)
+            && let Some((sub_intf, sub_m)) = aliased.split_once('~')
+        {
+            return resolve_method_def(ws, idx, files, sub_intf, sub_m);
+        }
+        return None;
+    }
+
+    // 2. Class target -> walk class + superclass hierarchy + ALIASES + interfaces
+    let mut cur = Some(nominal_up);
+    let mut visited = HashSet::new();
+    while let Some(cname) = cur.take() {
+        if !visited.insert(cname.clone()) {
+            break;
+        }
+        let Some(cdef) = ws.classes.iter().find(|c| c.name == cname) else {
+            break;
+        };
+
+        // Candidate names in this class: raw name + resolved ALIASES target
+        let mut candidates = vec![m_up.clone()];
+        if let Some(aliased) = cdef.aliases.get(&m_up)
+            && !candidates.contains(aliased)
+        {
+            candidates.push(aliased.clone());
+        }
+
+        // 2a. Prefer exact `METHOD <name>.` implementation in this class
+        for cand in &candidates {
+            if let Some(imp) = idx
+                .method_impls
+                .iter()
+                .find(|im| im.owner == cname && im.name == *cand)
+            {
+                let detail = cdef
+                    .methods
+                    .iter()
+                    .find(|m| m.sig.name == imp.name)
+                    .map(|m| format_method_sig(&m.sig));
+                return Some((
+                    idx.make_def_loc(
+                        &imp.file,
+                        imp.name.clone(),
+                        "method",
+                        imp.name_span,
+                        detail,
+                        files,
+                    ),
+                    cname.clone(),
+                    imp.name.clone(),
+                ));
+            }
+        }
+
+        // Also match `METHOD <intf>~<m_up>.` if `m_up` is unqualified and implemented via interface
+        if !m_up.contains('~') {
+            for iname in &cdef.interfaces {
+                let qualified = format!("{iname}~{m_up}");
+                if let Some(imp) = idx
+                    .method_impls
+                    .iter()
+                    .find(|im| im.owner == cname && im.name == qualified)
+                {
+                    let detail = cdef
+                        .methods
+                        .iter()
+                        .find(|m| m.sig.name == imp.name)
+                        .map(|m| format_method_sig(&m.sig));
+                    return Some((
+                        idx.make_def_loc(
+                            &imp.file,
+                            imp.name.clone(),
+                            "method",
+                            imp.name_span,
+                            detail,
+                            files,
+                        ),
+                        cname.clone(),
+                        imp.name.clone(),
+                    ));
+                }
+            }
+        }
+
+        // 2b. Abstract / declaration-only `METHODS <name>.` in this class
+        for cand in &candidates {
+            if let Some(decl) = idx
+                .method_decls
+                .iter()
+                .find(|d| d.owner == cname && d.name == *cand)
+            {
+                let detail = cdef
+                    .methods
+                    .iter()
+                    .find(|m| m.sig.name == decl.name)
+                    .map(|m| format_method_sig(&m.sig));
+                return Some((
+                    idx.make_def_loc(
+                        &decl.file,
+                        decl.name.clone(),
+                        "method",
+                        decl.span,
+                        detail,
+                        files,
+                    ),
+                    cname.clone(),
+                    decl.name.clone(),
+                ));
+            }
+        }
+
+        // 2c. Alias pointing to an interface method declaration
+        for cand in &candidates {
+            if let Some((iname, short_m)) = cand.split_once('~')
+                && let Some(found) = resolve_method_def(ws, idx, files, iname, short_m)
+            {
+                return Some(found);
+            }
+        }
+
+        // 2d. Implemented interfaces on this class
+        for iname in &cdef.interfaces {
+            if let Some(found) = resolve_method_def(ws, idx, files, iname, &m_up) {
+                return Some(found);
+            }
+        }
+
+        cur.clone_from(&cdef.superclass);
+    }
+
+    None
+}
+
+fn resolve_member_def(
+    ws: &HirWorkspace,
+    idx: &WorkspaceNavIndex,
+    files: &[SourceFileInput],
+    nominal: &str,
+    member_up: &str,
+    allow_types: bool,
+) -> Option<(DefinitionLocation, String)> {
+    let nominal_up = nominal.to_ascii_uppercase();
+    let mem_up = member_up.to_ascii_uppercase();
+
+    // Check interface directly
+    if let Some(intf) = ws.interfaces.iter().find(|i| i.name == nominal_up) {
+        if let Some(decl) = idx
+            .member_decls
+            .iter()
+            .find(|d| d.owner == intf.name && d.name == mem_up && (allow_types || d.kind != "type"))
+        {
+            let detail = intf
+                .constants
+                .iter()
+                .find(|c| c.name == mem_up)
+                .map(|c| c.ty.label())
+                .or_else(|| intf.types.get(&mem_up).map(AbapType::label))
+                .or_else(|| decl.detail.clone());
+            return Some((
+                idx.make_def_loc(
+                    &decl.file,
+                    decl.name.clone(),
+                    decl.kind,
+                    decl.span,
+                    detail,
+                    files,
+                ),
+                intf.name.clone(),
+            ));
+        }
+        return None;
+    }
+
+    // Walk class + superclass + aliases + interfaces
+    let mut cur = Some(nominal_up);
+    let mut visited = HashSet::new();
+    while let Some(cname) = cur.take() {
+        if !visited.insert(cname.clone()) {
+            break;
+        }
+        let Some(cdef) = ws.classes.iter().find(|c| c.name == cname) else {
+            break;
+        };
+
+        if let Some(decl) = idx
+            .member_decls
+            .iter()
+            .find(|d| d.owner == cname && d.name == mem_up && (allow_types || d.kind != "type"))
+        {
+            let detail = cdef
+                .attributes
+                .iter()
+                .find(|a| a.name == mem_up)
+                .map(|a| a.ty.label())
+                .or_else(|| cdef.types.get(&mem_up).map(AbapType::label))
+                .or_else(|| decl.detail.clone());
+            return Some((
+                idx.make_def_loc(
+                    &decl.file,
+                    decl.name.clone(),
+                    decl.kind,
+                    decl.span,
+                    detail,
+                    files,
+                ),
+                cname,
+            ));
+        }
+
+        if let Some(aliased) = cdef.aliases.get(&mem_up)
+            && let Some((iname, short_m)) = aliased.split_once('~')
+            && let Some(found) = resolve_member_def(ws, idx, files, iname, short_m, allow_types)
+        {
+            return Some(found);
+        }
+
+        for iname in &cdef.interfaces {
+            if let Some(found) = resolve_member_def(ws, idx, files, iname, &mem_up, allow_types) {
+                return Some(found);
+            }
+        }
+
+        cur.clone_from(&cdef.superclass);
+    }
+
+    None
+}
+
+fn resolve_param_def(
+    ws: &HirWorkspace,
+    idx: &WorkspaceNavIndex,
+    files: &[SourceFileInput],
+    owner: &str,
+    method_name: &str,
+    param_up: &str,
+) -> Option<(DefinitionLocation, String, String)> {
+    let m_up = method_name.to_ascii_uppercase();
+    let p_up = param_up.to_ascii_uppercase();
+
+    // If method is `INTF~METH`, look in `INTF` first!
+    if let Some((iname, short_m)) = m_up.split_once('~')
+        && let Some(decl) = idx
+            .method_decls
+            .iter()
+            .find(|d| d.owner == iname && d.name == short_m)
+        && let Some(p) = decl.params.iter().find(|p| p.name == p_up)
+    {
+        return Some((
+            idx.make_def_loc(
+                &decl.file,
+                p.name.clone(),
+                "parameter",
+                p.span,
+                Some(format!("{} parameter", p.kind_label)),
+                files,
+            ),
+            iname.to_owned(),
+            short_m.to_owned(),
+        ));
+    }
+
+    // Walk class + superclass declarations
+    let mut cur = Some(owner.to_ascii_uppercase());
+    let mut visited = HashSet::new();
+    while let Some(cname) = cur.take() {
+        if !visited.insert(cname.clone()) {
+            break;
+        }
+        if let Some(decl) = idx
+            .method_decls
+            .iter()
+            .find(|d| d.owner == cname && d.name == m_up)
+            && let Some(p) = decl.params.iter().find(|p| p.name == p_up)
+        {
+            return Some((
+                idx.make_def_loc(
+                    &decl.file,
+                    p.name.clone(),
+                    "parameter",
+                    p.span,
+                    Some(format!("{} parameter", p.kind_label)),
+                    files,
+                ),
+                cname,
+                m_up,
+            ));
+        }
+        if let Some(cdef) = ws.classes.iter().find(|c| c.name == cname) {
+            for iname in &cdef.interfaces {
+                if let Some(decl) = idx
+                    .method_decls
+                    .iter()
+                    .find(|d| d.owner == *iname && d.name == m_up)
+                    && let Some(p) = decl.params.iter().find(|p| p.name == p_up)
+                {
+                    return Some((
+                        idx.make_def_loc(
+                            &decl.file,
+                            p.name.clone(),
+                            "parameter",
+                            p.span,
+                            Some(format!("{} parameter", p.kind_label)),
+                            files,
+                        ),
+                        iname.clone(),
+                        m_up,
+                    ));
+                }
+            }
+            cur.clone_from(&cdef.superclass);
+        }
+    }
+
+    None
+}
+
+fn resolve_top_level_symbol(
+    idx: &WorkspaceNavIndex,
+    files: &[SourceFileInput],
+    symbol_up: &str,
+    prefer_bdef: bool,
+) -> Option<DefinitionLocation> {
+    // 1. Class or Interface
+    if let Some(td) = idx
+        .top_decls
+        .iter()
+        .find(|d| d.name == symbol_up && matches!(d.kind, "class" | "interface"))
+    {
+        return Some(idx.make_def_loc(
+            &td.file,
+            td.name.clone(),
+            td.kind,
+            td.span,
+            td.detail.clone(),
+            files,
+        ));
+    }
+
+    // 2. CDS View Entity / BDEF / Workspace Table
+    if prefer_bdef
+        && let Some(td) = idx
+            .top_decls
+            .iter()
+            .find(|d| d.name == symbol_up && d.kind == "bdef")
+    {
+        return Some(idx.make_def_loc(
+            &td.file,
+            td.name.clone(),
+            td.kind,
+            td.span,
+            td.detail.clone(),
+            files,
+        ));
+    }
+
+    if let Some(td) = idx
+        .top_decls
+        .iter()
+        .find(|d| d.name == symbol_up && d.kind == "cds_view")
+    {
+        return Some(idx.make_def_loc(
+            &td.file,
+            td.name.clone(),
+            td.kind,
+            td.span,
+            td.detail.clone(),
+            files,
+        ));
+    }
+
+    if let Some(td) = idx
+        .top_decls
+        .iter()
+        .find(|d| d.name == symbol_up && matches!(d.kind, "bdef" | "table"))
+    {
+        return Some(idx.make_def_loc(
+            &td.file,
+            td.name.clone(),
+            td.kind,
+            td.span,
+            td.detail.clone(),
+            files,
+        ));
+    }
+
+    if let Some(ba) = idx.bdef_aliases.iter().find(|d| d.name == symbol_up) {
+        return Some(idx.make_def_loc(
+            &ba.file,
+            ba.name.clone(),
+            ba.kind,
+            ba.span,
+            ba.detail.clone(),
+            files,
+        ));
+    }
+
+    // 3. Built-in /DMO/* Flight Reference DDIC tables
+    if let Some(schema) = builtin_dmo_schemas()
+        .into_iter()
+        .find(|s| s.name == symbol_up)
+    {
+        return Some(DefinitionLocation {
+            file: format!("{}.tabl.abap", schema.name.to_ascii_lowercase()),
+            symbol: schema.name,
+            kind: "table".into(),
+            line: 1,
+            column: 1,
+            end_line: 1,
+            end_column: 1,
+            detail: Some("Built-in /DMO/ Flight Reference Table".into()),
+        });
+    }
+
+    None
+}
+
+enum ResolvedTarget {
+    LocalVar {
+        def: DefinitionLocation,
+        scope_file: String,
+        scope_span: Span,
+    },
+    Parameter {
+        def: DefinitionLocation,
+        owner: String,
+        method_name: String,
+    },
+    Method {
+        def: DefinitionLocation,
+        owner: String,
+        method_name: String,
+    },
+    Member {
+        def: DefinitionLocation,
+        owner: String,
+    },
+    StructField {
+        def: DefinitionLocation,
+    },
+    Global {
+        def: DefinitionLocation,
+    },
+    UnresolvedGlobal {
+        symbol: String,
+    },
+}
+
+impl ResolvedTarget {
+    fn into_definition(self) -> Option<DefinitionLocation> {
+        match self {
+            Self::LocalVar { def, .. }
+            | Self::Parameter { def, .. }
+            | Self::Method { def, .. }
+            | Self::Member { def, .. }
+            | Self::StructField { def }
+            | Self::Global { def } => Some(def),
+            Self::UnresolvedGlobal { .. } => None,
+        }
+    }
+}
+
+fn resolve_target_at(
+    ws: &HirWorkspace,
+    idx: &WorkspaceNavIndex,
+    files: &[SourceFileInput],
+    target_file: &str,
+    line: u32,
+    column: u32,
+) -> Option<ResolvedTarget> {
+    let resolved_file = if target_file.is_empty() {
+        files.first()?.name.as_str()
+    } else {
+        files
+            .iter()
+            .find(|f| f.name.eq_ignore_ascii_case(target_file))?
+            .name
+            .as_str()
+    };
+
+    // 1. CDS / DDIC table target file
+    if let Some(cds) = idx
+        .cds_files
+        .iter()
+        .find(|f| f.name.eq_ignore_ascii_case(resolved_file))
+    {
+        let byte_pos = line_col_1based_to_byte_offset(cds.src.text(), line, column);
+        let (sym_up, _) = find_cds_token_at(&cds.root, byte_pos)?;
+        if let Some(def) = resolve_top_level_symbol(idx, files, &sym_up, false) {
+            return Some(ResolvedTarget::Global { def });
+        }
+        return Some(ResolvedTarget::UnresolvedGlobal { symbol: sym_up });
+    }
+
+    // 2. ABAP target file
+    let abap = idx
+        .abap_files
+        .iter()
+        .find(|f| f.name.eq_ignore_ascii_case(resolved_file))?;
+    let text = abap.src.text();
+    let byte_pos = line_col_1based_to_byte_offset(text, line, column);
+    let cursor = inspect_abap_cursor_token(&abap.root, byte_pos)?;
+    let sym = &cursor.text_upper;
+    let env = build_method_env_exact(
+        ws,
+        &abap.name,
+        byte_pos as u32,
+        cursor.enclosing_class.as_deref(),
+        cursor.enclosing_method.as_deref(),
+    );
+
+    // Special case: cursor directly inside `METHODS foo IMPORTING iv_x TYPE i.`
+    if let Some((ref decl_owner, ref decl_method)) = cursor.in_method_decl_header {
+        if matches!(cursor.context, NavTokenContext::Bare { .. })
+            && let Some((def, own, mn)) =
+                resolve_param_def(ws, idx, files, decl_owner, decl_method, sym)
+        {
+            return Some(ResolvedTarget::Parameter {
+                def,
+                owner: own,
+                method_name: mn,
+            });
+        }
+        let short_decl = decl_method
+            .rsplit_once('~')
+            .map_or(decl_method.as_str(), |(_, r)| r);
+        if (sym == decl_method || sym == short_decl)
+            && let Some((def, own, mn)) =
+                resolve_method_def(ws, idx, files, decl_owner, decl_method)
+        {
+            return Some(ResolvedTarget::Method {
+                def,
+                owner: own,
+                method_name: mn,
+            });
+        }
+    }
+
+    // Special case: cursor on `METHOD foo.` or `METHOD intf~foo.` header
+    if cursor.in_method_impl_header
+        && let (Some(cn), Some(mn)) = (&cursor.enclosing_class, &cursor.enclosing_method)
+    {
+        if matches!(
+            cursor.context,
+            NavTokenContext::Bare {
+                followed_by_tilde: true,
+                ..
+            }
+        ) && let Some(def) = resolve_top_level_symbol(idx, files, sym, false)
+        {
+            return Some(ResolvedTarget::Global { def });
+        }
+        if let Some((def, own, mname)) = resolve_method_def(ws, idx, files, cn, mn) {
+            return Some(ResolvedTarget::Method {
+                def,
+                owner: own,
+                method_name: mname,
+            });
+        }
+    }
+
+    // Special case: cursor on `CLASS zcl_foo IMPLEMENTATION.`
+    if cursor.in_class_impl_header
+        && let Some(def) = resolve_top_level_symbol(idx, files, sym, false)
+    {
+        return Some(ResolvedTarget::Global { def });
+    }
+
+    match &cursor.context {
+        NavTokenContext::InstanceMember {
+            receiver_before_byte,
+        } => {
+            let rty = resolve_receiver_type_nav(ws, &env, text, *receiver_before_byte);
+            if let AbapType::ObjRef(nominal) = rty {
+                if let Some((def, own, mn)) = resolve_method_def(ws, idx, files, &nominal, sym) {
+                    return Some(ResolvedTarget::Method {
+                        def,
+                        owner: own,
+                        method_name: mn,
+                    });
+                }
+                if let Some((def, own)) = resolve_member_def(ws, idx, files, &nominal, sym, false) {
+                    return Some(ResolvedTarget::Member { def, owner: own });
+                }
+            }
+            Some(ResolvedTarget::UnresolvedGlobal {
+                symbol: sym.clone(),
+            })
+        }
+        NavTokenContext::StaticMember { owner } => {
+            if let Some((def, own, mn)) = resolve_method_def(ws, idx, files, owner, sym) {
+                return Some(ResolvedTarget::Method {
+                    def,
+                    owner: own,
+                    method_name: mn,
+                });
+            }
+            if let Some((def, own)) = resolve_member_def(ws, idx, files, owner, sym, true) {
+                return Some(ResolvedTarget::Member { def, owner: own });
+            }
+            Some(ResolvedTarget::UnresolvedGlobal {
+                symbol: sym.clone(),
+            })
+        }
+        NavTokenContext::InterfaceMember {
+            interface_name,
+            receiver_before_byte,
+        } => {
+            // If `lo->zif~meth`, prefer the implementation in `lo`'s class!
+            if let Some(rb) = receiver_before_byte
+                && let AbapType::ObjRef(nominal) = resolve_receiver_type_nav(ws, &env, text, *rb)
+            {
+                let qualified = format!("{interface_name}~{sym}");
+                if let Some((def, own, mn)) =
+                    resolve_method_def(ws, idx, files, &nominal, &qualified)
+                {
+                    return Some(ResolvedTarget::Method {
+                        def,
+                        owner: own,
+                        method_name: mn,
+                    });
+                }
+            }
+            if let Some((def, own, mn)) = resolve_method_def(ws, idx, files, interface_name, sym) {
+                return Some(ResolvedTarget::Method {
+                    def,
+                    owner: own,
+                    method_name: mn,
+                });
+            }
+            if let Some((def, own)) = resolve_member_def(ws, idx, files, interface_name, sym, true)
+            {
+                return Some(ResolvedTarget::Member { def, owner: own });
+            }
+            Some(ResolvedTarget::UnresolvedGlobal {
+                symbol: format!("{interface_name}~{sym}"),
+            })
+        }
+        NavTokenContext::StructField { base_before_byte } => {
+            let bty = resolve_receiver_type_nav(ws, &env, text, *base_before_byte);
+            if let AbapType::Struct(st) = bty
+                && let Some(sname) = &st.name
+            {
+                let sname_up = sname.to_ascii_uppercase();
+                if let Some(sf) = idx
+                    .struct_fields
+                    .iter()
+                    .find(|f| f.struct_name == sname_up && f.field_name == *sym)
+                {
+                    return Some(ResolvedTarget::StructField {
+                        def: idx.make_def_loc(
+                            &sf.file,
+                            sf.field_name.clone(),
+                            "attribute",
+                            sf.span,
+                            Some(format!("field of {}", sname.to_ascii_lowercase())),
+                            files,
+                        ),
+                    });
+                }
+            }
+            Some(ResolvedTarget::UnresolvedGlobal {
+                symbol: sym.clone(),
+            })
+        }
+        NavTokenContext::Bare {
+            followed_by_lparen,
+            followed_by_tilde,
+        } => {
+            // `zif_calc~add` when clicking `zif_calc` -> jump straight to `INTERFACE zif_calc`!
+            if *followed_by_tilde
+                && let Some(def) = resolve_top_level_symbol(idx, files, sym, false)
+            {
+                return Some(ResolvedTarget::Global { def });
+            }
+
+            // Priority 1: Enclosing method's local variable / inline DATA/FINAL/FIELD-SYMBOL / parameter / local TYPES
+            let is_scratchpad = cursor.enclosing_class.is_none()
+                && cursor.enclosing_method_block.is_none()
+                && ws.mode == crate::model::ExecutionMode::Scratchpad;
+
+            if !*followed_by_lparen
+                && let Some(scope_node) = cursor
+                    .enclosing_method_block
+                    .as_ref()
+                    .or(is_scratchpad.then_some(&abap.root))
+            {
+                let locals = collect_local_declarations(scope_node);
+                if let Some(loc_decl) = locals.iter().find(|l| l.name == *sym) {
+                    let sr = scope_node.text_range();
+                    let detail = env
+                        .symbols
+                        .get(sym)
+                        .map(|s| format!("{}: {}", s.category, s.ty.label()))
+                        .or_else(|| loc_decl.detail.clone());
+                    let def = idx.make_def_loc(
+                        &abap.name,
+                        loc_decl.name.clone(),
+                        loc_decl.kind,
+                        loc_decl.span,
+                        detail,
+                        files,
+                    );
+                    return Some(ResolvedTarget::LocalVar {
+                        def,
+                        scope_file: abap.name.clone(),
+                        scope_span: Span::new(sr.start().into(), sr.end().into()),
+                    });
+                }
+
+                // Check enclosing method's parameters (`IMPORTING`/`EXPORTING`/`CHANGING`/`RETURNING`)
+                if let (Some(cn), Some(mn)) = (&cursor.enclosing_class, &cursor.enclosing_method)
+                    && let Some((def, own, mname)) = resolve_param_def(ws, idx, files, cn, mn, sym)
+                {
+                    return Some(ResolvedTarget::Parameter {
+                        def,
+                        owner: own,
+                        method_name: mname,
+                    });
+                }
+            }
+
+            // Priority 2: Bare method call `foo(` on current class (walking inheritance & ALIASES)
+            if *followed_by_lparen
+                && let Some(cn) = &cursor.enclosing_class
+                && let Some((def, own, mn)) = resolve_method_def(ws, idx, files, cn, sym)
+            {
+                return Some(ResolvedTarget::Method {
+                    def,
+                    owner: own,
+                    method_name: mn,
+                });
+            }
+
+            // Priority 3: Class / superclass / interface attribute, constant, or local class TYPE
+            if let Some(cn) = &cursor.enclosing_class
+                && let Some((def, own)) = resolve_member_def(ws, idx, files, cn, sym, true)
+            {
+                return Some(ResolvedTarget::Member { def, owner: own });
+            }
+
+            // Also bare method name without `(` (e.g. inside `CALL METHOD foo` or `ALIASES`)
+            if let Some(cn) = &cursor.enclosing_class
+                && let Some((def, own, mn)) = resolve_method_def(ws, idx, files, cn, sym)
+            {
+                return Some(ResolvedTarget::Method {
+                    def,
+                    owner: own,
+                    method_name: mn,
+                });
+            }
+
+            // Priority 4: Class / interface / CDS View Entity / BDEF / DDIC table / workspace global type
+            if let Some(def) = resolve_top_level_symbol(idx, files, sym, false) {
+                return Some(ResolvedTarget::Global { def });
+            }
+
+            if let Some(decl) = idx
+                .member_decls
+                .iter()
+                .find(|d| d.kind == "type" && d.name == *sym)
+            {
+                return Some(ResolvedTarget::Global {
+                    def: idx.make_def_loc(
+                        &decl.file,
+                        decl.name.clone(),
+                        "type",
+                        decl.span,
+                        decl.detail.clone(),
+                        files,
+                    ),
+                });
+            }
+
+            Some(ResolvedTarget::UnresolvedGlobal {
+                symbol: sym.clone(),
+            })
+        }
+    }
+}
+
+/// Resolve workspace-wide Go-to-Definition (`F3`) for the symbol at 1-based `(line, column)` in `target_file`.
+#[must_use]
+pub fn find_definition_at(
+    files: &[SourceFileInput],
+    target_file: &str,
+    line: u32,
+    column: u32,
+) -> Option<DefinitionLocation> {
+    if files.is_empty() {
+        return None;
+    }
+    let ws = lower_workspace(files);
+    let idx = WorkspaceNavIndex::build(files);
+    resolve_target_at(&ws, &idx, files, target_file, line, column)?.into_definition()
+}
+
+/// Resolve workspace-wide Where-Used / Find All References (`Ctrl+Shift+G`) for the symbol at 1-based `(line, column)` in `target_file`.
+#[must_use]
+pub fn find_references_at(
+    files: &[SourceFileInput],
+    target_file: &str,
+    line: u32,
+    column: u32,
+) -> Vec<ReferenceLocation> {
+    if files.is_empty() {
+        return Vec::new();
+    }
+    let ws = lower_workspace(files);
+    let idx = WorkspaceNavIndex::build(files);
+    let Some(target) = resolve_target_at(&ws, &idx, files, target_file, line, column) else {
+        return Vec::new();
+    };
+
+    let mut refs = Vec::new();
+    match target {
+        ResolvedTarget::LocalVar {
+            def,
+            scope_file,
+            scope_span,
+        } => {
+            if let Some(abap) = idx
+                .abap_files
+                .iter()
+                .find(|f| f.name.eq_ignore_ascii_case(&scope_file))
+            {
+                collect_abap_local_refs(abap, scope_span, &def.symbol, Some(&def), &mut refs);
+            }
+        }
+        ResolvedTarget::Parameter {
+            def,
+            owner,
+            method_name,
+        } => {
+            // 1. Declaration occurrence itself
+            if let Some(text) = idx.source_text(&def.file) {
+                refs.push(ReferenceLocation {
+                    file: def.file.clone(),
+                    symbol: def.symbol.clone(),
+                    line: def.line,
+                    column: def.column,
+                    end_line: def.end_line,
+                    end_column: def.end_column,
+                    line_preview: line_preview_at(text, def.line),
+                    is_definition: true,
+                });
+            }
+            // 2. All occurrences inside matching MethodBlock(s) (including interface implementors / subclass redefinitions)
+            let short_m = method_name
+                .rsplit_once('~')
+                .map_or(method_name.as_str(), |(_, r)| r);
+            let qualified_m = format!("{owner}~{short_m}");
+            for imp in &idx.method_impls {
+                let owner_match =
+                    is_nominal_related(&ws, &imp.owner, &owner) || imp.name == qualified_m;
+                let name_match = imp.name == method_name
+                    || imp.name == qualified_m
+                    || (imp.owner == owner && imp.name == short_m);
+                if owner_match
+                    && name_match
+                    && let Some(abap) = idx
+                        .abap_files
+                        .iter()
+                        .find(|f| f.name.eq_ignore_ascii_case(&imp.file))
+                {
+                    collect_abap_local_refs(
+                        abap,
+                        imp.block_span,
+                        &def.symbol,
+                        Some(&def),
+                        &mut refs,
+                    );
+                }
+            }
+        }
+        ResolvedTarget::Method {
+            def,
+            owner,
+            method_name,
+        } => {
+            let short_m = method_name
+                .rsplit_once('~')
+                .map_or(method_name.as_str(), |(_, r)| r)
+                .to_owned();
+            // Collect aliases in the workspace that map to this method
+            let mut match_names: HashSet<String> = HashSet::new();
+            match_names.insert(short_m.clone());
+            for cls in &ws.classes {
+                for (al, tgt) in &cls.aliases {
+                    let tgt_short = tgt.rsplit_once('~').map_or(tgt.as_str(), |(_, r)| r);
+                    if tgt == &method_name
+                        || (tgt_short == short_m
+                            && (tgt.starts_with(&format!("{owner}~"))
+                                || is_nominal_related(&ws, &cls.name, &owner)))
+                    {
+                        match_names.insert(al.clone());
+                    }
+                }
+            }
+            for abap in &idx.abap_files {
+                collect_abap_method_refs(&ws, abap, &owner, &match_names, &def, &mut refs);
+            }
+        }
+        ResolvedTarget::Member { def, owner } => {
+            for abap in &idx.abap_files {
+                collect_abap_member_refs(&ws, abap, &owner, &def, &mut refs);
+            }
+        }
+        ResolvedTarget::StructField { def } => {
+            for abap in &idx.abap_files {
+                let li = LineIndex::new(abap.src.text());
+                for elem in abap.root.descendants_with_tokens() {
+                    let NodeOrToken::Token(tok) = elem else {
+                        continue;
+                    };
+                    if !matches!(tok.kind(), AK::Ident | AK::Word | AK::Keyword)
+                        || !tok.text().eq_ignore_ascii_case(&def.symbol)
+                    {
+                        continue;
+                    }
+                    let r = tok.text_range();
+                    let s = li.position(r.start().into());
+                    let e = li.position(r.end().into());
+                    let is_def =
+                        matches_def_pos(Some(&def), &abap.name, s.line, s.column, e.column);
+                    let after_dash = tok.prev_token().is_some_and(|p| p.kind() == AK::Dash);
+                    if is_def || after_dash {
+                        push_abap_token_ref(abap, &li, &tok, &def.symbol, Some(&def), &mut refs);
+                    }
+                }
+            }
+        }
+        ResolvedTarget::Global { def } => {
+            let allow_after_fat_arrow = def.kind == "type";
+            for abap in &idx.abap_files {
+                collect_abap_global_refs(
+                    abap,
+                    &def.symbol,
+                    allow_after_fat_arrow,
+                    Some(&def),
+                    &mut refs,
+                );
+            }
+            for cds in &idx.cds_files {
+                collect_cds_refs(cds, &def.symbol, Some(&def), &mut refs);
+            }
+        }
+        ResolvedTarget::UnresolvedGlobal { symbol } => {
+            let short = symbol.rsplit_once('~').map_or(symbol.as_str(), |(_, r)| r);
+            for abap in &idx.abap_files {
+                collect_abap_global_refs(abap, short, true, None, &mut refs);
+            }
+            for cds in &idx.cds_files {
+                collect_cds_refs(cds, short, None, &mut refs);
+            }
+        }
+    }
+
+    // Deduplicate by (file, line, column) preferring `is_definition == true`, then sort deterministically.
+    refs.sort_by(|a, b| {
+        a.file
+            .cmp(&b.file)
+            .then_with(|| a.line.cmp(&b.line))
+            .then_with(|| a.column.cmp(&b.column))
+            .then_with(|| b.is_definition.cmp(&a.is_definition))
+    });
+    refs.dedup_by(|a, b| a.file == b.file && a.line == b.line && a.column == b.column);
+    refs
+}
+
+fn is_nominal_related(ws: &HirWorkspace, sub: &str, base: &str) -> bool {
+    if sub.eq_ignore_ascii_case(base) {
+        return true;
+    }
+    let mut cur = Some(sub.to_ascii_uppercase());
+    let base_up = base.to_ascii_uppercase();
+    let mut visited = HashSet::new();
+    while let Some(c) = cur.take() {
+        if !visited.insert(c.clone()) {
+            break;
+        }
+        if c == base_up {
+            return true;
+        }
+        if let Some(cdef) = ws.classes.iter().find(|x| x.name == c) {
+            if cdef.interfaces.iter().any(|i| i == &base_up) {
+                return true;
+            }
+            cur.clone_from(&cdef.superclass);
+        }
+    }
+    false
+}
+
+fn is_preceded_by_member_selector(tok: &abap_cloud_syntax::abap::SyntaxToken) -> bool {
+    let Some(pt) = tok.prev_token() else {
+        return false;
+    };
+    if pt.kind() == AK::Selector && matches!(pt.text(), "->" | "=>" | "~") {
+        return true;
+    }
+    if pt.kind() == AK::Dash
+        && pt
+            .prev_token()
+            .is_some_and(|before| !before.kind().is_trivia())
+    {
+        return true;
+    }
+    false
+}
+
+fn is_named_call_arg_label(tok: &abap_cloud_syntax::abap::SyntaxToken) -> bool {
+    // Check if next non-trivia token is `=` inside `foo( name = val )`
+    let mut next = tok.next_token();
+    while let Some(t) = next {
+        if t.kind().is_trivia() {
+            next = t.next_token();
+            continue;
+        }
+        if t.kind() == AK::Operator && t.text() == "=" {
+            // Walk back to see if we are inside a call's `(` preceded by a method/func ident
+            let mut cur = tok.prev_token();
+            let mut depth = 0i32;
+            while let Some(p) = cur {
+                match p.kind() {
+                    AK::RParen => depth += 1,
+                    AK::LParen => {
+                        if depth == 0 {
+                            if let Some(callee) = p.prev_token()
+                                && matches!(callee.kind(), AK::Ident | AK::Word | AK::Keyword)
+                            {
+                                let up = callee.text().to_ascii_uppercase();
+                                return !matches!(up.as_str(), "DATA" | "FINAL" | "IF" | "WHERE");
+                            }
+                            return false;
+                        }
+                        depth -= 1;
+                    }
+                    AK::Period => return false,
+                    _ => {}
+                }
+                cur = p.prev_token();
+            }
+        }
+        return false;
+    }
+    false
+}
+
+fn matches_def_pos(
+    def: Option<&DefinitionLocation>,
+    file: &str,
+    line: u32,
+    col: u32,
+    end_col: u32,
+) -> bool {
+    let Some(d) = def else {
+        return false;
+    };
+    if !d.file.eq_ignore_ascii_case(file) || d.line != line {
+        return false;
+    }
+    // Exact start match, or token sits inside a qualified def span like `METHOD intf~foo`
+    d.column == col || (col >= d.column && end_col <= d.end_column)
+}
+
+fn push_abap_token_ref(
+    abap: &ParsedAbapFile,
+    li: &LineIndex<'_>,
+    tok: &abap_cloud_syntax::abap::SyntaxToken,
+    symbol: &str,
+    def: Option<&DefinitionLocation>,
+    refs: &mut Vec<ReferenceLocation>,
+) {
+    let r = tok.text_range();
+    let s = li.position(r.start().into());
+    let e = li.position(r.end().into());
+    let is_def = matches_def_pos(def, &abap.name, s.line, s.column, e.column);
+    refs.push(ReferenceLocation {
+        file: abap.name.clone(),
+        symbol: symbol.to_owned(),
+        line: s.line,
+        column: s.column,
+        end_line: e.line,
+        end_column: e.column,
+        line_preview: line_preview_at(abap.src.text(), s.line),
+        is_definition: is_def,
+    });
+}
+
+fn collect_abap_local_refs(
+    abap: &ParsedAbapFile,
+    scope_span: Span,
+    target_up: &str,
+    def: Option<&DefinitionLocation>,
+    refs: &mut Vec<ReferenceLocation>,
+) {
+    let li = LineIndex::new(abap.src.text());
+    for elem in abap.root.descendants_with_tokens() {
+        let NodeOrToken::Token(tok) = elem else {
+            continue;
+        };
+        if !matches!(tok.kind(), AK::Ident | AK::Word | AK::Keyword) {
+            continue;
+        }
+        let s: u32 = tok.text_range().start().into();
+        let e: u32 = tok.text_range().end().into();
+        if s < scope_span.start || e > scope_span.end {
+            continue;
+        }
+        if !tok.text().eq_ignore_ascii_case(target_up) {
+            continue;
+        }
+        if tok.kind() == AK::Keyword && is_structural_abap_keyword(target_up) {
+            continue;
+        }
+        if is_preceded_by_member_selector(&tok) || is_named_call_arg_label(&tok) {
+            continue;
+        }
+        push_abap_token_ref(abap, &li, &tok, target_up, def, refs);
+    }
+}
+
+fn collect_abap_method_refs(
+    ws: &HirWorkspace,
+    abap: &ParsedAbapFile,
+    owner: &str,
+    match_names: &HashSet<String>,
+    def: &DefinitionLocation,
+    refs: &mut Vec<ReferenceLocation>,
+) {
+    let text = abap.src.text();
+    let li = LineIndex::new(text);
+
+    for elem in abap.root.descendants_with_tokens() {
+        let NodeOrToken::Token(tok) = elem else {
+            continue;
+        };
+        if !matches!(tok.kind(), AK::Ident | AK::Word | AK::Keyword) {
+            continue;
+        }
+        let up = tok.text().to_ascii_uppercase();
+        if !match_names.contains(&up) {
+            continue;
+        }
+
+        let prev_imm = tok.prev_token();
+        let next_imm = tok.next_token();
+
+        // 1. Preceded by `=>`
+        if let Some(ref pt) = prev_imm
+            && pt.kind() == AK::Selector
+            && pt.text() == "=>"
+        {
+            if let Some(cls_tok) = pt.prev_token() {
+                let lhs = cls_tok.text().to_ascii_uppercase();
+                if is_nominal_related(ws, &lhs, owner) || is_nominal_related(ws, owner, &lhs) {
+                    push_abap_token_ref(abap, &li, &tok, &def.symbol, Some(def), refs);
+                }
+            }
+            continue;
+        }
+
+        // 2. Preceded by `~`
+        if let Some(ref pt) = prev_imm
+            && pt.kind() == AK::Selector
+            && pt.text() == "~"
+        {
+            if let Some(intf_tok) = pt.prev_token() {
+                let intf = intf_tok.text().to_ascii_uppercase();
+                if is_nominal_related(ws, owner, &intf) || is_nominal_related(ws, &intf, owner) {
+                    push_abap_token_ref(abap, &li, &tok, &def.symbol, Some(def), refs);
+                }
+            }
+            continue;
+        }
+
+        // 3. Preceded by `->`
+        if let Some(ref pt) = prev_imm
+            && pt.kind() == AK::Selector
+            && pt.text() == "->"
+        {
+            let enclosing = enclosing_class_and_method_for_token(&tok);
+            let env = build_method_env_exact(
+                ws,
+                &abap.name,
+                u32::from(tok.text_range().start()),
+                enclosing.0.as_deref(),
+                enclosing.1.as_deref(),
+            );
+            let rty = resolve_receiver_type_nav(ws, &env, text, pt.text_range().start().into());
+            let compatible = match rty {
+                AbapType::ObjRef(nom) => {
+                    is_nominal_related(ws, &nom, owner) || is_nominal_related(ws, owner, &nom)
+                }
+                _ => false,
+            };
+            if compatible {
+                push_abap_token_ref(abap, &li, &tok, &def.symbol, Some(def), refs);
+            }
+            continue;
+        }
+
+        // Skip struct fields (`ls-field`)
+        if is_preceded_by_member_selector(&tok) {
+            continue;
+        }
+
+        // 4. Bare occurrence inside the owning class / interface / subclass:
+        //    - `METHODS <name>` / `CLASS-METHODS <name>` / `METHOD <name>`
+        //    - `ALIASES <al> FOR ...`
+        //    - bare call `<name>(`
+        let (enc_cls, _) = enclosing_class_and_method_for_token(&tok);
+        let in_related_class = enc_cls
+            .as_deref()
+            .is_some_and(|c| is_nominal_related(ws, c, owner) || is_nominal_related(ws, owner, c));
+        if !in_related_class {
+            continue;
+        }
+
+        let in_method_stmt = tok.parent_ancestors().any(|a| {
+            matches!(
+                a.kind(),
+                AK::MethodsStmt | AK::ClassMethodsStmt | AK::MethodStmt | AK::AliasesStmt
+            ) || (a.kind() == AK::ChainStmt
+                && collect_abap_sig_tokens(&a).first().is_some_and(|f| {
+                    f.text().eq_ignore_ascii_case("METHODS")
+                        || f.text().eq_ignore_ascii_case("CLASS-METHODS")
+                        || f.text().eq_ignore_ascii_case("ALIASES")
+                }))
+        });
+        let followed_by_lparen = next_imm.as_ref().is_some_and(|n| n.kind() == AK::LParen);
+        if in_method_stmt || followed_by_lparen {
+            push_abap_token_ref(abap, &li, &tok, &def.symbol, Some(def), refs);
+        }
+    }
+}
+
+fn collect_abap_member_refs(
+    ws: &HirWorkspace,
+    abap: &ParsedAbapFile,
+    owner: &str,
+    def: &DefinitionLocation,
+    refs: &mut Vec<ReferenceLocation>,
+) {
+    let text = abap.src.text();
+    let li = LineIndex::new(text);
+    let target_up = &def.symbol;
+
+    for elem in abap.root.descendants_with_tokens() {
+        let NodeOrToken::Token(tok) = elem else {
+            continue;
+        };
+        if !matches!(tok.kind(), AK::Ident | AK::Word | AK::Keyword) {
+            continue;
+        }
+        if !tok.text().eq_ignore_ascii_case(target_up) {
+            continue;
+        }
+
+        let prev_imm = tok.prev_token();
+        if let Some(ref pt) = prev_imm
+            && pt.kind() == AK::Selector
+        {
+            match pt.text() {
+                "=>" | "~" => {
+                    if let Some(lhs_tok) = pt.prev_token() {
+                        let lhs = lhs_tok.text().to_ascii_uppercase();
+                        if is_nominal_related(ws, &lhs, owner)
+                            || is_nominal_related(ws, owner, &lhs)
+                        {
+                            push_abap_token_ref(abap, &li, &tok, target_up, Some(def), refs);
+                        }
+                    }
+                    continue;
+                }
+                "->" => {
+                    let enclosing = enclosing_class_and_method_for_token(&tok);
+                    let env = build_method_env_exact(
+                        ws,
+                        &abap.name,
+                        u32::from(tok.text_range().start()),
+                        enclosing.0.as_deref(),
+                        enclosing.1.as_deref(),
+                    );
+                    let rty =
+                        resolve_receiver_type_nav(ws, &env, text, pt.text_range().start().into());
+                    if let AbapType::ObjRef(nom) = rty
+                        && (is_nominal_related(ws, &nom, owner)
+                            || is_nominal_related(ws, owner, &nom))
+                    {
+                        push_abap_token_ref(abap, &li, &tok, target_up, Some(def), refs);
+                    }
+                    continue;
+                }
+                _ => {}
+            }
+        }
+
+        // Bare occurrence inside the owning class / interface / subclass (not shadowed by local var!)
+        if is_preceded_by_member_selector(&tok) || is_named_call_arg_label(&tok) {
+            continue;
+        }
+        let (enc_cls, _) = enclosing_class_and_method_for_token(&tok);
+        let in_related = enc_cls
+            .as_deref()
+            .is_some_and(|c| is_nominal_related(ws, c, owner) || is_nominal_related(ws, owner, c));
+        if !in_related {
+            continue;
+        }
+        if let Some(mblock) = tok.parent_ancestors().find(|a| a.kind() == AK::MethodBlock)
+            && collect_local_declarations(&mblock)
+                .iter()
+                .any(|l| l.name == *target_up)
+        {
+            continue;
+        }
+        push_abap_token_ref(abap, &li, &tok, target_up, Some(def), refs);
+    }
+}
+
+fn collect_abap_global_refs(
+    abap: &ParsedAbapFile,
+    target_up: &str,
+    allow_after_fat_arrow: bool,
+    def: Option<&DefinitionLocation>,
+    refs: &mut Vec<ReferenceLocation>,
+) {
+    let li = LineIndex::new(abap.src.text());
+    for elem in abap.root.descendants_with_tokens() {
+        let NodeOrToken::Token(tok) = elem else {
+            continue;
+        };
+        if !matches!(tok.kind(), AK::Ident | AK::Word) {
+            continue;
+        }
+        if !tok.text().eq_ignore_ascii_case(target_up) {
+            continue;
+        }
+        if let Some(pt) = tok.prev_token() {
+            if pt.kind() == AK::Selector {
+                if pt.text() == "->" || pt.text() == "~" {
+                    continue;
+                }
+                if pt.text() == "=>" && !allow_after_fat_arrow {
+                    continue;
+                }
+            } else if pt.kind() == AK::Dash
+                && pt
+                    .prev_token()
+                    .is_some_and(|before| !before.kind().is_trivia())
+            {
+                continue;
+            }
+        }
+        push_abap_token_ref(abap, &li, &tok, target_up, def, refs);
+    }
+}
+
+fn collect_cds_refs(
+    cds: &ParsedCdsFile,
+    target_up: &str,
+    def: Option<&DefinitionLocation>,
+    refs: &mut Vec<ReferenceLocation>,
+) {
+    let li = LineIndex::new(cds.src.text());
+    for elem in cds.root.descendants_with_tokens() {
+        let NodeOrToken::Token(tok) = elem else {
+            continue;
+        };
+        if tok.kind() != CK::Ident {
+            continue;
+        }
+        if !tok.text().eq_ignore_ascii_case(target_up) {
+            continue;
+        }
+        let r = tok.text_range();
+        let s = li.position(r.start().into());
+        let e = li.position(r.end().into());
+        let is_def = matches_def_pos(def, &cds.name, s.line, s.column, e.column);
+        refs.push(ReferenceLocation {
+            file: cds.name.clone(),
+            symbol: target_up.to_owned(),
+            line: s.line,
+            column: s.column,
+            end_line: e.line,
+            end_column: e.column,
+            line_preview: line_preview_at(cds.src.text(), s.line),
+            is_definition: is_def,
+        });
+    }
+}
+
+fn enclosing_class_and_method_for_token(
+    tok: &abap_cloud_syntax::abap::SyntaxToken,
+) -> (Option<String>, Option<String>) {
+    let mut cls = None;
+    let mut meth = None;
+    for anc in tok.parent_ancestors() {
+        match anc.kind() {
+            AK::MethodBlock if meth.is_none() => {
+                meth = extract_method_impl_name(&anc).map(|(n, _)| n);
+            }
+            AK::ClassImplementationBlock if cls.is_none() => {
+                cls =
+                    extract_header_name(&anc, AK::ClassImplementationStmt, "CLASS").map(|(n, _)| n);
+            }
+            AK::ClassDefinitionBlock if cls.is_none() => {
+                cls = extract_header_name(&anc, AK::ClassDefinitionStmt, "CLASS").map(|(n, _)| n);
+            }
+            AK::InterfaceBlock if cls.is_none() => {
+                cls = extract_header_name(&anc, AK::InterfaceStmt, "INTERFACE").map(|(n, _)| n);
+            }
+            _ => {}
+        }
+    }
+    (cls, meth)
 }

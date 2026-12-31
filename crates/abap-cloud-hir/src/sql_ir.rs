@@ -25,6 +25,8 @@ pub enum SqlSourceKind {
     },
     /// Modern ABAP Cloud `SELECT ... FROM @lt_itab AS itab` querying an in-memory internal table!
     HostTable(Box<HirExpr>),
+    /// Inline ABAP SQL `SELECT ... FROM HIERARCHY( SOURCE ... CHILD TO PARENT ASSOCIATION ... )`.
+    Hierarchy(Box<CdsHierarchySpec>),
 }
 
 #[derive(Debug, Clone)]
@@ -60,6 +62,7 @@ pub enum SqlAggFn {
     Min,
     Max,
     Grouping,
+    StringAgg,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -133,6 +136,8 @@ pub enum SqlExpr {
     Aggregate {
         func: SqlAggFn,
         arg: Option<Box<SqlExpr>>,
+        separator: Option<Box<SqlExpr>>,
+        order_by: Vec<OrderByItem>,
     },
     Window {
         func: SqlWindowFn,
@@ -262,6 +267,8 @@ pub struct QueryPlan {
     pub up_to_rows: Option<SqlExpr>,
     pub offset: Option<SqlExpr>,
     pub unions: Vec<UnionBranch>,
+    /// `true` when `SELECT ... WITH PRIVILEGED ACCESS` bypasses CDS DCL row authorization.
+    pub privileged_access: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -295,6 +302,8 @@ pub struct CdsViewDef {
     pub label: Option<String>,
     pub is_root: bool,
     pub is_custom_entity: bool,
+    /// `true` when `@AccessControl.authorizationCheck: #NOT_REQUIRED` is declared on the view.
+    pub authorization_check_not_required: bool,
     /// Optional `@ObjectModel.query.implementedBy: 'ABAP:ZCL_...'` class name (uppercase).
     pub custom_query_provider: Option<String>,
     /// Optional `DEFINE HIERARCHY ... AS PARENT CHILD HIERARCHY (...)` specification.
@@ -361,6 +370,7 @@ pub enum DbDmlKind {
     Insert {
         table: String,
         source: HirExpr,
+        accepting_duplicate_keys: bool,
     },
     InsertSubquery {
         table: String,

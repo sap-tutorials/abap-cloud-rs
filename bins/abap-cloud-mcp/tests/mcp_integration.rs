@@ -214,6 +214,8 @@ async fn stateless_cloud_tools_and_resources_end_to_end() {
         .collect();
     assert!(names.contains(&"abap_destination_list"));
     assert!(names.contains(&"abap_object_check"));
+    assert!(names.contains(&"abap_object_find_definition"));
+    assert!(names.contains(&"abap_object_find_references"));
     assert!(names.contains(&"abap_unit_run_tests"));
     assert!(names.contains(&"abap_playground_run"));
     assert!(!names.contains(&"abap_object_edit_file"));
@@ -369,6 +371,53 @@ async fn stateless_cloud_tools_and_resources_end_to_end() {
         bad_val["structuredContent"]["errors"][0]["code"],
         "CLOUD_SAP_NAMESPACE"
     );
+
+    // Go-to-Definition (F3) and Where-Used (Ctrl+Shift+G) MCP tools
+    let nav_files = json!([
+        {
+            "name": "zcl_mcp_nav.clas.abap",
+            "content": "CLASS zcl_mcp_nav DEFINITION PUBLIC FINAL CREATE PUBLIC.\n  PUBLIC SECTION.\n    CLASS-METHODS inc IMPORTING iv_x TYPE i RETURNING VALUE(rv_y) TYPE i.\nENDCLASS.\nCLASS zcl_mcp_nav IMPLEMENTATION.\n  METHOD inc.\n    rv_y = iv_x + 1.\n  ENDMETHOD.\nENDCLASS.\n"
+        },
+        {
+            "name": "zcl_mcp_use.clas.abap",
+            "content": "CLASS zcl_mcp_use DEFINITION PUBLIC FINAL CREATE PUBLIC.\n  PUBLIC SECTION.\n    INTERFACES if_oo_adt_classrun.\nENDCLASS.\nCLASS zcl_mcp_use IMPLEMENTATION.\n  METHOD if_oo_adt_classrun~main.\n    out->write( zcl_mcp_nav=>inc( 41 ) ).\n  ENDMETHOD.\nENDCLASS.\n"
+        }
+    ]);
+    let def_call = call_tool(
+        &app,
+        "/mcp/abap",
+        "abap_object_find_definition",
+        json!({
+            "files": nav_files,
+            "fileName": "zcl_mcp_use.clas.abap",
+            "line": 7,
+            "column": 30
+        }),
+    )
+    .await;
+    assert_eq!(def_call["isError"], false);
+    assert_eq!(def_call["structuredContent"]["found"], true);
+    assert_eq!(
+        def_call["structuredContent"]["definition"]["file"],
+        "zcl_mcp_nav.clas.abap"
+    );
+    assert_eq!(def_call["structuredContent"]["definition"]["symbol"], "INC");
+    assert_eq!(def_call["structuredContent"]["definition"]["line"], 6);
+
+    let refs_call = call_tool(
+        &app,
+        "/mcp/abap",
+        "abap_object_find_references",
+        json!({
+            "files": nav_files,
+            "fileName": "zcl_mcp_use.clas.abap",
+            "line": 7,
+            "column": 30
+        }),
+    )
+    .await;
+    assert_eq!(refs_call["isError"], false);
+    assert_eq!(refs_call["structuredContent"]["count"], 3);
 }
 
 #[tokio::test]
