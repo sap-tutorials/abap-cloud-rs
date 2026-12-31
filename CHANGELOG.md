@@ -2,7 +2,7 @@
 
 All notable changes to `abap-cloud-rs`, `@sap-tutorials/abap-cloud-wasm`, `@sap-tutorials/cap-abap-cloud`, `abap-cloud-cli`, and `abap-cloud-mcp` are documented here.
 
-## `[Unreleased]` — 2026-12-31
+## `0.6.0` (`wasm v0.6.0` / `cli v0.4.0` / `mcp v0.4.0` / `cap v0.3.0`) — 2026-12-31
 
 ### Added — Full-Stack Parity (`XCO_*` Suite, Web IDE, WASM, CAP, MCP, CLI & ADT)
 - **Complete `XCO_*` ABAP Cloud Standard Library Suite (`crates/abap-cloud-vm/src/xco.rs`):**
