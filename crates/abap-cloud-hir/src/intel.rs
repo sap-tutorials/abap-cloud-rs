@@ -140,6 +140,27 @@ pub struct ReferenceLocation {
     pub is_definition: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SignatureParamInfo {
+    pub name: String,
+    /// `"IMPORTING"` | `"EXPORTING"` | `"CHANGING"` | `"RETURNING"`
+    pub kind: String,
+    pub type_name: String,
+    pub optional: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SignatureHelp {
+    pub label: String,
+    pub callable_name: String,
+    pub active_parameter: usize,
+    pub parameters: Vec<SignatureParamInfo>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub documentation: Option<String>,
+}
+
 // ─── 1. Semantic Token Highlighting (ABAP + 5 CDS Dialects) ──────────────────
 
 #[must_use]
@@ -6375,4 +6396,1401 @@ fn enclosing_class_and_method_for_token(
         }
     }
     (cls, meth)
+}
+
+// ─── 7. Signature Help (`signature_help_at`) ─────────────────────────────────
+
+#[derive(Debug, Clone)]
+enum CallSiteKind {
+    InstanceMethod {
+        receiver_before_byte: usize,
+        method_upper: String,
+        display_name: String,
+    },
+    StaticMethod {
+        owner_upper: String,
+        method_upper: String,
+        display_name: String,
+    },
+    InterfaceMethod {
+        interface_upper: String,
+        receiver_before_byte: Option<usize>,
+        method_upper: String,
+        display_name: String,
+    },
+    Constructor {
+        class_upper: String,
+        inferred_before_byte: Option<usize>,
+    },
+    Bare {
+        name_upper: String,
+        display_name: String,
+    },
+}
+
+/// Resolve Signature Help for the innermost unclosed call expression enclosing 1-based `(line, column)`.
+#[must_use]
+pub fn signature_help_at(
+    files: &[SourceFileInput],
+    target_file: &str,
+    line: u32,
+    column: u32,
+) -> Option<SignatureHelp> {
+    if files.is_empty() {
+        return None;
+    }
+    let file = if target_file.is_empty() {
+        files.first()?
+    } else {
+        files
+            .iter()
+            .find(|f| f.name.eq_ignore_ascii_case(target_file))?
+    };
+
+    let src = SourceText::from_normalized(&file.content);
+    let text = src.text();
+    if is_ddic_table_file(&file.name, text)
+        || detect_cds_dialect_with_content(&file.name, text).is_some()
+    {
+        return None;
+    }
+
+    let byte_pos = line_col_1based_to_byte_offset(text, line, column);
+    let parse = abap_cloud_syntax::abap::parse(&src);
+    let root = parse.syntax();
+
+    // Reject if cursor is strictly inside a comment token.
+    for elem in root.descendants_with_tokens() {
+        let NodeOrToken::Token(tok) = elem else {
+            continue;
+        };
+        let s: usize = tok.text_range().start().into();
+        let e: usize = tok.text_range().end().into();
+        if s <= byte_pos && byte_pos < e {
+            if matches!(
+                tok.kind(),
+                AK::StarComment | AK::QuoteComment | AK::DocComment | AK::PseudoComment
+            ) {
+                return None;
+            }
+            break;
+        }
+        if s > byte_pos {
+            break;
+        }
+    }
+
+    // Collect all non-trivia tokens whose start byte is strictly before cursor.
+    let tokens_before: Vec<abap_cloud_syntax::abap::SyntaxToken> = root
+        .descendants_with_tokens()
+        .filter_map(|e| match e {
+            NodeOrToken::Token(t)
+                if !t.kind().is_trivia() && usize::from(t.text_range().start()) < byte_pos =>
+            {
+                Some(t)
+            }
+            _ => None,
+        })
+        .collect();
+
+    if tokens_before.is_empty() {
+        return None;
+    }
+
+    let (lparen_idx, call_kind) = find_enclosing_call(&tokens_before, text)?;
+    let lparen_tok = &tokens_before[lparen_idx];
+    let (enc_cls, enc_meth) = enclosing_class_and_method_for_token(lparen_tok);
+
+    let ws = lower_workspace(files);
+    let env = build_method_env_exact(
+        &ws,
+        &file.name,
+        u32::from(lparen_tok.text_range().start()),
+        enc_cls.as_deref(),
+        enc_meth.as_deref(),
+    );
+
+    let (callable_name, label, parameters, documentation) =
+        resolve_call_signature(&ws, &env, text, enc_cls.as_deref(), &call_kind)?;
+
+    let arg_tokens = &tokens_before[lparen_idx + 1..];
+    let active_parameter = compute_active_parameter(arg_tokens, &parameters);
+
+    Some(SignatureHelp {
+        label,
+        callable_name,
+        active_parameter,
+        parameters,
+        documentation,
+    })
+}
+
+fn find_enclosing_call(
+    tokens: &[abap_cloud_syntax::abap::SyntaxToken],
+    text: &str,
+) -> Option<(usize, CallSiteKind)> {
+    let mut depth = 0i32;
+    let mut i = tokens.len();
+
+    while i > 0 {
+        i -= 1;
+        let tok = &tokens[i];
+        match tok.kind() {
+            AK::RParen => depth += 1,
+            AK::Period if depth == 0 => return None,
+            AK::LParen => {
+                if depth > 0 {
+                    depth -= 1;
+                    continue;
+                }
+                if let Some(kind) = classify_call_before_lparen(tokens, i, text) {
+                    return Some((i, kind));
+                }
+                // Grouping `(` or non-callable constructor like `VALUE #(` — keep scanning outward!
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn classify_call_before_lparen(
+    tokens: &[abap_cloud_syntax::abap::SyntaxToken],
+    lparen_idx: usize,
+    text: &str,
+) -> Option<CallSiteKind> {
+    if lparen_idx == 0 {
+        return None;
+    }
+    let lparen = &tokens[lparen_idx];
+    let callee = &tokens[lparen_idx - 1];
+
+    // In ABAP, a functional call attaches `(` directly to the callee (`foo(`, `NEW cls(`).
+    if callee.text_range().end() != lparen.text_range().start() {
+        return None;
+    }
+
+    let callee_txt = callee.text();
+    let callee_up = callee_txt.to_ascii_uppercase();
+
+    // `NEW <class>(` or `NEW #(`
+    if lparen_idx >= 2 && tokens[lparen_idx - 2].text().eq_ignore_ascii_case("NEW") {
+        if callee_txt == "#" {
+            let new_start: usize = tokens[lparen_idx - 2].text_range().start().into();
+            return Some(CallSiteKind::Constructor {
+                class_upper: "#".into(),
+                inferred_before_byte: Some(new_start),
+            });
+        }
+        if matches!(callee.kind(), AK::Ident | AK::Word) {
+            return Some(CallSiteKind::Constructor {
+                class_upper: callee_up,
+                inferred_before_byte: None,
+            });
+        }
+        return None;
+    }
+
+    // Reject non-callable constructor expressions (`VALUE ty(`, `CONV ty(`, `COND ty(`, ...)
+    if lparen_idx >= 2 {
+        let prev2_up = tokens[lparen_idx - 2].text().to_ascii_uppercase();
+        if matches!(
+            prev2_up.as_str(),
+            "VALUE"
+                | "CONV"
+                | "COND"
+                | "SWITCH"
+                | "REDUCE"
+                | "FILTER"
+                | "CORRESPONDING"
+                | "EXACT"
+                | "CAST"
+                | "REF"
+        ) {
+            return None;
+        }
+    }
+
+    if !matches!(callee.kind(), AK::Ident | AK::Word | AK::Keyword) {
+        return None;
+    }
+
+    // Check immediate selector before callee (`~`, `->`, `=>`)
+    if let Some(prev_imm) = callee.prev_token()
+        && prev_imm.kind() == AK::Selector
+    {
+        match prev_imm.text() {
+            "~" => {
+                if let Some(intf_tok) = prev_imm.prev_token()
+                    && matches!(intf_tok.kind(), AK::Ident | AK::Word | AK::Keyword)
+                {
+                    let intf_up = intf_tok.text().to_ascii_uppercase();
+                    let receiver_before_byte = intf_tok.prev_token().and_then(|before_intf| {
+                        if before_intf.kind() == AK::Selector && before_intf.text() == "->" {
+                            Some(usize::from(before_intf.text_range().start()))
+                        } else {
+                            None
+                        }
+                    });
+                    let display = format!(
+                        "{}~{}",
+                        intf_tok.text().to_ascii_lowercase(),
+                        callee_txt.to_ascii_lowercase()
+                    );
+                    return Some(CallSiteKind::InterfaceMethod {
+                        interface_upper: intf_up,
+                        receiver_before_byte,
+                        method_upper: callee_up,
+                        display_name: display,
+                    });
+                }
+            }
+            "->" => {
+                return Some(CallSiteKind::InstanceMethod {
+                    receiver_before_byte: prev_imm.text_range().start().into(),
+                    method_upper: callee_up,
+                    display_name: callee_txt.to_ascii_lowercase(),
+                });
+            }
+            "=>" => {
+                let arrow_start: usize = prev_imm.text_range().start().into();
+                let owner_raw = extract_trailing_ident_nav(&text[..arrow_start]);
+                if !owner_raw.is_empty() {
+                    return Some(CallSiteKind::StaticMethod {
+                        owner_upper: owner_raw.to_ascii_uppercase(),
+                        method_upper: callee_up,
+                        display_name: callee_txt.to_ascii_lowercase(),
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // Reject inline declarations & control-flow keywords (`DATA(`, `FINAL(`, `FIELD-SYMBOL(`, `VALUE(`, ...)
+    if matches!(
+        callee_up.as_str(),
+        "DATA"
+            | "FINAL"
+            | "SYMBOL"
+            | "FIELD-SYMBOL"
+            | "VALUE"
+            | "REFERENCE"
+            | "IF"
+            | "ELSEIF"
+            | "WHILE"
+            | "WHERE"
+            | "WHEN"
+            | "CASE"
+            | "CHECK"
+            | "ASSERT"
+            | "STRICT"
+    ) {
+        return None;
+    }
+
+    Some(CallSiteKind::Bare {
+        name_upper: callee_up,
+        display_name: callee_txt.to_ascii_lowercase(),
+    })
+}
+
+fn resolve_call_signature(
+    ws: &HirWorkspace,
+    env: &MethodEnv,
+    text: &str,
+    enclosing_class: Option<&str>,
+    call_kind: &CallSiteKind,
+) -> Option<(String, String, Vec<SignatureParamInfo>, Option<String>)> {
+    match call_kind {
+        CallSiteKind::InstanceMethod {
+            receiver_before_byte,
+            method_upper,
+            display_name,
+        } => {
+            let AbapType::ObjRef(nominal) =
+                resolve_receiver_type_nav(ws, env, text, *receiver_before_byte)
+            else {
+                return None;
+            };
+            if let Some(res) = lookup_stdlib_method_signature(ws, &nominal, method_upper, false) {
+                return Some(res);
+            }
+            let sig = find_workspace_method_sig(ws, &nominal, method_upper, Some(false))?;
+            Some(hir_method_sig_to_signature_tuple(display_name, &sig, None))
+        }
+        CallSiteKind::StaticMethod {
+            owner_upper,
+            method_upper,
+            display_name,
+        } => {
+            if let Some(res) = lookup_stdlib_method_signature(ws, owner_upper, method_upper, true) {
+                return Some(res);
+            }
+            let sig = find_workspace_method_sig(ws, owner_upper, method_upper, Some(true))
+                .or_else(|| find_workspace_method_sig(ws, owner_upper, method_upper, None))?;
+            Some(hir_method_sig_to_signature_tuple(display_name, &sig, None))
+        }
+        CallSiteKind::InterfaceMethod {
+            interface_upper,
+            receiver_before_byte,
+            method_upper,
+            display_name,
+        } => {
+            if let Some(rb) = receiver_before_byte
+                && let AbapType::ObjRef(nominal) = resolve_receiver_type_nav(ws, env, text, *rb)
+            {
+                let qualified = format!("{interface_upper}~{method_upper}");
+                if let Some(sig) = find_workspace_method_sig(ws, &nominal, &qualified, None) {
+                    return Some(hir_method_sig_to_signature_tuple(display_name, &sig, None));
+                }
+            }
+            if let Some(res) =
+                lookup_stdlib_method_signature(ws, interface_upper, method_upper, false)
+            {
+                return Some(res);
+            }
+            let sig = find_workspace_method_sig(ws, interface_upper, method_upper, None)?;
+            Some(hir_method_sig_to_signature_tuple(display_name, &sig, None))
+        }
+        CallSiteKind::Constructor {
+            class_upper,
+            inferred_before_byte,
+        } => {
+            let resolved_cls = if class_upper == "#" {
+                let before = text[..inferred_before_byte.unwrap_or(0)].trim_end();
+                let lhs = before.strip_suffix('=')?;
+                match resolve_chain_type(&extract_trailing_chain(lhs), env) {
+                    AbapType::ObjRef(c) => c,
+                    _ => return None,
+                }
+            } else {
+                class_upper.clone()
+            };
+            let label_head = format!("NEW {}", resolved_cls.to_ascii_lowercase());
+            if let Some(sig) = find_workspace_method_sig(ws, &resolved_cls, "CONSTRUCTOR", None) {
+                let (_, label, params, doc) =
+                    hir_method_sig_to_signature_tuple(&label_head, &sig, None);
+                return Some(("constructor".into(), label, params, doc));
+            }
+            if ws.classes.iter().any(|c| c.name == resolved_cls) {
+                return Some((
+                    "constructor".into(),
+                    format!("{label_head}( )"),
+                    Vec::new(),
+                    Some(format!(
+                        "Default constructor for `{}`.",
+                        resolved_cls.to_ascii_lowercase()
+                    )),
+                ));
+            }
+            None
+        }
+        CallSiteKind::Bare {
+            name_upper,
+            display_name,
+        } => {
+            if let Some(cls) = enclosing_class
+                && let Some(sig) = find_workspace_method_sig(ws, cls, name_upper, None)
+            {
+                return Some(hir_method_sig_to_signature_tuple(display_name, &sig, None));
+            }
+            lookup_builtin_function_signature(name_upper)
+        }
+    }
+}
+
+fn find_workspace_method_sig(
+    ws: &HirWorkspace,
+    nominal: &str,
+    method_up: &str,
+    static_filter: Option<bool>,
+) -> Option<HirMethodSig> {
+    let mut visited = HashSet::new();
+    find_workspace_method_sig_inner(ws, nominal, method_up, static_filter, &mut visited)
+}
+
+fn find_workspace_method_sig_inner(
+    ws: &HirWorkspace,
+    nominal: &str,
+    method_up: &str,
+    static_filter: Option<bool>,
+    visited: &mut HashSet<String>,
+) -> Option<HirMethodSig> {
+    let nominal_up = nominal.to_ascii_uppercase();
+    let m_up = method_up.to_ascii_uppercase();
+
+    // 1. Interface lookup (walking aliases and included sub-interfaces)
+    if let Some(intf) = ws.interfaces.iter().find(|i| i.name == nominal_up) {
+        if !visited.insert(format!("I:{nominal_up}:{m_up}")) {
+            return None;
+        }
+        let target_short = m_up.rsplit_once('~').map_or(m_up.as_str(), |(_, r)| r);
+        if let Some(sig) = intf
+            .methods
+            .iter()
+            .find(|m| m.name == target_short && static_filter.is_none_or(|sf| m.is_static == sf))
+        {
+            return Some(sig.clone());
+        }
+        if let Some(aliased) = intf.aliases.get(target_short)
+            && let Some((sub_intf, sub_m)) = aliased.split_once('~')
+            && let Some(sig) =
+                find_workspace_method_sig_inner(ws, sub_intf, sub_m, static_filter, visited)
+        {
+            return Some(sig);
+        }
+        for sub_i in &intf.interfaces {
+            if let Some(sig) =
+                find_workspace_method_sig_inner(ws, sub_i, target_short, static_filter, visited)
+            {
+                return Some(sig);
+            }
+        }
+        return None;
+    }
+
+    // 2. Class lookup (walking class -> superclass hierarchy, ALIASES, and implemented interfaces)
+    let mut cur = Some(nominal_up);
+    let mut fallback_empty_redef: Option<HirMethodSig> = None;
+
+    while let Some(cname) = cur.take() {
+        if !visited.insert(format!("C:{cname}:{m_up}")) {
+            break;
+        }
+        let Some(cdef) = ws.classes.iter().find(|c| c.name == cname) else {
+            break;
+        };
+
+        let mut candidates = vec![m_up.clone()];
+        if let Some(aliased) = cdef.aliases.get(&m_up)
+            && !candidates.contains(aliased)
+        {
+            candidates.push(aliased.clone());
+        }
+        if !m_up.contains('~') {
+            for iname in &cdef.interfaces {
+                let qualified = format!("{iname}~{m_up}");
+                if !candidates.contains(&qualified) {
+                    candidates.push(qualified);
+                }
+            }
+        }
+
+        // Check declared/implemented methods on this class
+        for cand in &candidates {
+            if let Some(m) = cdef.methods.iter().find(|m| {
+                m.sig.name == *cand && static_filter.is_none_or(|sf| m.sig.is_static == sf)
+            }) {
+                if m.sig.is_redefinition && m.sig.params.is_empty() {
+                    if fallback_empty_redef.is_none() {
+                        fallback_empty_redef = Some(m.sig.clone());
+                    }
+                } else {
+                    return Some(m.sig.clone());
+                }
+            }
+        }
+
+        // Check alias targets referencing an interface method (`INTF~METH`)
+        for cand in &candidates {
+            if let Some((iname, short_m)) = cand.split_once('~')
+                && let Some(sig) =
+                    find_workspace_method_sig_inner(ws, iname, short_m, static_filter, visited)
+            {
+                return Some(sig);
+            }
+        }
+
+        // Check implemented interfaces directly
+        for iname in &cdef.interfaces {
+            if let Some(sig) =
+                find_workspace_method_sig_inner(ws, iname, &m_up, static_filter, visited)
+            {
+                return Some(sig);
+            }
+        }
+
+        cur.clone_from(&cdef.superclass);
+    }
+
+    fallback_empty_redef
+}
+
+fn hir_method_sig_to_signature_tuple(
+    display_name: &str,
+    sig: &HirMethodSig,
+    documentation: Option<String>,
+) -> (String, String, Vec<SignatureParamInfo>, Option<String>) {
+    let params: Vec<SignatureParamInfo> = sig
+        .params
+        .iter()
+        .map(|p| SignatureParamInfo {
+            name: p.name.to_ascii_lowercase(),
+            kind: match p.kind {
+                ParamKind::Importing => "IMPORTING".into(),
+                ParamKind::Exporting => "EXPORTING".into(),
+                ParamKind::Changing => "CHANGING".into(),
+                ParamKind::Returning => "RETURNING".into(),
+            },
+            type_name: p.ty.label(),
+            optional: p.is_optional || p.default_expr.is_some(),
+        })
+        .collect();
+    let label = format_signature_label(display_name, &params);
+    (display_name.to_owned(), label, params, documentation)
+}
+
+fn format_signature_label(callable_name: &str, params: &[SignatureParamInfo]) -> String {
+    let non_ret: Vec<&SignatureParamInfo> =
+        params.iter().filter(|p| p.kind != "RETURNING").collect();
+    let ret = params.iter().find(|p| p.kind == "RETURNING");
+
+    let mut inner = String::new();
+    let mut last_kind: Option<&str> = None;
+    for p in &non_ret {
+        if last_kind != Some(p.kind.as_str()) {
+            if !inner.is_empty() {
+                inner.push(' ');
+            }
+            inner.push_str(&p.kind);
+            inner.push(' ');
+            last_kind = Some(p.kind.as_str());
+        } else {
+            inner.push_str(", ");
+        }
+        inner.push_str(&p.name);
+        inner.push_str(" TYPE ");
+        inner.push_str(&p.type_name);
+        if p.optional {
+            inner.push_str(" OPTIONAL");
+        }
+    }
+
+    let ret_suffix = ret
+        .map(|r| format!(" -> {}", r.type_name))
+        .unwrap_or_default();
+
+    if inner.is_empty() {
+        format!("{callable_name}( ){ret_suffix}")
+    } else {
+        format!("{callable_name}( {inner} ){ret_suffix}")
+    }
+}
+
+fn sig_param(name: &str, kind: &str, type_name: &str, optional: bool) -> SignatureParamInfo {
+    SignatureParamInfo {
+        name: name.to_owned(),
+        kind: kind.to_owned(),
+        type_name: type_name.to_owned(),
+        optional,
+    }
+}
+
+fn make_sig_tuple(
+    callable_name: &str,
+    params: Vec<SignatureParamInfo>,
+    doc: &str,
+) -> (String, String, Vec<SignatureParamInfo>, Option<String>) {
+    let label = format_signature_label(callable_name, &params);
+    (
+        callable_name.to_owned(),
+        label,
+        params,
+        Some(doc.to_owned()),
+    )
+}
+
+fn lookup_stdlib_method_signature(
+    ws: &HirWorkspace,
+    nominal_up: &str,
+    method_up: &str,
+    is_static: bool,
+) -> Option<(String, String, Vec<SignatureParamInfo>, Option<String>)> {
+    if !is_static {
+        if nominal_up == "IF_OO_ADT_CLASSRUN_OUT" {
+            return match method_up {
+                "WRITE" => Some(make_sig_tuple(
+                    "write",
+                    vec![
+                        sig_param("data", "IMPORTING", "any", false),
+                        sig_param("name", "IMPORTING", "string", true),
+                        sig_param(
+                            "output",
+                            "RETURNING",
+                            "REF TO if_oo_adt_classrun_out",
+                            false,
+                        ),
+                    ],
+                    "Write text, structure, or internal table to the ADT Console.",
+                )),
+                "GET" => Some(make_sig_tuple(
+                    "get",
+                    vec![sig_param("output", "RETURNING", "string", false)],
+                    "Return accumulated ADT Console text.",
+                )),
+                _ => None,
+            };
+        }
+        if (nominal_up.starts_with("CX_") || is_exception_nominal(ws, nominal_up))
+            && method_up == "GET_TEXT"
+        {
+            return Some(make_sig_tuple(
+                "get_text",
+                vec![sig_param("result", "RETURNING", "string", false)],
+                "Return human-readable exception message (`if_message~get_text`).",
+            ));
+        }
+        if nominal_up == "CL_ABAP_REGEX" && method_up == "CREATE_MATCHER" {
+            return Some(make_sig_tuple(
+                "create_matcher",
+                vec![
+                    sig_param("text", "IMPORTING", "csequence", false),
+                    sig_param("matcher", "RETURNING", "REF TO cl_abap_matcher", false),
+                ],
+                "Create a PCRE matcher over `text`.",
+            ));
+        }
+        if nominal_up == "CL_ABAP_MATCHER" {
+            return match method_up {
+                "MATCH" | "FIND_NEXT" => Some(make_sig_tuple(
+                    &method_up.to_ascii_lowercase(),
+                    vec![sig_param("success", "RETURNING", "abap_bool", false)],
+                    "Execute regex match and return `abap_true` on hit.",
+                )),
+                "GET_SUBMATCH" => Some(make_sig_tuple(
+                    "get_submatch",
+                    vec![
+                        sig_param("index", "IMPORTING", "i", false),
+                        sig_param("submatch", "RETURNING", "string", false),
+                    ],
+                    "Return captured regex group by 1-based index.",
+                )),
+                "REPLACE_ALL" => Some(make_sig_tuple(
+                    "replace_all",
+                    vec![
+                        sig_param("newtext", "IMPORTING", "csequence", false),
+                        sig_param("count", "RETURNING", "i", false),
+                    ],
+                    "Replace all matches with `newtext` and return replacement count.",
+                )),
+                _ => None,
+            };
+        }
+        if nominal_up == "CL_ABAP_RANDOM_INT" && method_up == "GET_NEXT" {
+            return Some(make_sig_tuple(
+                "get_next",
+                vec![sig_param("value", "RETURNING", "i", false)],
+                "Return the next pseudo-random integer in `[min, max]`.",
+            ));
+        }
+        if nominal_up == "CL_ABAP_CONV_IN" && method_up == "CONVERT" {
+            return Some(make_sig_tuple(
+                "convert",
+                vec![
+                    sig_param("source", "IMPORTING", "xstring", false),
+                    sig_param("result", "RETURNING", "string", false),
+                ],
+                "Decode UTF-8 `xstring` into an ABAP `string`.",
+            ));
+        }
+        if nominal_up == "CL_ABAP_CONV_OUT" && method_up == "CONVERT" {
+            return Some(make_sig_tuple(
+                "convert",
+                vec![
+                    sig_param("source", "IMPORTING", "csequence", false),
+                    sig_param("result", "RETURNING", "xstring", false),
+                ],
+                "Encode ABAP `string` into a UTF-8 `xstring`.",
+            ));
+        }
+        return None;
+    }
+
+    match nominal_up {
+        "CL_ABAP_UNIT_ASSERT" => match method_up {
+            "ASSERT_EQUALS" => Some(make_sig_tuple(
+                "assert_equals",
+                vec![
+                    sig_param("act", "IMPORTING", "any", false),
+                    sig_param("exp", "IMPORTING", "any", false),
+                    sig_param("msg", "IMPORTING", "csequence", true),
+                    sig_param("tol", "IMPORTING", "f", true),
+                    sig_param("quit", "IMPORTING", "i", true),
+                ],
+                "Assert that `act` equals `exp` in an ABAP Unit test.",
+            )),
+            "ASSERT_DIFFERS" => Some(make_sig_tuple(
+                "assert_differs",
+                vec![
+                    sig_param("act", "IMPORTING", "any", false),
+                    sig_param("exp", "IMPORTING", "any", false),
+                    sig_param("msg", "IMPORTING", "csequence", true),
+                ],
+                "Assert that `act` differs from `exp`.",
+            )),
+            "ASSERT_TRUE" | "ASSERT_FALSE" => Some(make_sig_tuple(
+                &method_up.to_ascii_lowercase(),
+                vec![
+                    sig_param("act", "IMPORTING", "abap_bool", false),
+                    sig_param("msg", "IMPORTING", "csequence", true),
+                ],
+                "Assert boolean condition in an ABAP Unit test.",
+            )),
+            "ASSERT_INITIAL" | "ASSERT_NOT_INITIAL" => Some(make_sig_tuple(
+                &method_up.to_ascii_lowercase(),
+                vec![
+                    sig_param("act", "IMPORTING", "any", false),
+                    sig_param("msg", "IMPORTING", "csequence", true),
+                ],
+                "Assert whether a value is initial.",
+            )),
+            "ASSERT_BOUND" | "ASSERT_NOT_BOUND" => Some(make_sig_tuple(
+                &method_up.to_ascii_lowercase(),
+                vec![
+                    sig_param("act", "IMPORTING", "ref", false),
+                    sig_param("msg", "IMPORTING", "csequence", true),
+                ],
+                "Assert whether a reference is bound.",
+            )),
+            "ASSERT_SUBRC" => Some(make_sig_tuple(
+                "assert_subrc",
+                vec![
+                    sig_param("exp", "IMPORTING", "i", true),
+                    sig_param("act", "IMPORTING", "i", true),
+                    sig_param("msg", "IMPORTING", "csequence", true),
+                ],
+                "Assert `sy-subrc` matches expected return code.",
+            )),
+            "FAIL" => Some(make_sig_tuple(
+                "fail",
+                vec![
+                    sig_param("msg", "IMPORTING", "csequence", true),
+                    sig_param("detail", "IMPORTING", "csequence", true),
+                ],
+                "Unconditionally fail the current ABAP Unit test.",
+            )),
+            _ => None,
+        },
+        "CL_ABAP_TYPEDESCR" => match method_up {
+            "DESCRIBE_BY_DATA" => Some(make_sig_tuple(
+                "describe_by_data",
+                vec![
+                    sig_param("p_data", "IMPORTING", "any", false),
+                    sig_param(
+                        "p_descr_ref",
+                        "RETURNING",
+                        "REF TO cl_abap_typedescr",
+                        false,
+                    ),
+                ],
+                "Return RTTI type descriptor for a data object.",
+            )),
+            "DESCRIBE_BY_NAME" => Some(make_sig_tuple(
+                "describe_by_name",
+                vec![
+                    sig_param("p_name", "IMPORTING", "csequence", false),
+                    sig_param(
+                        "p_descr_ref",
+                        "RETURNING",
+                        "REF TO cl_abap_typedescr",
+                        false,
+                    ),
+                ],
+                "Return RTTI type descriptor by DDIC or local type name.",
+            )),
+            _ => None,
+        },
+        "CL_ABAP_REGEX" if method_up == "CREATE_PCRE" => Some(make_sig_tuple(
+            "create_pcre",
+            vec![
+                sig_param("pattern", "IMPORTING", "csequence", false),
+                sig_param("ignore_case", "IMPORTING", "abap_bool", true),
+                sig_param("extended", "IMPORTING", "abap_bool", true),
+                sig_param("regex", "RETURNING", "REF TO cl_abap_regex", false),
+            ],
+            "Compile a PCRE regular expression.",
+        )),
+        "CL_ABAP_RANDOM_INT" if method_up == "CREATE" => Some(make_sig_tuple(
+            "create",
+            vec![
+                sig_param("seed", "IMPORTING", "i", true),
+                sig_param("min", "IMPORTING", "i", false),
+                sig_param("max", "IMPORTING", "i", false),
+                sig_param("prng", "RETURNING", "REF TO cl_abap_random_int", false),
+            ],
+            "Create a deterministic bounded integer pseudo-random generator.",
+        )),
+        "/UI2/CL_JSON" => match method_up {
+            "SERIALIZE" => Some(make_sig_tuple(
+                "serialize",
+                vec![
+                    sig_param("data", "IMPORTING", "any", false),
+                    sig_param("compress", "IMPORTING", "abap_bool", true),
+                    sig_param("pretty_name", "IMPORTING", "c", true),
+                    sig_param("r_json", "RETURNING", "string", false),
+                ],
+                "Serialize an ABAP value, structure, or internal table to JSON.",
+            )),
+            "DESERIALIZE" => Some(make_sig_tuple(
+                "deserialize",
+                vec![
+                    sig_param("json", "IMPORTING", "string", false),
+                    sig_param("pretty_name", "IMPORTING", "c", true),
+                    sig_param("data", "CHANGING", "any", false),
+                ],
+                "Deserialize JSON text into an ABAP target variable.",
+            )),
+            _ => None,
+        },
+        "CL_SYSTEM_UUID" => match method_up {
+            "CREATE_UUID_C36_STATIC" => Some(make_sig_tuple(
+                "create_uuid_c36_static",
+                vec![sig_param("uuid", "RETURNING", "c(36)", false)],
+                "Generate a hyphenated 36-character UUID v4.",
+            )),
+            "CREATE_UUID_C32_STATIC" => Some(make_sig_tuple(
+                "create_uuid_c32_static",
+                vec![sig_param("uuid", "RETURNING", "c(32)", false)],
+                "Generate a 32-character uppercase hex UUID.",
+            )),
+            "CREATE_UUID_X16_STATIC" => Some(make_sig_tuple(
+                "create_uuid_x16_static",
+                vec![sig_param("uuid", "RETURNING", "xstring", false)],
+                "Generate a 16-byte raw binary UUID.",
+            )),
+            _ => None,
+        },
+        "CL_ABAP_CONTEXT_INFO" => match method_up {
+            "GET_SYSTEM_DATE" => Some(make_sig_tuple(
+                "get_system_date",
+                vec![sig_param("rv_date", "RETURNING", "d", false)],
+                "Return current system/UTC date (`YYYYMMDD`).",
+            )),
+            "GET_SYSTEM_TIME" => Some(make_sig_tuple(
+                "get_system_time",
+                vec![sig_param("rv_time", "RETURNING", "t", false)],
+                "Return current system time (`HHMMSS`).",
+            )),
+            "GET_USER_TECHNICAL_NAME" => Some(make_sig_tuple(
+                "get_user_technical_name",
+                vec![sig_param("rv_user", "RETURNING", "string", false)],
+                "Return technical user ID of the current ABAP Cloud session.",
+            )),
+            _ => None,
+        },
+        "CL_ABAP_CONV_CODEPAGE" => match method_up {
+            "CREATE_IN" => Some(make_sig_tuple(
+                "create_in",
+                vec![
+                    sig_param("codepage", "IMPORTING", "string", true),
+                    sig_param("instance", "RETURNING", "REF TO cl_abap_conv_in", false),
+                ],
+                "Create a UTF-8 `xstring -> string` decoder.",
+            )),
+            "CREATE_OUT" => Some(make_sig_tuple(
+                "create_out",
+                vec![
+                    sig_param("codepage", "IMPORTING", "string", true),
+                    sig_param("instance", "RETURNING", "REF TO cl_abap_conv_out", false),
+                ],
+                "Create a UTF-8 `string -> xstring` encoder.",
+            )),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn lookup_builtin_function_signature(
+    name_upper: &str,
+) -> Option<(String, String, Vec<SignatureParamInfo>, Option<String>)> {
+    match name_upper {
+        "ROUND" => Some(make_sig_tuple(
+            "round",
+            vec![
+                sig_param("val", "IMPORTING", "decfloat34", false),
+                sig_param("dec", "IMPORTING", "i", true),
+                sig_param("prec", "IMPORTING", "i", true),
+                sig_param("mode", "IMPORTING", "i", true),
+                sig_param("result", "RETURNING", "decfloat34", false),
+            ],
+            "Round a decimal floating-point or packed number to `dec` decimal places or `prec` significant digits.",
+        )),
+        "RESCALE" => Some(make_sig_tuple(
+            "rescale",
+            vec![
+                sig_param("val", "IMPORTING", "decfloat34", false),
+                sig_param("dec", "IMPORTING", "i", true),
+                sig_param("prec", "IMPORTING", "i", true),
+                sig_param("mode", "IMPORTING", "i", true),
+                sig_param("result", "RETURNING", "decfloat34", false),
+            ],
+            "Rescale a decimal floating-point number to a target scale (`dec`) or precision (`prec`).",
+        )),
+        "SUBSTRING" => Some(make_sig_tuple(
+            "substring",
+            vec![
+                sig_param("val", "IMPORTING", "csequence", false),
+                sig_param("off", "IMPORTING", "i", true),
+                sig_param("len", "IMPORTING", "i", true),
+                sig_param("result", "RETURNING", "string", false),
+            ],
+            "Extract a substring starting at 0-based offset `off` with length `len`.",
+        )),
+        "REPLACE" => Some(make_sig_tuple(
+            "replace",
+            vec![
+                sig_param("val", "IMPORTING", "csequence", false),
+                sig_param("sub", "IMPORTING", "csequence", true),
+                sig_param("pcre", "IMPORTING", "csequence", true),
+                sig_param("regex", "IMPORTING", "csequence", true),
+                sig_param("with", "IMPORTING", "csequence", false),
+                sig_param("case", "IMPORTING", "abap_bool", true),
+                sig_param("occ", "IMPORTING", "i", true),
+                sig_param("off", "IMPORTING", "i", true),
+                sig_param("len", "IMPORTING", "i", true),
+                sig_param("result", "RETURNING", "string", false),
+            ],
+            "Replace occurrences of `sub` or `pcre`/`regex` in `val` with `with`.",
+        )),
+        "ESCAPE" => Some(make_sig_tuple(
+            "escape",
+            vec![
+                sig_param("val", "IMPORTING", "csequence", false),
+                sig_param("format", "IMPORTING", "i", false),
+                sig_param("result", "RETURNING", "string", false),
+            ],
+            "Escape special characters in `val` according to `cl_abap_format=>e_*`.",
+        )),
+        "CONDENSE" => Some(make_sig_tuple(
+            "condense",
+            vec![
+                sig_param("val", "IMPORTING", "csequence", false),
+                sig_param("del", "IMPORTING", "csequence", true),
+                sig_param("from", "IMPORTING", "csequence", true),
+                sig_param("to", "IMPORTING", "csequence", true),
+                sig_param("result", "RETURNING", "string", false),
+            ],
+            "Strip leading/trailing `del` characters and replace runs of `from` with `to`.",
+        )),
+        "SEGMENT" => Some(make_sig_tuple(
+            "segment",
+            vec![
+                sig_param("val", "IMPORTING", "csequence", false),
+                sig_param("index", "IMPORTING", "i", false),
+                sig_param("sep", "IMPORTING", "csequence", true),
+                sig_param("space", "IMPORTING", "csequence", true),
+                sig_param("result", "RETURNING", "string", false),
+            ],
+            "Return the `index`-th segment of `val` split by `sep` or `space`.",
+        )),
+        "SHIFT_LEFT" => Some(make_sig_tuple(
+            "shift_left",
+            vec![
+                sig_param("val", "IMPORTING", "csequence", false),
+                sig_param("places", "IMPORTING", "i", true),
+                sig_param("circular", "IMPORTING", "i", true),
+                sig_param("sub", "IMPORTING", "csequence", true),
+                sig_param("result", "RETURNING", "string", false),
+            ],
+            "Shift characters of `val` to the left by `places`, `circular`, or leading `sub`.",
+        )),
+        "SHIFT_RIGHT" => Some(make_sig_tuple(
+            "shift_right",
+            vec![
+                sig_param("val", "IMPORTING", "csequence", false),
+                sig_param("places", "IMPORTING", "i", true),
+                sig_param("circular", "IMPORTING", "i", true),
+                sig_param("sub", "IMPORTING", "csequence", true),
+                sig_param("result", "RETURNING", "string", false),
+            ],
+            "Shift characters of `val` to the right by `places`, `circular`, or trailing `sub`.",
+        )),
+        "FIND" => Some(make_sig_tuple(
+            "find",
+            vec![
+                sig_param("val", "IMPORTING", "csequence", false),
+                sig_param("sub", "IMPORTING", "csequence", true),
+                sig_param("pcre", "IMPORTING", "csequence", true),
+                sig_param("regex", "IMPORTING", "csequence", true),
+                sig_param("case", "IMPORTING", "abap_bool", true),
+                sig_param("occ", "IMPORTING", "i", true),
+                sig_param("off", "IMPORTING", "i", true),
+                sig_param("len", "IMPORTING", "i", true),
+                sig_param("result", "RETURNING", "i", false),
+            ],
+            "Return 0-based offset of `sub`/`pcre`/`regex` in `val`, or `-1` if not found.",
+        )),
+        "COUNT" => Some(make_sig_tuple(
+            "count",
+            vec![
+                sig_param("val", "IMPORTING", "csequence", false),
+                sig_param("sub", "IMPORTING", "csequence", true),
+                sig_param("pcre", "IMPORTING", "csequence", true),
+                sig_param("regex", "IMPORTING", "csequence", true),
+                sig_param("case", "IMPORTING", "abap_bool", true),
+                sig_param("off", "IMPORTING", "i", true),
+                sig_param("len", "IMPORTING", "i", true),
+                sig_param("result", "RETURNING", "i", false),
+            ],
+            "Count occurrences of `sub` or `pcre`/`regex` in `val`.",
+        )),
+        "MATCH" => Some(make_sig_tuple(
+            "match",
+            vec![
+                sig_param("val", "IMPORTING", "csequence", false),
+                sig_param("pcre", "IMPORTING", "csequence", true),
+                sig_param("regex", "IMPORTING", "csequence", true),
+                sig_param("case", "IMPORTING", "abap_bool", true),
+                sig_param("occ", "IMPORTING", "i", true),
+                sig_param("result", "RETURNING", "string", false),
+            ],
+            "Return the substring of `val` matching `pcre` or `regex`.",
+        )),
+        "MATCHES" => Some(make_sig_tuple(
+            "matches",
+            vec![
+                sig_param("val", "IMPORTING", "csequence", false),
+                sig_param("pcre", "IMPORTING", "csequence", true),
+                sig_param("regex", "IMPORTING", "csequence", true),
+                sig_param("case", "IMPORTING", "abap_bool", true),
+                sig_param("off", "IMPORTING", "i", true),
+                sig_param("len", "IMPORTING", "i", true),
+                sig_param("result", "RETURNING", "abap_bool", false),
+            ],
+            "Check whether the entire `val` matches `pcre` or `regex`.",
+        )),
+        "CONTAINS" => Some(make_sig_tuple(
+            "contains",
+            vec![
+                sig_param("val", "IMPORTING", "csequence", false),
+                sig_param("sub", "IMPORTING", "csequence", true),
+                sig_param("start", "IMPORTING", "csequence", true),
+                sig_param("end", "IMPORTING", "csequence", true),
+                sig_param("pcre", "IMPORTING", "csequence", true),
+                sig_param("regex", "IMPORTING", "csequence", true),
+                sig_param("case", "IMPORTING", "abap_bool", true),
+                sig_param("off", "IMPORTING", "i", true),
+                sig_param("len", "IMPORTING", "i", true),
+                sig_param("occ", "IMPORTING", "i", true),
+                sig_param("result", "RETURNING", "abap_bool", false),
+            ],
+            "Predicate function checking whether `val` contains `sub`, `start`, `end`, or `pcre`/`regex`.",
+        )),
+        "LINES" => Some(make_sig_tuple(
+            "lines",
+            vec![
+                sig_param("arg", "IMPORTING", "any table", false),
+                sig_param("result", "RETURNING", "i", false),
+            ],
+            "Return the number of rows in internal table `arg`.",
+        )),
+        "STRLEN" => Some(make_sig_tuple(
+            "strlen",
+            vec![
+                sig_param("arg", "IMPORTING", "csequence", false),
+                sig_param("result", "RETURNING", "i", false),
+            ],
+            "Return the character length of `arg` (ignoring trailing blanks for `c`).",
+        )),
+        "CONCAT_LINES_OF" => Some(make_sig_tuple(
+            "concat_lines_of",
+            vec![
+                sig_param("table", "IMPORTING", "string_table", false),
+                sig_param("sep", "IMPORTING", "csequence", true),
+                sig_param("result", "RETURNING", "string", false),
+            ],
+            "Concatenate all lines of an internal table separated by optional `sep`.",
+        )),
+        "REPEAT" => Some(make_sig_tuple(
+            "repeat",
+            vec![
+                sig_param("val", "IMPORTING", "csequence", false),
+                sig_param("occ", "IMPORTING", "i", false),
+                sig_param("result", "RETURNING", "string", false),
+            ],
+            "Repeat string `val` `occ` times.",
+        )),
+        "UTCLONG_ADD" => Some(make_sig_tuple(
+            "utclong_add",
+            vec![
+                sig_param("val", "IMPORTING", "utclong", false),
+                sig_param("days", "IMPORTING", "i", true),
+                sig_param("hours", "IMPORTING", "i", true),
+                sig_param("minutes", "IMPORTING", "i", true),
+                sig_param("seconds", "IMPORTING", "decfloat34", true),
+                sig_param("result", "RETURNING", "utclong", false),
+            ],
+            "Add `days`, `hours`, `minutes`, and/or `seconds` to a `utclong` timestamp.",
+        )),
+        "UTCLONG_DIFF" => Some(make_sig_tuple(
+            "utclong_diff",
+            vec![
+                sig_param("high", "IMPORTING", "utclong", false),
+                sig_param("low", "IMPORTING", "utclong", false),
+                sig_param("result", "RETURNING", "decfloat34", false),
+            ],
+            "Return the difference in seconds between two `utclong` timestamps (`high - low`).",
+        )),
+        "TO_UPPER" | "TO_LOWER" | "REVERSE" => Some(make_sig_tuple(
+            &name_upper.to_ascii_lowercase(),
+            vec![
+                sig_param("val", "IMPORTING", "csequence", false),
+                sig_param("result", "RETURNING", "string", false),
+            ],
+            "Transform string value `val`.",
+        )),
+        "XSDBOOL" => Some(make_sig_tuple(
+            "xsdbool",
+            vec![
+                sig_param("log_exp", "IMPORTING", "abap_bool", false),
+                sig_param("result", "RETURNING", "abap_bool", false),
+            ],
+            "Evaluate logical expression to `abap_true` ('X') or `abap_false` (' ').",
+        )),
+        "LINE_EXISTS" => Some(make_sig_tuple(
+            "line_exists",
+            vec![
+                sig_param("table_exp", "IMPORTING", "any", false),
+                sig_param("result", "RETURNING", "abap_bool", false),
+            ],
+            "Check whether the row addressed by a table expression exists.",
+        )),
+        "LINE_INDEX" => Some(make_sig_tuple(
+            "line_index",
+            vec![
+                sig_param("table_exp", "IMPORTING", "any", false),
+                sig_param("result", "RETURNING", "i", false),
+            ],
+            "Return the 1-based row index of a table expression (or 0 if not found).",
+        )),
+        _ => None,
+    }
+}
+
+/// Compute the 0-based `active_parameter` index from tokens between `(` and the cursor.
+fn compute_active_parameter(
+    arg_tokens: &[abap_cloud_syntax::abap::SyntaxToken],
+    params: &[SignatureParamInfo],
+) -> usize {
+    if params.is_empty() || arg_tokens.is_empty() {
+        return 0;
+    }
+
+    // Flatten nested `(...)` and `[...]` into top-level argument items.
+    #[derive(Debug, Clone)]
+    enum TopItem {
+        Token { kind: AK, upper: String },
+        Group,
+    }
+
+    let mut top: Vec<TopItem> = Vec::new();
+    let mut paren_depth = 0i32;
+    let mut bracket_depth = 0i32;
+
+    for tok in arg_tokens {
+        match tok.kind() {
+            AK::LParen => {
+                if paren_depth == 0 && bracket_depth == 0 {
+                    top.push(TopItem::Group);
+                }
+                paren_depth += 1;
+            }
+            AK::RParen => {
+                paren_depth = (paren_depth - 1).max(0);
+            }
+            AK::LBracket => {
+                if paren_depth == 0 && bracket_depth == 0 {
+                    top.push(TopItem::Group);
+                }
+                bracket_depth += 1;
+            }
+            AK::RBracket => {
+                bracket_depth = (bracket_depth - 1).max(0);
+            }
+            k if paren_depth == 0 && bracket_depth == 0 => {
+                top.push(TopItem::Token {
+                    kind: k,
+                    upper: tok.text().to_ascii_uppercase(),
+                });
+            }
+            _ => {}
+        }
+    }
+
+    if top.is_empty() {
+        return 0;
+    }
+
+    let find_param_idx = |name_up: &str| -> Option<usize> {
+        params
+            .iter()
+            .position(|p| p.name.eq_ignore_ascii_case(name_up))
+    };
+
+    // 1. If the very last top-level token is a call-site section keyword (`EXPORTING` / `IMPORTING` / `CHANGING` / `RECEIVING`),
+    //    jump straight to the first parameter of the corresponding signature direction!
+    if let Some(TopItem::Token { upper, .. }) = top.last() {
+        let target_kind = match upper.as_str() {
+            "EXPORTING" => Some("IMPORTING"),
+            "IMPORTING" => Some("EXPORTING"),
+            "CHANGING" => Some("CHANGING"),
+            "RECEIVING" => Some("RETURNING"),
+            _ => None,
+        };
+        if let Some(tk) = target_kind
+            && let Some(idx) = params.iter().position(|p| p.kind == tk)
+        {
+            return idx;
+        }
+    }
+
+    // 2. If the very last top-level token is an identifier matching a parameter name
+    //    AND it is NOT immediately following `=` or a binary operator (i.e. user just typed
+    //    the parameter name before `=`, e.g. `calc( iv_a = 1 iv_b`), highlight that parameter!
+    if let Some(TopItem::Token { kind, upper }) = top.last()
+        && matches!(kind, AK::Ident | AK::Word | AK::Keyword)
+    {
+        let prev_is_eq_or_op = top.len() >= 2
+            && matches!(
+                &top[top.len() - 2],
+                TopItem::Token {
+                    kind: AK::Operator | AK::Selector | AK::Dash,
+                    ..
+                }
+            );
+        if !prev_is_eq_or_op && let Some(idx) = find_param_idx(upper) {
+            return idx;
+        }
+    }
+
+    // 3. Look backwards for the most recent named argument `<param_name> = ...`.
+    let mut has_any_named = false;
+    for idx in (1..top.len()).rev() {
+        if let TopItem::Token {
+            kind: AK::Operator,
+            upper,
+        } = &top[idx]
+            && upper == "="
+            && let TopItem::Token {
+                kind: pk,
+                upper: pname,
+            } = &top[idx - 1]
+            && matches!(pk, AK::Ident | AK::Word | AK::Keyword)
+        {
+            has_any_named = true;
+            if let Some(pidx) = find_param_idx(pname) {
+                return pidx;
+            }
+        }
+    }
+    if has_any_named {
+        return 0;
+    }
+
+    // 4. Positional argument counting:
+    //    - If commas are present, comma count determines parameter index.
+    //    - Otherwise count distinct top-level positional expressions (tokens connected by
+    //      operators/selectors/groups stay part of the same expression).
+    let comma_count = top
+        .iter()
+        .filter(|item| {
+            matches!(
+                item,
+                TopItem::Token {
+                    kind: AK::Comma,
+                    ..
+                }
+            )
+        })
+        .count();
+    let non_ret_max = params
+        .iter()
+        .filter(|p| p.kind != "RETURNING")
+        .count()
+        .saturating_sub(1);
+    let max_idx = if non_ret_max > 0 {
+        non_ret_max
+    } else {
+        params.len().saturating_sub(1)
+    };
+
+    if comma_count > 0 {
+        return comma_count.min(max_idx);
+    }
+
+    let is_expr_connector = |item: &TopItem| -> bool {
+        match item {
+            TopItem::Token { kind, upper } => {
+                matches!(kind, AK::Operator | AK::Selector | AK::Dash)
+                    || matches!(
+                        upper.as_str(),
+                        "MOD"
+                            | "DIV"
+                            | "AND"
+                            | "OR"
+                            | "BIT-AND"
+                            | "BIT-OR"
+                            | "BIT-XOR"
+                            | "NEW"
+                            | "CONV"
+                            | "VALUE"
+                            | "COND"
+                            | "SWITCH"
+                            | "CAST"
+                            | "REF"
+                            | "EXACT"
+                            | "NOT"
+                    )
+            }
+            TopItem::Group => false,
+        }
+    };
+    let is_section_kw = |item: &TopItem| -> bool {
+        matches!(
+            item,
+            TopItem::Token { upper, .. }
+                if matches!(upper.as_str(), "EXPORTING" | "IMPORTING" | "CHANGING" | "RECEIVING")
+        )
+    };
+
+    let mut expr_count = 0usize;
+    let mut in_expr = false;
+    let mut expecting_rhs = false;
+    for item in &top {
+        if is_section_kw(item) {
+            in_expr = false;
+            expecting_rhs = false;
+            continue;
+        }
+        if is_expr_connector(item) {
+            if !in_expr {
+                expr_count += 1;
+                in_expr = true;
+            }
+            expecting_rhs = true;
+            continue;
+        }
+        if matches!(item, TopItem::Group) {
+            if !in_expr {
+                expr_count += 1;
+                in_expr = true;
+            }
+            expecting_rhs = false;
+            continue;
+        }
+        if !in_expr {
+            expr_count += 1;
+            in_expr = true;
+            expecting_rhs = false;
+        } else if expecting_rhs {
+            expecting_rhs = false;
+        } else {
+            // Two adjacent values with no operator between them -> next positional argument!
+            expr_count += 1;
+        }
+    }
+
+    expr_count.saturating_sub(1).min(max_idx)
 }

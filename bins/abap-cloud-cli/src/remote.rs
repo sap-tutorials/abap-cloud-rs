@@ -9,14 +9,20 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use abap_cloud_hir::{CloudDiagnostic, DocumentSymbol, Severity};
+use abap_cloud_hir::{
+    CloudDiagnostic, DefinitionLocation, DocumentSymbol, ReferenceLocation, Severity,
+};
 use abap_cloud_vm::{DataPreviewResult, DebugSessionTrace, RuntimeError, UnitMethodResult};
 use serde_json::{Value, json};
 
 use crate::cli::{
     CheckFormat, Command, EXIT_ERR, EXIT_FAIL, EXIT_OK, PreviewFormat, SqlDialectArg, TestFormat,
 };
-use crate::commands::{debug::print_debug_trace, preview::print_preview_result};
+use crate::commands::{
+    debug::print_debug_trace,
+    inspect::{print_definition_result, print_references_result, resolve_nav_request},
+    preview::print_preview_result,
+};
 use crate::discovery::{DiscoveredFile, load_inputs, parse_kv_params, read_single_file};
 use crate::output::{junit::render_junit, sarif::render_sarif, text::print_diagnostics};
 
@@ -320,6 +326,20 @@ pub fn dispatch(client: &RemoteClient, command: Command, quiet: bool) -> u8 {
             json,
         } => remote_sql(client, entity, paths, dialect, params, json),
         Command::Symbols { paths, json } => remote_symbols(client, paths, json),
+        Command::Def {
+            paths,
+            file,
+            line,
+            column,
+            json,
+        } => remote_def(client, paths, file, line, column, json),
+        Command::Refs {
+            paths,
+            file,
+            line,
+            column,
+            json,
+        } => remote_refs(client, paths, file, line, column, json),
         Command::Search {
             query,
             paths,
@@ -1242,4 +1262,86 @@ fn remote_expand(client: &RemoteClient, file: PathBuf, class_name: String) -> u8
         eprintln!("error: remote expand response missing `source` field");
         EXIT_ERR
     }
+}
+
+fn remote_def(
+    client: &RemoteClient,
+    paths: Vec<String>,
+    file: Option<String>,
+    line: Option<u32>,
+    column: Option<u32>,
+    json_out: bool,
+) -> u8 {
+    let req = match resolve_nav_request(paths, file, line, column) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return EXIT_ERR;
+        }
+    };
+    let resp = match client.call_tool(
+        "abap_object_find_definition",
+        json!({
+            "files": files_to_json(&req.files),
+            "fileName": req.target_file,
+            "line": req.line,
+            "column": req.column
+        }),
+    ) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return EXIT_ERR;
+        }
+    };
+    let def: Option<DefinitionLocation> = resp
+        .get("definition")
+        .cloned()
+        .filter(|v| !v.is_null())
+        .and_then(|v| serde_json::from_value(v).ok());
+    print_definition_result(
+        def.as_ref(),
+        &req.target_file,
+        req.line,
+        req.column,
+        json_out,
+    )
+}
+
+fn remote_refs(
+    client: &RemoteClient,
+    paths: Vec<String>,
+    file: Option<String>,
+    line: Option<u32>,
+    column: Option<u32>,
+    json_out: bool,
+) -> u8 {
+    let req = match resolve_nav_request(paths, file, line, column) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return EXIT_ERR;
+        }
+    };
+    let resp = match client.call_tool(
+        "abap_object_find_references",
+        json!({
+            "files": files_to_json(&req.files),
+            "fileName": req.target_file,
+            "line": req.line,
+            "column": req.column
+        }),
+    ) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return EXIT_ERR;
+        }
+    };
+    let refs: Vec<ReferenceLocation> = resp
+        .get("references")
+        .cloned()
+        .and_then(|v| serde_json::from_value(v).ok())
+        .unwrap_or_default();
+    print_references_result(&refs, &req.target_file, req.line, req.column, json_out)
 }

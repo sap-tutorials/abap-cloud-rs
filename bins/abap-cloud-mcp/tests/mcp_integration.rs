@@ -216,6 +216,7 @@ async fn stateless_cloud_tools_and_resources_end_to_end() {
     assert!(names.contains(&"abap_object_check"));
     assert!(names.contains(&"abap_object_find_definition"));
     assert!(names.contains(&"abap_object_find_references"));
+    assert!(names.contains(&"abap_object_signature_help"));
     assert!(names.contains(&"abap_unit_run_tests"));
     assert!(names.contains(&"abap_playground_run"));
     assert!(!names.contains(&"abap_object_edit_file"));
@@ -418,6 +419,34 @@ async fn stateless_cloud_tools_and_resources_end_to_end() {
     .await;
     assert_eq!(refs_call["isError"], false);
     assert_eq!(refs_call["structuredContent"]["count"], 3);
+
+    // Signature Help MCP tool (`abap_object_signature_help`)
+    let sig_call = call_tool(
+        &app,
+        "/mcp/abap",
+        "abap_object_signature_help",
+        json!({
+            "files": nav_files,
+            "fileName": "zcl_mcp_use.clas.abap",
+            "line": 7,
+            "column": 35
+        }),
+    )
+    .await;
+    assert_eq!(sig_call["isError"], false);
+    assert_eq!(sig_call["structuredContent"]["found"], true);
+    assert_eq!(
+        sig_call["structuredContent"]["signatureHelp"]["callableName"],
+        "inc"
+    );
+    assert_eq!(
+        sig_call["structuredContent"]["signatureHelp"]["activeParameter"],
+        0
+    );
+    assert_eq!(
+        sig_call["structuredContent"]["signatureHelp"]["label"],
+        "inc( IMPORTING iv_x TYPE i ) -> i"
+    );
 }
 
 #[tokio::test]

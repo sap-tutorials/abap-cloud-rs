@@ -355,3 +355,130 @@ fn preview_sql_debug_symbols_search_schemas_and_stdin() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn s3_wt3_def_and_refs_text_json_and_shorthand() {
+    let dir = temp_dir("def-refs");
+    let lib_file = dir.join("zcl_cli_lib.clas.abap");
+    let app_file = dir.join("zcl_cli_app.clas.abap");
+
+    fs::write(
+        &lib_file,
+        "CLASS zcl_cli_lib DEFINITION PUBLIC FINAL CREATE PUBLIC.\n  PUBLIC SECTION.\n    CLASS-METHODS double IMPORTING iv_n TYPE i RETURNING VALUE(rv_y) TYPE i.\nENDCLASS.\nCLASS zcl_cli_lib IMPLEMENTATION.\n  METHOD double.\n    rv_y = iv_n * 2.\n  ENDMETHOD.\nENDCLASS.\n",
+    )
+    .unwrap();
+    fs::write(
+        &app_file,
+        "CLASS zcl_cli_app DEFINITION PUBLIC FINAL CREATE PUBLIC.\n  PUBLIC SECTION.\n    INTERFACES if_oo_adt_classrun.\nENDCLASS.\nCLASS zcl_cli_app IMPLEMENTATION.\n  METHOD if_oo_adt_classrun~main.\n    out->write( zcl_cli_lib=>double( 21 ) ).\n  ENDMETHOD.\nENDCLASS.\n",
+    )
+    .unwrap();
+
+    // 1. `abap-cloud def <DIR> --file <FILE> --line 7 --column 32` (text)
+    let def_txt = bin()
+        .args([
+            "def",
+            dir.to_str().unwrap(),
+            "--file",
+            "zcl_cli_app.clas.abap",
+            "--line",
+            "7",
+            "--column",
+            "32",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        def_txt.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&def_txt.stderr)
+    );
+    let def_line = String::from_utf8_lossy(&def_txt.stdout);
+    assert!(
+        def_line.contains("zcl_cli_lib.clas.abap:6:") && def_line.contains("(method DOUBLE)"),
+        "unexpected def text output: {def_line}"
+    );
+
+    // 2. `abap-cloud def <DIR> --file ... --json`
+    let def_json_out = bin()
+        .args([
+            "def",
+            dir.to_str().unwrap(),
+            "--file",
+            "zcl_cli_app.clas.abap",
+            "--line",
+            "7",
+            "--column",
+            "32",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(def_json_out.status.code(), Some(0));
+    let def_val: Value = serde_json::from_slice(&def_json_out.stdout).expect("valid def JSON");
+    assert_eq!(def_val["found"], true);
+    assert!(
+        def_val["definition"]["file"]
+            .as_str()
+            .unwrap()
+            .ends_with("zcl_cli_lib.clas.abap")
+    );
+    assert_eq!(def_val["definition"]["symbol"], "DOUBLE");
+    assert_eq!(def_val["definition"]["kind"], "method");
+    assert_eq!(def_val["definition"]["line"], 6);
+
+    // 3. `abap-cloud refs <DIR> --file ...` (text)
+    let refs_txt = bin()
+        .args([
+            "refs",
+            dir.to_str().unwrap(),
+            "--file",
+            "zcl_cli_app.clas.abap",
+            "--line",
+            "7",
+            "--column",
+            "32",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(refs_txt.status.code(), Some(0));
+    let refs_str = String::from_utf8_lossy(&refs_txt.stdout);
+    assert!(
+        refs_str.contains("zcl_cli_lib.clas.abap:3:")
+            && refs_str.contains("zcl_cli_lib.clas.abap:6:")
+            && refs_str.contains("zcl_cli_app.clas.abap:7:"),
+        "unexpected refs text output: {refs_str}"
+    );
+
+    // 4. `abap-cloud refs <DIR> <FILE>:<LINE>:<COL> --json` (shorthand!)
+    let refs_short = bin()
+        .args([
+            "refs",
+            dir.to_str().unwrap(),
+            "zcl_cli_app.clas.abap:7:32",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(refs_short.status.code(), Some(0));
+    let refs_val: Value = serde_json::from_slice(&refs_short.stdout).expect("valid refs JSON");
+    assert_eq!(refs_val["count"], 3);
+    assert_eq!(refs_val["references"].as_array().unwrap().len(), 3);
+
+    // 5. Single-file `<FILE>:<LINE>:<COL>` shorthand for `def`
+    let single_shorthand = format!("{}:7:13", lib_file.display());
+    let def_short = bin().args(["def", &single_shorthand]).output().unwrap();
+    assert_eq!(
+        def_short.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&def_short.stderr)
+    );
+    let def_short_str = String::from_utf8_lossy(&def_short.stdout);
+    assert!(
+        def_short_str.contains(":3:") && def_short_str.contains("(parameter IV_N)"),
+        "unexpected single-file shorthand output: {def_short_str}"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}

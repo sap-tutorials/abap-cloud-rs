@@ -13,9 +13,9 @@ use std::collections::HashMap;
 
 use abap_cloud_hir::{
     CloudDiagnostic, DefinitionLocation, ExecutionMode, ExternalTableDef, HighlightSpan, HoverInfo,
-    ReferenceLocation, SourceFileInput, complete_at, expand_scratchpad_to_adt_class,
+    ReferenceLocation, SignatureHelp, SourceFileInput, complete_at, expand_scratchpad_to_adt_class,
     find_definition_at, find_references_at, format_source, highlight_source, hover_at,
-    lower_workspace, lower_workspace_with_tables,
+    lower_workspace, lower_workspace_with_tables, signature_help_at,
 };
 use abap_cloud_vm::{
     CompiledProgram, DataPreviewResult, DebugSessionTrace, ExecutionResult, HARD_MAX_PREVIEW_ROWS,
@@ -494,6 +494,12 @@ pub struct ReferencesResponse {
     pub references: Vec<ReferenceLocation>,
 }
 
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SignatureHelpResponse {
+    pub signature_help: Option<SignatureHelp>,
+}
+
 /// Workspace-wide `F3` Go-to-Definition lookup at a 1-based `(line, column)` cursor position.
 #[must_use]
 pub fn find_definition_at_json(req_json: &str) -> String {
@@ -515,6 +521,18 @@ pub fn find_references_at_json(req_json: &str) -> String {
     };
     let references = find_references_at(&req.files, &req.active_file, req.line, req.column);
     serde_json::to_string(&ReferencesResponse { references })
+        .unwrap_or_else(|e| err_json(e.to_string()))
+}
+
+/// Context-aware Signature Help for the innermost unclosed call at a 1-based `(line, column)` cursor position.
+#[must_use]
+pub fn signature_help_at_json(req_json: &str) -> String {
+    let req: PositionRequest = match serde_json::from_str(req_json) {
+        Ok(r) => r,
+        Err(e) => return err_json(format!("invalid signatureHelpAt request JSON: {e}")),
+    };
+    let signature_help = signature_help_at(&req.files, &req.active_file, req.line, req.column);
+    serde_json::to_string(&SignatureHelpResponse { signature_help })
         .unwrap_or_else(|e| err_json(e.to_string()))
 }
 
@@ -1401,5 +1419,34 @@ ENDCLASS.
         .unwrap();
         assert_eq!(ref_resp["references"].as_array().unwrap().len(), 2);
         assert_eq!(ref_resp["references"][0]["isDefinition"], true);
+    }
+
+    #[test]
+    fn s3_wt3_wasm_signature_help_json_roundtrip() {
+        let files = serde_json::json!([{
+            "name": "zcl_wasm_sig.clas.abap",
+            "content": "CLASS zcl_wasm_sig DEFINITION PUBLIC FINAL CREATE PUBLIC.\n  PUBLIC SECTION.\n    INTERFACES if_oo_adt_classrun.\n    METHODS greet IMPORTING iv_name TYPE string iv_loud TYPE abap_bool OPTIONAL RETURNING VALUE(rv_msg) TYPE string.\nENDCLASS.\nCLASS zcl_wasm_sig IMPLEMENTATION.\n  METHOD greet.\n    rv_msg = |Hi { iv_name }|.\n  ENDMETHOD.\n  METHOD if_oo_adt_classrun~main.\n    out->write( greet( iv_name = 'World' iv_loud = abap_true ) ).\n  ENDMETHOD.\nENDCLASS.\n"
+        }]);
+
+        let sig_resp: serde_json::Value = serde_json::from_str(&signature_help_at_json(
+            &serde_json::json!({
+                "files": files,
+                "activeFile": "zcl_wasm_sig.clas.abap",
+                "line": 11,
+                "column": 54
+            })
+            .to_string(),
+        ))
+        .unwrap();
+        let sh = &sig_resp["signatureHelp"];
+        assert_eq!(sh["callableName"], "greet");
+        assert_eq!(sh["activeParameter"], 1);
+        assert_eq!(sh["parameters"][0]["name"], "iv_name");
+        assert_eq!(sh["parameters"][1]["name"], "iv_loud");
+        assert_eq!(sh["parameters"][1]["optional"], true);
+        assert_eq!(
+            sh["label"],
+            "greet( IMPORTING iv_name TYPE string, iv_loud TYPE b OPTIONAL ) -> string"
+        );
     }
 }

@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use abap_cloud_hir::{
     CloudDiagnostic, SourceFileInput, apply_quick_fixes, builtin_dmo_schemas, document_symbols,
     expand_scratchpad_to_adt_class, find_definition_at, find_references_at, format_source,
-    lower_workspace,
+    lower_workspace, signature_help_at,
 };
 use abap_cloud_vm::{
     HARD_MAX_PREVIEW_ROWS, HARD_MAX_TRACE_STEPS, SqlDialect, Vm, VmConfig,
@@ -278,6 +278,22 @@ pub fn list_tools(include_edit_file: bool) -> Vec<ToolDefinition> {
                 }
             }),
         },
+        ToolDefinition {
+            name: "abap_object_signature_help",
+            description: "Resolve Signature Help (callable signature, parameters, and active parameter index) for the innermost unclosed ABAP Cloud method, constructor, stdlib, or built-in function call at a 1-based (line, column) position.",
+            input_schema: json!({
+                "type": "object",
+                "required": ["line", "column"],
+                "properties": {
+                    "uri": { "type": "string", "description": "Optional file URI returned by abap_object_get_file_uri." },
+                    "fileName": { "type": "string", "description": "Target AFF filename (defaults to first file if omitted)." },
+                    "line": { "type": "integer", "minimum": 1, "description": "1-based line number." },
+                    "column": { "type": "integer", "minimum": 1, "description": "1-based UTF-16 column number." },
+                    "code": { "type": "string", "description": "Optional single-snippet shorthand." },
+                    "files": files_schema_prop()
+                }
+            }),
+        },
         // ── 4. Check, Activate & ABAP Unit ───────────────────────────────────
         ToolDefinition {
             name: "abap_object_check",
@@ -504,6 +520,7 @@ pub async fn dispatch_tool(name: &str, args: &Value, rt: &ToolRuntime) -> Value 
         "abap_object_get_document_symbols" => handle_document_symbols(args, rt).await,
         "abap_object_find_definition" => handle_find_definition(args, rt).await,
         "abap_object_find_references" => handle_find_references(args, rt).await,
+        "abap_object_signature_help" => handle_signature_help(args, rt).await,
         "abap_object_check" => handle_object_check(args, rt).await,
         "abap_object_activate" => handle_object_activate(args, rt).await,
         "abap_unit_run_tests" => handle_unit_run_tests(args, rt).await,
@@ -1215,6 +1232,19 @@ async fn handle_find_references(args: &Value, rt: &ToolRuntime) -> Result<Value,
     Ok(json!({
         "count": references.len(),
         "references": references
+    }))
+}
+
+async fn handle_signature_help(args: &Value, rt: &ToolRuntime) -> Result<Value, String> {
+    let files = resolve_workspace_files(args, rt)?;
+    let (target_file, line, column) = resolve_target_file_and_position(args, &files, rt)?;
+    let sig = run_sandboxed(rt, move || {
+        Ok(signature_help_at(&files, &target_file, line, column))
+    })
+    .await?;
+    Ok(json!({
+        "found": sig.is_some(),
+        "signatureHelp": sig
     }))
 }
 
