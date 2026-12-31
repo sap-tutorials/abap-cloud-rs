@@ -6,10 +6,10 @@ use std::rc::Rc;
 use abap_cloud_hir::model::CompatibleTarget;
 use abap_cloud_hir::{
     AssignOp, BinOp, CallReceiver, DbDmlKind, DeleteSelector, ExecutionMode, HirCallArg, HirExpr,
-    HirForClause, HirPlace, HirStmtKind, HirTemplatePart, HirValueRow, LoopTarget, ParamKind,
-    QueryPlan, ReadTarget, SelectIntoTarget, SelectItem, SourceLoc, SqlSource, SqlSourceKind,
-    TableLookup, TemplateAlign, TemplateCase, TemplateDateFormat, TemplateNumberFormat,
-    TemplateTimeFormat, TemplateTimestampFormat, UnaryOp,
+    HirForClause, HirPlace, HirStmtKind, HirTemplatePart, HirValueRow, IndicatorMode, LoopTarget,
+    ParamKind, QueryPlan, ReadTarget, SelectIntoTarget, SelectItem, SourceLoc, SqlIndicatorsSpec,
+    SqlSource, SqlSourceKind, TableLookup, TemplateAlign, TemplateCase, TemplateDateFormat,
+    TemplateNumberFormat, TemplateTimeFormat, TemplateTimestampFormat, UnaryOp,
 };
 use abap_cloud_value::{
     AbapType, AbapValue, HeapId, ItabData, PackedDecimal, SortSpec, StructField, StructType,
@@ -563,11 +563,13 @@ impl<'p> Vm<'p> {
             projections: vec![SelectItem::AllColumns],
             where_clause: None,
             group_by: Vec::new(),
+            grouping_sets: Vec::new(),
             having: None,
             order_by: Vec::new(),
             up_to_rows: Some(abap_cloud_hir::SqlExpr::Literal(AbapValue::Int4(
                 max_rows.clamp(1, HARD_MAX_PREVIEW_ROWS) as i32,
             ))),
+            offset: None,
             unions: Vec::new(),
         };
 
@@ -4459,11 +4461,55 @@ impl<'p> Vm<'p> {
         self.sy.dbcnt = count as i32;
         self.sy.subrc = if count > 0 { 0 } else { 4 };
 
-        // Case 1: `SELECT ... ENDSELECT` loop!
+        // Case 1a: `SELECT ... INTO TABLE <itab> PACKAGE SIZE <n> ... ENDSELECT.`
+        if !desc.loop_body.code.is_empty()
+            && matches!(desc.spec.target, SelectIntoTarget::Table { .. })
+        {
+            let pkg_size = if let Some(pkg_expr) = &desc.spec.package_size {
+                let v = self.eval_sql_expr_scalar(pkg_expr, loc)?;
+                let n = v.to_i64().unwrap_or(0);
+                if n <= 0 {
+                    rel.rows.len().max(1)
+                } else {
+                    n as usize
+                }
+            } else {
+                rel.rows.len().max(1)
+            };
+
+            let mut cumulative = 0usize;
+            let mut offset = 0usize;
+            while offset < rel.rows.len() {
+                let end = (offset + pkg_size).min(rel.rows.len());
+                let batch_rows = &rel.rows[offset..end];
+                let batch_nulls: &[Vec<bool>] = if end <= rel.null_flags.len() {
+                    &rel.null_flags[offset..end]
+                } else {
+                    &[]
+                };
+                cumulative += batch_rows.len();
+                self.sy.dbcnt = cumulative as i32;
+                self.sy.subrc = 0;
+
+                self.write_select_table_batch(desc, &rel.row_type, batch_rows, batch_nulls, loc)?;
+                match self.run_chunk(&desc.loop_body)? {
+                    FlowOutcome::Normal | FlowOutcome::LoopContinue => {}
+                    FlowOutcome::LoopExit => break,
+                    other @ (FlowOutcome::MethodReturn(_)
+                    | FlowOutcome::Retry
+                    | FlowOutcome::Resume) => return Ok(other),
+                }
+                offset = end;
+            }
+            return Ok(FlowOutcome::Normal);
+        }
+
+        // Case 1b: `SELECT ... ENDSELECT` row-by-row loop!
         if !desc.loop_body.code.is_empty() {
-            for r in rel.rows {
+            for (ridx, r) in rel.rows.into_iter().enumerate() {
+                let row_nulls = rel.null_flags.get(ridx).map(Vec::as_slice).unwrap_or(&[]);
                 let row_val = AbapValue::Struct(Box::new(r));
-                self.write_select_row(desc, row_val, loc)?;
+                self.write_select_row(desc, &rel.row_type, row_val, row_nulls, loc)?;
                 match self.run_chunk(&desc.loop_body)? {
                     FlowOutcome::Normal | FlowOutcome::LoopContinue => {}
                     FlowOutcome::LoopExit => break,
@@ -4477,86 +4523,27 @@ impl<'p> Vm<'p> {
 
         // Case 2: `INTO [APPENDING] TABLE`
         match &desc.spec.target {
-            SelectIntoTarget::Table {
-                place,
-                corresponding,
-                appending,
-            } => {
-                let is_inline = matches!(
-                    place,
-                    HirPlace::Ident {
-                        inline_decl: true,
-                        ..
-                    }
-                );
-                if is_inline {
-                    let tt = Rc::new(TableType {
-                        kind: TableKind::Standard,
-                        row_type: AbapType::Struct(Rc::clone(&rel.row_type)),
-                        key_fields: Vec::new(),
-                        unique: false,
-                        secondary_keys: Vec::new(),
-                    });
-                    let mut itab = ItabData::new(tt);
-                    for r in rel.rows {
-                        itab.rows.push(AbapValue::Struct(Box::new(r)));
-                    }
-                    self.write_place(
-                        place,
-                        AssignOp::Assign,
-                        AbapValue::Table(Rc::new(itab)),
-                        loc,
-                    )?;
-                } else {
-                    let existing = self.read_place(place, loc)?;
-                    let AbapValue::Table(mut rc_tab) = existing else {
-                        return Err(self.raise_system_exception(
-                            "CX_SY_OPEN_SQL_DB",
-                            "INTO TABLE target is not an internal table",
-                            loc,
-                        ));
-                    };
-                    let tab_mut = Rc::make_mut(&mut rc_tab);
-                    if !*appending {
-                        tab_mut.rows.clear();
-                    }
-                    let target_row_ty = tab_mut.ty.row_type.clone();
-                    for r in rel.rows {
-                        let src_val = AbapValue::Struct(Box::new(r));
-                        let coerced =
-                            if *corresponding || matches!(target_row_ty, AbapType::Struct(_)) {
-                                let mut dst_row = AbapValue::initial_for(&target_row_ty);
-                                if dst_row.move_corresponding_from(&src_val, &[]).is_ok() {
-                                    dst_row
-                                } else {
-                                    src_val
-                                        .convert_to(&target_row_ty)
-                                        .map_err(|e| self.raise_value_error(e, loc))?
-                                }
-                            } else {
-                                // Single-column select into scalar table (`TABLE OF string` / `TABLE OF i`)!
-                                let first_col = match &src_val {
-                                    AbapValue::Struct(s) => {
-                                        s.fields.first().cloned().unwrap_or(AbapValue::Int4(0))
-                                    }
-                                    other => other.clone(),
-                                };
-                                first_col
-                                    .convert_to(&target_row_ty)
-                                    .map_err(|e| self.raise_value_error(e, loc))?
-                            };
-                        let _ = tab_mut
-                            .append(coerced)
-                            .map_err(|e| self.raise_value_error(e, loc))?;
-                    }
-                    self.write_place(place, AssignOp::Assign, AbapValue::Table(rc_tab), loc)?;
-                }
+            SelectIntoTarget::Table { .. } => {
+                self.write_select_table_batch(
+                    desc,
+                    &rel.row_type,
+                    &rel.rows,
+                    &rel.null_flags,
+                    loc,
+                )?;
             }
             _ => {
                 // `SELECT SINGLE` (or non-table `INTO @ls` / `INTO (@lv_a, @lv_b)`)
                 if let Some(first_row) = rel.rows.into_iter().next() {
                     self.sy.dbcnt = 1;
-                    self.write_select_row(desc, AbapValue::Struct(Box::new(first_row)), loc)?;
+                    let row_nulls = rel.null_flags.first().map(Vec::as_slice).unwrap_or(&[]);
+                    self.write_select_row(
+                        desc,
+                        &rel.row_type,
+                        AbapValue::Struct(Box::new(first_row)),
+                        row_nulls,
+                        loc,
+                    )?;
                 }
             }
         }
@@ -4564,10 +4551,109 @@ impl<'p> Vm<'p> {
         Ok(FlowOutcome::Normal)
     }
 
+    fn write_select_table_batch(
+        &mut self,
+        desc: &SelectDescriptor,
+        src_row_ty: &Rc<StructType>,
+        batch_rows: &[StructValue],
+        batch_nulls: &[Vec<bool>],
+        loc: &SourceLoc,
+    ) -> Result<(), VmSignal> {
+        let SelectIntoTarget::Table {
+            place,
+            corresponding,
+            appending,
+        } = &desc.spec.target
+        else {
+            return Ok(());
+        };
+        let is_inline = matches!(
+            place,
+            HirPlace::Ident {
+                inline_decl: true,
+                ..
+            }
+        );
+        if is_inline {
+            let tt = Rc::new(TableType {
+                kind: TableKind::Standard,
+                row_type: AbapType::Struct(Rc::clone(src_row_ty)),
+                key_fields: Vec::new(),
+                unique: false,
+                secondary_keys: Vec::new(),
+            });
+            let mut itab = ItabData::new(tt);
+            for (ridx, r) in batch_rows.iter().enumerate() {
+                let mut row_val = AbapValue::Struct(Box::new(r.clone()));
+                if let Some(ind_spec) = &desc.spec.indicators {
+                    let row_nulls = batch_nulls.get(ridx).map(Vec::as_slice).unwrap_or(&[]);
+                    apply_indicators(&mut row_val, src_row_ty, row_nulls, ind_spec);
+                }
+                itab.rows.push(row_val);
+            }
+            self.write_place(
+                place,
+                AssignOp::Assign,
+                AbapValue::Table(Rc::new(itab)),
+                loc,
+            )?;
+        } else {
+            let existing = self.read_place(place, loc)?;
+            let AbapValue::Table(mut rc_tab) = existing else {
+                return Err(self.raise_system_exception(
+                    "CX_SY_OPEN_SQL_DB",
+                    "INTO TABLE target is not an internal table",
+                    loc,
+                ));
+            };
+            let tab_mut = Rc::make_mut(&mut rc_tab);
+            if !*appending {
+                tab_mut.rows.clear();
+            }
+            let target_row_ty = tab_mut.ty.row_type.clone();
+            for (ridx, r) in batch_rows.iter().enumerate() {
+                let src_val = AbapValue::Struct(Box::new(r.clone()));
+                let mut coerced = if *corresponding || matches!(target_row_ty, AbapType::Struct(_))
+                {
+                    let mut dst_row = AbapValue::initial_for(&target_row_ty);
+                    if dst_row.move_corresponding_from(&src_val, &[]).is_ok() {
+                        dst_row
+                    } else {
+                        src_val
+                            .convert_to(&target_row_ty)
+                            .map_err(|e| self.raise_value_error(e, loc))?
+                    }
+                } else {
+                    // Single-column select into scalar table (`TABLE OF string` / `TABLE OF i`)!
+                    let first_col = match &src_val {
+                        AbapValue::Struct(s) => {
+                            s.fields.first().cloned().unwrap_or(AbapValue::Int4(0))
+                        }
+                        other => other.clone(),
+                    };
+                    first_col
+                        .convert_to(&target_row_ty)
+                        .map_err(|e| self.raise_value_error(e, loc))?
+                };
+                if let Some(ind_spec) = &desc.spec.indicators {
+                    let row_nulls = batch_nulls.get(ridx).map(Vec::as_slice).unwrap_or(&[]);
+                    apply_indicators(&mut coerced, src_row_ty, row_nulls, ind_spec);
+                }
+                let _ = tab_mut
+                    .append(coerced)
+                    .map_err(|e| self.raise_value_error(e, loc))?;
+            }
+            self.write_place(place, AssignOp::Assign, AbapValue::Table(rc_tab), loc)?;
+        }
+        Ok(())
+    }
+
     fn write_select_row(
         &mut self,
         desc: &SelectDescriptor,
+        src_row_ty: &StructType,
         src_row: AbapValue,
+        row_nulls: &[bool],
         loc: &SourceLoc,
     ) -> Result<(), VmSignal> {
         let target = &desc.spec.target;
@@ -4592,7 +4678,11 @@ impl<'p> Vm<'p> {
                     {
                         self.write_place(place, AssignOp::Assign, s.fields[0].clone(), loc)?;
                     } else {
-                        self.write_place(place, AssignOp::Assign, src_row, loc)?;
+                        let mut out_val = src_row;
+                        if let Some(ind_spec) = &desc.spec.indicators {
+                            apply_indicators(&mut out_val, src_row_ty, row_nulls, ind_spec);
+                        }
+                        self.write_place(place, AssignOp::Assign, out_val, loc)?;
                     }
                 } else {
                     let cur = self.read_place(place, loc)?;
@@ -4600,9 +4690,16 @@ impl<'p> Vm<'p> {
                         let mut dst = AbapValue::initial_for(&cur.abap_type());
                         if *corresponding || dst.move_corresponding_from(&src_row, &[]).is_ok() {
                             let _ = dst.move_corresponding_from(&src_row, &[]);
+                            if let Some(ind_spec) = &desc.spec.indicators {
+                                apply_indicators(&mut dst, src_row_ty, row_nulls, ind_spec);
+                            }
                             self.write_place(place, AssignOp::Assign, dst, loc)?;
                         } else {
-                            self.write_place(place, AssignOp::Assign, src_row, loc)?;
+                            let mut out_val = src_row;
+                            if let Some(ind_spec) = &desc.spec.indicators {
+                                apply_indicators(&mut out_val, src_row_ty, row_nulls, ind_spec);
+                            }
+                            self.write_place(place, AssignOp::Assign, out_val, loc)?;
                         }
                     } else if let AbapValue::Struct(s) = &src_row
                         && let Some(first_field) = s.fields.first()
@@ -4838,9 +4935,11 @@ impl<'p> Vm<'p> {
                         projections: vec![SelectItem::AllColumns],
                         where_clause: Some((**wcond).clone()),
                         group_by: Vec::new(),
+                        grouping_sets: Vec::new(),
                         having: None,
                         order_by: Vec::new(),
                         up_to_rows: None,
+                        offset: None,
                         unions: Vec::new(),
                     };
                     let matched = self.eval_query_plan(&plan, &HashMap::new(), loc, 0)?;
@@ -7493,6 +7592,80 @@ impl<'p> Vm<'p> {
             }
         }
         false
+    }
+}
+
+fn apply_indicators(
+    dst_row: &mut AbapValue,
+    src_row_ty: &StructType,
+    row_nulls: &[bool],
+    spec: &SqlIndicatorsSpec,
+) {
+    let AbapValue::Struct(dst_sv) = dst_row else {
+        return;
+    };
+    let Some(ind_idx) = dst_sv.ty.field_index(&spec.field_name) else {
+        return;
+    };
+    let Some(AbapValue::Struct(ind_sv)) = dst_sv.fields.get_mut(ind_idx) else {
+        return;
+    };
+
+    for (fidx, fdef) in ind_sv.ty.fields.iter().enumerate() {
+        let src_idx = src_row_ty.field_index(&fdef.name).or_else(|| {
+            let norm: String = fdef
+                .name
+                .chars()
+                .filter(|c| *c != '_')
+                .map(|c| c.to_ascii_uppercase())
+                .collect();
+            src_row_ty.fields.iter().position(|sf| {
+                let sfn: String = sf
+                    .name
+                    .chars()
+                    .filter(|c| *c != '_')
+                    .map(|c| c.to_ascii_uppercase())
+                    .collect();
+                sfn == norm
+            })
+        });
+        let is_selected = src_idx.is_some();
+        let is_null = src_idx.is_none_or(|si| row_nulls.get(si).copied().unwrap_or(false));
+        let flag = match spec.mode {
+            IndicatorMode::Set => is_selected && !is_null,
+            IndicatorMode::NotSet => !is_selected || is_null,
+            IndicatorMode::Null => is_selected && is_null,
+        };
+        ind_sv.fields[fidx] = if flag {
+            match &fdef.ty {
+                AbapType::Hex(n) => {
+                    let mut bytes = vec![0u8; (*n).max(1)];
+                    bytes[0] = 1;
+                    AbapValue::XString(bytes)
+                }
+                AbapType::XString => AbapValue::XString(vec![1]),
+                AbapType::Int1 | AbapType::Int2 | AbapType::Int4 => AbapValue::Int4(1),
+                AbapType::Int8 => AbapValue::Int8(1),
+                AbapType::Bool => AbapValue::Bool(true),
+                AbapType::Char(n) => AbapValue::Char {
+                    value: "X".into(),
+                    len: (*n).max(1),
+                },
+                AbapType::String => AbapValue::Str(Rc::from("X")),
+                AbapType::Numc(n) => {
+                    let width = (*n).max(1);
+                    AbapValue::Numc {
+                        digits: format!("{:0>width$}", "1", width = width),
+                        len: width,
+                    }
+                }
+                other => AbapValue::Int4(1)
+                    .convert_to(other)
+                    .unwrap_or_else(|_| AbapValue::initial_for(other)),
+            }
+        } else {
+            AbapValue::initial_for(&fdef.ty)
+        };
     }
 }
 

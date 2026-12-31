@@ -345,3 +345,133 @@ fn reports_cds_syntax_errors_losslessly() {
     assert!(p2.errors().iter().any(|e| e.message.contains('}')));
     assert_eq!(p2.syntax().text().to_string(), unclosed_brace);
 }
+
+#[test]
+fn ddls_custom_entity_hierarchy_extend_table_scalar_functions_and_typed_literals() {
+    let custom_entity = "\
+@EndUserText.label: 'External Flight Query'
+@ObjectModel.query.implementedBy: 'ABAP:ZCL_FLIGHT_PROVIDER'
+define root custom entity ZCE_EXT_FLIGHT
+  with parameters
+    p_curr : abap.cuky
+{
+  key carrier_id    : abap.char( 3 );
+  key connection_id : abap.numc( 4 );
+      price         : abap.dec( 16, 2 );
+      currency_code : abap.cuky;
+      _Items        : composition [0..*] of ZCE_EXT_ITEM;
+}
+";
+    let sf_ce = assert_clean_round_trip(custom_entity, Dialect::Ddls);
+    let def_ce = sf_ce.definitions().next().expect("CustomEntityDef");
+    assert_eq!(def_ce.kind(), K::CustomEntityDef);
+    assert!(def_ce.is_root());
+    assert_eq!(def_ce.name().as_deref(), Some("ZCE_EXT_FLIGHT"));
+    assert_eq!(def_ce.elements().count(), 5);
+    assert_truncated_prefix_sweep(custom_entity, Dialect::Ddls);
+
+    let hierarchy = "\
+@EndUserText.label: 'Org Chart Hierarchy'
+define hierarchy ZI_EMP_HIER
+  as parent child hierarchy (
+    source ZI_EMP
+    child to parent association _Manager
+    start where ManagerId is initial
+    siblings order by EmpId ascending
+    orphans root
+    cycles breakup
+  )
+{
+  EmpId,
+  ManagerId,
+  EmpName,
+  $node.hierarchy_rank        as HierarchyRank,
+  $node.hierarchy_level       as HierarchyLevel,
+  $node.hierarchy_parent_rank as HierarchyParentRank,
+  $node.hierarchy_tree_size   as HierarchyTreeSize,
+  $node.hierarchy_is_orphan   as HierarchyIsOrphan
+}
+";
+    let sf_h = assert_clean_round_trip(hierarchy, Dialect::Ddls);
+    let def_h = sf_h.definitions().next().expect("HierarchyDef");
+    assert_eq!(def_h.kind(), K::HierarchyDef);
+    assert_eq!(def_h.name().as_deref(), Some("ZI_EMP_HIER"));
+    assert_eq!(def_h.elements().count(), 8);
+    assert_truncated_prefix_sweep(hierarchy, Dialect::Ddls);
+
+    let extend_view = "\
+extend view entity ZI_TRAVEL with
+  association [0..1] to /dmo/agency as _ExtAgency
+    on $projection.AgencyId = _ExtAgency.agency_id
+{
+  Travel.description as ExtDescription,
+  _ExtAgency.name    as ExtAgencyName,
+  _ExtAgency
+}
+";
+    let sf_ext = assert_clean_round_trip(extend_view, Dialect::Ddls);
+    let def_ext = sf_ext.definitions().next().expect("ExtendViewDef");
+    assert_eq!(def_ext.kind(), K::ExtendViewDef);
+    assert_eq!(def_ext.name().as_deref(), Some("ZI_TRAVEL"));
+    assert_eq!(def_ext.associations().count(), 1);
+    assert_eq!(def_ext.elements().count(), 3);
+    assert_truncated_prefix_sweep(extend_view, Dialect::Ddls);
+
+    let table_fn = "\
+@EndUserText.label: 'Flight Stats Table Function'
+define table function ZTF_FLIGHT_STATS
+  with parameters
+    p_carr : abap.char( 3 )
+returns {
+  client     : abap.clnt;
+  carrier_id : abap.char( 3 );
+  total_fare : abap.dec( 16, 2 );
+}
+implemented by method zcl_flight_amdp=>get_stats;
+";
+    let sf_tf = assert_clean_round_trip(table_fn, Dialect::Ddls);
+    let def_tf = sf_tf.definitions().next().expect("TableFunctionDef");
+    assert_eq!(def_tf.kind(), K::TableFunctionDef);
+    assert_eq!(def_tf.name().as_deref(), Some("ZTF_FLIGHT_STATS"));
+    assert_eq!(def_tf.elements().count(), 3);
+    assert_truncated_prefix_sweep(table_fn, Dialect::Ddls);
+
+    let scalar_fn = "\
+@EndUserText.label: 'Tax Scalar Function'
+define scalar function ZSF_CALC_TAX
+  with parameters
+    p_amount : abap.dec( 16, 2 ),
+    p_rate   : abap.dec( 5, 2 )
+  returns abap.dec( 16, 2 );
+";
+    let sf_sf = assert_clean_round_trip(scalar_fn, Dialect::Ddls);
+    let def_sf = sf_sf.definitions().next().expect("ScalarFunctionDef");
+    assert_eq!(def_sf.kind(), K::ScalarFunctionDef);
+    assert_eq!(def_sf.name().as_deref(), Some("ZSF_CALC_TAX"));
+    assert_truncated_prefix_sweep(scalar_fn, Dialect::Ddls);
+
+    let typed_lits = "\
+define view entity ZI_TYPED_LITS
+  as select from /dmo/carrier
+  cross join /dmo/agency
+{
+  key /dmo/carrier.carrier_id        as CarrierId,
+      abap.char'X'                   as FlagChar,
+      abap.int4'42'                  as AnswerInt,
+      abap.dec(10,2)'12.34'          as PriceDec,
+      abap.dats'20261231'            as YearEnd,
+      abap.curr'EUR'                 as CurrLit,
+      abap.unit'KG'                  as UnitLit,
+      abap.sstring'abc'              as ShortStr,
+      abap.fltp'1.5'                 as FloatLit,
+      abap.decfloat34'0.1'           as DecFlt,
+      @ObjectModel.virtualElementCalculatedBy: 'ABAP:ZCL_CALC'
+      virtual ComputedScore          : abap.int4
+}
+";
+    let sf_tl = assert_clean_round_trip(typed_lits, Dialect::Ddls);
+    let def_tl = sf_tl.definitions().next().expect("ViewEntityDef");
+    assert_eq!(def_tl.kind(), K::ViewEntityDef);
+    assert_eq!(def_tl.elements().count(), 11);
+    assert_truncated_prefix_sweep(typed_lits, Dialect::Ddls);
+}

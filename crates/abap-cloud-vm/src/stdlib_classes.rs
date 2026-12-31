@@ -429,7 +429,154 @@ impl Vm<'_> {
                 Some(self.invoke_xco_cp(me_id, dyn_up, m_up, args, loc))
             }
             "CL_ABAP_STRING_UTILITIES" => Some(self.invoke_string_utilities(m_up, args, loc)),
+            "IF_RAP_QUERY_REQUEST" => Some(self.invoke_rap_query_request(me_id, m_up)),
+            "IF_RAP_QUERY_RESPONSE" => Some(self.invoke_rap_query_response(me_id, m_up, args, loc)),
+            "IF_RAP_QUERY_PAGING" => Some(self.invoke_rap_query_paging(me_id, m_up)),
+            "IF_RAP_QUERY_FILTER" => Some(self.invoke_rap_query_filter(m_up)),
             _ => None,
+        }
+    }
+
+    fn invoke_rap_query_request(
+        &mut self,
+        me_id: Option<HeapId>,
+        m_up: &str,
+    ) -> Result<AbapValue, VmSignal> {
+        let method = m_up.rsplit_once('~').map_or(m_up, |(_, tail)| tail);
+        match method {
+            "GET_PAGING" => {
+                let mut attrs = HashMap::new();
+                let page_size = me_id
+                    .and_then(|id| self.get_stdlib_attr(id, "__PAGE_SIZE"))
+                    .unwrap_or(AbapValue::Int8(1000));
+                let offset = me_id
+                    .and_then(|id| self.get_stdlib_attr(id, "__OFFSET"))
+                    .unwrap_or(AbapValue::Int8(0));
+                attrs.insert("__PAGE_SIZE".into(), page_size);
+                attrs.insert("__OFFSET".into(), offset);
+                let pid = self.alloc_stdlib_object("IF_RAP_QUERY_PAGING", attrs);
+                Ok(AbapValue::ObjRef {
+                    class_name: "IF_RAP_QUERY_PAGING".into(),
+                    target: Some(pid),
+                })
+            }
+            "GET_FILTER" => {
+                let fid = self.alloc_stdlib_object("IF_RAP_QUERY_FILTER", HashMap::new());
+                Ok(AbapValue::ObjRef {
+                    class_name: "IF_RAP_QUERY_FILTER".into(),
+                    target: Some(fid),
+                })
+            }
+            "IS_DATA_REQUESTED" | "IS_TOTAL_NUMB_OF_REC_REQUESTED" => Ok(AbapValue::Bool(true)),
+            "GET_ENTITY_ID" => {
+                let ent = me_id
+                    .and_then(|id| self.get_stdlib_attr(id, "__ENTITY"))
+                    .unwrap_or_else(|| AbapValue::Str(Rc::from("")));
+                Ok(ent)
+            }
+            "GET_PARAMETERS" => {
+                if let Some(id) = me_id
+                    && let Some(p) = self.get_stdlib_attr(id, "__PARAMS")
+                {
+                    return Ok(p);
+                }
+                let st = Rc::new(StructType {
+                    name: Some("RAP_QUERY_PARAM".into()),
+                    fields: vec![
+                        StructField {
+                            name: "PARAMETER_NAME".into(),
+                            ty: AbapType::String,
+                        },
+                        StructField {
+                            name: "VALUE".into(),
+                            ty: AbapType::String,
+                        },
+                    ],
+                });
+                let tt = Rc::new(TableType {
+                    kind: TableKind::Standard,
+                    row_type: AbapType::Struct(st),
+                    key_fields: Vec::new(),
+                    unique: false,
+                    secondary_keys: Vec::new(),
+                });
+                Ok(AbapValue::Table(Rc::new(ItabData::new(tt))))
+            }
+            "GET_SEARCH_EXPRESSION" => Ok(AbapValue::Str(Rc::from(""))),
+            _ => {
+                let tt = Rc::new(TableType {
+                    kind: TableKind::Standard,
+                    row_type: AbapType::String,
+                    key_fields: Vec::new(),
+                    unique: false,
+                    secondary_keys: Vec::new(),
+                });
+                Ok(AbapValue::Table(Rc::new(ItabData::new(tt))))
+            }
+        }
+    }
+
+    fn invoke_rap_query_paging(
+        &self,
+        me_id: Option<HeapId>,
+        m_up: &str,
+    ) -> Result<AbapValue, VmSignal> {
+        let method = m_up.rsplit_once('~').map_or(m_up, |(_, tail)| tail);
+        match method {
+            "GET_PAGE_SIZE" => Ok(me_id
+                .and_then(|id| self.get_stdlib_attr(id, "__PAGE_SIZE"))
+                .unwrap_or(AbapValue::Int8(1000))),
+            "GET_OFFSET" => Ok(me_id
+                .and_then(|id| self.get_stdlib_attr(id, "__OFFSET"))
+                .unwrap_or(AbapValue::Int8(0))),
+            _ => Ok(AbapValue::Int8(0)),
+        }
+    }
+
+    fn invoke_rap_query_filter(&self, m_up: &str) -> Result<AbapValue, VmSignal> {
+        let method = m_up.rsplit_once('~').map_or(m_up, |(_, tail)| tail);
+        match method {
+            "GET_AS_SQL_STRING" => Ok(AbapValue::Str(Rc::from(""))),
+            _ => {
+                let tt = Rc::new(TableType {
+                    kind: TableKind::Standard,
+                    row_type: AbapType::String,
+                    key_fields: Vec::new(),
+                    unique: false,
+                    secondary_keys: Vec::new(),
+                });
+                Ok(AbapValue::Table(Rc::new(ItabData::new(tt))))
+            }
+        }
+    }
+
+    fn invoke_rap_query_response(
+        &mut self,
+        me_id: Option<HeapId>,
+        m_up: &str,
+        args: &[HirCallArg],
+        loc: &SourceLoc,
+    ) -> Result<AbapValue, VmSignal> {
+        let method = m_up.rsplit_once('~').map_or(m_up, |(_, tail)| tail);
+        match method {
+            "SET_DATA" => {
+                if let Some(id) = me_id
+                    && let Some(val) = self.eval_first_or_named(args, &["IT_DATA"], loc)?
+                {
+                    self.set_stdlib_attr(id, "__DATA", val);
+                }
+                Ok(AbapValue::Int4(0))
+            }
+            "SET_TOTAL_NUMBER_OF_RECORDS" => {
+                if let Some(id) = me_id
+                    && let Some(val) =
+                        self.eval_first_or_named(args, &["IV_TOTAL_NUMBER_OF_RECORDS"], loc)?
+                {
+                    self.set_stdlib_attr(id, "__TOTAL_COUNT", val);
+                }
+                Ok(AbapValue::Int4(0))
+            }
+            _ => Ok(AbapValue::Int4(0)),
         }
     }
 

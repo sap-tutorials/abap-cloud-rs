@@ -55,7 +55,10 @@ fn starts_with_define_table(content: &str) -> bool {
         let words: Vec<&str> = line.split_whitespace().collect();
         return words.len() >= 2
             && words[0].eq_ignore_ascii_case("define")
-            && words[1].eq_ignore_ascii_case("table");
+            && words[1].eq_ignore_ascii_case("table")
+            && !words
+                .get(2)
+                .is_some_and(|w| w.eq_ignore_ascii_case("function"));
     }
     false
 }

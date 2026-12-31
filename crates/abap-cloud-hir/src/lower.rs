@@ -110,6 +110,10 @@ pub fn lint_file(file_name: &str, content: &str) -> Vec<CloudDiagnostic> {
                     for def in sf.definitions() {
                         let kind_label = match def.kind() {
                             CK::AbstractEntityDef => Some("CDS abstract entity"),
+                            CK::CustomEntityDef => Some("CDS custom entity"),
+                            CK::HierarchyDef => Some("CDS hierarchy"),
+                            CK::TableFunctionDef => Some("CDS table function"),
+                            CK::ScalarFunctionDef => Some("CDS scalar function"),
                             CK::ViewEntityDef | CK::ViewDef => Some("CDS view entity"),
                             _ => None,
                         };
@@ -336,6 +340,12 @@ pub fn lower_workspace_with_tables(
         "CL_ABAP_FORMAT",
         "XCO_CP",
         "CL_ABAP_STRING_UTILITIES",
+        "IF_RAP_QUERY_PROVIDER",
+        "IF_RAP_QUERY_REQUEST",
+        "IF_RAP_QUERY_RESPONSE",
+        "IF_RAP_QUERY_PAGING",
+        "IF_RAP_QUERY_FILTER",
+        "IF_SADL_EXIT_CALC_ELEMENT_READ",
     ]
     .into_iter()
     .map(str::to_string)
@@ -1340,6 +1350,103 @@ fn default_known_interface_sig(mname: &str) -> HirMethodSig {
                     name: "RESPONSE".into(),
                     ty: AbapType::ObjRef("IF_WEB_HTTP_RESPONSE".into()),
                     kind: ParamKind::Importing,
+                    is_optional: false,
+                    default_expr: None,
+                },
+            ],
+            raising: Vec::new(),
+            rap_handler: None,
+            event_handler: None,
+        };
+    }
+    if mname == "IF_RAP_QUERY_PROVIDER~SELECT" {
+        return HirMethodSig {
+            name: mname.into(),
+            is_static: false,
+            is_abstract: false,
+            is_final: false,
+            is_redefinition: false,
+            is_for_testing: false,
+            visibility: Visibility::Public,
+            params: vec![
+                HirParam {
+                    name: "IO_REQUEST".into(),
+                    ty: AbapType::ObjRef("IF_RAP_QUERY_REQUEST".into()),
+                    kind: ParamKind::Importing,
+                    is_optional: false,
+                    default_expr: None,
+                },
+                HirParam {
+                    name: "IO_RESPONSE".into(),
+                    ty: AbapType::ObjRef("IF_RAP_QUERY_RESPONSE".into()),
+                    kind: ParamKind::Importing,
+                    is_optional: false,
+                    default_expr: None,
+                },
+            ],
+            raising: Vec::new(),
+            rap_handler: None,
+            event_handler: None,
+        };
+    }
+    if mname == "IF_SADL_EXIT_CALC_ELEMENT_READ~CALCULATE" {
+        return HirMethodSig {
+            name: mname.into(),
+            is_static: false,
+            is_abstract: false,
+            is_final: false,
+            is_redefinition: false,
+            is_for_testing: false,
+            visibility: Visibility::Public,
+            params: vec![
+                HirParam {
+                    name: "IT_ORIGINAL_DATA".into(),
+                    ty: AbapType::Any,
+                    kind: ParamKind::Importing,
+                    is_optional: false,
+                    default_expr: None,
+                },
+                HirParam {
+                    name: "CT_CALCULATED_DATA".into(),
+                    ty: AbapType::Any,
+                    kind: ParamKind::Changing,
+                    is_optional: false,
+                    default_expr: None,
+                },
+            ],
+            raising: Vec::new(),
+            rap_handler: None,
+            event_handler: None,
+        };
+    }
+    if mname == "IF_SADL_EXIT_CALC_ELEMENT_READ~GET_CALCULATION_INFO" {
+        return HirMethodSig {
+            name: mname.into(),
+            is_static: false,
+            is_abstract: false,
+            is_final: false,
+            is_redefinition: false,
+            is_for_testing: false,
+            visibility: Visibility::Public,
+            params: vec![
+                HirParam {
+                    name: "IT_REQUESTED_CALC_ELEMENTS".into(),
+                    ty: AbapType::Any,
+                    kind: ParamKind::Importing,
+                    is_optional: false,
+                    default_expr: None,
+                },
+                HirParam {
+                    name: "IV_ENTITY".into(),
+                    ty: AbapType::String,
+                    kind: ParamKind::Importing,
+                    is_optional: false,
+                    default_expr: None,
+                },
+                HirParam {
+                    name: "ET_REQUESTED_ORIG_ELEMENTS".into(),
+                    ty: AbapType::Any,
+                    kind: ParamKind::Exporting,
                     is_optional: false,
                     default_expr: None,
                 },

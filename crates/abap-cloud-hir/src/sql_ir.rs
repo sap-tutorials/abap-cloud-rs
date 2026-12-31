@@ -12,6 +12,7 @@ pub enum JoinKind {
     Inner,
     LeftOuter,
     RightOuter,
+    Cross,
 }
 
 #[derive(Debug, Clone)]
@@ -58,6 +59,7 @@ pub enum SqlAggFn {
     Avg,
     Min,
     Max,
+    Grouping,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -65,7 +67,27 @@ pub enum SqlWindowFn {
     RowNumber,
     Rank,
     DenseRank,
+    Lead,
+    Lag,
+    FirstValue,
+    LastValue,
+    Ntile,
     Agg(SqlAggFn),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowFrameBound {
+    UnboundedPreceding,
+    Preceding(usize),
+    CurrentRow,
+    Following(usize),
+    UnboundedFollowing,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WindowFrame {
+    pub start: WindowFrameBound,
+    pub end: WindowFrameBound,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -115,8 +137,10 @@ pub enum SqlExpr {
     Window {
         func: SqlWindowFn,
         arg: Option<Box<SqlExpr>>,
+        extra_args: Vec<SqlExpr>,
         partition_by: Vec<SqlExpr>,
         order_by: Vec<OrderByItem>,
+        frame: Option<WindowFrame>,
     },
     Cast {
         expr: Box<SqlExpr>,
@@ -231,9 +255,12 @@ pub struct QueryPlan {
     pub projections: Vec<SelectItem>,
     pub where_clause: Option<SqlCond>,
     pub group_by: Vec<SqlExpr>,
+    /// Expanded `GROUPING SETS` / `ROLLUP` / `CUBE` sets (empty for regular `GROUP BY`).
+    pub grouping_sets: Vec<Vec<SqlExpr>>,
     pub having: Option<SqlCond>,
     pub order_by: Vec<OrderByItem>,
     pub up_to_rows: Option<SqlExpr>,
+    pub offset: Option<SqlExpr>,
     pub unions: Vec<UnionBranch>,
 }
 
@@ -243,13 +270,37 @@ pub struct CdsParamDef {
     pub ty: AbapType,
 }
 
-/// Compiled ABAP CDS View Entity (`DEFINE [ROOT] VIEW ENTITY ...`).
+#[derive(Debug, Clone)]
+pub struct CdsHierarchySpec {
+    pub source: SqlSource,
+    pub child_to_parent_assoc: String,
+    pub start_where: Option<SqlCond>,
+    pub siblings_order_by: Vec<OrderByItem>,
+    pub orphans_as_root: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct VirtualElementDef {
+    pub field_name: String,
+    pub ty: AbapType,
+    pub calculator_class: String,
+}
+
+/// Compiled ABAP CDS View Entity (`DEFINE [ROOT] VIEW ENTITY ...`, `DEFINE CUSTOM ENTITY ...`,
+/// or `DEFINE HIERARCHY ...`).
 #[derive(Debug, Clone)]
 pub struct CdsViewDef {
     /// Uppercase canonical entity name (`ZI_TRAVEL_ANALYTICS`).
     pub name: String,
     pub label: Option<String>,
     pub is_root: bool,
+    pub is_custom_entity: bool,
+    /// Optional `@ObjectModel.query.implementedBy: 'ABAP:ZCL_...'` class name (uppercase).
+    pub custom_query_provider: Option<String>,
+    /// Optional `DEFINE HIERARCHY ... AS PARENT CHILD HIERARCHY (...)` specification.
+    pub hierarchy: Option<CdsHierarchySpec>,
+    /// Virtual elements annotated with `@ObjectModel.virtualElementCalculatedBy: 'ABAP:ZCL_...'`.
+    pub virtual_elements: Vec<VirtualElementDef>,
     pub params: Vec<CdsParamDef>,
     pub query: QueryPlan,
     /// Resolved output structure type (registered in `HirWorkspace::global_types`!).
@@ -257,6 +308,22 @@ pub struct CdsViewDef {
     /// Original-case CDS element aliases (`"TRAVELID"` -> `"TravelId"`), for OData V4 CSDL/JSON.
     pub field_display_names: std::collections::HashMap<String, String>,
     pub loc: SourceLoc,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IndicatorMode {
+    /// `INDICATORS SET STRUCTURE <field>`
+    Set,
+    /// `INDICATORS NOT SET STRUCTURE <field>`
+    NotSet,
+    /// `INDICATORS NULL STRUCTURE <field>`
+    Null,
+}
+
+#[derive(Debug, Clone)]
+pub struct SqlIndicatorsSpec {
+    pub mode: IndicatorMode,
+    pub field_name: String,
 }
 
 #[derive(Debug, Clone)]
@@ -281,6 +348,10 @@ pub struct HirSelect {
     pub is_single: bool,
     pub query: QueryPlan,
     pub target: SelectIntoTarget,
+    /// Optional `PACKAGE SIZE <n>` for `SELECT ... INTO TABLE <itab> PACKAGE SIZE <n> ... ENDSELECT.`.
+    pub package_size: Option<SqlExpr>,
+    /// Optional `INDICATORS [NOT] SET|NULL STRUCTURE <ind_field>`.
+    pub indicators: Option<SqlIndicatorsSpec>,
     /// Non-empty only for `SELECT ... ENDSELECT.` loop blocks.
     pub loop_body: Vec<crate::model::HirStmt>,
 }

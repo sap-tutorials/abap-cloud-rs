@@ -648,10 +648,15 @@ fn opens_sql_loop_block(
     };
     let sig_toks: Vec<RawToken> = sig.iter().map(|&i| tokens[i]).collect();
 
-    // `SELECT SINGLE ...` and `INTO [CORRESPONDING FIELDS OF] TABLE ...` / `APPENDING ... TABLE` never loop.
+    // `SELECT SINGLE ...` and `INTO [CORRESPONDING FIELDS OF] TABLE ...` / `APPENDING ... TABLE`
+    // do not loop unless `PACKAGE SIZE` is specified (`SELECT ... INTO TABLE @lt PACKAGE SIZE n ... ENDSELECT.`).
     if contains_word(src, &sig_toks, "SINGLE") {
         return false;
     }
+    let has_package_size = sig_toks.windows(2).any(|w| {
+        w[0].text(src).eq_ignore_ascii_case("PACKAGE")
+            && w[1].text(src).eq_ignore_ascii_case("SIZE")
+    });
     let has_into_table = sig_toks.windows(2).any(|w| {
         (w[0].text(src).eq_ignore_ascii_case("INTO")
             || w[0].text(src).eq_ignore_ascii_case("APPENDING"))
@@ -662,7 +667,7 @@ fn opens_sql_loop_block(
             && w[2].text(src).eq_ignore_ascii_case("OF")
             && w[3].text(src).eq_ignore_ascii_case("TABLE")
     });
-    if has_into_table {
+    if has_into_table && !has_package_size {
         return false;
     }
 

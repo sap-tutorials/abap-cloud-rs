@@ -990,9 +990,11 @@ impl Vm<'_> {
             projections: vec![SelectItem::AllColumns],
             where_clause: None,
             group_by: Vec::new(),
+            grouping_sets: Vec::new(),
             having: None,
             order_by: Vec::new(),
             up_to_rows: None,
+            offset: None,
             unions: Vec::new(),
         };
         self.push_host_frame("__ODATA", HashMap::new(), loc.clone());

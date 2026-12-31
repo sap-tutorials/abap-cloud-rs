@@ -7,15 +7,36 @@ use abap_cloud_syntax::cds::SyntaxKind as K;
 use abap_cloud_syntax::cds::SyntaxNode;
 use abap_cloud_syntax::cds::ast::{Annotation, Association, AstNode, Definition, Element};
 use abap_cloud_syntax::{LineIndex, SourceText, Span};
-use abap_cloud_value::{AbapType, AbapValue, StructField, StructType};
+use abap_cloud_value::{
+    AbapType, AbapValue, DecFloat, DecFloatKind, PackedDecimal, StructField, StructType,
+};
 use rowan::NodeOrToken;
 
 use crate::diagnostics::{CloudDiagnostic, Severity, SourceLoc, Utf16Map};
 use crate::model::BinOp;
 use crate::sql_ir::{
-    CdsAssociation, CdsParamDef, CdsViewDef, JoinKind, PathSegment, QueryPlan, SelectItem,
-    SetOpKind, SqlAggFn, SqlCond, SqlExpr, SqlJoin, SqlSource, SqlSourceKind, UnionBranch,
+    CdsAssociation, CdsHierarchySpec, CdsParamDef, CdsViewDef, JoinKind, OrderByItem, PathSegment,
+    QueryPlan, SelectItem, SetOpKind, SqlAggFn, SqlCond, SqlExpr, SqlJoin, SqlSource,
+    SqlSourceKind, UnionBranch, VirtualElementDef,
 };
+
+#[derive(Debug, Clone)]
+struct AssocRedirection {
+    orig_name: String,
+    alias: Option<String>,
+    target: String,
+    is_parent: bool,
+}
+
+#[derive(Debug, Clone)]
+struct CdsViewExtension {
+    target_view: String,
+    associations: Vec<CdsAssociation>,
+    projections: Vec<SelectItem>,
+    field_display_names: HashMap<String, String>,
+    virtual_elements: Vec<VirtualElementDef>,
+    redirections: Vec<AssocRedirection>,
+}
 
 pub fn lower_cds_files(
     cds_sources: &[(String, SourceText)],
@@ -41,6 +62,8 @@ pub fn lower_cds_files(
     }
 
     let mut raw_views = Vec::new();
+    let mut extensions: Vec<CdsViewExtension> = Vec::new();
+    let mut redirections_by_view: HashMap<String, Vec<AssocRedirection>> = HashMap::new();
 
     for (file_name, src) in cds_sources {
         let u16_map = Utf16Map::new(src.text());
@@ -49,36 +72,10 @@ pub fn lower_cds_files(
 
         let sf = abap_cloud_syntax::cds::ast::SourceFile::from_node(parse.syntax());
         let header_label = extract_end_user_label(sf.annotations());
+        let query_provider =
+            extract_abap_class_annotation(sf.annotations(), "ObjectModel.query.implementedBy");
 
         for def in sf.definitions() {
-            if def.kind() == K::AbstractEntityDef {
-                let r = def.syntax().text_range();
-                let loc = SourceLoc::from_span_utf16(
-                    file_name,
-                    &li,
-                    &u16_map,
-                    Span::new(r.start().into(), r.end().into()),
-                );
-                if let Some((aname, st)) = lower_abstract_entity(&def) {
-                    if !crate::gatekeeper::is_allowed_playground_object_name(&aname) {
-                        diagnostics.push(CloudDiagnostic {
-                            code: "CLOUD_SAP_NAMESPACE".into(),
-                            severity: Severity::Error,
-                            message: format!(
-                                "Declaring CDS abstract entity `{aname}` in an SAP-reserved namespace is forbidden in the ABAP Cloud Playground. Use a customer (`Z*` / `Y*`) or `/DMO/*` name."
-                            ),
-                            loc,
-                            quick_fix: None,
-                        });
-                    } else {
-                        global_types.insert(aname, AbapType::Struct(Rc::new(st)));
-                    }
-                }
-                continue;
-            }
-            if !matches!(def.kind(), K::ViewEntityDef | K::ViewDef) {
-                continue;
-            }
             let r = def.syntax().text_range();
             let loc = SourceLoc::from_span_utf16(
                 file_name,
@@ -87,30 +84,223 @@ pub fn lower_cds_files(
                 Span::new(r.start().into(), r.end().into()),
             );
 
-            match lower_view_def(&def, header_label.clone(), loc.clone()) {
-                Ok(v) => {
-                    if !crate::gatekeeper::is_allowed_playground_object_name(&v.name) {
-                        diagnostics.push(CloudDiagnostic {
-                            code: "CLOUD_SAP_NAMESPACE".into(),
-                            severity: Severity::Error,
-                            message: format!(
-                                "Declaring CDS view entity `{}` in an SAP-reserved namespace is forbidden in the ABAP Cloud Playground. Use a customer (`Z*` / `Y*`) or `/DMO/*` view name.",
-                                v.name
-                            ),
-                            loc,
-                            quick_fix: None,
-                        });
-                    } else {
-                        raw_views.push(v);
+            match def.kind() {
+                K::AbstractEntityDef => {
+                    if let Some((aname, st)) = lower_abstract_entity(&def) {
+                        if !crate::gatekeeper::is_allowed_playground_object_name(&aname) {
+                            diagnostics.push(CloudDiagnostic {
+                                code: "CLOUD_SAP_NAMESPACE".into(),
+                                severity: Severity::Error,
+                                message: format!(
+                                    "Declaring CDS abstract entity `{aname}` in an SAP-reserved namespace is forbidden in the ABAP Cloud Playground. Use a customer (`Z*` / `Y*`) or `/DMO/*` name."
+                                ),
+                                loc,
+                                quick_fix: None,
+                            });
+                        } else {
+                            global_types.insert(aname, AbapType::Struct(Rc::new(st)));
+                        }
                     }
                 }
-                Err(msg) => diagnostics.push(CloudDiagnostic {
-                    code: "CDS_LOWER_ERROR".into(),
-                    severity: Severity::Error,
-                    message: msg,
-                    loc,
-                    quick_fix: None,
-                }),
+                K::CustomEntityDef => {
+                    match lower_custom_entity(
+                        &def,
+                        header_label.clone(),
+                        query_provider.clone(),
+                        loc.clone(),
+                    ) {
+                        Ok(v) => {
+                            if !crate::gatekeeper::is_allowed_playground_object_name(&v.name) {
+                                diagnostics.push(CloudDiagnostic {
+                                    code: "CLOUD_SAP_NAMESPACE".into(),
+                                    severity: Severity::Error,
+                                    message: format!(
+                                        "Declaring CDS custom entity `{}` in an SAP-reserved namespace is forbidden in the ABAP Cloud Playground. Use a customer (`Z*` / `Y*`) or `/DMO/*` name.",
+                                        v.name
+                                    ),
+                                    loc,
+                                    quick_fix: None,
+                                });
+                            } else {
+                                global_types.insert(
+                                    v.name.clone(),
+                                    AbapType::Struct(Rc::clone(&v.row_type)),
+                                );
+                                raw_views.push(v);
+                            }
+                        }
+                        Err(msg) => diagnostics.push(CloudDiagnostic {
+                            code: "CDS_LOWER_ERROR".into(),
+                            severity: Severity::Error,
+                            message: msg,
+                            loc,
+                            quick_fix: None,
+                        }),
+                    }
+                }
+                K::HierarchyDef => {
+                    match lower_hierarchy_def(&def, header_label.clone(), loc.clone()) {
+                        Ok(v) => {
+                            if !crate::gatekeeper::is_allowed_playground_object_name(&v.name) {
+                                diagnostics.push(CloudDiagnostic {
+                                    code: "CLOUD_SAP_NAMESPACE".into(),
+                                    severity: Severity::Error,
+                                    message: format!(
+                                        "Declaring CDS hierarchy `{}` in an SAP-reserved namespace is forbidden in the ABAP Cloud Playground. Use a customer (`Z*` / `Y*`) or `/DMO/*` name.",
+                                        v.name
+                                    ),
+                                    loc,
+                                    quick_fix: None,
+                                });
+                            } else {
+                                raw_views.push(v);
+                            }
+                        }
+                        Err(msg) => diagnostics.push(CloudDiagnostic {
+                            code: "CDS_LOWER_ERROR".into(),
+                            severity: Severity::Error,
+                            message: msg,
+                            loc,
+                            quick_fix: None,
+                        }),
+                    }
+                }
+                K::ExtendViewDef => match lower_extend_view_def(&def) {
+                    Ok(ext) => extensions.push(ext),
+                    Err(msg) => diagnostics.push(CloudDiagnostic {
+                        code: "CDS_LOWER_ERROR".into(),
+                        severity: Severity::Error,
+                        message: msg,
+                        loc,
+                        quick_fix: None,
+                    }),
+                },
+                K::TableFunctionDef => {
+                    if let Some((tf_name, st)) = lower_abstract_entity(&def) {
+                        if !crate::gatekeeper::is_allowed_playground_object_name(&tf_name) {
+                            diagnostics.push(CloudDiagnostic {
+                                code: "CLOUD_SAP_NAMESPACE".into(),
+                                severity: Severity::Error,
+                                message: format!(
+                                    "Declaring CDS table function `{tf_name}` in an SAP-reserved namespace is forbidden in the ABAP Cloud Playground. Use a customer (`Z*` / `Y*`) or `/DMO/*` name."
+                                ),
+                                loc,
+                                quick_fix: None,
+                            });
+                        } else {
+                            global_types.insert(tf_name, AbapType::Struct(Rc::new(st)));
+                        }
+                    }
+                }
+                K::ScalarFunctionDef => {
+                    if let Some(raw_name) = def.name() {
+                        let sf_name = raw_name.trim().to_ascii_uppercase();
+                        if !sf_name.is_empty() {
+                            if !crate::gatekeeper::is_allowed_playground_object_name(&sf_name) {
+                                diagnostics.push(CloudDiagnostic {
+                                    code: "CLOUD_SAP_NAMESPACE".into(),
+                                    severity: Severity::Error,
+                                    message: format!(
+                                        "Declaring CDS scalar function `{sf_name}` in an SAP-reserved namespace is forbidden in the ABAP Cloud Playground. Use a customer (`Z*` / `Y*`) or `/DMO/*` name."
+                                    ),
+                                    loc,
+                                    quick_fix: None,
+                                });
+                            } else {
+                                let ret_ty = def
+                                    .syntax()
+                                    .children()
+                                    .find(|n| n.kind() == K::TypeRef)
+                                    .map_or(AbapType::String, |tn| {
+                                        parse_cds_type_ref(&tn.text().to_string())
+                                    });
+                                global_types.insert(sf_name, ret_ty);
+                            }
+                        }
+                    }
+                }
+                K::ViewEntityDef | K::ViewDef => {
+                    match lower_view_def(&def, header_label.clone(), loc.clone()) {
+                        Ok((v, redirs)) => {
+                            if !crate::gatekeeper::is_allowed_playground_object_name(&v.name) {
+                                diagnostics.push(CloudDiagnostic {
+                                    code: "CLOUD_SAP_NAMESPACE".into(),
+                                    severity: Severity::Error,
+                                    message: format!(
+                                        "Declaring CDS view entity `{}` in an SAP-reserved namespace is forbidden in the ABAP Cloud Playground. Use a customer (`Z*` / `Y*`) or `/DMO/*` view name.",
+                                        v.name
+                                    ),
+                                    loc,
+                                    quick_fix: None,
+                                });
+                            } else {
+                                if !redirs.is_empty() {
+                                    redirections_by_view
+                                        .entry(v.name.clone())
+                                        .or_default()
+                                        .extend(redirs);
+                                }
+                                raw_views.push(v);
+                            }
+                        }
+                        Err(msg) => diagnostics.push(CloudDiagnostic {
+                            code: "CDS_LOWER_ERROR".into(),
+                            severity: Severity::Error,
+                            message: msg,
+                            loc,
+                            quick_fix: None,
+                        }),
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    // Apply `EXTEND VIEW ENTITY <target> WITH { ... }` extensions before topological sort & row type derivation!
+    for ext in extensions {
+        if let Some(target) = raw_views.iter_mut().find(|v| v.name == ext.target_view) {
+            for a in ext.associations {
+                if !target.query.associations.iter().any(|ex| ex.name == a.name) {
+                    target.query.associations.push(a);
+                }
+            }
+            for item in ext.projections {
+                let dup =
+                    match &item {
+                        SelectItem::ExposeAssociation(an) => target
+                            .query
+                            .projections
+                            .iter()
+                            .any(|p| matches!(p, SelectItem::ExposeAssociation(x) if x == an)),
+                        SelectItem::Expr {
+                            alias: Some(al), ..
+                        } => target.query.projections.iter().any(
+                            |p| matches!(p, SelectItem::Expr { alias: Some(x), .. } if x == al),
+                        ),
+                        _ => false,
+                    };
+                if !dup {
+                    target.query.projections.push(item);
+                }
+            }
+            for (k, disp) in ext.field_display_names {
+                target.field_display_names.entry(k).or_insert(disp);
+            }
+            for ve in ext.virtual_elements {
+                if !target
+                    .virtual_elements
+                    .iter()
+                    .any(|x| x.field_name == ve.field_name)
+                {
+                    target.virtual_elements.push(ve);
+                }
+            }
+            if !ext.redirections.is_empty() {
+                redirections_by_view
+                    .entry(target.name.clone())
+                    .or_default()
+                    .extend(ext.redirections);
             }
         }
     }
@@ -136,10 +326,51 @@ pub fn lower_cds_files(
             }
         }
 
-        let row_type = derive_cds_row_type(&v, global_types, &assoc_map);
-        global_types.insert(v.name.clone(), AbapType::Struct(Rc::clone(&row_type)));
+        // Apply `redirected to parent` / `redirected to composition child` target resolutions!
+        if let Some(redirs) = redirections_by_view.get(&v.name) {
+            for r in redirs {
+                let exposed_name = r.alias.as_deref().unwrap_or(&r.orig_name);
+                if let Some(existing) = v
+                    .query
+                    .associations
+                    .iter()
+                    .position(|a| a.name == r.orig_name)
+                {
+                    if exposed_name == r.orig_name {
+                        v.query.associations[existing].target = r.target.clone();
+                        if r.is_parent {
+                            v.query.associations[existing].is_to_one = true;
+                        }
+                    } else {
+                        let mut cloned = v.query.associations[existing].clone();
+                        cloned.name = exposed_name.to_string();
+                        cloned.target = r.target.clone();
+                        if r.is_parent {
+                            cloned.is_to_one = true;
+                        }
+                        if !v.query.associations.iter().any(|a| a.name == cloned.name) {
+                            v.query.associations.push(cloned);
+                        }
+                    }
+                } else {
+                    v.query.associations.push(CdsAssociation {
+                        name: exposed_name.to_string(),
+                        target: r.target.clone(),
+                        is_to_one: r.is_parent,
+                        on: SqlCond::True,
+                    });
+                }
+            }
+        }
+
+        if !v.is_custom_entity {
+            let row_type = derive_cds_row_type(&v, global_types, &assoc_map);
+            global_types.insert(v.name.clone(), AbapType::Struct(Rc::clone(&row_type)));
+            v.row_type = row_type;
+        } else {
+            global_types.insert(v.name.clone(), AbapType::Struct(Rc::clone(&v.row_type)));
+        }
         assoc_map.insert(v.name.clone(), v.query.associations.clone());
-        v.row_type = row_type;
         finalized.push(v);
     }
 
@@ -239,16 +470,32 @@ fn extract_end_user_label(annos: impl Iterator<Item = Annotation>) -> Option<Str
     None
 }
 
-fn lower_view_def(
-    def: &Definition,
-    label: Option<String>,
-    loc: SourceLoc,
-) -> Result<CdsViewDef, String> {
-    let raw_name = def.name().ok_or("CDS view entity is missing a name")?;
-    let name = raw_name.trim().to_ascii_uppercase();
-    let is_root = def.is_root();
+fn extract_abap_class_annotation(
+    annos: impl Iterator<Item = Annotation>,
+    target_name: &str,
+) -> Option<String> {
+    for a in annos {
+        if a.name().eq_ignore_ascii_case(target_name)
+            && let Some(v) = a.value()
+        {
+            let raw = v.text().to_string();
+            let trimmed = raw.trim().trim_matches('\'').trim();
+            let cls = trimmed
+                .strip_prefix("ABAP:")
+                .or_else(|| trimmed.strip_prefix("abap:"))
+                .or_else(|| trimmed.strip_prefix("Abap:"))
+                .unwrap_or(trimmed)
+                .trim()
+                .to_ascii_uppercase();
+            if !cls.is_empty() {
+                return Some(cls);
+            }
+        }
+    }
+    None
+}
 
-    // 1. Parameters (`with parameters p1 : type, ...`)
+fn lower_cds_params(def: &Definition) -> Vec<CdsParamDef> {
     let mut params = Vec::new();
     if let Some(plist) = def.syntax().children().find(|n| n.kind() == K::ParamList) {
         for pnode in plist.children().filter(|n| n.kind() == K::Param) {
@@ -265,6 +512,371 @@ fn lower_view_def(
             }
         }
     }
+    params
+}
+
+fn lower_custom_entity(
+    def: &Definition,
+    label: Option<String>,
+    query_provider: Option<String>,
+    loc: SourceLoc,
+) -> Result<CdsViewDef, String> {
+    let raw_name = def.name().ok_or("CDS custom entity is missing a name")?;
+    let name = raw_name.trim().to_ascii_uppercase();
+    let is_root = def.is_root();
+    let params = lower_cds_params(def);
+
+    let mut fields = Vec::new();
+    let mut projections = Vec::new();
+    let mut field_display_names = HashMap::new();
+
+    for elem in def.elements() {
+        // Skip association/composition elements in custom entity field list
+        if elem
+            .syntax()
+            .children()
+            .any(|n| n.kind() == K::AssociationDef)
+        {
+            continue;
+        }
+        let Some(raw_fname) = elem.name() else {
+            continue;
+        };
+        let trimmed = raw_fname.trim().to_string();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let fname = trimmed.to_ascii_uppercase();
+        field_display_names.insert(fname.clone(), trimmed);
+        let ty = elem
+            .syntax()
+            .children()
+            .find(|n| n.kind() == K::TypeRef)
+            .map_or(AbapType::String, |tn| {
+                parse_cds_type_ref(&tn.text().to_string())
+            });
+        let is_key = elem.is_key();
+        fields.push(StructField {
+            name: fname.clone(),
+            ty,
+        });
+        projections.push(SelectItem::Expr {
+            expr: SqlExpr::ColumnPath {
+                segments: vec![PathSegment {
+                    name: fname.clone(),
+                    filter: None,
+                }],
+            },
+            alias: Some(fname),
+            is_key,
+        });
+    }
+
+    let row_type = Rc::new(StructType {
+        name: Some(name.clone()),
+        fields,
+    });
+
+    let query = QueryPlan {
+        ctes: Vec::new(),
+        distinct: false,
+        from: SqlSource {
+            kind: SqlSourceKind::NamedEntity {
+                name: name.clone(),
+                args: Vec::new(),
+            },
+            alias: default_entity_alias(&name),
+        },
+        joins: Vec::new(),
+        associations: Vec::new(),
+        for_all_entries: None,
+        projections,
+        where_clause: None,
+        group_by: Vec::new(),
+        grouping_sets: Vec::new(),
+        having: None,
+        order_by: Vec::new(),
+        up_to_rows: None,
+        offset: None,
+        unions: Vec::new(),
+    };
+
+    Ok(CdsViewDef {
+        name,
+        label,
+        is_root,
+        is_custom_entity: true,
+        custom_query_provider: query_provider,
+        hierarchy: None,
+        virtual_elements: Vec::new(),
+        params,
+        query,
+        row_type,
+        field_display_names,
+        loc,
+    })
+}
+
+fn lower_hierarchy_def(
+    def: &Definition,
+    label: Option<String>,
+    loc: SourceLoc,
+) -> Result<CdsViewDef, String> {
+    let raw_name = def.name().ok_or("CDS hierarchy is missing a name")?;
+    let name = raw_name.trim().to_ascii_uppercase();
+    let is_root = def.is_root();
+    let params = lower_cds_params(def);
+
+    let grp = def
+        .syntax()
+        .children()
+        .find(|n| n.kind() == K::Group)
+        .ok_or_else(|| {
+            format!("CDS hierarchy `{name}` missing parent child hierarchy `( ... )`")
+        })?;
+
+    let src_node = grp
+        .children()
+        .find(|n| n.kind() == K::SelectSource)
+        .and_then(|s| s.children().find(|n| n.kind() == K::DataSource))
+        .ok_or_else(|| format!("CDS hierarchy `{name}` missing `source <entity>`"))?;
+    let source = lower_cds_data_source(&src_node)?;
+
+    let assoc_name = grp
+        .children()
+        .find(|n| n.kind() == K::AssociationDef)
+        .and_then(|a| a.children().find(|n| n.kind() == K::DataSource))
+        .and_then(|ds| non_trivia_tokens(&ds).into_iter().next())
+        .map(|t| t.text().to_ascii_uppercase())
+        .ok_or_else(|| {
+            format!("CDS hierarchy `{name}` missing `child to parent association <assoc>`")
+        })?;
+
+    let start_where = grp
+        .children()
+        .find(|n| n.kind() == K::WhereClause)
+        .and_then(|w| w.children().next())
+        .map(|c| lower_cds_cond(&c));
+
+    let mut siblings_order_by = Vec::new();
+    if let Some(sob) = grp.children().find(|n| n.kind() == K::GroupByClause) {
+        let mut exprs_with_desc: Vec<(SqlExpr, bool)> = Vec::new();
+        for item in sob.children_with_tokens() {
+            match item {
+                NodeOrToken::Node(n) => {
+                    exprs_with_desc.push((lower_cds_expr(&n), false));
+                }
+                NodeOrToken::Token(t)
+                    if t.kind() == K::Keyword && t.text().eq_ignore_ascii_case("descending") =>
+                {
+                    if let Some(last) = exprs_with_desc.last_mut() {
+                        last.1 = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        for (expr, descending) in exprs_with_desc {
+            siblings_order_by.push(OrderByItem { expr, descending });
+        }
+    }
+
+    let grp_toks = non_trivia_tokens(&grp);
+    let orphans_as_root = grp_toks.windows(2).any(|w| {
+        w[0].text().eq_ignore_ascii_case("orphans") && w[1].text().eq_ignore_ascii_case("root")
+    });
+
+    let mut projections = Vec::new();
+    let mut field_display_names = HashMap::new();
+    for elem in def.elements() {
+        if let Some(raw_alias) = elem.alias().or_else(|| elem.name()) {
+            let trimmed = raw_alias.trim().to_string();
+            if !trimmed.is_empty() {
+                field_display_names.insert(trimmed.to_ascii_uppercase(), trimmed);
+            }
+        }
+        if let Some(item) = lower_cds_element(&elem, &HashSet::new())? {
+            projections.push(item);
+        }
+    }
+
+    let query = QueryPlan {
+        ctes: Vec::new(),
+        distinct: false,
+        from: source.clone(),
+        joins: Vec::new(),
+        associations: Vec::new(),
+        for_all_entries: None,
+        projections,
+        where_clause: None,
+        group_by: Vec::new(),
+        grouping_sets: Vec::new(),
+        having: None,
+        order_by: Vec::new(),
+        up_to_rows: None,
+        offset: None,
+        unions: Vec::new(),
+    };
+
+    let placeholder_row = Rc::new(StructType {
+        name: Some(name.clone()),
+        fields: Vec::new(),
+    });
+
+    Ok(CdsViewDef {
+        name,
+        label,
+        is_root,
+        is_custom_entity: false,
+        custom_query_provider: None,
+        hierarchy: Some(CdsHierarchySpec {
+            source,
+            child_to_parent_assoc: assoc_name,
+            start_where,
+            siblings_order_by,
+            orphans_as_root,
+        }),
+        virtual_elements: Vec::new(),
+        params,
+        query,
+        row_type: placeholder_row,
+        field_display_names,
+        loc,
+    })
+}
+
+fn lower_extend_view_def(def: &Definition) -> Result<CdsViewExtension, String> {
+    let raw_target = def
+        .name()
+        .ok_or("CDS view extension missing target view name")?;
+    let target_view = raw_target.trim().to_ascii_uppercase();
+
+    let mut associations = Vec::new();
+    for assoc in def.associations() {
+        if let Some(ca) = lower_cds_association(&assoc) {
+            associations.push(ca);
+        }
+    }
+    let assoc_names: HashSet<String> = associations.iter().map(|a| a.name.clone()).collect();
+
+    let mut projections = Vec::new();
+    let mut field_display_names = HashMap::new();
+    let mut virtual_elements = Vec::new();
+    let mut redirections = Vec::new();
+
+    for elem in def.elements() {
+        if let Some(raw_alias) = elem.alias().or_else(|| elem.name()) {
+            let trimmed = raw_alias.trim().to_string();
+            if !trimmed.is_empty() {
+                field_display_names.insert(trimmed.to_ascii_uppercase(), trimmed);
+            }
+        }
+        if let Some(redir) = extract_assoc_redirection(&elem) {
+            let exposed = redir
+                .alias
+                .clone()
+                .unwrap_or_else(|| redir.orig_name.clone());
+            redirections.push(redir);
+            projections.push(SelectItem::ExposeAssociation(exposed));
+            continue;
+        }
+        if let Some((item, opt_ve)) = try_lower_virtual_element(&elem) {
+            projections.push(item);
+            if let Some(ve) = opt_ve {
+                virtual_elements.push(ve);
+            }
+            continue;
+        }
+        if let Some(item) = lower_cds_element(&elem, &assoc_names)? {
+            projections.push(item);
+        }
+    }
+
+    Ok(CdsViewExtension {
+        target_view,
+        associations,
+        projections,
+        field_display_names,
+        virtual_elements,
+        redirections,
+    })
+}
+
+fn extract_assoc_redirection(elem: &Element) -> Option<AssocRedirection> {
+    let toks = non_trivia_tokens(elem.syntax());
+    let redir_idx = toks
+        .iter()
+        .position(|t| t.kind() == K::Keyword && t.text().eq_ignore_ascii_case("redirected"))?;
+    let mut is_parent = false;
+    let mut target = None;
+    for t in &toks[redir_idx + 1..] {
+        if t.kind() == K::Keyword && t.text().eq_ignore_ascii_case("parent") {
+            is_parent = true;
+        } else if t.kind() == K::Ident {
+            target = Some(t.text().to_ascii_uppercase());
+            break;
+        }
+    }
+    let target = target?;
+    let expr_node = elem.expression()?;
+    let orig_name = expr_node.text().to_string().trim().to_ascii_uppercase();
+    if orig_name.is_empty() {
+        return None;
+    }
+    let alias = elem.alias().map(|a| a.to_ascii_uppercase());
+    Some(AssocRedirection {
+        orig_name,
+        alias,
+        target,
+        is_parent,
+    })
+}
+
+fn try_lower_virtual_element(elem: &Element) -> Option<(SelectItem, Option<VirtualElementDef>)> {
+    let has_virtual_kw = non_trivia_tokens(elem.syntax())
+        .iter()
+        .any(|t| t.kind() == K::Keyword && t.text().eq_ignore_ascii_case("virtual"));
+    let calc_cls =
+        extract_abap_class_annotation(elem.annotations(), "ObjectModel.virtualElementCalculatedBy");
+    if !has_virtual_kw && calc_cls.is_none() {
+        return None;
+    }
+    let col_name = elem
+        .alias()
+        .or_else(|| elem.name())?
+        .trim()
+        .to_ascii_uppercase();
+    let ty = elem
+        .syntax()
+        .children()
+        .find(|n| n.kind() == K::TypeRef)
+        .map_or(AbapType::String, |tn| {
+            parse_cds_type_ref(&tn.text().to_string())
+        });
+    let item = SelectItem::Expr {
+        expr: SqlExpr::Literal(AbapValue::initial_for(&ty)),
+        alias: Some(col_name.clone()),
+        is_key: false,
+    };
+    let ve = calc_cls.map(|calculator_class| VirtualElementDef {
+        field_name: col_name,
+        ty,
+        calculator_class,
+    });
+    Some((item, ve))
+}
+
+fn lower_view_def(
+    def: &Definition,
+    label: Option<String>,
+    loc: SourceLoc,
+) -> Result<(CdsViewDef, Vec<AssocRedirection>), String> {
+    let raw_name = def.name().ok_or("CDS view entity is missing a name")?;
+    let name = raw_name.trim().to_ascii_uppercase();
+    let is_root = def.is_root();
+
+    // 1. Parameters (`with parameters p1 : type, ...`)
+    let params = lower_cds_params(def);
 
     // 2. Primary source (`SelectSource` or `ProjectionSource`)
     let src_node = def
@@ -307,12 +919,30 @@ fn lower_view_def(
     // 5. Select / Projection elements inside `{ ... }`
     let mut projections = Vec::new();
     let mut field_display_names = HashMap::new();
+    let mut virtual_elements = Vec::new();
+    let mut redirections = Vec::new();
     for elem in def.elements() {
         if let Some(raw_alias) = elem.alias().or_else(|| elem.name()) {
             let trimmed = raw_alias.trim().to_string();
             if !trimmed.is_empty() {
                 field_display_names.insert(trimmed.to_ascii_uppercase(), trimmed);
             }
+        }
+        if let Some(redir) = extract_assoc_redirection(&elem) {
+            let exposed = redir
+                .alias
+                .clone()
+                .unwrap_or_else(|| redir.orig_name.clone());
+            redirections.push(redir);
+            projections.push(SelectItem::ExposeAssociation(exposed));
+            continue;
+        }
+        if let Some((item, opt_ve)) = try_lower_virtual_element(&elem) {
+            projections.push(item);
+            if let Some(ve) = opt_ve {
+                virtual_elements.push(ve);
+            }
+            continue;
         }
         if let Some(item) = lower_cds_element(&elem, &assoc_names)? {
             projections.push(item);
@@ -388,9 +1018,11 @@ fn lower_view_def(
         projections,
         where_clause,
         group_by,
+        grouping_sets: Vec::new(),
         having,
         order_by: Vec::new(),
         up_to_rows: None,
+        offset: None,
         unions,
     };
 
@@ -399,16 +1031,23 @@ fn lower_view_def(
         fields: Vec::new(),
     });
 
-    Ok(CdsViewDef {
-        name,
-        label,
-        is_root,
-        params,
-        query,
-        row_type: placeholder_row,
-        field_display_names,
-        loc,
-    })
+    Ok((
+        CdsViewDef {
+            name,
+            label,
+            is_root,
+            is_custom_entity: false,
+            custom_query_provider: None,
+            hierarchy: None,
+            virtual_elements,
+            params,
+            query,
+            row_type: placeholder_row,
+            field_display_names,
+            loc,
+        },
+        redirections,
+    ))
 }
 
 fn lower_cds_data_source(ds_node: &SyntaxNode) -> Result<SqlSource, String> {
@@ -463,6 +1102,8 @@ fn lower_cds_join(jnode: &SyntaxNode) -> Result<SqlJoin, String> {
         JoinKind::LeftOuter
     } else if kw_words.iter().any(|w| w == "RIGHT") {
         JoinKind::RightOuter
+    } else if kw_words.iter().any(|w| w == "CROSS") {
+        JoinKind::Cross
     } else {
         JoinKind::Inner
     };
@@ -583,9 +1224,11 @@ fn lower_union_branch(unode: &SyntaxNode) -> Result<Option<QueryPlan>, String> {
         projections,
         where_clause,
         group_by: Vec::new(),
+        grouping_sets: Vec::new(),
         having: None,
         order_by: Vec::new(),
         up_to_rows: None,
+        offset: None,
         unions: Vec::new(),
     }))
 }
@@ -687,6 +1330,14 @@ fn lower_cds_path_expr(node: &SyntaxNode) -> SqlExpr {
             "$PROJECTION" => return SqlExpr::ProjectionRef(segments[1].name.clone()),
             "$PARAMETERS" => return SqlExpr::ParameterRef(segments[1].name.clone()),
             "$SESSION" => return SqlExpr::SessionVar(segments[1].name.clone()),
+            "$NODE" => {
+                return SqlExpr::ColumnPath {
+                    segments: vec![PathSegment {
+                        name: segments[1].name.clone(),
+                        filter: None,
+                    }],
+                };
+            }
             _ => {}
         }
     }
@@ -916,7 +1567,29 @@ fn lower_cds_cond(node: &SyntaxNode) -> SqlCond {
 
 fn parse_cds_literal(node: &SyntaxNode) -> SqlExpr {
     let toks = non_trivia_tokens(node);
-    // Typed literal `abap.dats'20261227'` or plain `'EUR'` / `42`
+    // Typed literal: `abap.<type>[(len[,dec])]'...'`
+    if toks.len() >= 4
+        && toks[0].text().eq_ignore_ascii_case("abap")
+        && toks[1].text() == "."
+        && let Some(str_tok) = toks.last().filter(|t| t.kind() == K::String)
+    {
+        let ty_name = toks[2].text().to_ascii_uppercase();
+        let nums: Vec<usize> = toks[3..toks.len() - 1]
+            .iter()
+            .filter(|t| t.kind() == K::Number)
+            .filter_map(|t| t.text().parse::<usize>().ok())
+            .collect();
+        let raw = str_tok.text();
+        let unquoted = raw
+            .strip_prefix('\'')
+            .and_then(|s| s.strip_suffix('\''))
+            .unwrap_or(raw)
+            .replace("''", "'");
+        let val = parse_cds_typed_literal_value(&ty_name, &nums, &unquoted);
+        return SqlExpr::Literal(val);
+    }
+
+    // Plain string literal `'EUR'`
     if let Some(str_tok) = toks.iter().find(|t| t.kind() == K::String) {
         let raw = str_tok.text();
         let unquoted = raw
@@ -935,7 +1608,7 @@ fn parse_cds_literal(node: &SyntaxNode) -> SqlExpr {
         if let Ok(i) = txt.parse::<i32>() {
             return SqlExpr::Literal(AbapValue::Int4(i));
         }
-        if let Ok(p) = abap_cloud_value::PackedDecimal::parse_str(txt, 16, 4) {
+        if let Ok(p) = PackedDecimal::parse_str(txt, 16, 4) {
             return SqlExpr::Literal(AbapValue::Packed(p));
         }
     }
@@ -944,6 +1617,121 @@ fn parse_cds_literal(node: &SyntaxNode) -> SqlExpr {
         "TRUE" => SqlExpr::Literal(AbapValue::Bool(true)),
         "FALSE" => SqlExpr::Literal(AbapValue::Bool(false)),
         _ => SqlExpr::Literal(AbapValue::Str(Rc::from(txt.trim()))),
+    }
+}
+
+fn parse_cds_typed_literal_value(ty_name: &str, nums: &[usize], raw: &str) -> AbapValue {
+    let trimmed = raw.trim();
+    match ty_name {
+        "INT1" | "INT2" | "INT4" => AbapValue::Int4(trimmed.parse::<i32>().unwrap_or(0)),
+        "INT8" => AbapValue::Int8(trimmed.parse::<i64>().unwrap_or(0)),
+        "FLTP" => AbapValue::Float(trimmed.parse::<f64>().unwrap_or(0.0)),
+        "DECFLOAT16" => DecFloat::parse_str(trimmed, DecFloatKind::DecFloat16)
+            .map(AbapValue::DecFloat)
+            .unwrap_or_else(|_| AbapValue::DecFloat(DecFloat::zero(DecFloatKind::DecFloat16))),
+        "DECFLOAT34" => DecFloat::parse_str(trimmed, DecFloatKind::DecFloat34)
+            .map(AbapValue::DecFloat)
+            .unwrap_or_else(|_| AbapValue::DecFloat(DecFloat::zero(DecFloatKind::DecFloat34))),
+        "DEC" | "QUAN" => {
+            let digits = nums.first().copied().unwrap_or(15);
+            let dec = nums
+                .get(1)
+                .copied()
+                .unwrap_or_else(|| trimmed.split_once('.').map_or(0, |(_, frac)| frac.len()))
+                as u8;
+            let byte_len = digits.div_ceil(2).clamp(1, 16) as u8;
+            let pd = PackedDecimal::parse_str(trimmed, byte_len, dec.min(14))
+                .unwrap_or_else(|_| PackedDecimal::zero(byte_len, dec.min(14)));
+            AbapValue::Packed(pd)
+        }
+        "CURR" => {
+            // `abap.curr(10,2)'12.34'` -> Packed decimal; `abap.curr'EUR'` -> Char currency code
+            if !nums.is_empty()
+                || (!trimmed.is_empty()
+                    && trimmed
+                        .chars()
+                        .all(|c| c.is_ascii_digit() || matches!(c, '.' | '-' | '+')))
+            {
+                let digits = nums.first().copied().unwrap_or(15);
+                let dec = nums.get(1).copied().unwrap_or(2) as u8;
+                let byte_len = digits.div_ceil(2).clamp(1, 16) as u8;
+                let pd = PackedDecimal::parse_str(trimmed, byte_len, dec.min(14))
+                    .unwrap_or_else(|_| PackedDecimal::zero(byte_len, dec.min(14)));
+                AbapValue::Packed(pd)
+            } else {
+                let len = raw.chars().count().max(3);
+                AbapValue::Char {
+                    value: raw.trim_end_matches(' ').to_string(),
+                    len,
+                }
+            }
+        }
+        "DATS" | "DATN" => {
+            let clean: String = trimmed.chars().filter(char::is_ascii_digit).collect();
+            let mut out = *b"00000000";
+            for (i, b) in clean.as_bytes().iter().take(8).enumerate() {
+                out[i] = *b;
+            }
+            AbapValue::Date(out)
+        }
+        "TIMS" | "TIMN" => {
+            let clean: String = trimmed.chars().filter(char::is_ascii_digit).collect();
+            let mut out = *b"000000";
+            for (i, b) in clean.as_bytes().iter().take(6).enumerate() {
+                out[i] = *b;
+            }
+            AbapValue::Time(out)
+        }
+        "NUMC" => {
+            let len = nums
+                .first()
+                .copied()
+                .unwrap_or_else(|| trimmed.chars().count().max(1));
+            let digits_only: String = trimmed.chars().filter(char::is_ascii_digit).collect();
+            let padded = if digits_only.len() >= len {
+                digits_only[digits_only.len() - len..].to_string()
+            } else {
+                format!("{digits_only:0>len$}")
+            };
+            AbapValue::Numc {
+                digits: padded,
+                len,
+            }
+        }
+        "STRING" | "SSTRING" => AbapValue::Str(Rc::from(raw)),
+        "RAW" | "RAWSTRING" => {
+            let hex: String = trimmed.chars().filter(char::is_ascii_hexdigit).collect();
+            let mut bytes = Vec::with_capacity(hex.len() / 2);
+            let (pairs, _) = hex.as_bytes().as_chunks::<2>();
+            for pair in pairs {
+                if let Ok(s) = std::str::from_utf8(pair)
+                    && let Ok(b) = u8::from_str_radix(s, 16)
+                {
+                    bytes.push(b);
+                }
+            }
+            AbapValue::XString(bytes)
+        }
+        "CHAR" | "CUKY" | "UNIT" | "CLNT" | "LANG" => {
+            let len = nums
+                .first()
+                .copied()
+                .unwrap_or_else(|| raw.chars().count().max(1));
+            AbapValue::Char {
+                value: raw.trim_end_matches(' ').to_string(),
+                len,
+            }
+        }
+        _ => {
+            let len = nums
+                .first()
+                .copied()
+                .unwrap_or_else(|| raw.chars().count().max(1));
+            AbapValue::Char {
+                value: raw.trim_end_matches(' ').to_string(),
+                len,
+            }
+        }
     }
 }
 
@@ -1045,6 +1833,35 @@ fn derive_cds_row_type(
         }
     }
 
+    if view.hierarchy.is_some() {
+        let hnode_st = Rc::new(StructType {
+            name: Some("$NODE".into()),
+            fields: vec![
+                StructField {
+                    name: "HIERARCHY_RANK".into(),
+                    ty: AbapType::Int4,
+                },
+                StructField {
+                    name: "HIERARCHY_LEVEL".into(),
+                    ty: AbapType::Int4,
+                },
+                StructField {
+                    name: "HIERARCHY_PARENT_RANK".into(),
+                    ty: AbapType::Int4,
+                },
+                StructField {
+                    name: "HIERARCHY_TREE_SIZE".into(),
+                    ty: AbapType::Int4,
+                },
+                StructField {
+                    name: "HIERARCHY_IS_ORPHAN".into(),
+                    ty: AbapType::Int4,
+                },
+            ],
+        });
+        source_structs.insert("$NODE".into(), hnode_st);
+    }
+
     let param_types: HashMap<String, AbapType> = view
         .params
         .iter()
@@ -1079,6 +1896,23 @@ fn derive_cds_row_type(
                 fields.push(StructField {
                     name: col_name,
                     ty: col_ty,
+                });
+            }
+        }
+    }
+
+    if view.hierarchy.is_some() {
+        for hcol in [
+            "HIERARCHY_RANK",
+            "HIERARCHY_LEVEL",
+            "HIERARCHY_PARENT_RANK",
+            "HIERARCHY_TREE_SIZE",
+            "HIERARCHY_IS_ORPHAN",
+        ] {
+            if !fields.iter().any(|f| f.name == hcol) {
+                fields.push(StructField {
+                    name: hcol.into(),
+                    ty: AbapType::Int4,
                 });
             }
         }
@@ -1222,7 +2056,7 @@ pub fn infer_sql_expr_type(
         }
         SqlExpr::Cast { target_type, .. } => target_type.clone(),
         SqlExpr::Aggregate { func, arg } => match func {
-            SqlAggFn::CountAll | SqlAggFn::CountDistinct => AbapType::Int4,
+            SqlAggFn::CountAll | SqlAggFn::CountDistinct | SqlAggFn::Grouping => AbapType::Int4,
             SqlAggFn::Avg => AbapType::Packed {
                 len: 8,
                 decimals: 2,
@@ -1281,10 +2115,19 @@ pub fn infer_sql_expr_type(
         SqlExpr::Window { func, arg, .. } => match func {
             crate::sql_ir::SqlWindowFn::RowNumber
             | crate::sql_ir::SqlWindowFn::Rank
-            | crate::sql_ir::SqlWindowFn::DenseRank => AbapType::Int4,
-            crate::sql_ir::SqlWindowFn::Agg(SqlAggFn::CountAll | SqlAggFn::CountDistinct) => {
-                AbapType::Int4
+            | crate::sql_ir::SqlWindowFn::DenseRank
+            | crate::sql_ir::SqlWindowFn::Ntile => AbapType::Int4,
+            crate::sql_ir::SqlWindowFn::Lead
+            | crate::sql_ir::SqlWindowFn::Lag
+            | crate::sql_ir::SqlWindowFn::FirstValue
+            | crate::sql_ir::SqlWindowFn::LastValue => {
+                arg.as_ref().map_or(AbapType::String, |inner| {
+                    infer_sql_expr_type(inner, primary_struct, source_structs, param_types)
+                })
             }
+            crate::sql_ir::SqlWindowFn::Agg(
+                SqlAggFn::CountAll | SqlAggFn::CountDistinct | SqlAggFn::Grouping,
+            ) => AbapType::Int4,
             crate::sql_ir::SqlWindowFn::Agg(SqlAggFn::Avg) => AbapType::Packed {
                 len: 8,
                 decimals: 2,

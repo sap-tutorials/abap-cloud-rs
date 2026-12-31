@@ -5607,4 +5607,825 @@ out->write( |rnd={ lv_r_even }/{ lv_r_up } url={ lv_url } je={ lv_json_e } xco={
             "rnd=2/3 url=a%20b%26c je=hi \\\"you\\\" xco=ABAP_CLOUD:2026 util=[trim] dyn=1"
         );
     }
+
+    #[test]
+    fn wt2_01_sql_offset_cross_join_and_sql_compiler_dialects() {
+        let res = eval_ok(
+            r#"
+TYPES: BEGIN OF ty_a,
+         code TYPE c LENGTH 2,
+       END OF ty_a,
+       BEGIN OF ty_b,
+         num TYPE i,
+       END OF ty_b.
+DATA lt_a TYPE STANDARD TABLE OF ty_a WITH EMPTY KEY.
+DATA lt_b TYPE STANDARD TABLE OF ty_b WITH EMPTY KEY.
+lt_a = VALUE #( ( code = 'A1' ) ( code = 'A2' ) ).
+lt_b = VALUE #( ( num = 10 ) ( num = 20 ) ( num = 30 ) ).
+
+" 1. CROSS JOIN (2 x 3 = 6 Cartesian product rows)
+SELECT a~code, b~num
+  FROM @lt_a AS a
+  CROSS JOIN @lt_b AS b
+  ORDER BY a~code ASCENDING, b~num ASCENDING
+  INTO TABLE @FINAL(lt_cross).
+
+" 2. Pagination: UP TO 2 ROWS OFFSET 2 -> (A1,30), (A2,10)
+SELECT a~code, b~num
+  FROM @lt_a AS a
+  CROSS JOIN @lt_b AS b
+  ORDER BY a~code ASCENDING, b~num ASCENDING
+  UP TO 2 ROWS
+  OFFSET 2
+  INTO TABLE @FINAL(lt_page).
+
+" 3. OFFSET alone (skip first 4 -> 2 remaining: (A2,20), (A2,30))
+SELECT a~code, b~num
+  FROM @lt_a AS a
+  CROSS JOIN @lt_b AS b
+  ORDER BY a~code ASCENDING, b~num ASCENDING
+  OFFSET 4
+  INTO TABLE @FINAL(lt_off_only).
+
+out->write( |cross={ lines( lt_cross ) } page={ lt_page[ 1 ]-code }:{ lt_page[ 1 ]-num },{ lt_page[ 2 ]-code }:{ lt_page[ 2 ]-num }({ lines( lt_page ) }) off={ lt_off_only[ 1 ]-code }:{ lt_off_only[ 1 ]-num }({ lines( lt_off_only ) })| ).
+"#,
+        );
+        assert_eq!(
+            res.console.plain_text(),
+            "cross=6 page=A1:30,A2:10(2) off=A2:20(2)"
+        );
+
+        // Verify parameterized SQL compilation across HANA, Postgres, and SQLite
+        let ws = lower_workspace(&[SourceFileInput {
+            name: "zcl_sql_emit.clas.abap".into(),
+            content: r#"
+CLASS zcl_sql_emit DEFINITION PUBLIC FINAL CREATE PUBLIC.
+  PUBLIC SECTION.
+    INTERFACES if_oo_adt_classrun.
+ENDCLASS.
+CLASS zcl_sql_emit IMPLEMENTATION.
+  METHOD if_oo_adt_classrun~main.
+    SELECT c~carrier_id,
+           LEAD( f~price, 1, 0 ) OVER( PARTITION BY c~carrier_id ORDER BY f~flight_date ASCENDING ) AS next_p,
+           LAST_VALUE( f~price ) OVER( PARTITION BY c~carrier_id ORDER BY f~flight_date ASCENDING ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING ) AS last_p,
+           NTILE( 4 ) OVER( ORDER BY f~price DESCENDING ) AS qtile
+      FROM /dmo/carrier AS c
+      CROSS JOIN /dmo/flight AS f
+      ORDER BY c~carrier_id ASCENDING
+      UP TO 10 ROWS
+      OFFSET 5
+      INTO TABLE @DATA(lt_out).
+
+    SELECT carrier_id, currency_code, GROUPING( carrier_id ) AS g_carr, SUM( price ) AS tot
+      FROM /dmo/flight
+      GROUP BY GROUPING SETS ( ( carrier_id, currency_code ), ( carrier_id ), ( ) )
+      OFFSET 2
+      INTO TABLE @DATA(lt_gs).
+    out->write( lines( lt_out ) + lines( lt_gs ) ).
+  ENDMETHOD.
+ENDCLASS.
+"#
+            .into(),
+        }]);
+        assert!(!ws.has_errors(), "{:?}", ws.diagnostics);
+        let prog = compile_workspace(&ws);
+        let main_chunk = &prog.classes["ZCL_SQL_EMIT"].methods["IF_OO_ADT_CLASSRUN~MAIN"].chunk;
+        let plan1 = &main_chunk.selects[0].spec.query;
+        let plan2 = &main_chunk.selects[1].spec.query;
+
+        for dialect in [SqlDialect::Hana, SqlDialect::Postgres, SqlDialect::Sqlite] {
+            let sql1 = compile_query_plan_to_sql(plan1, dialect, &std::collections::HashMap::new())
+                .unwrap();
+            assert!(sql1.sql.contains("CROSS JOIN"), "{dialect:?}: {}", sql1.sql);
+            assert!(
+                !sql1.sql.contains("CROSS JOIN \"/DMO/FLIGHT\" AS \"F\" ON"),
+                "CROSS JOIN must not emit ON: {}",
+                sql1.sql
+            );
+            assert!(sql1.sql.contains("LEAD("), "{}", sql1.sql);
+            assert!(sql1.sql.contains("LAST_VALUE("), "{}", sql1.sql);
+            assert!(
+                sql1.sql
+                    .contains("ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING"),
+                "{}",
+                sql1.sql
+            );
+            assert!(sql1.sql.contains("NTILE("), "{}", sql1.sql);
+            assert!(
+                sql1.sql.contains("LIMIT ") && sql1.sql.contains("OFFSET "),
+                "{}",
+                sql1.sql
+            );
+
+            let sql2 = compile_query_plan_to_sql(plan2, dialect, &std::collections::HashMap::new())
+                .unwrap();
+            assert!(sql2.sql.contains("GROUPING SETS"), "{}", sql2.sql);
+            assert!(sql2.sql.contains("GROUPING("), "{}", sql2.sql);
+            assert!(sql2.sql.contains("OFFSET "), "{}", sql2.sql);
+        }
+    }
+
+    #[test]
+    fn wt2_02_sql_window_functions_lead_lag_first_last_ntile_and_frames() {
+        let res = eval_ok(
+            r#"
+TYPES: BEGIN OF ty_sale,
+         region TYPE c LENGTH 1,
+         day    TYPE i,
+         amt    TYPE i,
+       END OF ty_sale.
+DATA lt_sales TYPE STANDARD TABLE OF ty_sale WITH EMPTY KEY.
+lt_sales = VALUE #(
+  ( region = 'E' day = 1 amt = 10 )
+  ( region = 'E' day = 2 amt = 20 )
+  ( region = 'E' day = 3 amt = 30 )
+  ( region = 'W' day = 1 amt = 100 )
+  ( region = 'W' day = 2 amt = 200 )
+).
+
+SELECT region, day, amt,
+       LEAD( amt, 1, -1 ) OVER( PARTITION BY region ORDER BY day ASCENDING ) AS next_amt,
+       LAG( amt, 1, -1 )  OVER( PARTITION BY region ORDER BY day ASCENDING ) AS prev_amt,
+       FIRST_VALUE( amt ) OVER( PARTITION BY region ORDER BY day ASCENDING ) AS first_amt,
+       LAST_VALUE( amt )  OVER( PARTITION BY region ORDER BY day ASCENDING ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING ) AS last_amt,
+       SUM( amt )         OVER( PARTITION BY region ORDER BY day ASCENDING ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING ) AS win_sum,
+       NTILE( 2 )         OVER( ORDER BY amt ASCENDING ) AS bucket
+  FROM @lt_sales AS s
+  ORDER BY region ASCENDING, day ASCENDING
+  INTO TABLE @FINAL(lt_win).
+
+DATA(lv_out) = ||.
+LOOP AT lt_win INTO DATA(ls_w).
+  IF lv_out IS NOT INITIAL.
+    lv_out = lv_out && `;`.
+  ENDIF.
+  lv_out = lv_out && |{ ls_w-region }{ ls_w-day }:{ ls_w-prev_amt }/{ ls_w-next_amt }/{ ls_w-first_amt }/{ ls_w-last_amt }/{ ls_w-win_sum }/b{ ls_w-bucket }|.
+ENDLOOP.
+out->write( lv_out ).
+"#,
+        );
+        assert_eq!(
+            res.console.plain_text(),
+            "E1:-1/20/10/30/30/b1;E2:10/30/10/30/60/b1;E3:20/-1/10/30/50/b1;W1:-1/200/100/200/300/b2;W2:100/-1/100/200/300/b2"
+        );
+    }
+
+    #[test]
+    fn wt2_03_sql_grouping_sets_rollup_cube_and_grouping_helper() {
+        let res = eval_ok(
+            r#"
+TYPES: BEGIN OF ty_rev,
+         dept TYPE c LENGTH 3,
+         team TYPE c LENGTH 2,
+         rev  TYPE i,
+       END OF ty_rev.
+DATA lt_rev TYPE STANDARD TABLE OF ty_rev WITH EMPTY KEY.
+lt_rev = VALUE #(
+  ( dept = 'ENG' team = 'T1' rev = 100 )
+  ( dept = 'ENG' team = 'T2' rev = 200 )
+  ( dept = 'SLS' team = 'T1' rev = 50 )
+).
+
+" 1. GROUPING SETS with GROUPING( col ) + CASE
+SELECT CASE WHEN GROUPING( dept ) = 1 THEN 'ALL' ELSE dept END AS dept,
+       CASE WHEN GROUPING( team ) = 1 THEN 'ALL' ELSE team END AS team,
+       GROUPING( dept ) AS gd,
+       GROUPING( team ) AS gt,
+       SUM( rev ) AS total
+  FROM @lt_rev AS r
+  GROUP BY GROUPING SETS ( ( dept, team ), ( dept ), ( ) )
+  INTO TABLE @FINAL(lt_gs).
+
+" 2. ROLLUP( dept, team ) -> 3 detail + 2 dept subtotals + 1 grand total = 6 rows
+SELECT dept, team, GROUPING( dept ) AS gd, GROUPING( team ) AS gt, SUM( rev ) AS total
+  FROM @lt_rev AS r
+  GROUP BY ROLLUP( dept, team )
+  INTO TABLE @FINAL(lt_rollup).
+
+" 3. CUBE( dept, team ) -> 3 detail + 2 dept + 2 team + 1 grand total = 8 rows
+SELECT dept, team, GROUPING( dept ) AS gd, GROUPING( team ) AS gt, SUM( rev ) AS total
+  FROM @lt_rev AS r
+  GROUP BY CUBE( dept, team )
+  INTO TABLE @FINAL(lt_cube).
+
+DATA(lv_gs) = ||.
+LOOP AT lt_gs INTO DATA(ls_g).
+  IF lv_gs IS NOT INITIAL.
+    lv_gs = lv_gs && `,`.
+  ENDIF.
+  lv_gs = lv_gs && |{ ls_g-dept }/{ ls_g-team }({ ls_g-gd }{ ls_g-gt })={ ls_g-total }|.
+ENDLOOP.
+out->write( |gs=[{ lv_gs }] rollup={ lines( lt_rollup ) } cube={ lines( lt_cube ) }| ).
+"#,
+        );
+        assert_eq!(
+            res.console.plain_text(),
+            "gs=[ENG/T1(00)=100,ENG/T2(00)=200,SLS/T1(00)=50,ENG/ALL(01)=300,SLS/ALL(01)=50,ALL/ALL(11)=350] rollup=6 cube=8"
+        );
+    }
+
+    #[test]
+    fn wt2_04_sql_package_size_indicators_and_for_all_entries_empty_safe() {
+        let res = eval_ok(
+            r#"
+TYPES: BEGIN OF ty_item,
+         id  TYPE i,
+         val TYPE c LENGTH 4,
+       END OF ty_item,
+       BEGIN OF ty_extra,
+         id   TYPE i,
+         note TYPE c LENGTH 4,
+       END OF ty_extra,
+       BEGIN OF ty_ind,
+         id   TYPE c LENGTH 1,
+         val  TYPE c LENGTH 1,
+         note TYPE c LENGTH 1,
+       END OF ty_ind,
+       BEGIN OF ty_joined_ind,
+         id   TYPE i,
+         val  TYPE c LENGTH 4,
+         note TYPE c LENGTH 4,
+         ind  TYPE ty_ind,
+       END OF ty_joined_ind.
+
+DATA lt_items TYPE STANDARD TABLE OF ty_item WITH EMPTY KEY.
+lt_items = VALUE #(
+  ( id = 1 val = 'ONE' )
+  ( id = 2 val = 'TWO' )
+  ( id = 3 val = 'THR' )
+  ( id = 4 val = 'FOU' )
+  ( id = 5 val = 'FIV' )
+).
+DATA lt_extra TYPE STANDARD TABLE OF ty_extra WITH EMPTY KEY.
+lt_extra = VALUE #( ( id = 1 note = 'OK' ) ).
+
+" 1. SELECT ... INTO TABLE <itab> PACKAGE SIZE 2 ... ENDSELECT.
+DATA lt_batch TYPE STANDARD TABLE OF ty_item WITH EMPTY KEY.
+DATA lv_batches TYPE string.
+DATA lv_iter TYPE i VALUE 0.
+SELECT id, val
+  FROM @lt_items AS i
+  ORDER BY id ASCENDING
+  INTO TABLE @lt_batch
+  PACKAGE SIZE 2.
+  lv_iter += 1.
+  IF lv_batches IS NOT INITIAL.
+    lv_batches = lv_batches && `,`.
+  ENDIF.
+  lv_batches = lv_batches && |{ lines( lt_batch ) }@{ sy-dbcnt }|.
+ENDSELECT.
+
+" 2. PACKAGE SIZE with 0 matching rows must execute loop 0 times and set sy-subrc = 4
+DATA lv_zero_iter TYPE i VALUE 0.
+SELECT id, val
+  FROM @lt_items AS i
+  WHERE id > 999
+  INTO TABLE @lt_batch
+  PACKAGE SIZE 2.
+  lv_zero_iter += 1.
+ENDSELECT.
+DATA(lv_zero_subrc) = sy-subrc.
+
+" 3. INDICATORS SET STRUCTURE ind & INDICATORS NOT SET STRUCTURE ind on LEFT OUTER JOIN
+DATA lt_set TYPE STANDARD TABLE OF ty_joined_ind WITH EMPTY KEY.
+SELECT i~id, i~val, e~note
+  FROM @lt_items AS i
+  LEFT OUTER JOIN @lt_extra AS e ON i~id = e~id
+  WHERE i~id <= 2
+  ORDER BY i~id ASCENDING
+  INTO CORRESPONDING FIELDS OF TABLE @lt_set
+  INDICATORS SET STRUCTURE ind.
+
+DATA lt_not_set TYPE STANDARD TABLE OF ty_joined_ind WITH EMPTY KEY.
+SELECT i~id, i~val, e~note
+  FROM @lt_items AS i
+  LEFT OUTER JOIN @lt_extra AS e ON i~id = e~id
+  WHERE i~id <= 2
+  ORDER BY i~id ASCENDING
+  INTO CORRESPONDING FIELDS OF TABLE @lt_not_set
+  INDICATORS NOT SET STRUCTURE ind.
+
+" 4. FOR ALL ENTRIES with EMPTY driver table -> 0 rows and sy-subrc = 4 (NEVER full table scan!)
+DATA lt_empty_keys TYPE STANDARD TABLE OF ty_item WITH EMPTY KEY.
+SELECT FROM /dmo/carrier
+  FIELDS carrier_id, name
+  FOR ALL ENTRIES IN @lt_empty_keys
+  WHERE carrier_id = @lt_empty_keys-val
+  INTO TABLE @FINAL(lt_fae_empty).
+DATA(lv_fae_empty_subrc) = sy-subrc.
+DATA(lv_fae_empty_dbcnt) = sy-dbcnt.
+
+" 5. FOR ALL ENTRIES with duplicate keys -> deduplicated result
+DATA lt_dup_keys TYPE STANDARD TABLE OF ty_item WITH EMPTY KEY.
+lt_dup_keys = VALUE #( ( id = 1 val = 'LH' ) ( id = 2 val = 'LH' ) ( id = 3 val = 'AA' ) ).
+SELECT FROM /dmo/carrier
+  FIELDS carrier_id
+  FOR ALL ENTRIES IN @lt_dup_keys
+  WHERE carrier_id = @lt_dup_keys-val
+  INTO TABLE @FINAL(lt_fae_dedup).
+
+out->write( |pkg={ lv_iter }({ lv_batches }) zero={ lv_zero_iter }/{ lv_zero_subrc } set={ lt_set[ 1 ]-ind-val }{ lt_set[ 1 ]-ind-note }/{ lt_set[ 2 ]-ind-val }{ lt_set[ 2 ]-ind-note } nset={ lt_not_set[ 1 ]-ind-val }{ lt_not_set[ 1 ]-ind-note }/{ lt_not_set[ 2 ]-ind-val }{ lt_not_set[ 2 ]-ind-note } fae0={ lines( lt_fae_empty ) }/{ lv_fae_empty_subrc }/{ lv_fae_empty_dbcnt } faedup={ lines( lt_fae_dedup ) }| ).
+"#,
+        );
+        assert_eq!(
+            res.console.plain_text(),
+            "pkg=3(2@2,2@4,1@5) zero=0/4 set=XX/X nset=/X fae0=0/4/0 faedup=2"
+        );
+    }
+
+    #[test]
+    fn wt2_05_cds_custom_entity_query_provider_end_to_end() {
+        let ws = lower_workspace(&[
+            SourceFileInput {
+                name: "zce_ext_flight.ddls.asddls".into(),
+                content: r#"
+@EndUserText.label: 'External Flights'
+@ObjectModel.query.implementedBy: 'ABAP:ZCL_EXT_FLIGHT_QRY'
+define custom entity ZCE_EXT_FLIGHT
+{
+  key carrier_id : abap.char( 3 );
+      airline    : abap.char( 30 );
+      fare       : abap.int4;
+}
+"#
+                .into(),
+            },
+            SourceFileInput {
+                name: "zcl_ext_flight_qry.clas.abap".into(),
+                content: r#"
+CLASS zcl_ext_flight_qry DEFINITION PUBLIC FINAL CREATE PUBLIC.
+  PUBLIC SECTION.
+    INTERFACES if_rap_query_provider.
+ENDCLASS.
+
+CLASS zcl_ext_flight_qry IMPLEMENTATION.
+  METHOD if_rap_query_provider~select.
+    IF io_request->is_data_requested( ) = abap_true.
+      FINAL(lv_psize) = io_request->get_paging( )->get_page_size( ).
+      DATA lt_rows TYPE STANDARD TABLE OF zce_ext_flight WITH EMPTY KEY.
+      lt_rows = VALUE #(
+        ( carrier_id = 'EXT' airline = 'Cloud Air' fare = 450 )
+        ( carrier_id = 'SKY' airline = 'Sky Express' fare = lv_psize )
+      ).
+      io_response->set_data( lt_rows ).
+      io_response->set_total_number_of_records( lines( lt_rows ) ).
+    ENDIF.
+  ENDMETHOD.
+ENDCLASS.
+"#
+                .into(),
+            },
+            SourceFileInput {
+                name: "zcl_ce_runner.clas.abap".into(),
+                content: r#"
+CLASS zcl_ce_runner DEFINITION PUBLIC FINAL CREATE PUBLIC.
+  PUBLIC SECTION.
+    INTERFACES if_oo_adt_classrun.
+ENDCLASS.
+CLASS zcl_ce_runner IMPLEMENTATION.
+  METHOD if_oo_adt_classrun~main.
+    SELECT carrier_id, airline, fare
+      FROM zce_ext_flight
+      ORDER BY carrier_id ASCENDING
+      INTO TABLE @FINAL(lt_ce).
+    out->write( |n={ lines( lt_ce ) } { lt_ce[ 1 ]-carrier_id }={ lt_ce[ 1 ]-airline }:{ lt_ce[ 1 ]-fare } { lt_ce[ 2 ]-carrier_id }={ lt_ce[ 2 ]-fare }| ).
+  ENDMETHOD.
+ENDCLASS.
+"#
+                .into(),
+            },
+        ]);
+        assert!(!ws.has_errors(), "{:?}", ws.diagnostics);
+        let prog = compile_workspace(&ws);
+        let mut vm = Vm::new(&prog, VmConfig::default());
+        let exec = vm.execute(false);
+        assert!(exec.runtime_error.is_none(), "{:?}", exec.runtime_error);
+        assert_eq!(exec.console.plain_text(), "n=2 EXT=Cloud Air:450 SKY=1000");
+
+        // Also test F8 Data Preview directly on the Custom Entity!
+        let mut vm2 = Vm::new(&prog, VmConfig::default());
+        let preview = vm2
+            .preview_entity("ZCE_EXT_FLIGHT", &std::collections::HashMap::new(), 50)
+            .expect("custom entity preview");
+        assert_eq!(preview.row_count, 2);
+        assert_eq!(preview.rows[0][0], "EXT");
+        assert_eq!(preview.rows[1][0], "SKY");
+    }
+
+    #[test]
+    fn wt2_06_cds_hierarchy_parent_child_traversal_and_node_attributes() {
+        let ws = lower_workspace(&[
+            SourceFileInput {
+                name: "zemp_org.tabl.json".into(),
+                content: r#"
+define table zemp_org {
+  key emp_id : abap.char(4) not null;
+  mgr_id     : abap.char(4);
+  emp_name   : abap.char(20);
+}
+"#
+                .into(),
+            },
+            SourceFileInput {
+                name: "zi_org_emp.ddls.asddls".into(),
+                content: r#"
+define view entity ZI_ORG_EMP
+  as select from zemp_org
+  association [0..1] to ZI_ORG_EMP as _Manager
+    on $projection.ManagerId = _Manager.EmpId
+{
+  key emp_id   as EmpId,
+      mgr_id   as ManagerId,
+      emp_name as EmpName,
+      _Manager
+}
+"#
+                .into(),
+            },
+            SourceFileInput {
+                name: "zi_org_hier.ddls.asddls".into(),
+                content: r#"
+@EndUserText.label: 'Org Hierarchy'
+define hierarchy ZI_ORG_HIER
+  as parent child hierarchy (
+    source ZI_ORG_EMP
+    child to parent association _Manager
+    start where ManagerId is initial
+    siblings order by EmpId ascending
+    orphans root
+  )
+{
+  EmpId,
+  ManagerId,
+  EmpName,
+  $node.hierarchy_rank        as HierarchyRank,
+  $node.hierarchy_level       as HierarchyLevel,
+  $node.hierarchy_parent_rank as HierarchyParentRank,
+  $node.hierarchy_tree_size   as HierarchyTreeSize,
+  $node.hierarchy_is_orphan   as HierarchyIsOrphan
+}
+"#
+                .into(),
+            },
+            SourceFileInput {
+                name: "zcl_hier_demo.clas.abap".into(),
+                content: r#"
+CLASS zcl_hier_demo DEFINITION PUBLIC FINAL CREATE PUBLIC.
+  PUBLIC SECTION.
+    INTERFACES if_oo_adt_classrun.
+ENDCLASS.
+CLASS zcl_hier_demo IMPLEMENTATION.
+  METHOD if_oo_adt_classrun~main.
+    DATA lt_seed TYPE STANDARD TABLE OF zemp_org WITH EMPTY KEY.
+    lt_seed = VALUE #(
+      ( emp_id = 'E1' mgr_id = ''   emp_name = 'CEO' )
+      ( emp_id = 'E2' mgr_id = 'E1' emp_name = 'VP_A' )
+      ( emp_id = 'E3' mgr_id = 'E1' emp_name = 'VP_B' )
+      ( emp_id = 'E4' mgr_id = 'E2' emp_name = 'DEV_1' )
+      ( emp_id = 'E9' mgr_id = 'XX' emp_name = 'ORPHAN' )
+    ).
+    INSERT zemp_org FROM TABLE @lt_seed.
+
+    SELECT EmpId, HierarchyRank, HierarchyLevel, HierarchyParentRank, HierarchyTreeSize, HierarchyIsOrphan
+      FROM zi_org_hier
+      INTO TABLE @FINAL(lt_h).
+
+    DATA(lv_s) = ||.
+    LOOP AT lt_h INTO DATA(ls_h).
+      IF lv_s IS NOT INITIAL.
+        lv_s = lv_s && `;`.
+      ENDIF.
+      lv_s = lv_s && |{ ls_h-empid }:r{ ls_h-hierarchyrank }/l{ ls_h-hierarchylevel }/p{ ls_h-hierarchyparentrank }/s{ ls_h-hierarchytreesize }/o{ ls_h-hierarchyisorphan }|.
+    ENDLOOP.
+    out->write( lv_s ).
+  ENDMETHOD.
+ENDCLASS.
+"#
+                .into(),
+            },
+        ]);
+        assert!(!ws.has_errors(), "{:?}", ws.diagnostics);
+        let prog = compile_workspace(&ws);
+        let mut vm = Vm::new(&prog, VmConfig::default());
+        let exec = vm.execute(false);
+        assert!(exec.runtime_error.is_none(), "{:?}", exec.runtime_error);
+        // Preorder DFS:
+        // E1 (rank 1, level 1, parent 0, size 4, orphan 0)
+        //   E2 (rank 2, level 2, parent 1, size 2, orphan 0)
+        //     E4 (rank 3, level 3, parent 2, size 1, orphan 0)
+        //   E3 (rank 4, level 2, parent 1, size 1, orphan 0)
+        // E9 (rank 5, level 1, parent 0, size 1, orphan 1)
+        assert_eq!(
+            exec.console.plain_text(),
+            "E1:r1/l1/p0/s4/o0;E2:r2/l2/p1/s2/o0;E4:r3/l3/p2/s1/o0;E3:r4/l2/p1/s1/o0;E9:r5/l1/p0/s1/o1"
+        );
+    }
+
+    #[test]
+    fn wt2_07_cds_extend_view_table_scalar_functions_typed_literals_and_conversions() {
+        let ws = lower_workspace(&[
+            SourceFileInput {
+                name: "zi_base_flight.ddls.asddls".into(),
+                content: r#"
+define view entity ZI_BASE_FLIGHT
+  as select from /dmo/flight as Flight
+{
+  key Flight.carrier_id    as CarrierId,
+  key Flight.connection_id as ConnectionId,
+      Flight.price         as Price,
+      Flight.currency_code as CurrencyCode
+}
+"#
+                .into(),
+            },
+            SourceFileInput {
+                name: "ze_base_flight.ddls.asddls".into(),
+                content: r#"
+extend view entity ZI_BASE_FLIGHT with
+  association [0..1] to /dmo/carrier as _ExtCarrier
+    on $projection.CarrierId = _ExtCarrier.carrier_id
+{
+  Flight.plane_type_id as ExtPlaneType,
+  _ExtCarrier.name     as ExtCarrierName,
+  _ExtCarrier
+}
+"#
+                .into(),
+            },
+            SourceFileInput {
+                name: "ztf_demo.ddls.asddls".into(),
+                content: r#"
+define table function ZTF_DEMO
+  with parameters p_carr : abap.char( 3 )
+returns {
+  carrier_id : abap.char( 3 );
+  cnt        : abap.int4;
+}
+implemented by method zcl_amdp=>run;
+"#
+                .into(),
+            },
+            SourceFileInput {
+                name: "zsf_demo.ddls.asddls".into(),
+                content: r#"
+define scalar function ZSF_DEMO
+  with parameters p_val : abap.dec( 10, 2 )
+  returns abap.dec( 10, 2 );
+"#
+                .into(),
+            },
+            SourceFileInput {
+                name: "zi_lits_and_conv.ddls.asddls".into(),
+                content: r#"
+define view entity ZI_LITS_AND_CONV
+  as select from /dmo/carrier as c
+{
+  key c.carrier_id            as CarrierId,
+      abap.char'X'            as LitChar,
+      abap.int4'42'           as LitInt,
+      abap.dec(10,2)'12.34'   as LitDec,
+      abap.dats'20261231'     as LitDats,
+      abap.curr'EUR'          as LitCurr,
+      abap.unit'KG'           as LitUnit,
+      abap.sstring'abc'       as LitStr,
+      abap.fltp'1.5'          as LitFlt,
+      abap.decfloat34'0.1'    as LitDf34,
+      currency_conversion(
+        amount             => abap.dec(10,2)'100.00',
+        source_currency    => abap.curr'USD',
+        target_currency    => abap.curr'EUR',
+        exchange_rate_date => abap.dats'20261231'
+      )                       as UsdToEur,
+      unit_conversion(
+        quantity    => abap.dec(10,2)'2.50',
+        source_unit => abap.unit'KG',
+        target_unit => abap.unit'G'
+      )                       as KgToG,
+      unit_conversion(
+        quantity    => abap.dec(10,2)'1.50',
+        source_unit => abap.unit'M',
+        target_unit => abap.unit'CM'
+      )                       as MToCm,
+      unit_conversion(
+        quantity    => abap.dec(10,2)'2.00',
+        source_unit => abap.unit'L',
+        target_unit => abap.unit'ML'
+      )                       as LToMl
+}
+where c.carrier_id = 'LH'
+"#
+                .into(),
+            },
+            SourceFileInput {
+                name: "zcl_ext_demo.clas.abap".into(),
+                content: r#"
+CLASS zcl_ext_demo DEFINITION PUBLIC FINAL CREATE PUBLIC.
+  PUBLIC SECTION.
+    INTERFACES if_oo_adt_classrun.
+ENDCLASS.
+CLASS zcl_ext_demo IMPLEMENTATION.
+  METHOD if_oo_adt_classrun~main.
+    SELECT SINGLE CarrierId, ExtPlaneType, ExtCarrierName
+      FROM zi_base_flight
+      WHERE CarrierId = 'LH' AND ConnectionId = '0400'
+      INTO @FINAL(ls_ext).
+
+    SELECT SINGLE LitChar, LitInt, LitDec, LitDats, LitCurr, LitUnit, LitStr, LitFlt, LitDf34,
+                  UsdToEur, KgToG, MToCm, LToMl
+      FROM zi_lits_and_conv
+      INTO @FINAL(ls_lc).
+
+    FINAL(lv_int_plus) = ls_lc-litint + 8.
+    FINAL(lv_df_sum)   = ls_lc-litdf34 + decfloat34`0.2`.
+    out->write( |ext={ ls_ext-carrierid }/{ ls_ext-extplanetype }/{ ls_ext-extcarriername } lits={ ls_lc-litchar }/{ lv_int_plus }/{ ls_lc-litdec }/{ ls_lc-litdats }/{ ls_lc-litcurr }/{ ls_lc-litunit }/{ ls_lc-litstr }/{ ls_lc-litflt }/{ lv_df_sum } conv={ ls_lc-usdtoeur }/{ ls_lc-kgtog }/{ ls_lc-mtocm }/{ ls_lc-ltoml }| ).
+  ENDMETHOD.
+ENDCLASS.
+"#
+                .into(),
+            },
+        ]);
+        assert!(!ws.has_errors(), "{:?}", ws.diagnostics);
+        assert!(ws.global_types.contains_key("ZTF_DEMO"));
+        assert!(ws.global_types.contains_key("ZSF_DEMO"));
+
+        let prog = compile_workspace(&ws);
+        let mut vm = Vm::new(&prog, VmConfig::default());
+        let exec = vm.execute(false);
+        assert!(exec.runtime_error.is_none(), "{:?}", exec.runtime_error);
+        assert_eq!(
+            exec.console.plain_text(),
+            "ext=LH/A350-900/Lufthansa lits=X/50/12.34/20261231/EUR/KG/abc/1.5/0.3 conv=92.00/2500.00/150.00/2000.00"
+        );
+    }
+
+    #[test]
+    fn wt2_08_cds_virtual_elements_and_redirected_associations() {
+        let ws = lower_workspace(&[
+            SourceFileInput {
+                name: "zi_p_travel.ddls.asddls".into(),
+                content: r#"
+define root view entity ZI_P_TRAVEL
+  as select from /dmo/travel as Travel
+  composition [0..*] of ZI_P_BOOKING as _Booking
+{
+  key Travel.travel_id     as TravelId,
+      Travel.total_price   as TotalPrice,
+      Travel.currency_code as CurrencyCode,
+      _Booking
+}
+"#
+                .into(),
+            },
+            SourceFileInput {
+                name: "zi_p_booking.ddls.asddls".into(),
+                content: r#"
+define view entity ZI_P_BOOKING
+  as select from /dmo/booking as Booking
+  association to parent ZI_P_TRAVEL as _Travel
+    on $projection.TravelId = _Travel.TravelId
+{
+  key Booking.travel_id   as TravelId,
+  key Booking.booking_id  as BookingId,
+      Booking.carrier_id  as CarrierId,
+      _Travel
+}
+"#
+                .into(),
+            },
+            SourceFileInput {
+                name: "zc_p_travel.ddls.asddls".into(),
+                content: r#"
+define root view entity ZC_P_TRAVEL
+  as projection on ZI_P_TRAVEL
+{
+  key TravelId,
+      TotalPrice,
+      CurrencyCode,
+      @ObjectModel.virtualElementCalculatedBy: 'ABAP:ZCL_TRAVEL_VIRT'
+      virtual DiscountedPrice : abap.dec( 16, 2 ),
+      @ObjectModel.virtualElementCalculatedBy: 'ABAP:ZCL_TRAVEL_VIRT'
+      virtual TierLabel       : abap.char( 10 ),
+      _Booking : redirected to composition child ZC_P_BOOKING
+}
+"#
+                .into(),
+            },
+            SourceFileInput {
+                name: "zc_p_booking.ddls.asddls".into(),
+                content: r#"
+define view entity ZC_P_BOOKING
+  as projection on ZI_P_BOOKING
+{
+  key TravelId,
+  key BookingId,
+      CarrierId,
+      _Travel : redirected to parent ZC_P_TRAVEL
+}
+"#
+                .into(),
+            },
+            SourceFileInput {
+                name: "zcl_travel_virt.clas.abap".into(),
+                content: r#"
+CLASS zcl_travel_virt DEFINITION PUBLIC FINAL CREATE PUBLIC.
+  PUBLIC SECTION.
+    INTERFACES if_sadl_exit_calc_element_read.
+ENDCLASS.
+CLASS zcl_travel_virt IMPLEMENTATION.
+  METHOD if_sadl_exit_calc_element_read~calculate.
+    DATA lt_calc TYPE STANDARD TABLE OF zc_p_travel WITH EMPTY KEY.
+    lt_calc = CORRESPONDING #( it_original_data ).
+    LOOP AT lt_calc ASSIGNING FIELD-SYMBOL(<ls>).
+      <ls>-discountedprice = <ls>-totalprice * 9 / 10.
+      <ls>-tierlabel = COND #( WHEN <ls>-totalprice >= 5000 THEN 'VIP' ELSE 'STD' ).
+    ENDLOOP.
+    ct_calculated_data = CORRESPONDING #( lt_calc ).
+  ENDMETHOD.
+  METHOD if_sadl_exit_calc_element_read~get_calculation_info.
+  ENDMETHOD.
+ENDCLASS.
+"#
+                .into(),
+            },
+            SourceFileInput {
+                name: "zcl_virt_runner.clas.abap".into(),
+                content: r#"
+CLASS zcl_virt_runner DEFINITION PUBLIC FINAL CREATE PUBLIC.
+  PUBLIC SECTION.
+    INTERFACES if_oo_adt_classrun.
+ENDCLASS.
+CLASS zcl_virt_runner IMPLEMENTATION.
+  METHOD if_oo_adt_classrun~main.
+    SELECT SINGLE TravelId, TotalPrice, DiscountedPrice, TierLabel
+      FROM zc_p_travel
+      WHERE TravelId = '00000001'
+      INTO @FINAL(ls_t).
+
+    " Traverse redirected parent association from ZC_P_BOOKING -> ZC_P_TRAVEL (including virtual element!)
+    SELECT SINGLE BookingId, \_Travel-TierLabel AS parent_tier
+      FROM zc_p_booking
+      WHERE TravelId = '00000001' AND BookingId = '0001'
+      INTO @FINAL(ls_b).
+
+    out->write( |t={ ls_t-travelid }:{ ls_t-totalprice }->{ ls_t-discountedprice }({ ls_t-tierlabel }) b={ ls_b-bookingid }:{ ls_b-parent_tier }| ).
+  ENDMETHOD.
+ENDCLASS.
+"#
+                .into(),
+            },
+        ]);
+        assert!(!ws.has_errors(), "{:?}", ws.diagnostics);
+
+        // Verify redirected targets were resolved cleanly in `cds_lower.rs`!
+        let zc_travel = ws
+            .cds_views
+            .iter()
+            .find(|v| v.name == "ZC_P_TRAVEL")
+            .unwrap();
+        let b_assoc = zc_travel
+            .query
+            .associations
+            .iter()
+            .find(|a| a.name == "_BOOKING")
+            .unwrap();
+        assert_eq!(b_assoc.target, "ZC_P_BOOKING");
+
+        let zc_booking = ws
+            .cds_views
+            .iter()
+            .find(|v| v.name == "ZC_P_BOOKING")
+            .unwrap();
+        let t_assoc = zc_booking
+            .query
+            .associations
+            .iter()
+            .find(|a| a.name == "_TRAVEL")
+            .unwrap();
+        assert_eq!(t_assoc.target, "ZC_P_TRAVEL");
+
+        let prog = compile_workspace(&ws);
+        let mut vm = Vm::new(&prog, VmConfig::default());
+        let exec = vm.execute(false);
+        assert!(exec.runtime_error.is_none(), "{:?}", exec.runtime_error);
+        assert_eq!(
+            exec.console.plain_text(),
+            "t=00000001:1689.50->1520.55(STD) b=0001:STD"
+        );
+
+        // Also verify F8 Data Preview populates virtual elements!
+        let mut vm2 = Vm::new(&prog, VmConfig::default());
+        let prev = vm2
+            .preview_entity("ZC_P_TRAVEL", &std::collections::HashMap::new(), 50)
+            .expect("preview with virtual elements");
+        let tier_col = prev
+            .columns
+            .iter()
+            .position(|(n, _)| n == "TIERLABEL")
+            .expect("TIERLABEL column");
+        assert!(
+            prev.rows
+                .iter()
+                .any(|r| r[tier_col] == "STD" || r[tier_col] == "VIP")
+        );
+    }
 }

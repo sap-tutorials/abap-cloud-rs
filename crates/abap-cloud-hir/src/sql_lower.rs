@@ -11,9 +11,9 @@ use crate::cds_lower::{default_entity_alias, parse_cds_type_ref};
 use crate::expr_lower::ExprParser;
 use crate::model::{BinOp, HirExpr, HirStmt};
 use crate::sql_ir::{
-    DbDmlKind, HirSelect, JoinKind, OrderByItem, PathSegment, QueryPlan, SelectIntoTarget,
-    SelectItem, SetOpKind, SqlAggFn, SqlCond, SqlExpr, SqlJoin, SqlSource, SqlSourceKind,
-    SqlWindowFn, UnionBranch,
+    DbDmlKind, HirSelect, IndicatorMode, JoinKind, OrderByItem, PathSegment, QueryPlan,
+    SelectIntoTarget, SelectItem, SetOpKind, SqlAggFn, SqlCond, SqlExpr, SqlIndicatorsSpec,
+    SqlJoin, SqlSource, SqlSourceKind, SqlWindowFn, UnionBranch, WindowFrame, WindowFrameBound,
 };
 use crate::types_lower::{TypeScope, kw_at};
 
@@ -135,7 +135,8 @@ pub fn lower_abap_select(
         is_single = true;
     }
 
-    let (mut query, inline_into, inline_appending) = lower_select_core(&main_toks, scope)?;
+    let core = lower_select_core(&main_toks, scope)?;
+    let mut query = core.plan;
 
     for (op, branch_toks) in set_branches {
         let mut unwrapped = branch_toks.as_slice();
@@ -144,34 +145,41 @@ pub fn lower_abap_select(
         {
             unwrapped = &unwrapped[1..unwrapped.len() - 1];
         }
-        let (branch_plan, _, _) = lower_select_core(unwrapped, scope)?;
+        let branch_core = lower_select_core(unwrapped, scope)?;
         query.unions.push(UnionBranch {
             op,
-            query: Box::new(branch_plan),
+            query: Box::new(branch_core.plan),
         });
     }
 
     let (into_toks, appending) = if !extracted_into.is_empty() {
         (extracted_into, extracted_appending)
     } else {
-        (inline_into, inline_appending)
+        (core.into, core.appending)
     };
 
-    let target = parse_into_target(&into_toks, is_single || is_select_loop, appending, scope)?;
+    let target = parse_into_target(
+        &into_toks,
+        is_single || (is_select_loop && core.package_size.is_none()),
+        appending,
+        scope,
+    )?;
 
     Ok(HirSelect {
         is_single,
         query,
         target,
+        package_size: core.package_size,
+        indicators: core.indicators,
         loop_body,
     })
 }
 
 fn lower_subquery_plan(toks: &[SyntaxToken], scope: &TypeScope<'_>) -> Result<QueryPlan, String> {
     let (main_toks, set_branches, _, _) = split_set_operations_and_into(toks);
-    let (mut plan, _, _) = lower_select_core(&main_toks, scope)?;
+    let mut plan = lower_select_core(&main_toks, scope)?.plan;
     for (op, btoks) in set_branches {
-        let (bplan, _, _) = lower_select_core(&btoks, scope)?;
+        let bplan = lower_select_core(&btoks, scope)?.plan;
         plan.unions.push(UnionBranch {
             op,
             query: Box::new(bplan),
@@ -180,10 +188,18 @@ fn lower_subquery_plan(toks: &[SyntaxToken], scope: &TypeScope<'_>) -> Result<Qu
     Ok(plan)
 }
 
+struct LoweredSelectCore {
+    plan: QueryPlan,
+    into: Vec<SyntaxToken>,
+    appending: bool,
+    package_size: Option<SqlExpr>,
+    indicators: Option<SqlIndicatorsSpec>,
+}
+
 fn lower_select_core(
     toks: &[SyntaxToken],
     scope: &TypeScope<'_>,
-) -> Result<(QueryPlan, Vec<SyntaxToken>, bool), String> {
+) -> Result<LoweredSelectCore, String> {
     if toks.is_empty() || !kw_at(toks, 0, "SELECT") {
         return Err("expected SELECT".into());
     }
@@ -229,10 +245,10 @@ fn lower_select_core(
         Some(p.parse_cond()?)
     };
 
-    let group_by = if clauses.group_by.is_empty() {
-        Vec::new()
+    let (group_by, grouping_sets) = if clauses.group_by.is_empty() {
+        (Vec::new(), Vec::new())
     } else {
-        parse_expr_list(&clauses.group_by, scope)?
+        parse_group_by(&clauses.group_by, scope)?
     };
 
     let having = if clauses.having.is_empty() {
@@ -260,6 +276,26 @@ fn lower_select_core(
         Some(p.parse_expr()?)
     };
 
+    let offset = if clauses.offset.is_empty() {
+        None
+    } else {
+        let mut p = SqlParser::new(&clauses.offset, scope);
+        Some(p.parse_expr()?)
+    };
+
+    let package_size = if clauses.package_size.is_empty() {
+        None
+    } else {
+        let mut p = SqlParser::new(&clauses.package_size, scope);
+        Some(p.parse_expr()?)
+    };
+
+    let indicators = if clauses.indicators.is_empty() {
+        None
+    } else {
+        parse_indicators(&clauses.indicators)?
+    };
+
     let plan = QueryPlan {
         ctes: Vec::new(),
         distinct,
@@ -270,13 +306,21 @@ fn lower_select_core(
         projections,
         where_clause,
         group_by,
+        grouping_sets,
         having,
         order_by,
         up_to_rows,
+        offset,
         unions: Vec::new(),
     };
 
-    Ok((plan, clauses.into, clauses.appending))
+    Ok(LoweredSelectCore {
+        plan,
+        into: clauses.into,
+        appending: clauses.appending,
+        package_size,
+        indicators,
+    })
 }
 
 #[allow(clippy::type_complexity)]
@@ -397,7 +441,7 @@ pub fn lower_abap_db_dml(
                     }
                 }
                 let inner = &toks[cur + 1..close_idx];
-                let (plan, _, _) = lower_select_core(inner, scope)?;
+                let plan = lower_select_core(inner, scope)?.plan;
                 return Ok(DbDmlKind::InsertSubquery {
                     table,
                     query: Box::new(plan),
@@ -533,6 +577,9 @@ struct SelectClauses {
     into: Vec<SyntaxToken>,
     appending: bool,
     up_to: Vec<SyntaxToken>,
+    offset: Vec<SyntaxToken>,
+    package_size: Vec<SyntaxToken>,
+    indicators: Vec<SyntaxToken>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -547,6 +594,9 @@ enum ClauseKind {
     OrderBy,
     Into,
     UpTo,
+    Offset,
+    PackageSize,
+    Indicators,
     IgnoredTail,
 }
 
@@ -570,7 +620,10 @@ fn split_select_clauses(toks: &[SyntaxToken]) -> SelectClauses {
                 i += 1;
                 continue;
             }
-            if kw_at(toks, i, "FIELDS") {
+            if kw_at(toks, i, "FIELDS")
+                && current != ClauseKind::Into
+                && !(i > 0 && kw_at(toks, i - 1, "CORRESPONDING"))
+            {
                 current = ClauseKind::Fields;
                 i += 1;
                 if kw_at(toks, i, "DISTINCT") {
@@ -625,6 +678,21 @@ fn split_select_clauses(toks: &[SyntaxToken]) -> SelectClauses {
                 i += 2;
                 continue;
             }
+            if kw_at(toks, i, "OFFSET") {
+                current = ClauseKind::Offset;
+                i += 1;
+                continue;
+            }
+            if kw_at(toks, i, "PACKAGE") && kw_at(toks, i + 1, "SIZE") {
+                current = ClauseKind::PackageSize;
+                i += 2;
+                continue;
+            }
+            if kw_at(toks, i, "INDICATORS") {
+                current = ClauseKind::Indicators;
+                i += 1;
+                continue;
+            }
             if kw_at(toks, i, "BYPASSING")
                 || kw_at(toks, i, "CLIENT")
                 || kw_at(toks, i, "PRIVILEGED")
@@ -652,6 +720,9 @@ fn split_select_clauses(toks: &[SyntaxToken]) -> SelectClauses {
             ClauseKind::OrderBy => out.order_by.push(t.clone()),
             ClauseKind::Into => out.into.push(t.clone()),
             ClauseKind::UpTo => out.up_to.push(t.clone()),
+            ClauseKind::Offset => out.offset.push(t.clone()),
+            ClauseKind::PackageSize => out.package_size.push(t.clone()),
+            ClauseKind::Indicators => out.indicators.push(t.clone()),
             ClauseKind::IgnoredTail => {}
         }
         i += 1;
@@ -683,6 +754,9 @@ fn parse_from_and_joins(
             let _ = p.eat_kw("OUTER");
             let _ = p.eat_kw("JOIN");
             JoinKind::RightOuter
+        } else if p.eat_kw("CROSS") {
+            let _ = p.eat_kw("JOIN");
+            JoinKind::Cross
         } else if p.eat_kw("JOIN") {
             JoinKind::Inner
         } else {
@@ -690,7 +764,7 @@ fn parse_from_and_joins(
         };
 
         let jsrc = p.parse_data_source()?;
-        let on = if p.eat_kw("ON") {
+        let on = if jkind != JoinKind::Cross && p.eat_kw("ON") {
             p.parse_cond_until_join()?
         } else {
             SqlCond::True
@@ -751,17 +825,177 @@ fn parse_select_list(
     Ok(items)
 }
 
-fn parse_expr_list(toks: &[SyntaxToken], scope: &TypeScope<'_>) -> Result<Vec<SqlExpr>, String> {
-    let mut list = Vec::new();
+fn parse_group_by(
+    toks: &[SyntaxToken],
+    scope: &TypeScope<'_>,
+) -> Result<(Vec<SqlExpr>, Vec<Vec<SqlExpr>>), String> {
     let mut p = SqlParser::new(toks, scope);
+    let mut item_sets: Vec<Vec<Vec<SqlExpr>>> = Vec::new();
+    let mut has_grouping_ext = false;
+
     while !p.is_eof() {
         let _ = p.eat_kind(K::Comma);
         if p.is_eof() {
             break;
         }
-        list.push(p.parse_expr()?);
+        let (sets, is_ext) = parse_grouping_item(&mut p)?;
+        if is_ext {
+            has_grouping_ext = true;
+        }
+        item_sets.push(sets);
     }
-    Ok(list)
+
+    if !has_grouping_ext {
+        let flat: Vec<SqlExpr> = item_sets
+            .into_iter()
+            .flat_map(|s| s.into_iter().flatten())
+            .collect();
+        return Ok((flat, Vec::new()));
+    }
+
+    // Cartesian product of all grouping items (e.g. `GROUP BY a, ROLLUP( b, c )`).
+    let mut combined: Vec<Vec<SqlExpr>> = vec![Vec::new()];
+    for item in item_sets {
+        let mut next = Vec::new();
+        for prefix in &combined {
+            for suffix in &item {
+                let mut merged = prefix.clone();
+                merged.extend(suffix.iter().cloned());
+                next.push(merged);
+            }
+        }
+        combined = next;
+    }
+
+    // Collect distinct base expressions for `group_by`
+    let mut all_exprs = Vec::new();
+    let mut seen_names = std::collections::HashSet::new();
+    for s in &combined {
+        for e in s {
+            let key =
+                crate::cds_lower::infer_default_col_name(e).unwrap_or_else(|| format!("{e:?}"));
+            if seen_names.insert(key) {
+                all_exprs.push(e.clone());
+            }
+        }
+    }
+
+    Ok((all_exprs, combined))
+}
+
+fn parse_grouping_item(p: &mut SqlParser<'_, '_>) -> Result<(Vec<Vec<SqlExpr>>, bool), String> {
+    if p.at_kw("GROUPING")
+        && p.peek_n(1)
+            .is_some_and(|t| t.text().eq_ignore_ascii_case("SETS"))
+    {
+        p.pos += 2;
+        if !p.eat_kind(K::LParen) {
+            return Err("expected `(` after `GROUPING SETS`".into());
+        }
+        let mut sets: Vec<Vec<SqlExpr>> = Vec::new();
+        while !p.is_eof() && !p.at_kind(K::RParen) {
+            let _ = p.eat_kind(K::Comma);
+            if p.at_kind(K::RParen) {
+                break;
+            }
+            if p.eat_kind(K::LParen) {
+                let mut one = Vec::new();
+                while !p.is_eof() && !p.at_kind(K::RParen) {
+                    let _ = p.eat_kind(K::Comma);
+                    if p.at_kind(K::RParen) {
+                        break;
+                    }
+                    one.push(p.parse_expr()?);
+                }
+                let _ = p.eat_kind(K::RParen);
+                sets.push(one);
+            } else if p.at_kw("ROLLUP") || p.at_kw("CUBE") || p.at_kw("GROUPING") {
+                let (nested, _) = parse_grouping_item(p)?;
+                sets.extend(nested);
+            } else {
+                sets.push(vec![p.parse_expr()?]);
+            }
+        }
+        let _ = p.eat_kind(K::RParen);
+        return Ok((sets, true));
+    }
+
+    if p.eat_kw("ROLLUP") {
+        if !p.eat_kind(K::LParen) {
+            return Err("expected `(` after `ROLLUP`".into());
+        }
+        let mut elems = Vec::new();
+        while !p.is_eof() && !p.at_kind(K::RParen) {
+            let _ = p.eat_kind(K::Comma);
+            if p.at_kind(K::RParen) {
+                break;
+            }
+            elems.push(p.parse_expr()?);
+        }
+        let _ = p.eat_kind(K::RParen);
+        let mut sets = Vec::with_capacity(elems.len() + 1);
+        for k in (0..=elems.len()).rev() {
+            sets.push(elems[..k].to_vec());
+        }
+        return Ok((sets, true));
+    }
+
+    if p.eat_kw("CUBE") {
+        if !p.eat_kind(K::LParen) {
+            return Err("expected `(` after `CUBE`".into());
+        }
+        let mut elems = Vec::new();
+        while !p.is_eof() && !p.at_kind(K::RParen) {
+            let _ = p.eat_kind(K::Comma);
+            if p.at_kind(K::RParen) {
+                break;
+            }
+            elems.push(p.parse_expr()?);
+        }
+        let _ = p.eat_kind(K::RParen);
+        let k = elems.len().min(8);
+        let mut sets = Vec::with_capacity(1usize << k);
+        for mask in (0..(1usize << k)).rev() {
+            let mut s = Vec::new();
+            for (bit, e) in elems[..k].iter().enumerate() {
+                if (mask & (1 << (k - 1 - bit))) != 0 {
+                    s.push(e.clone());
+                }
+            }
+            sets.push(s);
+        }
+        return Ok((sets, true));
+    }
+
+    Ok((vec![vec![p.parse_expr()?]], false))
+}
+
+fn parse_indicators(toks: &[SyntaxToken]) -> Result<Option<SqlIndicatorsSpec>, String> {
+    let mut cur = 0;
+    let mode = if kw_at(toks, cur, "NOT") && kw_at(toks, cur + 1, "SET") {
+        cur += 2;
+        IndicatorMode::NotSet
+    } else if kw_at(toks, cur, "SET") {
+        cur += 1;
+        IndicatorMode::Set
+    } else if kw_at(toks, cur, "NULL") {
+        cur += 1;
+        IndicatorMode::Null
+    } else {
+        IndicatorMode::Set
+    };
+    if kw_at(toks, cur, "STRUCTURE") {
+        cur += 1;
+    }
+    let Some(name_tok) = toks.get(cur) else {
+        return Err(
+            "expected indicator structure field name after `INDICATORS ... STRUCTURE`".into(),
+        );
+    };
+    Ok(Some(SqlIndicatorsSpec {
+        mode,
+        field_name: name_tok.text().to_ascii_uppercase(),
+    }))
 }
 
 fn parse_order_by(toks: &[SyntaxToken], scope: &TypeScope<'_>) -> Result<Vec<OrderByItem>, String> {
@@ -933,7 +1167,11 @@ impl<'a, 's> SqlParser<'a, 's> {
     }
 
     fn at_join_start(&self) -> bool {
-        self.at_kw("INNER") || self.at_kw("LEFT") || self.at_kw("RIGHT") || self.at_kw("JOIN")
+        self.at_kw("INNER")
+            || self.at_kw("LEFT")
+            || self.at_kw("RIGHT")
+            || self.at_kw("CROSS")
+            || self.at_kw("JOIN")
     }
 
     fn parse_data_source(&mut self) -> Result<SqlSource, String> {
@@ -1431,12 +1669,61 @@ impl<'a, 's> SqlParser<'a, 's> {
                     "RANK" => SqlWindowFn::Rank,
                     _ => SqlWindowFn::DenseRank,
                 };
-                let (partition_by, order_by) = self.parse_over_clause()?;
+                let (partition_by, order_by, frame) = self.parse_over_clause()?;
                 return Ok(SqlExpr::Window {
                     func: wfn,
                     arg: None,
+                    extra_args: Vec::new(),
                     partition_by,
                     order_by,
+                    frame,
+                });
+            }
+
+            // Analytic / value window functions: `LEAD`, `LAG`, `FIRST_VALUE`, `LAST_VALUE`, `NTILE`
+            if matches!(
+                word_up.as_str(),
+                "LEAD" | "LAG" | "FIRST_VALUE" | "LAST_VALUE" | "NTILE"
+            ) {
+                let mut wargs = Vec::new();
+                while !self.is_eof() && !self.at_kind(K::RParen) {
+                    let _ = self.eat_kind(K::Comma);
+                    if self.at_kind(K::RParen) {
+                        break;
+                    }
+                    wargs.push(self.parse_expr()?);
+                }
+                let _ = self.eat_kind(K::RParen);
+                let arg = if wargs.is_empty() {
+                    None
+                } else {
+                    Some(Box::new(wargs.remove(0)))
+                };
+                let wfn = match word_up.as_str() {
+                    "LEAD" => SqlWindowFn::Lead,
+                    "LAG" => SqlWindowFn::Lag,
+                    "FIRST_VALUE" => SqlWindowFn::FirstValue,
+                    "LAST_VALUE" => SqlWindowFn::LastValue,
+                    _ => SqlWindowFn::Ntile,
+                };
+                let (partition_by, order_by, frame) = self.parse_over_clause()?;
+                return Ok(SqlExpr::Window {
+                    func: wfn,
+                    arg,
+                    extra_args: wargs,
+                    partition_by,
+                    order_by,
+                    frame,
+                });
+            }
+
+            // `GROUPING( col )` subtotal indicator aggregate
+            if word_up == "GROUPING" {
+                let arg = self.parse_expr()?;
+                let _ = self.eat_kind(K::RParen);
+                return Ok(SqlExpr::Aggregate {
+                    func: SqlAggFn::Grouping,
+                    arg: Some(Box::new(arg)),
                 });
             }
 
@@ -1461,12 +1748,14 @@ impl<'a, 's> SqlParser<'a, 's> {
                 let _ = self.eat_kind(K::RParen);
 
                 if self.at_kw("OVER") {
-                    let (partition_by, order_by) = self.parse_over_clause()?;
+                    let (partition_by, order_by, frame) = self.parse_over_clause()?;
                     return Ok(SqlExpr::Window {
                         func: SqlWindowFn::Agg(func),
                         arg: arg_opt,
+                        extra_args: Vec::new(),
                         partition_by,
                         order_by,
+                        frame,
                     });
                 }
 
@@ -1510,17 +1799,30 @@ impl<'a, 's> SqlParser<'a, 's> {
         self.parse_column_or_assoc_path()
     }
 
-    fn parse_over_clause(&mut self) -> Result<(Vec<SqlExpr>, Vec<OrderByItem>), String> {
+    #[allow(clippy::type_complexity)]
+    fn parse_over_clause(
+        &mut self,
+    ) -> Result<(Vec<SqlExpr>, Vec<OrderByItem>, Option<WindowFrame>), String> {
         if !self.eat_kw("OVER") || !self.eat_kind(K::LParen) {
-            return Ok((Vec::new(), Vec::new()));
+            return Ok((Vec::new(), Vec::new(), None));
         }
         let mut partition_by = Vec::new();
         let mut order_by = Vec::new();
+        let mut frame = None;
 
         if self.eat_kw("PARTITION") && self.eat_kw("BY") {
-            while !self.is_eof() && !self.at_kind(K::RParen) && !self.at_kw("ORDER") {
+            while !self.is_eof()
+                && !self.at_kind(K::RParen)
+                && !self.at_kw("ORDER")
+                && !self.at_kw("ROWS")
+                && !self.at_kw("RANGE")
+            {
                 let _ = self.eat_kind(K::Comma);
-                if self.at_kind(K::RParen) || self.at_kw("ORDER") {
+                if self.at_kind(K::RParen)
+                    || self.at_kw("ORDER")
+                    || self.at_kw("ROWS")
+                    || self.at_kw("RANGE")
+                {
                     break;
                 }
                 partition_by.push(self.parse_expr()?);
@@ -1528,17 +1830,21 @@ impl<'a, 's> SqlParser<'a, 's> {
         }
 
         if self.eat_kw("ORDER") && self.eat_kw("BY") {
-            while !self.is_eof() && !self.at_kind(K::RParen) {
+            while !self.is_eof()
+                && !self.at_kind(K::RParen)
+                && !self.at_kw("ROWS")
+                && !self.at_kw("RANGE")
+            {
                 let _ = self.eat_kind(K::Comma);
-                if self.at_kind(K::RParen) {
+                if self.at_kind(K::RParen) || self.at_kw("ROWS") || self.at_kw("RANGE") {
                     break;
                 }
                 let e = self.parse_expr()?;
                 let mut desc = false;
-                if self.eat_kw("DESCENDING") {
+                if self.eat_kw("DESCENDING") || self.eat_kw("DESC") {
                     desc = true;
                 } else {
-                    let _ = self.eat_kw("ASCENDING");
+                    let _ = self.eat_kw("ASCENDING") || self.eat_kw("ASC");
                 }
                 order_by.push(OrderByItem {
                     expr: e,
@@ -1547,8 +1853,50 @@ impl<'a, 's> SqlParser<'a, 's> {
             }
         }
 
+        if self.eat_kw("ROWS") || self.eat_kw("RANGE") {
+            if self.eat_kw("BETWEEN") {
+                let start = self.parse_frame_bound()?;
+                let _ = self.eat_kw("AND");
+                let end = self.parse_frame_bound()?;
+                frame = Some(WindowFrame { start, end });
+            } else {
+                let start = self.parse_frame_bound()?;
+                frame = Some(WindowFrame {
+                    start,
+                    end: WindowFrameBound::CurrentRow,
+                });
+            }
+        }
+
         let _ = self.eat_kind(K::RParen);
-        Ok((partition_by, order_by))
+        Ok((partition_by, order_by, frame))
+    }
+
+    fn parse_frame_bound(&mut self) -> Result<WindowFrameBound, String> {
+        if self.eat_kw("UNBOUNDED") {
+            if self.eat_kw("PRECEDING") {
+                return Ok(WindowFrameBound::UnboundedPreceding);
+            }
+            if self.eat_kw("FOLLOWING") {
+                return Ok(WindowFrameBound::UnboundedFollowing);
+            }
+            return Err("expected `PRECEDING` or `FOLLOWING` after `UNBOUNDED`".into());
+        }
+        if self.eat_kw("CURRENT") {
+            let _ = self.eat_kw("ROW");
+            return Ok(WindowFrameBound::CurrentRow);
+        }
+        let n_tok = self
+            .bump()
+            .ok_or("expected window frame bound (`UNBOUNDED`, `CURRENT ROW`, or `<n> PRECEDING|FOLLOWING`)")?;
+        let n = n_tok.text().parse::<usize>().unwrap_or(0);
+        if self.eat_kw("PRECEDING") {
+            Ok(WindowFrameBound::Preceding(n))
+        } else if self.eat_kw("FOLLOWING") {
+            Ok(WindowFrameBound::Following(n))
+        } else {
+            Err("expected `PRECEDING` or `FOLLOWING` in window frame bound".into())
+        }
     }
 
     fn parse_column_or_assoc_path(&mut self) -> Result<SqlExpr, String> {
