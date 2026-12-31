@@ -9,8 +9,8 @@ use std::rc::Rc;
 use abap_cloud_hir::{
     AssignOp, EmlModifyOp, EmlPermissionsAspect, EmlPermissionsScope, HirCallArg, HirEmlCommit,
     HirEmlGetPermissions, HirEmlModify, HirEmlRead, HirEmlSetLocks, HirExpr, HirPlace, QueryPlan,
-    RapAssocDef, RapBdef, RapEntityBehavior, RapHandlerKind, RapPrecheckOp, SelectItem, SourceLoc,
-    SqlSource, SqlSourceKind,
+    RapAssocDef, RapAugmentOp, RapBdef, RapEntityBehavior, RapHandlerKind, RapPrecheckOp,
+    SelectItem, SourceLoc, SqlSource, SqlSourceKind,
 };
 use abap_cloud_value::{
     AbapType, AbapValue, HeapId, ItabData, StructField, StructType, StructValue, TableKind,
@@ -68,6 +68,17 @@ pub struct EntityTxBuffer {
     pub next_seq: Option<u64>,
 }
 
+#[derive(Debug, Clone)]
+pub struct ActiveAugmentState {
+    pub op: RapAugmentOp,
+    pub entity_alias: String,
+    pub entity_name: String,
+    pub base_entity_name: String,
+    pub eb: RapEntityBehavior,
+    pub rows: Vec<AbapValue>,
+    pub extra_fields: Vec<String>,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct RapTransactionalBuffer {
     /// Keyed by uppercase CDS entity name (`ZI_RAP_TRAVEL`).
@@ -76,6 +87,8 @@ pub struct RapTransactionalBuffer {
     pub locked_keys: HashMap<String, Vec<KeyPairs>>,
     /// Per-LUW cached behavior handler instances (so unmanaged handlers using instance attrs work too).
     pub handler_instances: HashMap<String, HeapId>,
+    /// Active projection augmentation context while executing a `use create/update ( augment )` handler.
+    pub active_augment: Option<ActiveAugmentState>,
     pub next_pid: u64,
     pub reentrancy_depth: usize,
 }
@@ -85,6 +98,7 @@ impl RapTransactionalBuffer {
         self.entities.clear();
         self.locked_keys.clear();
         self.handler_instances.clear();
+        self.active_augment = None;
     }
 
     #[must_use]
@@ -182,6 +196,36 @@ impl Vm<'_> {
         let mut touched_update: HashMap<String, Vec<TouchedInstance>> = HashMap::new();
 
         for op in &eml.operations {
+            // Inside `MODIFY AUGMENTING ENTITIES` during an active projection augmentation handler,
+            // merge augmented CREATE/UPDATE payloads directly into `active_augment.rows` instead of
+            // executing a duplicate base BO operation!
+            if eml.is_augmenting && self.rap_buffer.active_augment.is_some() {
+                let absorbed = match op {
+                    EmlModifyOp::Create {
+                        entity,
+                        fields,
+                        rows,
+                        ..
+                    } => self.try_absorb_augment_op(entity, fields.as_deref(), false, rows, loc)?,
+                    EmlModifyOp::Update {
+                        entity,
+                        fields,
+                        set_fields,
+                        rows,
+                    } => self.try_absorb_augment_op(
+                        entity,
+                        fields.as_deref(),
+                        *set_fields,
+                        rows,
+                        loc,
+                    )?,
+                    _ => false,
+                };
+                if absorbed {
+                    continue;
+                }
+            }
+
             match op {
                 EmlModifyOp::Create {
                     entity,
@@ -197,6 +241,31 @@ impl Vm<'_> {
                     let expected_tab = std_tab_ty(&eb.derived.create_row);
                     let rows_val = self.eval_expr(rows, Some(&expected_tab), loc)?;
                     let mut incoming = extract_input_rows(&rows_val);
+                    let mut effective_fields = fields.clone();
+
+                    // 0. RAP Projection `use create ( augment )` / `FOR AUGMENT` handler (before base BO!)
+                    if !eml.in_local_mode
+                        && !eml.is_augmenting
+                        && self.rap_buffer.active_augment.is_none()
+                        && (bdef.is_projection || proj_eb.create_augment)
+                        && !incoming.is_empty()
+                    {
+                        let (aug_rows, aug_fields) = self.run_projection_augment(
+                            bdef,
+                            &proj_eb,
+                            &eb,
+                            RapAugmentOp::Create,
+                            incoming,
+                            effective_fields,
+                            false,
+                            *auto_fill_cid,
+                            failed,
+                            reported,
+                            loc,
+                        )?;
+                        incoming = aug_rows;
+                        effective_fields = aug_fields;
+                    }
 
                     // 1. Global authorization check (external EML only)
                     if !eml.in_local_mode
@@ -223,7 +292,7 @@ impl Vm<'_> {
                             &eb,
                             RapPrecheckOp::Create,
                             incoming,
-                            fields.as_deref(),
+                            effective_fields.as_deref(),
                             false,
                             *auto_fill_cid,
                             failed,
@@ -241,7 +310,7 @@ impl Vm<'_> {
                             &incoming,
                             &eb,
                             &eb.derived.create_row,
-                            fields.as_deref(),
+                            effective_fields.as_deref(),
                             false,
                             *auto_fill_cid,
                             bdef.with_draft,
@@ -335,9 +404,13 @@ impl Vm<'_> {
                         }
 
                         let mut new_cds = initial_struct_value(&cds_row_ty);
-                        copy_matching_entity_fields(&mut new_cds, &in_row, fields.as_deref());
+                        copy_matching_entity_fields(
+                            &mut new_cds,
+                            &in_row,
+                            effective_fields.as_deref(),
+                        );
 
-                        let mut changed_fields: HashSet<String> = match fields {
+                        let mut changed_fields: HashSet<String> = match &effective_fields {
                             Some(explicit) => {
                                 explicit.iter().map(|s| s.to_ascii_uppercase()).collect()
                             }
@@ -585,6 +658,31 @@ impl Vm<'_> {
                     let expected_tab = std_tab_ty(&eb.derived.update_row);
                     let rows_val = self.eval_expr(rows, Some(&expected_tab), loc)?;
                     let mut incoming = extract_input_rows(&rows_val);
+                    let mut effective_fields = fields.clone();
+
+                    // 0. RAP Projection `use update ( augment )` / `FOR AUGMENT` handler (before base BO!)
+                    if !eml.in_local_mode
+                        && !eml.is_augmenting
+                        && self.rap_buffer.active_augment.is_none()
+                        && (bdef.is_projection || proj_eb.update_augment)
+                        && !incoming.is_empty()
+                    {
+                        let (aug_rows, aug_fields) = self.run_projection_augment(
+                            bdef,
+                            &proj_eb,
+                            &eb,
+                            RapAugmentOp::Update,
+                            incoming,
+                            effective_fields,
+                            *set_fields,
+                            false,
+                            failed,
+                            reported,
+                            loc,
+                        )?;
+                        incoming = aug_rows;
+                        effective_fields = aug_fields;
+                    }
 
                     // 1. Global authorization check (external EML only)
                     if !eml.in_local_mode
@@ -617,7 +715,7 @@ impl Vm<'_> {
                             &eb,
                             RapPrecheckOp::Update,
                             incoming,
-                            fields.as_deref(),
+                            effective_fields.as_deref(),
                             *set_fields,
                             false,
                             failed,
@@ -635,7 +733,7 @@ impl Vm<'_> {
                             &incoming,
                             &eb,
                             &eb.derived.update_row,
-                            fields.as_deref(),
+                            effective_fields.as_deref(),
                             *set_fields,
                             false,
                             bdef.with_draft,
@@ -658,7 +756,7 @@ impl Vm<'_> {
                         let is_draft = bdef.with_draft && extract_is_draft(&in_row);
                         let key_pairs = extract_keys_from_input(&in_row, &eb);
 
-                        let non_key_filter: Vec<String> = match fields {
+                        let non_key_filter: Vec<String> = match &effective_fields {
                             Some(explicit) => explicit.clone(),
                             None if *set_fields => eb
                                 .all_fields
@@ -750,6 +848,285 @@ impl Vm<'_> {
                             .entry(eb.alias.clone())
                             .or_default()
                             .push((key_pairs, false));
+                    }
+                }
+                EmlModifyOp::UpdateByAssoc {
+                    entity,
+                    assoc,
+                    fields,
+                    set_fields,
+                    rows,
+                } => {
+                    let Some(proj_parent) = bdef.find_entity(entity).cloned() else {
+                        continue;
+                    };
+                    let parent_eb = self.resolve_handler_eb(&proj_parent);
+                    let Some(assoc_def) = proj_parent
+                        .find_assoc(assoc)
+                        .or_else(|| parent_eb.find_assoc(assoc))
+                        .cloned()
+                    else {
+                        continue;
+                    };
+                    let Some(child_eb) = self.resolve_assoc_target_eb(bdef, &assoc_def) else {
+                        continue;
+                    };
+                    let buf_key = child_eb.entity_name.clone();
+                    let expected_tab = std_tab_ty(&child_eb.derived.update_row);
+                    let rows_val = self.eval_expr(rows, Some(&expected_tab), loc)?;
+                    let raw_rows = extract_input_rows(&rows_val);
+
+                    // Flatten either direct child update rows OR parent wrappers containing `%TARGET`!
+                    let mut child_rows: Vec<AbapValue> = Vec::new();
+                    for r in raw_rows {
+                        if let Some(AbapValue::Table(t_rc)) = r.field("%TARGET")
+                            && !t_rc.rows.is_empty()
+                        {
+                            let p_keys = extract_keys_from_input(&r, &parent_eb);
+                            for trow in &t_rc.rows {
+                                let mut cval = trow.clone();
+                                if let AbapValue::Struct(sv) = &mut cval {
+                                    for (pk, tk) in &assoc_def.join_keys {
+                                        if sv.get(tk).is_none_or(AbapValue::is_initial)
+                                            && let Some((_, pv)) =
+                                                p_keys.iter().find(|(k, _)| k == pk)
+                                            && let Some(slot) = sv.get_mut(tk)
+                                            && let Ok(conv) = pv.convert_to(&slot.abap_type())
+                                        {
+                                            *slot = conv;
+                                        }
+                                    }
+                                }
+                                child_rows.push(cval);
+                            }
+                        } else {
+                            child_rows.push(r);
+                        }
+                    }
+
+                    for in_row in child_rows {
+                        self.consume_fuel(loc)?;
+                        let is_draft = bdef.with_draft && extract_is_draft(&in_row);
+                        let key_pairs = extract_keys_from_input(&in_row, &child_eb);
+                        let non_key_filter: Vec<String> = match fields {
+                            Some(explicit) => explicit.clone(),
+                            None if *set_fields => child_eb
+                                .all_fields
+                                .iter()
+                                .map(|(n, _)| n.clone())
+                                .filter(|n| {
+                                    !child_eb.key_fields.contains(n)
+                                        && in_row.field(n).is_some_and(|v| !v.is_initial())
+                                })
+                                .collect(),
+                            None => child_eb
+                                .all_fields
+                                .iter()
+                                .map(|(n, _)| n.clone())
+                                .filter(|n| !child_eb.key_fields.contains(n))
+                                .collect(),
+                        };
+
+                        if is_draft {
+                            let ent_buf =
+                                self.rap_buffer.entities.entry(buf_key.clone()).or_default();
+                            if let Some(d_slot) = ent_buf
+                                .drafts
+                                .iter_mut()
+                                .find(|d| keys_eq(&d.key_pairs, &key_pairs))
+                            {
+                                copy_matching_entity_fields(
+                                    &mut d_slot.cds_row,
+                                    &in_row,
+                                    Some(&non_key_filter),
+                                );
+                                d_slot.changed_fields.extend(non_key_filter.iter().cloned());
+                                self.sync_draft_table_in_db(&child_eb, &buf_key);
+                                touched_update
+                                    .entry(child_eb.alias.clone())
+                                    .or_default()
+                                    .push((key_pairs, true));
+                            } else {
+                                append_failed_entry(
+                                    failed,
+                                    &child_eb,
+                                    "",
+                                    &key_pairs,
+                                    true,
+                                    "NOT_FOUND",
+                                );
+                            }
+                            continue;
+                        }
+
+                        let current_tx_rows =
+                            self.read_transactional_entity_rows(&child_eb, loc)?;
+                        let Some(mut target_cds) = current_tx_rows
+                            .into_iter()
+                            .find(|r| row_matches_keys(r, &key_pairs))
+                        else {
+                            append_failed_entry(
+                                failed,
+                                &child_eb,
+                                "",
+                                &key_pairs,
+                                false,
+                                "NOT_FOUND",
+                            );
+                            continue;
+                        };
+
+                        copy_matching_entity_fields(
+                            &mut target_cds,
+                            &in_row,
+                            Some(&non_key_filter),
+                        );
+
+                        let ent_buf = self.rap_buffer.entities.entry(buf_key.clone()).or_default();
+                        if let Some(created_slot) = ent_buf
+                            .created
+                            .iter_mut()
+                            .find(|c| keys_eq(&c.key_pairs, &key_pairs))
+                        {
+                            created_slot.cds_row = target_cds;
+                            created_slot
+                                .changed_fields
+                                .extend(non_key_filter.iter().cloned());
+                        } else if let Some(upd_slot) = ent_buf
+                            .updated
+                            .iter_mut()
+                            .find(|u| keys_eq(&u.key_pairs, &key_pairs))
+                        {
+                            upd_slot.cds_row = target_cds;
+                            upd_slot
+                                .changed_fields
+                                .extend(non_key_filter.iter().cloned());
+                        } else {
+                            ent_buf.updated.push(BufferedEntityInstance {
+                                cid: String::new(),
+                                pid: String::new(),
+                                key_pairs: key_pairs.clone(),
+                                cds_row: target_cds,
+                                changed_fields: non_key_filter.into_iter().collect(),
+                            });
+                        }
+
+                        touched_update
+                            .entry(child_eb.alias.clone())
+                            .or_default()
+                            .push((key_pairs, false));
+                    }
+                }
+                EmlModifyOp::DeleteByAssoc {
+                    entity,
+                    assoc,
+                    keys,
+                } => {
+                    let Some(proj_parent) = bdef.find_entity(entity).cloned() else {
+                        continue;
+                    };
+                    let parent_eb = self.resolve_handler_eb(&proj_parent);
+                    let Some(assoc_def) = proj_parent
+                        .find_assoc(assoc)
+                        .or_else(|| parent_eb.find_assoc(assoc))
+                        .cloned()
+                    else {
+                        continue;
+                    };
+                    let Some(child_eb) = self.resolve_assoc_target_eb(bdef, &assoc_def) else {
+                        continue;
+                    };
+                    let buf_key = child_eb.entity_name.clone();
+                    let expected_tab = std_tab_ty(&child_eb.derived.key_row);
+                    let keys_val = self.eval_expr(keys, Some(&expected_tab), loc)?;
+                    let raw_rows = extract_input_rows(&keys_val);
+
+                    let mut keys_to_delete: Vec<(KeyPairs, bool)> = Vec::new();
+                    for r in raw_rows {
+                        let is_draft = bdef.with_draft && extract_is_draft(&r);
+                        if let Some(AbapValue::Table(t_rc)) = r.field("%TARGET")
+                            && !t_rc.rows.is_empty()
+                        {
+                            let p_keys = extract_keys_from_input(&r, &parent_eb);
+                            for trow in &t_rc.rows {
+                                let mut ckp = extract_keys_from_input(trow, &child_eb);
+                                for (pk, tk) in &assoc_def.join_keys {
+                                    if let Some((_, cv)) = ckp.iter_mut().find(|(k, _)| k == tk)
+                                        && cv.is_initial()
+                                        && let Some((_, pv)) = p_keys.iter().find(|(k, _)| k == pk)
+                                    {
+                                        *cv = pv.clone();
+                                    }
+                                }
+                                keys_to_delete.push((ckp, is_draft));
+                            }
+                            continue;
+                        }
+
+                        let ckp = extract_keys_from_input(&r, &child_eb);
+                        let all_child_keys_set =
+                            !ckp.is_empty() && ckp.iter().all(|(_, v)| !v.is_initial());
+                        if all_child_keys_set {
+                            keys_to_delete.push((ckp, is_draft));
+                        } else {
+                            // Parent-key-only delete via `\_Assoc`: delete all child rows matching parent join keys!
+                            let p_keys = extract_keys_from_input(&r, &parent_eb);
+                            let child_tx_rows = if is_draft {
+                                self.rap_buffer
+                                    .entities
+                                    .get(&buf_key)
+                                    .map(|b| b.drafts.iter().map(|d| d.cds_row.clone()).collect())
+                                    .unwrap_or_default()
+                            } else {
+                                self.read_transactional_entity_rows(&child_eb, loc)?
+                            };
+                            for crow in child_tx_rows {
+                                let matches_parent = !assoc_def.join_keys.is_empty()
+                                    && assoc_def.join_keys.iter().all(|(pk, tk)| {
+                                        let pv = p_keys.iter().find(|(k, _)| k == pk);
+                                        let cv = crow.get(tk);
+                                        match (pv, cv) {
+                                            (Some((_, a)), Some(b)) => a.abap_eq(b),
+                                            _ => false,
+                                        }
+                                    });
+                                if matches_parent {
+                                    let resolved_kp = extract_keys_from_struct(&crow, &child_eb);
+                                    keys_to_delete.push((resolved_kp, is_draft));
+                                }
+                            }
+                        }
+                    }
+
+                    for (key_pairs, is_draft) in keys_to_delete {
+                        let ent_buf = self.rap_buffer.entities.entry(buf_key.clone()).or_default();
+                        if is_draft {
+                            ent_buf
+                                .drafts
+                                .retain(|d| !keys_eq(&d.key_pairs, &key_pairs));
+                            if !ent_buf
+                                .discarded_draft_keys
+                                .iter()
+                                .any(|dk| keys_eq(dk, &key_pairs))
+                            {
+                                ent_buf.discarded_draft_keys.push(key_pairs);
+                            }
+                            self.sync_draft_table_in_db(&child_eb, &buf_key);
+                        } else {
+                            ent_buf
+                                .created
+                                .retain(|c| !keys_eq(&c.key_pairs, &key_pairs));
+                            ent_buf
+                                .updated
+                                .retain(|u| !keys_eq(&u.key_pairs, &key_pairs));
+                            if !ent_buf
+                                .deleted_keys
+                                .iter()
+                                .any(|dk| keys_eq(dk, &key_pairs))
+                            {
+                                ent_buf.deleted_keys.push(key_pairs);
+                            }
+                        }
                     }
                 }
                 EmlModifyOp::Delete { entity, keys } => {
@@ -4049,6 +4426,300 @@ impl Vm<'_> {
             }
         }
         Ok(kept)
+    }
+
+    fn resolve_assoc_target_eb(
+        &self,
+        bdef: &RapBdef,
+        assoc_def: &RapAssocDef,
+    ) -> Option<RapEntityBehavior> {
+        if let Some(child) = bdef.find_entity(&assoc_def.target_entity) {
+            return Some(self.resolve_handler_eb(child));
+        }
+        for b in self.program.bdefs.values() {
+            if !b.is_projection
+                && let Some(child) = b.find_entity(&assoc_def.target_entity)
+            {
+                return Some(child.clone());
+            }
+        }
+        None
+    }
+
+    fn find_augment_handler(
+        &self,
+        bdef: &RapBdef,
+        proj_eb: &RapEntityBehavior,
+        base_eb: &RapEntityBehavior,
+        op: &RapAugmentOp,
+    ) -> Option<(String, String)> {
+        // 1. Explicit `METHODS ... FOR AUGMENT IMPORTING entities FOR CREATE|UPDATE <Entity>`
+        for cname in &self.program.class_order {
+            let cls = self.program.classes.get(cname)?;
+            for mname in &cls.method_order {
+                let m = cls.methods.get(mname)?;
+                if let Some(RapHandlerKind::Augment {
+                    entity,
+                    op: handler_op,
+                }) = &m.sig.rap_handler
+                    && (entity == &proj_eb.alias
+                        || entity == &proj_eb.entity_name
+                        || entity == &base_eb.alias
+                        || entity == &base_eb.entity_name)
+                    && handler_op == op
+                {
+                    return Some((cname.clone(), mname.clone()));
+                }
+            }
+        }
+
+        // 2. Standard RAP Projection Behavior Pool handler:
+        //    `METHODS augment_create FOR MODIFY IMPORTING entities FOR CREATE <Entity>`
+        //    inside the projection's own behavior pool class (when `use create/update ( augment )` is declared).
+        let has_flag = match op {
+            RapAugmentOp::Create => proj_eb.create_augment,
+            RapAugmentOp::Update => proj_eb.update_augment,
+        };
+        if !has_flag && !bdef.is_projection {
+            return None;
+        }
+        for cname in &self.program.class_order {
+            let cls = self.program.classes.get(cname)?;
+            let belongs_to_proj = cls.behavior_pool_for.as_deref().is_some_and(|bp| {
+                bp == bdef.root_entity
+                    || bp == proj_eb.entity_name
+                    || proj_eb.impl_class.as_deref() == Some(bp)
+                    || bdef.default_impl_class.as_deref() == Some(bp)
+            }) || proj_eb.impl_class.as_deref() == Some(cname.as_str())
+                || bdef.default_impl_class.as_deref() == Some(cname.as_str())
+                || (has_flag && !base_eb.is_unmanaged);
+            if !belongs_to_proj {
+                continue;
+            }
+            for mname in &cls.method_order {
+                let m = cls.methods.get(mname)?;
+                let matched = match (&m.sig.rap_handler, op) {
+                    (Some(RapHandlerKind::Create { entity }), RapAugmentOp::Create)
+                    | (Some(RapHandlerKind::Update { entity }), RapAugmentOp::Update) => {
+                        entity == &proj_eb.alias || entity == &proj_eb.entity_name
+                    }
+                    _ => false,
+                };
+                if matched {
+                    return Some((cname.clone(), mname.clone()));
+                }
+            }
+        }
+        None
+    }
+
+    fn try_absorb_augment_op(
+        &mut self,
+        entity: &str,
+        fields: Option<&[String]>,
+        set_fields: bool,
+        rows_expr: &HirExpr,
+        loc: &SourceLoc,
+    ) -> Result<bool, VmSignal> {
+        let Some(active_meta) = self.rap_buffer.active_augment.as_ref().map(|a| {
+            (
+                a.entity_alias.clone(),
+                a.entity_name.clone(),
+                a.base_entity_name.clone(),
+                a.eb.clone(),
+                a.op.clone(),
+            )
+        }) else {
+            return Ok(false);
+        };
+        let ent_up = entity.to_ascii_uppercase();
+        if ent_up != active_meta.0 && ent_up != active_meta.1 && ent_up != active_meta.2 {
+            return Ok(false);
+        }
+
+        let target_row_ty = match active_meta.4 {
+            RapAugmentOp::Create => Rc::clone(&active_meta.3.derived.create_row),
+            RapAugmentOp::Update => Rc::clone(&active_meta.3.derived.update_row),
+        };
+        let expected_tab = std_tab_ty(&target_row_ty);
+        let rows_val = self.eval_expr(rows_expr, Some(&expected_tab), loc)?;
+        let aug_rows = extract_input_rows(&rows_val);
+
+        if let Some(state) = self.rap_buffer.active_augment.as_mut() {
+            let eb = &state.eb;
+            let aug_count = aug_rows.len();
+            let base_count = state.rows.len();
+            for (idx, aug_row) in aug_rows.into_iter().enumerate() {
+                let supplied_fields: Vec<String> = match fields {
+                    Some(explicit) => explicit.iter().map(|s| s.to_ascii_uppercase()).collect(),
+                    None => eb
+                        .all_fields
+                        .iter()
+                        .map(|(n, _)| n.clone())
+                        .filter(|n| {
+                            if set_fields
+                                || matches!(state.op, RapAugmentOp::Create | RapAugmentOp::Update)
+                            {
+                                aug_row.field(n).is_some_and(|v| !v.is_initial())
+                            } else {
+                                !eb.key_fields.contains(n)
+                            }
+                        })
+                        .collect(),
+                };
+                for sf in &supplied_fields {
+                    if !state.extra_fields.contains(sf) {
+                        state.extra_fields.push(sf.clone());
+                    }
+                }
+
+                let aug_cid = aug_row
+                    .field("%CID")
+                    .or_else(|| aug_row.field("%CID_REF"))
+                    .map(AbapValue::to_abap_string)
+                    .unwrap_or_default();
+                let aug_keys = extract_keys_from_input(&aug_row, eb);
+                let has_aug_keys =
+                    !aug_keys.is_empty() && aug_keys.iter().any(|(_, v)| !v.is_initial());
+
+                let match_idx = if !aug_cid.is_empty() {
+                    state.rows.iter().position(|r| {
+                        r.field("%CID")
+                            .map(AbapValue::to_abap_string)
+                            .is_some_and(|c| c == aug_cid)
+                    })
+                } else {
+                    None
+                }
+                .or_else(|| {
+                    if has_aug_keys {
+                        state.rows.iter().position(|r| {
+                            let rk = extract_keys_from_input(r, eb);
+                            keys_eq(&rk, &aug_keys)
+                        })
+                    } else {
+                        None
+                    }
+                })
+                .or_else(|| (aug_count == base_count && idx < base_count).then_some(idx));
+
+                if let Some(tidx) = match_idx {
+                    if let AbapValue::Struct(dst_sv) = &mut state.rows[tidx] {
+                        copy_matching_entity_fields(dst_sv, &aug_row, Some(&supplied_fields));
+                    }
+                } else {
+                    state.rows.push(aug_row);
+                }
+            }
+        }
+        Ok(true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_projection_augment(
+        &mut self,
+        bdef: &RapBdef,
+        proj_eb: &RapEntityBehavior,
+        base_eb: &RapEntityBehavior,
+        op: RapAugmentOp,
+        incoming: Vec<AbapValue>,
+        fields: Option<Vec<String>>,
+        set_fields: bool,
+        auto_fill_cid: bool,
+        failed: &mut AbapValue,
+        reported: &mut AbapValue,
+        loc: &SourceLoc,
+    ) -> Result<(Vec<AbapValue>, Option<Vec<String>>), VmSignal> {
+        let Some((handler_cls, handler_method)) =
+            self.find_augment_handler(bdef, proj_eb, base_eb, &op)
+        else {
+            return Ok((incoming, fields));
+        };
+
+        let row_schema = match op {
+            RapAugmentOp::Create => &proj_eb.derived.create_row,
+            RapAugmentOp::Update => &proj_eb.derived.update_row,
+        };
+        let input_tab = normalize_modify_rows_table(
+            &incoming,
+            proj_eb,
+            row_schema,
+            fields.as_deref(),
+            set_fields,
+            auto_fill_cid,
+            bdef.with_draft,
+        );
+        let normalized_rows = extract_input_rows(&input_tab);
+
+        self.rap_buffer.active_augment = Some(ActiveAugmentState {
+            op,
+            entity_alias: proj_eb.alias.clone(),
+            entity_name: proj_eb.entity_name.clone(),
+            base_entity_name: base_eb.entity_name.clone(),
+            eb: base_eb.clone(),
+            rows: normalized_rows,
+            extra_fields: Vec::new(),
+        });
+
+        let inst_id = self.get_or_create_handler_instance(&handler_cls, loc)?;
+        let imp_name = self.first_importing_name(&handler_cls, &handler_method);
+
+        let tmp_prefix = format!("__RAP_AUG_{}", self.frames.len());
+        let fail_slot = format!("{tmp_prefix}_FAIL");
+        let rep_slot = format!("{tmp_prefix}_REP");
+        {
+            let frame = self.frames.last_mut().unwrap();
+            frame.set_local(&fail_slot, failed.clone());
+            frame.set_local(&rep_slot, reported.clone());
+        }
+        let call_args = vec![
+            HirCallArg {
+                name: Some(imp_name),
+                expr: HirExpr::Literal(input_tab),
+                target_place: None,
+            },
+            changing_arg("FAILED", &fail_slot),
+            changing_arg("REPORTED", &rep_slot),
+        ];
+
+        self.rap_buffer.reentrancy_depth += 1;
+        let res = self.invoke_method(
+            Some(inst_id),
+            &handler_cls,
+            &handler_cls,
+            &handler_method,
+            &call_args,
+            loc,
+        );
+        self.rap_buffer.reentrancy_depth = self.rap_buffer.reentrancy_depth.saturating_sub(1);
+        let finished_aug = self.rap_buffer.active_augment.take();
+        res?;
+        {
+            let frame = self.frames.last_mut().unwrap();
+            if let Some(v) = frame.remove_local(&fail_slot) {
+                *failed = v;
+            }
+            if let Some(v) = frame.remove_local(&rep_slot) {
+                *reported = v;
+            }
+        }
+
+        if let Some(st) = finished_aug {
+            let merged_fields = match fields {
+                Some(mut fs) => {
+                    for ef in st.extra_fields {
+                        if !fs.iter().any(|x| x.eq_ignore_ascii_case(&ef)) {
+                            fs.push(ef);
+                        }
+                    }
+                    Some(fs)
+                }
+                None => None,
+            };
+            Ok((st.rows, merged_fields))
+        } else {
+            Ok((incoming, fields))
+        }
     }
 
     fn find_precheck_handler(

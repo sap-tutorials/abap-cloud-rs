@@ -1817,13 +1817,25 @@ impl<'p> Vm<'p> {
             callee_frame.set_local(&p.name, init_v);
         }
 
-        // Single positional argument shorthand -> first IMPORTING parameter
-        let default_imp_param = cmethod
-            .sig
-            .params
-            .iter()
-            .find(|p| p.kind == ParamKind::Importing)
-            .map(|p| (p.name.as_str(), &p.ty));
+        // Single positional argument shorthand -> PREFERRED PARAMETER (if declared), else first IMPORTING parameter
+        let default_imp_param =
+            cmethod
+                .sig
+                .preferred_param
+                .as_deref()
+                .and_then(|pref| {
+                    cmethod.sig.params.iter().find(|p| {
+                        p.kind == ParamKind::Importing && p.name.eq_ignore_ascii_case(pref)
+                    })
+                })
+                .or_else(|| {
+                    cmethod
+                        .sig
+                        .params
+                        .iter()
+                        .find(|p| p.kind == ParamKind::Importing)
+                })
+                .map(|p| (p.name.as_str(), &p.ty));
 
         for arg in args {
             if let Some(wb_place) = &arg.target_place {
@@ -2552,25 +2564,12 @@ impl<'p> Vm<'p> {
                     let fast_val = {
                         let frame = self.frames.last().unwrap();
                         match frame.slots.get(sidx).and_then(Option::as_ref) {
-                            Some(AbapValue::Struct(s)) => {
-                                if let Some(fv) = s.get(field) {
-                                    Some(Ok(fv.clone()))
-                                } else {
-                                    Some(Err(()))
-                                }
-                            }
+                            Some(AbapValue::Struct(s)) => s.get(field).cloned(),
                             _ => None,
                         }
                     };
                     let val = match fast_val {
-                        Some(Ok(v)) => v,
-                        Some(Err(())) => {
-                            return Err(self.raise_system_exception(
-                                "CX_SY_DYN_CALL_ILLEGAL_TYPE",
-                                format!("Unknown structure component `{field}`"),
-                                loc,
-                            ));
-                        }
+                        Some(v) => v,
                         None => {
                             let bval = {
                                 let frame = self.frames.last().unwrap();
@@ -3254,6 +3253,57 @@ impl<'p> Vm<'p> {
         Ok(FlowOutcome::Normal)
     }
 
+    fn find_struct_group(
+        &self,
+        st: &StructType,
+        field: &str,
+    ) -> Option<&abap_cloud_hir::StructGroup> {
+        let sname = st.name.as_deref()?;
+        let cur_cls = self.frames.last().map(|f| f.class_name.as_str());
+        let groups = cur_cls
+            .and_then(|cls| self.program.struct_groups.get(&format!("{cls}=>{sname}")))
+            .or_else(|| self.program.struct_groups.get(sname))?;
+        groups.iter().find(|g| g.name.eq_ignore_ascii_case(field))
+    }
+
+    fn read_struct_group(&self, sv: &StructValue, field: &str) -> Option<AbapValue> {
+        let grp = self.find_struct_group(&sv.ty, field)?;
+        let end = grp.start_idx.saturating_add(grp.ty.fields.len());
+        if end > sv.fields.len() {
+            return None;
+        }
+        Some(AbapValue::Struct(Box::new(StructValue {
+            ty: Rc::clone(&grp.ty),
+            fields: sv.fields[grp.start_idx..end].to_vec(),
+        })))
+    }
+
+    fn write_struct_group(
+        &self,
+        sv: &mut StructValue,
+        field: &str,
+        val: AbapValue,
+    ) -> Result<bool, ValueError> {
+        let Some(grp) = self.find_struct_group(&sv.ty, field) else {
+            return Ok(false);
+        };
+        let end = grp.start_idx.saturating_add(grp.ty.fields.len());
+        if end > sv.fields.len() {
+            return Ok(false);
+        }
+        let target_ty = AbapType::Struct(Rc::clone(&grp.ty));
+        let coerced = val.convert_to(&target_ty)?;
+        if let AbapValue::Struct(sub) = coerced {
+            for (offset, fval) in sub.fields.into_iter().enumerate() {
+                if grp.start_idx + offset < sv.fields.len() {
+                    let slot_ty = sv.fields[grp.start_idx + offset].abap_type();
+                    sv.fields[grp.start_idx + offset] = fval.convert_to(&slot_ty)?;
+                }
+            }
+        }
+        Ok(true)
+    }
+
     fn extract_field_owned(
         &mut self,
         bval: AbapValue,
@@ -3264,6 +3314,8 @@ impl<'p> Vm<'p> {
             AbapValue::Struct(mut s) => {
                 if let Some(idx) = s.ty.field_index(field) {
                     Ok(std::mem::replace(&mut s.fields[idx], AbapValue::Int4(0)))
+                } else if let Some(gv) = self.read_struct_group(&s, field) {
+                    Ok(gv)
                 } else {
                     Err(self.raise_system_exception(
                         "CX_SY_DYN_CALL_ILLEGAL_TYPE",
@@ -3287,14 +3339,18 @@ impl<'p> Vm<'p> {
                 let inner_val = self.read_data_ref(id);
                 if field == "*" {
                     Ok(inner_val)
+                } else if let Some(fv) = inner_val.field(field).cloned() {
+                    Ok(fv)
+                } else if let AbapValue::Struct(s) = &inner_val
+                    && let Some(gv) = self.read_struct_group(s, field)
+                {
+                    Ok(gv)
                 } else {
-                    inner_val.field(field).cloned().ok_or_else(|| {
-                        self.raise_system_exception(
-                            "CX_SY_DYN_CALL_ILLEGAL_TYPE",
-                            format!("Unknown data reference component `{field}`"),
-                            loc,
-                        )
-                    })
+                    Err(self.raise_system_exception(
+                        "CX_SY_DYN_CALL_ILLEGAL_TYPE",
+                        format!("Unknown data reference component `{field}`"),
+                        loc,
+                    ))
                 }
             }
             AbapValue::DataRef { target: None, .. } => Err(self.raise_system_exception(
@@ -3511,12 +3567,12 @@ impl<'p> Vm<'p> {
         loc: &SourceLoc,
     ) -> Result<(), VmSignal> {
         let sidx = slot as usize;
-        // Fast path: active local slot holds a `StructValue`
-        let is_struct_slot = matches!(
-            self.frames.last().unwrap().slots[sidx],
-            Some(AbapValue::Struct(_))
+        // Fast path: active local slot holds a `StructValue` with a direct field
+        let is_direct_struct_field = matches!(
+            self.frames.last().unwrap().slots[sidx].as_ref(),
+            Some(AbapValue::Struct(sv)) if sv.ty.field_index(field).is_some()
         );
-        if is_struct_slot {
+        if is_direct_struct_field {
             let final_val = if op == AssignOp::Assign {
                 rhs
             } else {
@@ -3939,32 +3995,48 @@ impl<'p> Vm<'p> {
 
         let ordered = initial_rc.row_indices_for_key(desc.spec.using_key.as_deref());
         let row_count = ordered.len();
-        let from_1 = if let Some(fe) = &desc.spec.from_idx {
-            self.eval_expr(fe, None, loc)?
+        let step_n = if let Some(se) = &desc.spec.step {
+            self.eval_expr(se, None, loc)?
                 .to_i64()
                 .map_err(|e| self.raise_value_error(e, loc))?
-                .max(1) as usize
         } else {
             1
         };
-        let to_1 = if let Some(te) = &desc.spec.to_idx {
-            self.eval_expr(te, None, loc)?
-                .to_i64()
-                .map_err(|e| self.raise_value_error(e, loc))?
-                .max(0) as usize
+        if step_n == 0 {
+            return Err(self.raise_system_exception(
+                "CX_SY_ITAB_DYN_LOOP",
+                "LOOP AT ... STEP 0 is not allowed",
+                loc,
+            ));
+        }
+        let from_opt = if let Some(fe) = &desc.spec.from_idx {
+            Some(
+                self.eval_expr(fe, None, loc)?
+                    .to_i64()
+                    .map_err(|e| self.raise_value_error(e, loc))?,
+            )
         } else {
-            row_count
+            None
+        };
+        let to_opt = if let Some(te) = &desc.spec.to_idx {
+            Some(
+                self.eval_expr(te, None, loc)?
+                    .to_i64()
+                    .map_err(|e| self.raise_value_error(e, loc))?,
+            )
+        } else {
+            None
         };
 
+        let positions = compute_step_positions(row_count, from_opt, to_opt, step_n);
         let mut matched_any = false;
 
-        if from_1 <= to_1 && row_count > 0 {
-            let end_1 = to_1.min(row_count);
+        if !positions.is_empty() {
             // When `AT FIRST`/`NEW`/`END OF`/`LAST` is used in the loop body, pre-collect the matching
             // 1-based row indices so `is_first`, `is_last`, `prev_row`, and `next_row` are exact even with `WHERE`.
             let matching_indices: Vec<usize> = if desc.has_at_break {
                 let mut acc = Vec::new();
-                for pos_1 in from_1..=end_1 {
+                for &pos_1 in &positions {
                     let idx_1 = ordered[pos_1 - 1] + 1;
                     let Some(r) = initial_rc.get_1based(idx_1 as i64) else {
                         break;
@@ -3984,7 +4056,7 @@ impl<'p> Vm<'p> {
             let iter_len = if desc.has_at_break {
                 matching_indices.len()
             } else {
-                end_1 - from_1 + 1
+                positions.len()
             };
             let mut prev_row_snapshot: Option<AbapValue> = None;
 
@@ -3992,7 +4064,7 @@ impl<'p> Vm<'p> {
                 let idx_1 = if desc.has_at_break {
                     matching_indices[iter_pos]
                 } else {
-                    ordered[from_1 - 1 + iter_pos] + 1
+                    ordered[positions[iter_pos] - 1] + 1
                 };
                 self.consume_fuel(loc)?;
 
@@ -4146,22 +4218,39 @@ impl<'p> Vm<'p> {
         };
 
         let row_count = initial_rc.len();
-        let from_1 = if let Some(fe) = &desc.spec.from_idx {
-            self.eval_expr(fe, None, loc)?
+        let step_n = if let Some(se) = &desc.spec.step {
+            self.eval_expr(se, None, loc)?
                 .to_i64()
                 .map_err(|e| self.raise_value_error(e, loc))?
-                .max(1) as usize
         } else {
             1
         };
-        let to_1 = if let Some(te) = &desc.spec.to_idx {
-            self.eval_expr(te, None, loc)?
-                .to_i64()
-                .map_err(|e| self.raise_value_error(e, loc))?
-                .max(0) as usize
+        if step_n == 0 {
+            return Err(self.raise_system_exception(
+                "CX_SY_ITAB_DYN_LOOP",
+                "LOOP AT ... STEP 0 is not allowed",
+                loc,
+            ));
+        }
+        let from_opt = if let Some(fe) = &desc.spec.from_idx {
+            Some(
+                self.eval_expr(fe, None, loc)?
+                    .to_i64()
+                    .map_err(|e| self.raise_value_error(e, loc))?,
+            )
         } else {
-            row_count
+            None
         };
+        let to_opt = if let Some(te) = &desc.spec.to_idx {
+            Some(
+                self.eval_expr(te, None, loc)?
+                    .to_i64()
+                    .map_err(|e| self.raise_value_error(e, loc))?,
+            )
+        } else {
+            None
+        };
+        let positions = compute_step_positions(row_count, from_opt, to_opt, step_n);
 
         // Phase 1: Partition matching rows into ordered groups!
         // `(non_meta_key_values, evaluated_all_key_pairs_template, member_rows)`
@@ -4169,70 +4258,68 @@ impl<'p> Vm<'p> {
         let mut groups: Vec<(Vec<AbapValue>, Vec<(String, AbapValue)>, Vec<AbapValue>)> =
             Vec::new();
 
-        if from_1 <= to_1 && row_count > 0 {
-            for idx_1 in from_1..=to_1.min(row_count) {
-                self.consume_fuel(loc)?;
-                let Some(cur_row) = initial_rc.get_1based(idx_1 as i64).cloned() else {
-                    break;
-                };
-                if let Some(wcond) = &desc.spec.where_cond
-                    && !self.eval_row_where_cond(&cur_row, wcond, loc)?
+        for idx_1 in positions {
+            self.consume_fuel(loc)?;
+            let Some(cur_row) = initial_rc.get_1based(idx_1 as i64).cloned() else {
+                break;
+            };
+            if let Some(wcond) = &desc.spec.where_cond
+                && !self.eval_row_where_cond(&cur_row, wcond, loc)?
+            {
+                continue;
+            }
+
+            // Bind row target (`INTO DATA(wa)` or `ASSIGNING <fs>`) so key expressions like `wa-carrid` resolve!
+            match &desc.spec.target {
+                LoopTarget::Into { place, .. } => {
+                    self.write_place(place, AssignOp::Assign, cur_row.clone(), loc)?;
+                }
+                LoopTarget::Assigning { fs_name } => {
+                    let tmp = format!("__FS_GB_{fs_name}");
+                    self.frames
+                        .last_mut()
+                        .unwrap()
+                        .set_local(&tmp, cur_row.clone());
+                    self.frames
+                        .last_mut()
+                        .unwrap()
+                        .field_symbols
+                        .insert(fs_name.clone(), FsBinding::LocalVar(tmp));
+                }
+                LoopTarget::ReferenceInto { place, .. } => {
+                    let live_target =
+                        self.resolve_table_row_target_from_expr(&desc.spec.table, idx_1, loc);
+                    let dref = self.alloc_data_ref_with_target(
+                        initial_rc.ty.row_type.clone(),
+                        cur_row.clone(),
+                        live_target,
+                    );
+                    self.write_place(place, AssignOp::Assign, dref, loc)?;
+                }
+                LoopTarget::TransportingNoFields => {}
+            }
+
+            let mut identity_vals = Vec::new();
+            let mut key_pairs = Vec::with_capacity(gb_spec.key_fields.len());
+            for (kname, kexpr) in &gb_spec.key_fields {
+                if let HirExpr::Var(v) = kexpr
+                    && (v == "__GROUP_SIZE" || v == "__GROUP_INDEX")
                 {
-                    continue;
-                }
-
-                // Bind row target (`INTO DATA(wa)` or `ASSIGNING <fs>`) so key expressions like `wa-carrid` resolve!
-                match &desc.spec.target {
-                    LoopTarget::Into { place, .. } => {
-                        self.write_place(place, AssignOp::Assign, cur_row.clone(), loc)?;
-                    }
-                    LoopTarget::Assigning { fs_name } => {
-                        let tmp = format!("__FS_GB_{fs_name}");
-                        self.frames
-                            .last_mut()
-                            .unwrap()
-                            .set_local(&tmp, cur_row.clone());
-                        self.frames
-                            .last_mut()
-                            .unwrap()
-                            .field_symbols
-                            .insert(fs_name.clone(), FsBinding::LocalVar(tmp));
-                    }
-                    LoopTarget::ReferenceInto { place, .. } => {
-                        let live_target =
-                            self.resolve_table_row_target_from_expr(&desc.spec.table, idx_1, loc);
-                        let dref = self.alloc_data_ref_with_target(
-                            initial_rc.ty.row_type.clone(),
-                            cur_row.clone(),
-                            live_target,
-                        );
-                        self.write_place(place, AssignOp::Assign, dref, loc)?;
-                    }
-                    LoopTarget::TransportingNoFields => {}
-                }
-
-                let mut identity_vals = Vec::new();
-                let mut key_pairs = Vec::with_capacity(gb_spec.key_fields.len());
-                for (kname, kexpr) in &gb_spec.key_fields {
-                    if let HirExpr::Var(v) = kexpr
-                        && (v == "__GROUP_SIZE" || v == "__GROUP_INDEX")
-                    {
-                        key_pairs.push((kname.clone(), AbapValue::Str(Rc::from(v.as_str()))));
-                    } else {
-                        let kv = self.eval_expr(kexpr, None, loc)?;
-                        identity_vals.push(kv.clone());
-                        key_pairs.push((kname.clone(), kv));
-                    }
-                }
-
-                if let Some((_, _, bucket)) = groups.iter_mut().find(|(ek, _, _)| {
-                    ek.len() == identity_vals.len()
-                        && ek.iter().zip(&identity_vals).all(|(a, b)| a.abap_eq(b))
-                }) {
-                    bucket.push(cur_row);
+                    key_pairs.push((kname.clone(), AbapValue::Str(Rc::from(v.as_str()))));
                 } else {
-                    groups.push((identity_vals, key_pairs, vec![cur_row]));
+                    let kv = self.eval_expr(kexpr, None, loc)?;
+                    identity_vals.push(kv.clone());
+                    key_pairs.push((kname.clone(), kv));
                 }
+            }
+
+            if let Some((_, _, bucket)) = groups.iter_mut().find(|(ek, _, _)| {
+                ek.len() == identity_vals.len()
+                    && ek.iter().zip(&identity_vals).all(|(a, b)| a.abap_eq(b))
+            }) {
+                bucket.push(cur_row);
+            } else {
+                groups.push((identity_vals, key_pairs, vec![cur_row]));
             }
         }
 
@@ -4984,6 +5071,30 @@ impl<'p> Vm<'p> {
                             .map_err(|e| self.raise_value_error(e, loc))?;
                         if idx >= 1 && (idx as usize) <= tab_mut.len() {
                             tab_mut.rows.remove((idx - 1) as usize);
+                        }
+                    }
+                    DeleteSelector::Range { from, to } => {
+                        let len = tab_mut.len() as i64;
+                        let from_1 = if let Some(fe) = from {
+                            self.eval_expr(fe, None, loc)?
+                                .to_i64()
+                                .map_err(|e| self.raise_value_error(e, loc))?
+                                .max(1)
+                        } else {
+                            1
+                        };
+                        let to_1 = if let Some(te) = to {
+                            self.eval_expr(te, None, loc)?
+                                .to_i64()
+                                .map_err(|e| self.raise_value_error(e, loc))?
+                                .min(len)
+                        } else {
+                            len
+                        };
+                        if len > 0 && from_1 <= to_1 && from_1 <= len && to_1 >= 1 {
+                            let start_0 = (from_1 - 1) as usize;
+                            let end_0 = (to_1 - 1) as usize;
+                            tab_mut.rows.drain(start_0..=end_0);
                         }
                     }
                     DeleteSelector::Where(wcond) => {
@@ -6427,7 +6538,7 @@ impl<'p> Vm<'p> {
                 )?;
             }
             _ => {
-                // `SELECT SINGLE` (or non-table `INTO @ls` / `INTO (@lv_a, @lv_b)`)
+                // `SELECT SINGLE` (or non-table `INTO @ls` / `INTO NEW @DATA(lr)` / `INTO (@lv_a, @lv_b)`)
                 if let Some(first_row) = rel.rows.into_iter().next() {
                     self.sy.dbcnt = 1;
                     let row_nulls = rel.null_flags.first().map(Vec::as_slice).unwrap_or(&[]);
@@ -6438,6 +6549,17 @@ impl<'p> Vm<'p> {
                         row_nulls,
                         loc,
                     )?;
+                } else if let SelectIntoTarget::WorkArea {
+                    place,
+                    into_new: true,
+                    ..
+                } = &desc.spec.target
+                {
+                    let unbound = AbapValue::DataRef {
+                        target_type: AbapType::Any,
+                        target: None,
+                    };
+                    self.write_place(place, AssignOp::Assign, unbound, loc)?;
                 }
             }
         }
@@ -6629,6 +6751,7 @@ impl<'p> Vm<'p> {
             place,
             corresponding,
             appending,
+            into_new,
         } = target
         else {
             return Ok(());
@@ -6640,6 +6763,66 @@ impl<'p> Vm<'p> {
                 ..
             }
         );
+        if *into_new {
+            // `SELECT ... INTO [CORRESPONDING FIELDS OF] TABLE NEW @DATA(lr)` / `@lr`
+            let existing_tab_ty = if !is_inline
+                && let Ok(AbapValue::DataRef {
+                    target_type: AbapType::Table(tt),
+                    ..
+                }) = self.read_place(place, loc)
+            {
+                Some(tt)
+            } else {
+                None
+            };
+            let tt = existing_tab_ty.unwrap_or_else(|| {
+                Rc::new(TableType {
+                    kind: TableKind::Standard,
+                    row_type: AbapType::Struct(Rc::clone(src_row_ty)),
+                    key_fields: Vec::new(),
+                    unique: false,
+                    secondary_keys: Vec::new(),
+                })
+            });
+            let target_row_ty = tt.row_type.clone();
+            let mut itab = ItabData::new(Rc::clone(&tt));
+            for (ridx, r) in batch_rows.iter().enumerate() {
+                let src_val = AbapValue::Struct(Box::new(r.clone()));
+                let mut coerced = if is_inline && !*corresponding {
+                    src_val
+                } else if *corresponding || matches!(target_row_ty, AbapType::Struct(_)) {
+                    let mut dst_row = AbapValue::initial_for(&target_row_ty);
+                    if dst_row.move_corresponding_from(&src_val, &[]).is_ok() {
+                        dst_row
+                    } else {
+                        src_val
+                            .convert_to(&target_row_ty)
+                            .map_err(|e| self.raise_value_error(e, loc))?
+                    }
+                } else {
+                    let first_col = match &src_val {
+                        AbapValue::Struct(s) => {
+                            s.fields.first().cloned().unwrap_or(AbapValue::Int4(0))
+                        }
+                        other => other.clone(),
+                    };
+                    first_col
+                        .convert_to(&target_row_ty)
+                        .map_err(|e| self.raise_value_error(e, loc))?
+                };
+                if let Some(ind_spec) = indicators {
+                    let row_nulls = batch_nulls.get(ridx).map(Vec::as_slice).unwrap_or(&[]);
+                    apply_indicators(&mut coerced, src_row_ty, row_nulls, ind_spec);
+                }
+                let _ = itab
+                    .append(coerced)
+                    .map_err(|e| self.raise_value_error(e, loc))?;
+            }
+            let tab_ty = AbapType::Table(tt);
+            let dref = self.alloc_data_ref(tab_ty, AbapValue::Table(Rc::new(itab)));
+            self.write_place(place, AssignOp::Assign, dref, loc)?;
+            return Ok(());
+        }
         let inline_append_existing = is_inline
             && *appending
             && matches!(self.read_place(place, loc), Ok(AbapValue::Table(_)));
@@ -6753,6 +6936,7 @@ impl<'p> Vm<'p> {
             SelectIntoTarget::WorkArea {
                 place,
                 corresponding,
+                into_new,
             } => {
                 let is_inline = matches!(
                     place,
@@ -6761,7 +6945,60 @@ impl<'p> Vm<'p> {
                         ..
                     }
                 );
-                if is_inline {
+                if *into_new {
+                    // `SELECT ... INTO [CORRESPONDING FIELDS OF] NEW @DATA(lr)` / `@lr`
+                    let target_inner_ty = if !is_inline
+                        && let Ok(AbapValue::DataRef { target_type, .. }) =
+                            self.read_place(place, loc)
+                        && target_type != AbapType::Any
+                    {
+                        Some(target_type)
+                    } else {
+                        None
+                    };
+                    let boxed_val = if let Some(inner_ty) = target_inner_ty {
+                        if matches!(inner_ty, AbapType::Struct(_)) {
+                            let mut dst = AbapValue::initial_for(&inner_ty);
+                            if *corresponding || dst.move_corresponding_from(&src_row, &[]).is_ok()
+                            {
+                                let _ = dst.move_corresponding_from(&src_row, &[]);
+                                if let Some(ind_spec) = indicators {
+                                    apply_indicators(&mut dst, src_row_ty, row_nulls, ind_spec);
+                                }
+                                dst
+                            } else {
+                                let mut out_val = src_row;
+                                if let Some(ind_spec) = indicators {
+                                    apply_indicators(&mut out_val, src_row_ty, row_nulls, ind_spec);
+                                }
+                                out_val
+                            }
+                        } else if let AbapValue::Struct(s) = &src_row
+                            && let Some(first_field) = s.fields.first()
+                        {
+                            first_field
+                                .convert_to(&inner_ty)
+                                .map_err(|e| self.raise_value_error(e, loc))?
+                        } else {
+                            src_row
+                                .convert_to(&inner_ty)
+                                .map_err(|e| self.raise_value_error(e, loc))?
+                        }
+                    } else if single_scalar_proj
+                        && let AbapValue::Struct(s) = &src_row
+                        && s.fields.len() == 1
+                    {
+                        s.fields[0].clone()
+                    } else {
+                        let mut out_val = src_row;
+                        if let Some(ind_spec) = indicators {
+                            apply_indicators(&mut out_val, src_row_ty, row_nulls, ind_spec);
+                        }
+                        out_val
+                    };
+                    let dref = self.alloc_data_ref(boxed_val.abap_type(), boxed_val);
+                    self.write_place(place, AssignOp::Assign, dref, loc)?;
+                } else if is_inline {
                     if single_scalar_proj
                         && let AbapValue::Struct(s) = &src_row
                         && s.fields.len() == 1
@@ -7255,13 +7492,17 @@ impl<'p> Vm<'p> {
                 }
                 let bval = self.eval_expr(base, None, loc)?;
                 match bval {
-                    AbapValue::Struct(s) => s.get(field).cloned().ok_or_else(|| {
-                        self.raise_system_exception(
-                            "CX_SY_DYN_CALL_ILLEGAL_TYPE",
-                            format!("Unknown structure component `{field}`"),
-                            loc,
-                        )
-                    }),
+                    AbapValue::Struct(s) => s
+                        .get(field)
+                        .cloned()
+                        .or_else(|| self.read_struct_group(&s, field))
+                        .ok_or_else(|| {
+                            self.raise_system_exception(
+                                "CX_SY_DYN_CALL_ILLEGAL_TYPE",
+                                format!("Unknown structure component `{field}`"),
+                                loc,
+                            )
+                        }),
                     AbapValue::ObjRef {
                         class_name: ref_cls,
                         target: Some(id),
@@ -7277,14 +7518,18 @@ impl<'p> Vm<'p> {
                         let inner_val = self.read_data_ref(id);
                         if field == "*" {
                             Ok(inner_val)
+                        } else if let Some(fv) = inner_val.field(field).cloned() {
+                            Ok(fv)
+                        } else if let AbapValue::Struct(s) = &inner_val
+                            && let Some(gv) = self.read_struct_group(s, field)
+                        {
+                            Ok(gv)
                         } else {
-                            inner_val.field(field).cloned().ok_or_else(|| {
-                                self.raise_system_exception(
-                                    "CX_SY_DYN_CALL_ILLEGAL_TYPE",
-                                    format!("Unknown data reference component `{field}`"),
-                                    loc,
-                                )
-                            })
+                            Err(self.raise_system_exception(
+                                "CX_SY_DYN_CALL_ILLEGAL_TYPE",
+                                format!("Unknown data reference component `{field}`"),
+                                loc,
+                            ))
                         }
                     }
                     AbapValue::DataRef { target: None, .. } => Err(self.raise_system_exception(
@@ -8191,9 +8436,9 @@ impl<'p> Vm<'p> {
             };
 
             for (fname, fexpr) in fields {
-                let fty = lookup_struct_field_path_type(&st, fname);
+                let fty = lookup_struct_field_path_type(&st, fname, &self.program.struct_groups);
                 let fv = self.eval_expr(fexpr, fty.as_ref(), loc)?;
-                assign_struct_field_path(&mut sval, fname, fv)
+                assign_struct_field_path(&mut sval, fname, fv, &self.program.struct_groups)
                     .map_err(|e| self.raise_value_error(e, loc))?;
             }
             return Ok(AbapValue::Struct(Box::new(sval)));
@@ -8240,9 +8485,10 @@ impl<'p> Vm<'p> {
                     _ => unreachable!(),
                 };
                 for (fname, fe) in fassigns {
-                    let fty = lookup_struct_field_path_type(&st, fname);
+                    let fty =
+                        lookup_struct_field_path_type(&st, fname, &self.program.struct_groups);
                     let fv = self.eval_expr(fe, fty.as_ref(), loc)?;
-                    assign_struct_field_path(&mut sval, fname, fv)
+                    assign_struct_field_path(&mut sval, fname, fv, &self.program.struct_groups)
                         .map_err(|e| self.raise_value_error(e, loc))?;
                 }
                 Ok(AbapValue::Struct(Box::new(sval)))
@@ -8301,6 +8547,9 @@ impl<'p> Vm<'p> {
                 var_name,
                 index_into,
                 table_expr,
+                from_idx,
+                to_idx,
+                step,
                 where_cond,
             } => {
                 let tv = self.eval_expr(table_expr, None, loc)?;
@@ -8311,6 +8560,40 @@ impl<'p> Vm<'p> {
                         loc,
                     ));
                 };
+                let step_n = if let Some(se) = step {
+                    self.eval_expr(se, None, loc)?
+                        .to_i64()
+                        .map_err(|e| self.raise_value_error(e, loc))?
+                } else {
+                    1
+                };
+                if step_n == 0 {
+                    return Err(self.raise_system_exception(
+                        "CX_SY_ITAB_DYN_LOOP",
+                        "FOR ... IN ... STEP 0 is not allowed",
+                        loc,
+                    ));
+                }
+                let from_opt = if let Some(fe) = from_idx {
+                    Some(
+                        self.eval_expr(fe, None, loc)?
+                            .to_i64()
+                            .map_err(|e| self.raise_value_error(e, loc))?,
+                    )
+                } else {
+                    None
+                };
+                let to_opt = if let Some(te) = to_idx {
+                    Some(
+                        self.eval_expr(te, None, loc)?
+                            .to_i64()
+                            .map_err(|e| self.raise_value_error(e, loc))?,
+                    )
+                } else {
+                    None
+                };
+                let positions = compute_step_positions(rc_tab.rows.len(), from_opt, to_opt, step_n);
+
                 let is_fs = var_name.starts_with('<');
                 let prev_var = self.frames.last().unwrap().get_local(var_name).cloned();
                 let prev_fs = if is_fs {
@@ -8328,7 +8611,8 @@ impl<'p> Vm<'p> {
                     .and_then(|iv| self.frames.last().unwrap().get_local(iv).cloned());
 
                 let mut loop_res = Ok(());
-                for (i, row) in rc_tab.rows.iter().enumerate() {
+                for pos_1 in positions {
+                    let row = &rc_tab.rows[pos_1 - 1];
                     if let Err(sig) = self.consume_fuel(loc) {
                         loop_res = Err(sig);
                         break;
@@ -8355,7 +8639,7 @@ impl<'p> Vm<'p> {
                             frame.set_local(var_name, row.clone());
                         }
                         if let Some(iv) = index_into {
-                            frame.set_local(iv, AbapValue::Int4((i + 1) as i32));
+                            frame.set_local(iv, AbapValue::Int4(pos_1 as i32));
                         }
                     }
                     if let Err(sig) = self.exec_for_clauses(clauses, depth + 1, loc, leaf) {
@@ -9392,13 +9676,19 @@ impl<'p> Vm<'p> {
                     return Ok(self.sy.get_field(field));
                 }
                 let bv = self.read_place(base, loc)?;
-                bv.field(field).cloned().ok_or_else(|| {
-                    self.raise_system_exception(
+                if let Some(fv) = bv.field(field).cloned() {
+                    Ok(fv)
+                } else if let AbapValue::Struct(s) = &bv
+                    && let Some(gv) = self.read_struct_group(s, field)
+                {
+                    Ok(gv)
+                } else {
+                    Err(self.raise_system_exception(
                         "CX_SY_DYN_CALL_ILLEGAL_TYPE",
                         format!("Unknown component `{field}`"),
                         loc,
-                    )
-                })
+                    ))
+                }
             }
             HirPlace::Attr { receiver, attr } => {
                 let rv = self.eval_expr(receiver, None, loc)?;
@@ -9413,14 +9703,18 @@ impl<'p> Vm<'p> {
                         let inner = self.read_data_ref(id);
                         if attr == "*" {
                             Ok(inner)
+                        } else if let Some(fv) = inner.field(attr).cloned() {
+                            Ok(fv)
+                        } else if let AbapValue::Struct(s) = &inner
+                            && let Some(gv) = self.read_struct_group(s, attr)
+                        {
+                            Ok(gv)
                         } else {
-                            inner.field(attr).cloned().ok_or_else(|| {
-                                self.raise_system_exception(
-                                    "CX_SY_DYN_CALL_ILLEGAL_TYPE",
-                                    format!("Unknown data reference component `{attr}`"),
-                                    loc,
-                                )
-                            })
+                            Err(self.raise_system_exception(
+                                "CX_SY_DYN_CALL_ILLEGAL_TYPE",
+                                format!("Unknown data reference component `{attr}`"),
+                                loc,
+                            ))
                         }
                     }
                     _ => Err(self.raise_system_exception(
@@ -9707,6 +10001,12 @@ impl<'p> Vm<'p> {
                     if let AbapValue::Struct(sv) = &mut base_val {
                         sync_rap_struct_groups(sv, field);
                     }
+                    self.write_place_direct(base, base_val, loc)
+                } else if let AbapValue::Struct(sv) = &mut base_val
+                    && self
+                        .write_struct_group(sv, field, val)
+                        .map_err(|e| self.raise_value_error(e, loc))?
+                {
                     self.write_place_direct(base, base_val, loc)
                 } else {
                     Err(self.raise_system_exception(
@@ -12579,19 +12879,81 @@ fn extract_dml_rows(val: &AbapValue, target_row_ty: &AbapType) -> Vec<StructValu
     }
 }
 
+/// Compute 1-based positions for `LOOP AT ... [FROM i] [TO j] [STEP n]` and `FOR ... IN ... [STEP n]`.
+/// Caller must verify `step != 0` (raising `CX_SY_ITAB_DYN_LOOP`).
+fn compute_step_positions(
+    row_count: usize,
+    from_opt: Option<i64>,
+    to_opt: Option<i64>,
+    step: i64,
+) -> Vec<usize> {
+    if row_count == 0 || step == 0 {
+        return Vec::new();
+    }
+    let len = row_count as i64;
+    let mut out = Vec::new();
+    if step > 0 {
+        let from = from_opt.unwrap_or(1).max(1);
+        let to = to_opt.unwrap_or(len).min(len);
+        let mut pos = from;
+        while pos <= to {
+            out.push(pos as usize);
+            match pos.checked_add(step) {
+                Some(next) if next > pos => pos = next,
+                _ => break,
+            }
+        }
+    } else {
+        let from = from_opt.unwrap_or(len).min(len);
+        let to = to_opt.unwrap_or(1).max(1);
+        let mut pos = from;
+        while pos >= to {
+            out.push(pos as usize);
+            match pos.checked_add(step) {
+                Some(next) if next < pos => pos = next,
+                _ => break,
+            }
+        }
+    }
+    out
+}
+
+fn find_struct_group_in_map<'a>(
+    st: &StructType,
+    field: &str,
+    struct_groups: &'a HashMap<String, Vec<abap_cloud_hir::StructGroup>>,
+) -> Option<&'a abap_cloud_hir::StructGroup> {
+    let sname = st.name.as_deref()?;
+    let groups = struct_groups.get(sname)?;
+    groups.iter().find(|g| g.name.eq_ignore_ascii_case(field))
+}
+
 /// Resolve the `AbapType` of a flat or dash-separated nested field path (`%PARAM-DISCOUNT_PERCENT`,
-/// `%FEATURES-%UPDATE`, `%OP-%ACTION-DEDUCTDISCOUNT`) inside a `StructType`.
-fn lookup_struct_field_path_type(st: &StructType, path: &str) -> Option<AbapType> {
+/// `%FEATURES-%UPDATE`, `%OP-%ACTION-DEDUCTDISCOUNT`, or `INCLUDE TYPE ... AS <group>`) inside a `StructType`.
+fn lookup_struct_field_path_type(
+    st: &StructType,
+    path: &str,
+    struct_groups: &HashMap<String, Vec<abap_cloud_hir::StructGroup>>,
+) -> Option<AbapType> {
     if let Some(ty) = st.field_type(path) {
         return Some(ty.clone());
     }
+    if let Some(grp) = find_struct_group_in_map(st, path, struct_groups) {
+        return Some(AbapType::Struct(Rc::clone(&grp.ty)));
+    }
     let mut parts = path.split('-');
     let first = parts.next()?;
-    let mut cur = st.field_type(first)?.clone();
+    let mut cur = st.field_type(first).cloned().or_else(|| {
+        find_struct_group_in_map(st, first, struct_groups)
+            .map(|g| AbapType::Struct(Rc::clone(&g.ty)))
+    })?;
     for seg in parts {
         match cur {
             AbapType::Struct(sub) => {
-                cur = sub.field_type(seg)?.clone();
+                cur = sub.field_type(seg).cloned().or_else(|| {
+                    find_struct_group_in_map(&sub, seg, struct_groups)
+                        .map(|g| AbapType::Struct(Rc::clone(&g.ty)))
+                })?;
             }
             _ => return None,
         }
@@ -12600,17 +12962,31 @@ fn lookup_struct_field_path_type(st: &StructType, path: &str) -> Option<AbapType
 }
 
 /// Assign a flat or dash-separated nested field path inside a `StructValue` and synchronize
-/// RAP grouped components (`%KEY`, `%TKY`, `%DATA`, `%IS_DRAFT`).
+/// RAP grouped components (`%KEY`, `%TKY`, `%DATA`, `%IS_DRAFT`) and `INCLUDE TYPE ... AS <group>` aliases.
 fn assign_struct_field_path(
     sval: &mut StructValue,
     path: &str,
     val: AbapValue,
+    struct_groups: &HashMap<String, Vec<abap_cloud_hir::StructGroup>>,
 ) -> Result<(), ValueError> {
     if let Some(slot) = sval.get_mut(path) {
         let fty = slot.abap_type();
         *slot = val.convert_to(&fty)?;
         sync_rap_struct_groups(sval, path);
         return Ok(());
+    }
+    if let Some(grp) = find_struct_group_in_map(&sval.ty, path, struct_groups) {
+        let end = grp.start_idx.saturating_add(grp.ty.fields.len());
+        if end <= sval.fields.len() {
+            let coerced = val.convert_to(&AbapType::Struct(Rc::clone(&grp.ty)))?;
+            if let AbapValue::Struct(sub) = coerced {
+                for (offset, fv) in sub.fields.into_iter().enumerate() {
+                    let slot_ty = sval.fields[grp.start_idx + offset].abap_type();
+                    sval.fields[grp.start_idx + offset] = fv.convert_to(&slot_ty)?;
+                }
+            }
+            return Ok(());
+        }
     }
     let segs: Vec<&str> = path.split('-').collect();
     if segs.len() < 2 {
@@ -12628,6 +13004,19 @@ fn assign_struct_field_path(
             let fty = leaf.abap_type();
             *leaf = val.convert_to(&fty)?;
             sync_rap_struct_groups(sval, segs[0]);
+        }
+    } else if let Some(grp) = find_struct_group_in_map(&sval.ty, segs[0], struct_groups) {
+        let end = grp.start_idx.saturating_add(grp.ty.fields.len());
+        if end <= sval.fields.len() {
+            let mut sub_sv = StructValue {
+                ty: Rc::clone(&grp.ty),
+                fields: sval.fields[grp.start_idx..end].to_vec(),
+            };
+            let rest_path = segs[1..].join("-");
+            assign_struct_field_path(&mut sub_sv, &rest_path, val, struct_groups)?;
+            for (offset, fv) in sub_sv.fields.into_iter().enumerate() {
+                sval.fields[grp.start_idx + offset] = fv;
+            }
         }
     }
     Ok(())

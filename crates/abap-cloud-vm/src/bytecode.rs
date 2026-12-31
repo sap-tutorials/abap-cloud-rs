@@ -5,11 +5,11 @@ use std::fmt::Write as _;
 use std::rc::Rc;
 
 use abap_cloud_hir::{
-    AssignOp, AtBreakKind, BinOp, CdsViewDef, DclRoleDef, DdicTableSchema, ExecutionMode,
-    HirAttrDecl, HirExpr, HirInterface, HirLoopAt, HirMethodSig, HirPlace, HirSelect, HirStmtKind,
-    MeshAssociation, RapBdef, ServiceDefinition, SourceLoc, TemplateAlign, TemplateCase,
-    TemplateDateFormat, TemplateNumberFormat, TemplateTimeFormat, TemplateTimestampFormat, UnaryOp,
-    Visibility,
+    AssignOp, AtBreakKind, BinOp, CdsViewDef, DclAspectDef, DclRoleDef, DdicTableSchema,
+    ExecutionMode, HirAttrDecl, HirExpr, HirInterface, HirLoopAt, HirMethodSig, HirPlace,
+    HirSelect, HirStmtKind, MeshAssociation, RapBdef, ServiceDefinition, SourceLoc, StructGroup,
+    TemplateAlign, TemplateCase, TemplateDateFormat, TemplateNumberFormat, TemplateTimeFormat,
+    TemplateTimestampFormat, UnaryOp, Visibility,
 };
 use abap_cloud_value::{AbapType, AbapValue};
 
@@ -339,10 +339,12 @@ pub struct CompiledProgram {
     pub services: HashMap<String, ServiceDefinition>,
     pub service_order: Vec<String>,
     pub dcl_roles: Vec<DclRoleDef>,
+    pub dcl_aspects: Vec<DclAspectDef>,
     pub ui_metadata: HashMap<String, abap_cloud_hir::EntityUiMetadata>,
     pub extra_tables: Vec<DdicTableSchema>,
     pub global_types: HashMap<String, AbapType>,
     pub mesh_associations: HashMap<String, Vec<MeshAssociation>>,
+    pub struct_groups: HashMap<String, Vec<StructGroup>>,
 }
 
 impl CompiledProgram {

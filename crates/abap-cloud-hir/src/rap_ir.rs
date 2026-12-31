@@ -129,6 +129,8 @@ pub struct RapEntityBehavior {
     pub create_precheck: bool,
     pub update_precheck: bool,
     pub delete_precheck: bool,
+    pub create_augment: bool,
+    pub update_augment: bool,
     pub update_instance_features: bool,
     pub delete_instance_features: bool,
     pub draft_edit_instance_features: bool,
@@ -220,8 +222,20 @@ pub enum EmlModifyOp {
         set_fields: bool,
         rows: HirExpr,
     },
+    UpdateByAssoc {
+        entity: String,
+        assoc: String,
+        fields: Option<Vec<String>>,
+        set_fields: bool,
+        rows: HirExpr,
+    },
     Delete {
         entity: String,
+        keys: HirExpr,
+    },
+    DeleteByAssoc {
+        entity: String,
+        assoc: String,
         keys: HirExpr,
     },
     ExecuteAction {
@@ -236,6 +250,7 @@ pub enum EmlModifyOp {
 pub struct HirEmlModify {
     pub root_bdef: Option<String>,
     pub in_local_mode: bool,
+    pub is_augmenting: bool,
     pub operations: Vec<EmlModifyOp>,
     pub mapped_target: Option<HirPlace>,
     pub failed_target: Option<HirPlace>,

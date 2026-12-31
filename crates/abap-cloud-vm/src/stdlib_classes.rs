@@ -5275,7 +5275,8 @@ impl Vm<'_> {
                     | RapHandlerKind::InstanceFeatures { entity }
                     | RapHandlerKind::GlobalAuthorization { entity }
                     | RapHandlerKind::InstanceAuthorization { entity }
-                    | RapHandlerKind::Precheck { entity, .. } => (entity.as_str(), "INTERACTION"),
+                    | RapHandlerKind::Precheck { entity, .. }
+                    | RapHandlerKind::Augment { entity, .. } => (entity.as_str(), "INTERACTION"),
                 };
                 phase = ph.to_string();
                 entity = self

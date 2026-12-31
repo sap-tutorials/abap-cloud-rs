@@ -24,19 +24,19 @@ use crate::model::{
     ExecutionMode, HirAttrDecl, HirCallArg, HirCatch, HirClass, HirEventDecl, HirExpr,
     HirInterface, HirLocalDecl, HirLoopAt, HirMethod, HirMethodSig, HirParam, HirPlace, HirStmt,
     HirStmtKind, HirWorkspace, InsertSource, LoopGroupBySpec, LoopTarget, MeshAssociation,
-    MethodDefault, ParamKind, RaiseMessageSpec, RapHandlerKind, RapPrecheckOp, ReadTarget,
-    SourceFileInput, TableLookup, Visibility,
+    MethodDefault, ParamKind, RaiseMessageSpec, RapAugmentOp, RapHandlerKind, RapPrecheckOp,
+    ReadTarget, SourceFileInput, StructGroup, TableLookup, Visibility,
 };
 use crate::sql_lower::{
     lower_abap_db_dml, lower_abap_select, lower_abap_with_select, lower_close_cursor,
     lower_fetch_cursor, lower_open_cursor,
 };
-use crate::srvd_dcl_lower::{lower_dcl_files, lower_srvd_files};
+use crate::srvd_dcl_lower::{lower_dcl_files, lower_dcl_files_with_aspects, lower_srvd_files};
 use crate::table_lower::{is_ddic_table_file, lower_table_files};
 use crate::types_lower::{
     ParsedEnumType, TypeScope, kw_at, parse_type_spec_tokens, read_component_ident,
     read_qualified_name, try_parse_begin_of_enum, try_parse_begin_of_mesh,
-    try_parse_begin_of_struct,
+    try_parse_begin_of_struct_with_groups,
 };
 
 pub const SCRATCHPAD_CLASS_NAME: &str = "__SCRATCHPAD";
@@ -71,10 +71,12 @@ fn empty_error_workspace(diag: CloudDiagnostic) -> HirWorkspace {
         bdefs: Vec::new(),
         services: Vec::new(),
         dcl_roles: Vec::new(),
+        dcl_aspects: Vec::new(),
         ui_metadata: HashMap::new(),
         extra_tables: Vec::new(),
         global_types: HashMap::new(),
         mesh_associations: HashMap::new(),
+        struct_groups: HashMap::new(),
         diagnostics: vec![diag],
     }
 }
@@ -470,7 +472,7 @@ pub fn lower_workspace_with_tables(
     }
 
     let services = lower_srvd_files(&srvd_sources, &mut diagnostics);
-    let dcl_roles = lower_dcl_files(&dcl_sources, &mut diagnostics);
+    let (dcl_roles, dcl_aspects) = lower_dcl_files_with_aspects(&dcl_sources, &mut diagnostics);
     let projection_bases = collect_projection_bases(&cds_sources);
     let ui_metadata = lower_ui_metadata(
         &cds_sources,
@@ -483,6 +485,7 @@ pub fn lower_workspace_with_tables(
     let mut class_defs: HashMap<String, HirClass> = HashMap::new();
     let mut class_order: Vec<String> = Vec::new();
     let mut mesh_associations: HashMap<String, Vec<MeshAssociation>> = HashMap::new();
+    let mut struct_groups: HashMap<String, Vec<StructGroup>> = HashMap::new();
 
     // Collect interfaces & class definitions first so cross-class types & signatures exist
     let mut local_friends_map: HashMap<String, Vec<String>> = HashMap::new();
@@ -511,6 +514,7 @@ pub fn lower_workspace_with_tables(
                             blk,
                             &mut global_types,
                             &mut mesh_associations,
+                            &mut struct_groups,
                             &known_nominals,
                         );
                         interfaces.push(intf);
@@ -523,6 +527,7 @@ pub fn lower_workspace_with_tables(
                             blk,
                             &mut global_types,
                             &mut mesh_associations,
+                            &mut struct_groups,
                             &known_nominals,
                         );
                         if unit_behavior_root.is_none() && cls.behavior_pool_for.is_some() {
@@ -599,6 +604,7 @@ pub fn lower_workspace_with_tables(
                             &interfaces,
                             &global_types,
                             &mut mesh_associations,
+                            &mut struct_groups,
                             &known_nominals,
                             &mut diagnostics,
                         );
@@ -670,6 +676,7 @@ pub fn lower_workspace_with_tables(
                 class_types: &HashMap::new(),
                 global_types: &global_types,
                 mesh_associations: &mut mesh_associations,
+                struct_groups: &mut struct_groups,
                 known_nominals: &known_nominals,
                 locals: &mut locals,
                 diagnostics: &mut diagnostics,
@@ -697,6 +704,7 @@ pub fn lower_workspace_with_tables(
                     is_optional: false,
                     default_expr: None,
                 }],
+                preferred_param: None,
                 raising: Vec::new(),
                 rap_handler: None,
                 event_handler: None,
@@ -741,6 +749,7 @@ pub fn lower_workspace_with_tables(
         &global_types,
         &sources,
         &mesh_associations,
+        &struct_groups,
         &mut diagnostics,
     );
 
@@ -760,10 +769,12 @@ pub fn lower_workspace_with_tables(
         bdefs,
         services,
         dcl_roles,
+        dcl_aspects,
         ui_metadata,
         extra_tables: all_extra_tables,
         global_types,
         mesh_associations,
+        struct_groups,
         diagnostics,
     }
 }
@@ -870,7 +881,10 @@ fn sniff_acds_dialect(content: &str) -> abap_cloud_syntax::cds::Dialect {
         if low.starts_with("annotate ") {
             return Dialect::Ddlx;
         }
-        if low.starts_with("define role") || low.starts_with("define accesspolicy") {
+        if low.starts_with("define role")
+            || low.starts_with("define accesspolicy")
+            || low.starts_with("define aspect")
+        {
             return Dialect::Dcl;
         }
         if low.starts_with("define service") {
@@ -897,10 +911,24 @@ fn collect_body_items(container: &SyntaxNode) -> Vec<BodyItem> {
     out
 }
 
+fn register_struct_groups(
+    owner: Option<&str>,
+    groups: Vec<(String, Vec<StructGroup>)>,
+    out: &mut HashMap<String, Vec<StructGroup>>,
+) {
+    for (sname, gs) in groups {
+        if let Some(cls) = owner {
+            out.insert(format!("{cls}=>{sname}"), gs.clone());
+        }
+        out.insert(sname, gs);
+    }
+}
+
 fn lower_interface_block(
     blk: &Block,
     global_types: &mut HashMap<String, AbapType>,
     mesh_associations: &mut HashMap<String, Vec<MeshAssociation>>,
+    struct_groups: &mut HashMap<String, Vec<StructGroup>>,
     known_nominals: &HashSet<String>,
 ) -> HirInterface {
     let intf_name = blk
@@ -932,15 +960,19 @@ fn lower_interface_block(
             i = next_i;
             continue;
         }
-        if let Some((sname, sty, next_i)) = try_parse_begin_of_struct(&stmts, i, "TYPES", &scope) {
+        if let Some((sname, sty, sgroups, next_i)) =
+            try_parse_begin_of_struct_with_groups(&stmts, i, "TYPES", &scope)
+        {
+            register_struct_groups(Some(&intf_name), sgroups, struct_groups);
             global_types.insert(format!("{intf_name}=>{sname}"), sty.clone());
             types.insert(sname, sty);
             i = next_i;
             continue;
         }
-        if let Some((dname, dty, next_i)) =
-            try_parse_begin_of_struct(&stmts, i, "CONSTANTS", &scope)
+        if let Some((dname, dty, sgroups, next_i)) =
+            try_parse_begin_of_struct_with_groups(&stmts, i, "CONSTANTS", &scope)
         {
+            register_struct_groups(Some(&intf_name), sgroups, struct_groups);
             let init_expr =
                 extract_begin_of_struct_init(&stmts[i + 1..next_i.saturating_sub(1)], &dty, &scope);
             constants.push(HirAttrDecl {
@@ -955,9 +987,10 @@ fn lower_interface_block(
             i = next_i;
             continue;
         }
-        if let Some((dname, dty, next_i)) =
-            try_parse_begin_of_struct(&stmts, i, "CLASS-DATA", &scope)
+        if let Some((dname, dty, sgroups, next_i)) =
+            try_parse_begin_of_struct_with_groups(&stmts, i, "CLASS-DATA", &scope)
         {
+            register_struct_groups(Some(&intf_name), sgroups, struct_groups);
             let is_ro = stmts[i]
                 .tokens()
                 .iter()
@@ -976,7 +1009,10 @@ fn lower_interface_block(
             i = next_i;
             continue;
         }
-        if let Some((dname, dty, next_i)) = try_parse_begin_of_struct(&stmts, i, "DATA", &scope) {
+        if let Some((dname, dty, sgroups, next_i)) =
+            try_parse_begin_of_struct_with_groups(&stmts, i, "DATA", &scope)
+        {
+            register_struct_groups(Some(&intf_name), sgroups, struct_groups);
             let is_ro = stmts[i]
                 .tokens()
                 .iter()
@@ -1131,6 +1167,7 @@ fn parse_event_decl_stmt(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn lower_class_def_block(
     file_name: &str,
     line_index: &LineIndex<'_>,
@@ -1138,6 +1175,7 @@ fn lower_class_def_block(
     blk: &Block,
     global_types: &mut HashMap<String, AbapType>,
     mesh_associations: &mut HashMap<String, Vec<MeshAssociation>>,
+    struct_groups: &mut HashMap<String, Vec<StructGroup>>,
     known_nominals: &HashSet<String>,
 ) -> HirClass {
     let cls_name = blk
@@ -1287,17 +1325,19 @@ fn lower_class_def_block(
             i = next_i;
             continue;
         }
-        if let Some((sname, sty, next_i)) =
-            try_parse_begin_of_struct(&all_stmts, i, "TYPES", &scope)
+        if let Some((sname, sty, sgroups, next_i)) =
+            try_parse_begin_of_struct_with_groups(&all_stmts, i, "TYPES", &scope)
         {
+            register_struct_groups(Some(&cls_name), sgroups, struct_groups);
             global_types.insert(format!("{cls_name}=>{sname}"), sty.clone());
             types.insert(sname, sty);
             i = next_i;
             continue;
         }
-        if let Some((dname, dty, next_i)) =
-            try_parse_begin_of_struct(&all_stmts, i, "CONSTANTS", &scope)
+        if let Some((dname, dty, sgroups, next_i)) =
+            try_parse_begin_of_struct_with_groups(&all_stmts, i, "CONSTANTS", &scope)
         {
+            register_struct_groups(Some(&cls_name), sgroups, struct_groups);
             let init_expr = extract_begin_of_struct_init(
                 &all_stmts[i + 1..next_i.saturating_sub(1)],
                 &dty,
@@ -1315,9 +1355,10 @@ fn lower_class_def_block(
             i = next_i;
             continue;
         }
-        if let Some((dname, dty, next_i)) =
-            try_parse_begin_of_struct(&all_stmts, i, "CLASS-DATA", &scope)
+        if let Some((dname, dty, sgroups, next_i)) =
+            try_parse_begin_of_struct_with_groups(&all_stmts, i, "CLASS-DATA", &scope)
         {
+            register_struct_groups(Some(&cls_name), sgroups, struct_groups);
             let is_ro = all_stmts[i]
                 .tokens()
                 .iter()
@@ -1339,8 +1380,10 @@ fn lower_class_def_block(
             i = next_i;
             continue;
         }
-        if let Some((dname, dty, next_i)) = try_parse_begin_of_struct(&all_stmts, i, "DATA", &scope)
+        if let Some((dname, dty, sgroups, next_i)) =
+            try_parse_begin_of_struct_with_groups(&all_stmts, i, "DATA", &scope)
         {
+            register_struct_groups(Some(&cls_name), sgroups, struct_groups);
             let is_ro = all_stmts[i]
                 .tokens()
                 .iter()
@@ -1465,6 +1508,7 @@ fn lower_class_impl_block(
     interfaces: &[HirInterface],
     global_types: &HashMap<String, AbapType>,
     mesh_associations: &mut HashMap<String, Vec<MeshAssociation>>,
+    struct_groups: &mut HashMap<String, Vec<StructGroup>>,
     known_nominals: &HashSet<String>,
     diagnostics: &mut Vec<CloudDiagnostic>,
 ) {
@@ -1544,6 +1588,7 @@ fn lower_class_impl_block(
             class_types: &class_types,
             global_types,
             mesh_associations,
+            struct_groups,
             known_nominals,
             locals: &mut locals,
             diagnostics,
@@ -1710,6 +1755,7 @@ fn default_rap_saver_sig(mname: &str) -> Option<HirMethodSig> {
         is_for_testing: false,
         visibility: Visibility::Protected,
         params,
+        preferred_param: None,
         raising: Vec::new(),
         rap_handler: None,
         event_handler: None,
@@ -1734,6 +1780,7 @@ fn default_known_interface_sig(mname: &str) -> HirMethodSig {
                 is_optional: false,
                 default_expr: None,
             }],
+            preferred_param: None,
             raising: Vec::new(),
             rap_handler: None,
             event_handler: None,
@@ -1765,6 +1812,7 @@ fn default_known_interface_sig(mname: &str) -> HirMethodSig {
                     default_expr: None,
                 },
             ],
+            preferred_param: None,
             raising: Vec::new(),
             rap_handler: None,
             event_handler: None,
@@ -1796,6 +1844,7 @@ fn default_known_interface_sig(mname: &str) -> HirMethodSig {
                     default_expr: None,
                 },
             ],
+            preferred_param: None,
             raising: Vec::new(),
             rap_handler: None,
             event_handler: None,
@@ -1827,6 +1876,7 @@ fn default_known_interface_sig(mname: &str) -> HirMethodSig {
                     default_expr: None,
                 },
             ],
+            preferred_param: None,
             raising: Vec::new(),
             rap_handler: None,
             event_handler: None,
@@ -1865,6 +1915,7 @@ fn default_known_interface_sig(mname: &str) -> HirMethodSig {
                     default_expr: None,
                 },
             ],
+            preferred_param: None,
             raising: Vec::new(),
             rap_handler: None,
             event_handler: None,
@@ -1887,6 +1938,7 @@ fn default_known_interface_sig(mname: &str) -> HirMethodSig {
                 is_optional: false,
                 default_expr: None,
             }],
+            preferred_param: None,
             raising: Vec::new(),
             rap_handler: None,
             event_handler: None,
@@ -1902,6 +1954,7 @@ fn default_known_interface_sig(mname: &str) -> HirMethodSig {
         is_for_testing: false,
         visibility: Visibility::Public,
         params: Vec::new(),
+        preferred_param: None,
         raising: Vec::new(),
         rap_handler: None,
         event_handler: None,
@@ -2143,6 +2196,7 @@ fn parse_method_sig_stmt(
                     | "READ"
                     | "LOCK"
                     | "PRECHECK"
+                    | "AUGMENT"
                     | "INSTANCE"
                     | "GLOBAL"
                     | "NUMBERING"
@@ -2158,11 +2212,24 @@ fn parse_method_sig_stmt(
     let mut is_redefinition = false;
     let mut default_behavior = MethodDefault::None;
     let mut event_handler = None;
+    let mut preferred_param = None;
     let mut params = Vec::new();
     let mut raising = Vec::new();
     let mut current_kind = ParamKind::Importing;
 
     while cur < toks.len() {
+        if kw_at(&toks, cur, "PREFERRED")
+            && kw_at(&toks, cur + 1, "PARAMETER")
+            && cur + 2 < toks.len()
+        {
+            let mut p_idx = cur + 2;
+            if toks[p_idx].text() == "!" && p_idx + 1 < toks.len() {
+                p_idx += 1;
+            }
+            preferred_param = Some(toks[p_idx].text().to_ascii_uppercase());
+            cur = p_idx + 1;
+            continue;
+        }
         if kw_at(&toks, cur, "DEFAULT") && kw_at(&toks, cur + 1, "IGNORE") {
             default_behavior = MethodDefault::Ignore;
             cur += 2;
@@ -2313,6 +2380,7 @@ fn parse_method_sig_stmt(
         is_for_testing,
         visibility: Visibility::Public,
         params,
+        preferred_param,
         raising,
         rap_handler: None,
         event_handler,
@@ -2473,6 +2541,17 @@ fn parse_rap_handler_method_sig(
                 op,
             })
         }
+        ("AUGMENT", _) => {
+            let op = match target_op.as_str() {
+                "CREATE" => Some(RapAugmentOp::Create),
+                "UPDATE" => Some(RapAugmentOp::Update),
+                _ => None,
+            };
+            op.map(|op| RapHandlerKind::Augment {
+                entity: target_entity.clone(),
+                op,
+            })
+        }
         ("DETERMINE", _) => Some(RapHandlerKind::Determination {
             entity: target_entity.clone(),
             name: target_item.clone(),
@@ -2508,6 +2587,10 @@ fn parse_rap_handler_method_sig(
             | RapHandlerKind::Precheck {
                 op: RapPrecheckOp::Create,
                 ..
+            }
+            | RapHandlerKind::Augment {
+                op: RapAugmentOp::Create,
+                ..
             },
         ) => scope
             .resolve_named(&format!("RAP::TABLE_FOR_CREATE::{target_entity}"))
@@ -2516,6 +2599,10 @@ fn parse_rap_handler_method_sig(
             RapHandlerKind::Update { .. }
             | RapHandlerKind::Precheck {
                 op: RapPrecheckOp::Update,
+                ..
+            }
+            | RapHandlerKind::Augment {
+                op: RapAugmentOp::Update,
                 ..
             },
         ) => scope
@@ -2699,6 +2786,7 @@ fn parse_rap_handler_method_sig(
         is_for_testing: false,
         visibility: Visibility::Public,
         params,
+        preferred_param: None,
         raising: Vec::new(),
         rap_handler,
         event_handler: None,
@@ -2714,6 +2802,7 @@ struct MethodLowerCtx<'a> {
     class_types: &'a HashMap<String, AbapType>,
     global_types: &'a HashMap<String, AbapType>,
     mesh_associations: &'a mut HashMap<String, Vec<MeshAssociation>>,
+    struct_groups: &'a mut HashMap<String, Vec<StructGroup>>,
     known_nominals: &'a HashSet<String>,
     locals: &'a mut Vec<HirLocalDecl>,
     diagnostics: &'a mut Vec<CloudDiagnostic>,
@@ -2850,9 +2939,10 @@ fn lower_body_items(items: &[BodyItem], ctx: &mut MethodLowerCtx<'_>) -> Vec<Hir
                     i += consumed;
                     continue;
                 }
-                if let Some((sname, sty, consumed)) =
-                    try_parse_begin_of_struct(&flat_stmts, 0, &head, &scope)
+                if let Some((sname, sty, sgroups, consumed)) =
+                    try_parse_begin_of_struct_with_groups(&flat_stmts, 0, &head, &scope)
                 {
+                    register_struct_groups(None, sgroups, ctx.struct_groups);
                     if head == "TYPES" {
                         ctx.local_types.insert(sname, sty);
                     } else {
@@ -3298,6 +3388,7 @@ fn lower_loop_block(
     let mut where_cond = None;
     let mut from_idx = None;
     let mut to_idx = None;
+    let mut step = None;
     let mut group_by = None;
 
     while cur < toks.len() {
@@ -3374,6 +3465,15 @@ fn lower_loop_block(
             } else {
                 break;
             }
+        } else if kw_at(&toks, cur, "STEP") {
+            cur += 1;
+            let mut sep = ExprParser::new(&toks[cur..], &scope);
+            if let Ok(se) = sep.parse_expr() {
+                step = Some(se);
+                cur += sep.pos();
+            } else {
+                break;
+            }
         } else if kw_at(&toks, cur, "WHERE") {
             cur += 1;
             // Stop WHERE slice before trailing `GROUP BY` if present!
@@ -3409,6 +3509,7 @@ fn lower_loop_block(
             where_cond,
             from_idx,
             to_idx,
+            step,
             group_by,
             body,
         })),
@@ -4166,19 +4267,46 @@ fn lower_single_stmt(stmt: &Statement, ctx: &mut MethodLowerCtx<'_>) -> Option<H
                 None
             }
         },
-        K::InsertDatabaseStmt
-        | K::ModifyDatabaseStmt
-        | K::UpdateDatabaseStmt
-        | K::DeleteDatabaseStmt => match lower_abap_db_dml(stmt.kind(), &toks, &scope) {
-            Ok(dml) => Some(HirStmt {
-                kind: HirStmtKind::DbDml(Box::new(dml)),
-                loc,
-            }),
-            Err(err) => {
-                ctx.report_err(loc, err);
-                None
+        K::InsertDatabaseStmt | K::ModifyDatabaseStmt | K::UpdateDatabaseStmt => {
+            match lower_abap_db_dml(stmt.kind(), &toks, &scope) {
+                Ok(dml) => Some(HirStmt {
+                    kind: HirStmtKind::DbDml(Box::new(dml)),
+                    loc,
+                }),
+                Err(err) => {
+                    ctx.report_err(loc, err);
+                    None
+                }
             }
-        },
+        }
+        K::DeleteDatabaseStmt => {
+            // Disambiguate `DELETE <itab> FROM <lv_idx>` (internal table range delete without `TO`)
+            // from `DELETE <dbtab> FROM [TABLE] @<wa_or_itab>` (DB DML):
+            let looks_like_itab_range = toks.len() >= 4
+                && !kw_at(&toks, 1, "FROM")
+                && !toks
+                    .iter()
+                    .any(|t| t.text() == "@" || t.text().eq_ignore_ascii_case("TABLE"))
+                && !ctx
+                    .global_types
+                    .contains_key(&toks[1].text().to_ascii_uppercase())
+                && !toks[1].text().starts_with('/');
+            if looks_like_itab_range
+                && let Some(itab_del) = lower_delete_table_stmt(&toks, loc.clone(), &scope)
+            {
+                return Some(itab_del);
+            }
+            match lower_abap_db_dml(stmt.kind(), &toks, &scope) {
+                Ok(dml) => Some(HirStmt {
+                    kind: HirStmtKind::DbDml(Box::new(dml)),
+                    loc,
+                }),
+                Err(err) => {
+                    ctx.report_err(loc, err);
+                    None
+                }
+            }
+        }
         K::ModifyEntitiesStmt => match lower_modify_entities(&toks, &scope) {
             Ok(eml) => Some(HirStmt {
                 kind: HirStmtKind::EmlModify(Box::new(eml)),
@@ -4883,6 +5011,34 @@ fn lower_delete_table_stmt(
             kind: HirStmtKind::DeleteTable {
                 table,
                 selector: DeleteSelector::Where(cond),
+            },
+            loc,
+        });
+    }
+    if kw_at(toks, cur, "FROM") || kw_at(toks, cur, "TO") {
+        let mut from = None;
+        let mut to = None;
+        while cur < toks.len() {
+            if kw_at(toks, cur, "FROM") {
+                cur += 1;
+                let mut fep = ExprParser::new(&toks[cur..], scope);
+                let fe = fep.parse_expr().ok()?;
+                from = Some(fe);
+                cur += fep.pos();
+            } else if kw_at(toks, cur, "TO") {
+                cur += 1;
+                let mut tep = ExprParser::new(&toks[cur..], scope);
+                let te = tep.parse_expr().ok()?;
+                to = Some(te);
+                cur += tep.pos();
+            } else {
+                break;
+            }
+        }
+        return Some(HirStmt {
+            kind: HirStmtKind::DeleteTable {
+                table,
+                selector: DeleteSelector::Range { from, to },
             },
             loc,
         });

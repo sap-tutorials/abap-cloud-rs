@@ -15,11 +15,17 @@ pub fn lower_modify_entities(
     toks: &[SyntaxToken],
     scope: &TypeScope<'_>,
 ) -> Result<HirEmlModify, String> {
-    // `MODIFY ENTITIES OF <RootBdef> [IN LOCAL MODE] ENTITY <Alias> ...`
-    // OR `MODIFY ENTITY [IN LOCAL MODE] <Entity> ...`
+    // `MODIFY [AUGMENTING] ENTITIES OF <RootBdef> [IN LOCAL MODE] ENTITY <Alias> ...`
+    // OR `MODIFY [AUGMENTING] ENTITY [IN LOCAL MODE] <Entity> ...`
     let mut cur = 1; // skip `MODIFY`
     let mut root_bdef = None;
     let mut in_local_mode = false;
+    let mut is_augmenting = false;
+
+    if kw_at(toks, cur, "AUGMENTING") {
+        is_augmenting = true;
+        cur += 1;
+    }
 
     if kw_at(toks, cur, "ENTITIES") && kw_at(toks, cur + 1, "OF") {
         cur += 2;
@@ -121,8 +127,34 @@ pub fn lower_modify_entities(
             continue;
         }
 
+        if kw_at(toks, cur, "RELATING") && kw_at(toks, cur + 1, "TO") {
+            // `RELATING TO <entities> BY <relate_tab>` in `MODIFY AUGMENTING ENTITIES`
+            cur += 2;
+            if let Ok((_, next_c)) = parse_eml_operand_expr(toks, cur, scope) {
+                cur = next_c;
+            }
+            if kw_at(toks, cur, "BY") {
+                cur += 1;
+                if let Ok((_, next_c)) = parse_eml_operand_expr(toks, cur, scope) {
+                    cur = next_c;
+                }
+            }
+            continue;
+        }
+
         if kw_at(toks, cur, "UPDATE") {
             cur += 1;
+            let mut by_assoc = None;
+            if kw_at(toks, cur, "BY") {
+                let assoc_raw = toks
+                    .get(cur + 1)
+                    .ok_or("expected association name after UPDATE BY")?
+                    .text()
+                    .trim_start_matches('\\')
+                    .to_ascii_uppercase();
+                by_assoc = Some(assoc_raw);
+                cur += 2;
+            }
             let mut set_fields = false;
             if kw_at(toks, cur, "SET") && kw_at(toks, cur + 1, "FIELDS") {
                 set_fields = true;
@@ -135,26 +167,55 @@ pub fn lower_modify_entities(
             }
             let (rows, next_c2) = parse_eml_operand_expr(toks, cur, scope)?;
             cur = next_c2;
-            operations.push(EmlModifyOp::Update {
-                entity: current_entity.clone(),
-                fields,
-                set_fields,
-                rows,
-            });
+            if let Some(assoc) = by_assoc {
+                operations.push(EmlModifyOp::UpdateByAssoc {
+                    entity: current_entity.clone(),
+                    assoc,
+                    fields,
+                    set_fields,
+                    rows,
+                });
+            } else {
+                operations.push(EmlModifyOp::Update {
+                    entity: current_entity.clone(),
+                    fields,
+                    set_fields,
+                    rows,
+                });
+            }
             continue;
         }
 
         if kw_at(toks, cur, "DELETE") {
             cur += 1;
-            if kw_at(toks, cur, "FROM") {
+            let mut by_assoc = None;
+            if kw_at(toks, cur, "BY") {
+                let assoc_raw = toks
+                    .get(cur + 1)
+                    .ok_or("expected association name after DELETE BY")?
+                    .text()
+                    .trim_start_matches('\\')
+                    .to_ascii_uppercase();
+                by_assoc = Some(assoc_raw);
+                cur += 2;
+            }
+            if kw_at(toks, cur, "FROM") || kw_at(toks, cur, "WITH") {
                 cur += 1;
             }
             let (keys, next_c) = parse_eml_operand_expr(toks, cur, scope)?;
             cur = next_c;
-            operations.push(EmlModifyOp::Delete {
-                entity: current_entity.clone(),
-                keys,
-            });
+            if let Some(assoc) = by_assoc {
+                operations.push(EmlModifyOp::DeleteByAssoc {
+                    entity: current_entity.clone(),
+                    assoc,
+                    keys,
+                });
+            } else {
+                operations.push(EmlModifyOp::Delete {
+                    entity: current_entity.clone(),
+                    keys,
+                });
+            }
             continue;
         }
 
@@ -209,6 +270,7 @@ pub fn lower_modify_entities(
     Ok(HirEmlModify {
         root_bdef,
         in_local_mode,
+        is_augmenting,
         operations,
         mapped_target,
         failed_target,

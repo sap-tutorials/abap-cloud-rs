@@ -337,16 +337,18 @@ pub struct SqlIndicatorsSpec {
 
 #[derive(Debug, Clone)]
 pub enum SelectIntoTarget {
-    /// `INTO [CORRESPONDING FIELDS OF] TABLE @DATA(lt)` / `@FINAL(lt)` / `@lt`
+    /// `INTO [CORRESPONDING FIELDS OF] TABLE [NEW] @DATA(lt)` / `@FINAL(lt)` / `@lt`
     Table {
         place: HirPlace,
         corresponding: bool,
         appending: bool,
+        into_new: bool,
     },
-    /// `INTO [CORRESPONDING FIELDS OF] @DATA(ls)` / `@ls`
+    /// `INTO [CORRESPONDING FIELDS OF] [NEW] @DATA(ls)` / `@ls`
     WorkArea {
         place: HirPlace,
         corresponding: bool,
+        into_new: bool,
     },
     /// `INTO (@lv_a, @lv_b, ...)`
     ScalarList(Vec<HirPlace>),

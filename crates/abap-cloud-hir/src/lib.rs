@@ -49,7 +49,7 @@ pub use model::*;
 pub use rap_ir::*;
 pub use sql_ir::*;
 pub use srvd_dcl_lower::{
-    DclCompareOp, DclRoleDef, DclRule, DclValue, ServiceDefinition, ServiceExposure,
+    DclAspectDef, DclCompareOp, DclRoleDef, DclRule, DclValue, ServiceDefinition, ServiceExposure,
 };
 
 #[cfg(test)]
@@ -1699,5 +1699,93 @@ FINAL(lo_rx) = cl_abap_regex=>create_pcre( pattern = '\d+' ignore_case = abap_tr
         .expect("create_pcre sig help");
         assert_eq!(sh_rx.callable_name, "create_pcre");
         assert_eq!(sh_rx.active_parameter, 1); // `ignore_case`
+    }
+
+    #[test]
+    fn s3_wt1_format_at_control_level_blocks_and_idempotent() {
+        let raw = concat!(
+            "loop at lt_tab into data(ls).\n",
+            "at first.\n",
+            "lv_hdr = 'H'.\n",
+            "endat.\n",
+            "at new carrid.\n",
+            "lv_cnt = 0.\n",
+            "endat.\n",
+            "lv_cnt += 1.\n",
+            "at end of carrid.\n",
+            "out->write( lv_cnt ).\n",
+            "endat.\n",
+            "at last.\n",
+            "lv_ftr = 'F'.\n",
+            "endat.\n",
+            "endloop.\n",
+        );
+        let formatted = format_source("zcl_at.abap", raw);
+        let expected = concat!(
+            "LOOP AT lt_tab INTO DATA(ls).\n",
+            "  AT FIRST.\n",
+            "    lv_hdr = 'H'.\n",
+            "  ENDAT.\n",
+            "  AT NEW carrid.\n",
+            "    lv_cnt = 0.\n",
+            "  ENDAT.\n",
+            "  lv_cnt += 1.\n",
+            "  AT END OF carrid.\n",
+            "    out->write( lv_cnt ).\n",
+            "  ENDAT.\n",
+            "  AT LAST.\n",
+            "    lv_ftr = 'F'.\n",
+            "  ENDAT.\n",
+            "ENDLOOP.\n",
+        );
+        assert_eq!(formatted, expected);
+        // Verify strict formatter idempotency
+        assert_eq!(format_source("zcl_at.abap", &formatted), formatted);
+    }
+
+    #[test]
+    fn s3_wt1_dcl_define_aspect_parses_and_lowers_cleanly() {
+        let dcl = r#"
+define aspect z_user_agency as select from zuser_agency
+  with user element uname
+{
+  agency_id
+}
+where active = 'X';
+
+@MappingRole: true
+define role zi_asp_travel {
+  grant select on zi_asp_travel
+    where ( AgencyId ) = aspect z_user_agency;
+}
+"#;
+        let ws = lower_workspace(&[SourceFileInput {
+            name: "zi_asp_travel.dcls.asdcls".into(),
+            content: dcl.into(),
+        }]);
+        assert!(
+            !ws.has_errors(),
+            "unexpected diagnostics: {:?}",
+            ws.diagnostics
+        );
+        assert_eq!(ws.dcl_aspects.len(), 1);
+        let asp = &ws.dcl_aspects[0];
+        assert_eq!(asp.name, "Z_USER_AGENCY");
+        assert_eq!(asp.source_entity, "ZUSER_AGENCY");
+        assert_eq!(asp.user_element.as_deref(), Some("UNAME"));
+        assert_eq!(
+            asp.fields,
+            vec![("AGENCY_ID".to_string(), "AGENCY_ID".to_string())]
+        );
+        assert!(asp.where_rule.is_some());
+
+        assert_eq!(ws.dcl_roles.len(), 1);
+        assert_eq!(
+            ws.dcl_roles[0].rule,
+            DclRule::CustomAspect {
+                fields: vec!["AGENCYID".into()],
+                aspect_name: "Z_USER_AGENCY".into(),
+            }
+        );
     }
 }

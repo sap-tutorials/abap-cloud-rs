@@ -538,6 +538,9 @@ impl<'a> MethodSlotTable<'a> {
                 if let Some(te) = &lp.to_idx {
                     self.collect_expr(te);
                 }
+                if let Some(se) = &lp.step {
+                    self.collect_expr(se);
+                }
                 if let Some(gb) = &lp.group_by {
                     for (_, ke) in &gb.key_fields {
                         self.collect_expr(ke);
@@ -700,6 +703,14 @@ impl<'a> MethodSlotTable<'a> {
                 match selector {
                     abap_cloud_hir::DeleteSelector::Index(e)
                     | abap_cloud_hir::DeleteSelector::Where(e) => self.collect_expr(e),
+                    abap_cloud_hir::DeleteSelector::Range { from, to } => {
+                        if let Some(fe) = from {
+                            self.collect_expr(fe);
+                        }
+                        if let Some(te) = to {
+                            self.collect_expr(te);
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -945,6 +956,9 @@ impl<'a> MethodSlotTable<'a> {
                     var_name,
                     index_into,
                     table_expr,
+                    from_idx,
+                    to_idx,
+                    step,
                     where_cond,
                 } => {
                     self.alloc_slot(var_name);
@@ -952,6 +966,15 @@ impl<'a> MethodSlotTable<'a> {
                         self.alloc_slot(iv);
                     }
                     self.collect_expr(table_expr);
+                    if let Some(fe) = from_idx {
+                        self.collect_expr(fe);
+                    }
+                    if let Some(te) = to_idx {
+                        self.collect_expr(te);
+                    }
+                    if let Some(se) = step {
+                        self.collect_expr(se);
+                    }
                     if let Some(wc) = where_cond {
                         self.collect_expr(wc);
                     }
@@ -1395,10 +1418,12 @@ pub fn compile_workspace(ws: &HirWorkspace) -> CompiledProgram {
         services,
         service_order,
         dcl_roles: ws.dcl_roles.clone(),
+        dcl_aspects: ws.dcl_aspects.clone(),
         ui_metadata: ws.ui_metadata.clone(),
         extra_tables: ws.extra_tables.clone(),
         global_types: ws.global_types.clone(),
         mesh_associations: ws.mesh_associations.clone(),
+        struct_groups: ws.struct_groups.clone(),
     }
 }
 
@@ -2140,9 +2165,15 @@ impl<'s, 'a> ChunkBuilder<'s, 'a> {
             HirForClause::InTable {
                 var_name,
                 index_into,
+                from_idx,
+                to_idx,
+                step,
                 ..
             } => {
-                self.slots.get(var_name).is_some()
+                from_idx.is_none()
+                    && to_idx.is_none()
+                    && step.is_none()
+                    && self.slots.get(var_name).is_some()
                     && index_into
                         .as_deref()
                         .is_none_or(|iv| self.slots.get(iv).is_some())
@@ -2172,6 +2203,7 @@ impl<'s, 'a> ChunkBuilder<'s, 'a> {
                 index_into,
                 table_expr,
                 where_cond,
+                ..
             } => {
                 let row_slot = self.slots.get(var_name).unwrap();
                 let index_into_slot = index_into.as_deref().and_then(|iv| self.slots.get(iv));

@@ -83,6 +83,7 @@ pub enum SyntaxKind {
     NotExpr,
     LogicalExpr,
     ComparisonExpr,
+    AspectDef,
 
     #[doc(hidden)]
     __Last,
@@ -113,6 +114,7 @@ impl SyntaxKind {
                 | Self::BehaviorDef
                 | Self::ServiceDef
                 | Self::RoleDef
+                | Self::AspectDef
         )
     }
 }
@@ -204,6 +206,7 @@ const fn kind_from_u16(v: u16) -> SyntaxKind {
         65 => SyntaxKind::NotExpr,
         66 => SyntaxKind::LogicalExpr,
         67 => SyntaxKind::ComparisonExpr,
+        68 => SyntaxKind::AspectDef,
         _ => SyntaxKind::UnknownToken,
     }
 }

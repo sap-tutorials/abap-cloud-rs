@@ -11946,4 +11946,662 @@ ENDCLASS.
             ]
         );
     }
+
+    #[test]
+    fn s3_wt1_loop_at_and_for_in_step_positive_negative_and_zero_exception() {
+        let code = r#"
+CLASS zcl_s3_step DEFINITION PUBLIC FINAL CREATE PUBLIC.
+  PUBLIC SECTION.
+    INTERFACES if_oo_adt_classrun.
+ENDCLASS.
+CLASS zcl_s3_step IMPLEMENTATION.
+  METHOD if_oo_adt_classrun~main.
+    TYPES tt_int TYPE STANDARD TABLE OF i WITH EMPTY KEY.
+    DATA(lt) = VALUE tt_int( ( 10 ) ( 20 ) ( 30 ) ( 40 ) ( 50 ) ).
+
+    " 1. LOOP AT ... STEP 2 (positive stride)
+    DATA lv_pos TYPE string.
+    LOOP AT lt INTO DATA(lv_v) STEP 2.
+      lv_pos &&= |{ sy-tabix }:{ lv_v },|.
+    ENDLOOP.
+
+    " 2. LOOP AT ... STEP -1 (reverse traversal, default FROM = len, TO = 1)
+    DATA lv_rev TYPE string.
+    LOOP AT lt INTO lv_v STEP -1.
+      lv_rev &&= |{ sy-tabix }:{ lv_v },|.
+    ENDLOOP.
+
+    " 3. LOOP AT ... FROM 4 TO 2 STEP -1
+    DATA lv_sub TYPE string.
+    LOOP AT lt INTO lv_v FROM 4 TO 2 STEP -1.
+      lv_sub &&= |{ lv_v },|.
+    ENDLOOP.
+
+    " 4. LOOP AT ... STEP 0 raises CX_SY_ITAB_DYN_LOOP
+    DATA lv_caught_loop TYPE string VALUE 'NO'.
+    DATA(lv_zero) = 0.
+    TRY.
+        LOOP AT lt INTO lv_v STEP lv_zero.
+        ENDLOOP.
+      CATCH cx_sy_itab_dyn_loop.
+        lv_caught_loop = 'YES'.
+    ENDTRY.
+
+    " 5. FOR ... IN <itab> STEP -1 and STEP 2 with INDEX INTO
+    DATA(lt_rev) = VALUE tt_int( FOR x IN lt STEP -1 ( x ) ).
+    DATA(lt_stride) = VALUE string_table( FOR x IN lt STEP 2 INDEX INTO idx ( |{ idx }={ x }| ) ).
+    DATA(lv_red) = REDUCE i( INIT s = 0 FOR x IN lt FROM 5 TO 1 STEP -2 NEXT s = s + x ).
+
+    " 6. FOR ... IN <itab> STEP 0 raises CX_SY_ITAB_DYN_LOOP
+    DATA lv_caught_for TYPE string VALUE 'NO'.
+    TRY.
+        DATA(lt_bad) = VALUE tt_int( FOR x IN lt STEP lv_zero ( x ) ).
+      CATCH cx_sy_itab_dyn_loop.
+        lv_caught_for = 'YES'.
+    ENDTRY.
+
+    out->write( |pos={ lv_pos } rev={ lv_rev } sub={ lv_sub } loop0={ lv_caught_loop } for_rev={ lt_rev[ 1 ] }-{ lt_rev[ 5 ] } stride={ concat_lines_of( table = lt_stride sep = ',' ) } red={ lv_red } for0={ lv_caught_for }| ).
+  ENDMETHOD.
+ENDCLASS.
+"#;
+        let (_, res) = run_wt1_adt("zcl_s3_step.clas.abap", code);
+        assert!(
+            res.runtime_error.is_none(),
+            "unexpected runtime error: {:?}",
+            res.runtime_error
+        );
+        assert_eq!(
+            res.console.plain_text(),
+            "pos=1:10,3:30,5:50, rev=5:50,4:40,3:30,2:20,1:10, sub=40,30,20, loop0=YES for_rev=50-10 stride=1=10,3=30,5=50 red=90 for0=YES"
+        );
+    }
+
+    #[test]
+    fn s3_wt1_methods_preferred_parameter_positional_binding_and_visibility() {
+        let code = r#"
+CLASS zcl_s3_pref DEFINITION PUBLIC FINAL CREATE PUBLIC.
+  PUBLIC SECTION.
+    INTERFACES if_oo_adt_classrun.
+    METHODS format_msg
+      IMPORTING iv_prefix TYPE string DEFAULT 'Hello'
+                iv_target TYPE string OPTIONAL
+                iv_suffix TYPE string DEFAULT '!'
+      PREFERRED PARAMETER iv_target
+      RETURNING VALUE(rv_out) TYPE string.
+    METHODS scale_val
+      IMPORTING iv_factor TYPE i DEFAULT 2
+                iv_base   TYPE i
+      PREFERRED PARAMETER iv_base
+      RETURNING VALUE(rv_res) TYPE i.
+ENDCLASS.
+CLASS zcl_s3_pref IMPLEMENTATION.
+  METHOD format_msg.
+    rv_out = |{ iv_prefix } { iv_target }{ iv_suffix }|.
+  ENDMETHOD.
+  METHOD scale_val.
+    rv_res = iv_base * iv_factor.
+  ENDMETHOD.
+  METHOD if_oo_adt_classrun~main.
+    DATA(lv_a) = format_msg( 'ABAP' ).
+    DATA(lv_b) = format_msg( iv_prefix = 'Hi' iv_target = 'Cloud' iv_suffix = '?' ).
+    DATA(lv_c) = scale_val( 21 ).
+    out->write( |a={ lv_a }| ).
+    out->write( |b={ lv_b }| ).
+    out->write( |c={ lv_c }| ).
+  ENDMETHOD.
+ENDCLASS.
+"#;
+        let (_, res) = run_wt1_adt("zcl_s3_pref.clas.abap", code);
+        assert!(
+            res.runtime_error.is_none(),
+            "unexpected runtime error: {:?}",
+            res.runtime_error
+        );
+        assert_eq!(res.console.plain_text(), "a=Hello ABAP!\nb=Hi Cloud?\nc=42");
+    }
+
+    #[test]
+    fn s3_wt1_include_type_as_group_renaming_with_suffix_and_boxed() {
+        let code = r#"
+CLASS zcl_s3_inc DEFINITION PUBLIC FINAL CREATE PUBLIC.
+  PUBLIC SECTION.
+    INTERFACES if_oo_adt_classrun.
+    TYPES: BEGIN OF ty_addr,
+             city TYPE string,
+             zip  TYPE string,
+           END OF ty_addr.
+    TYPES: BEGIN OF ty_person,
+             name TYPE string.
+             INCLUDE TYPE ty_addr AS home RENAMING WITH SUFFIX _home.
+             INCLUDE TYPE ty_addr RENAMING WITH SUFFIX _work AS work.
+    TYPES:   backup TYPE ty_addr BOXED,
+           END OF ty_person.
+ENDCLASS.
+CLASS zcl_s3_inc IMPLEMENTATION.
+  METHOD if_oo_adt_classrun~main.
+    DATA ls_p TYPE ty_person.
+    ls_p-name = 'Ada'.
+    " Flat suffixed write -> visible via group access
+    ls_p-city_home = 'Walldorf'.
+    " Group sub-field write -> visible via flat suffixed field
+    ls_p-home-zip = '69190'.
+    " Whole-group assignment -> populates flat suffixed fields
+    ls_p-work = VALUE ty_addr( city = 'Berlin' zip = '10115' ).
+    " Whole-group read -> returns typed sub-structure
+    DATA(ls_h) = ls_p-home.
+    " BOXED component access
+    ls_p-backup-city = 'Munich'.
+    " VALUE constructor with group alias
+    DATA(ls_p2) = VALUE ty_person(
+      name = 'Bob'
+      home = VALUE #( city = 'Hamburg' zip = '20095' )
+      work-city = 'Cologne'
+    ).
+    out->write( |h={ ls_p-home-city }/{ ls_p-zip_home } w={ ls_p-city_work }/{ ls_p-work-zip } copy={ ls_h-city } box={ ls_p-backup-city } v2={ ls_p2-city_home }/{ ls_p2-city_work }| ).
+  ENDMETHOD.
+ENDCLASS.
+"#;
+        let (_, res) = run_wt1_adt("zcl_s3_inc.clas.abap", code);
+        assert!(
+            res.runtime_error.is_none(),
+            "unexpected runtime error: {:?}",
+            res.runtime_error
+        );
+        assert_eq!(
+            res.console.plain_text(),
+            "h=Walldorf/69190 w=Berlin/10115 copy=Walldorf box=Munich v2=Hamburg/Cologne"
+        );
+    }
+
+    #[test]
+    fn s3_wt1_delete_itab_from_to_range_variants() {
+        let code = r#"
+CLASS zcl_s3_del DEFINITION PUBLIC FINAL CREATE PUBLIC.
+  PUBLIC SECTION.
+    INTERFACES if_oo_adt_classrun.
+ENDCLASS.
+CLASS zcl_s3_del IMPLEMENTATION.
+  METHOD if_oo_adt_classrun~main.
+    " 1. DELETE FROM i1 TO i2
+    DATA(lt1) = VALUE string_table( ( `a` ) ( `b` ) ( `c` ) ( `d` ) ( `e` ) ).
+    DELETE lt1 FROM 2 TO 4.
+    DATA(lv_rc1) = sy-subrc.
+
+    " 2. DELETE FROM i1 (alone: deletes i1..=len, literal & variable)
+    DATA(lt2) = VALUE string_table( ( `a` ) ( `b` ) ( `c` ) ( `d` ) ).
+    DELETE lt2 FROM 3.
+    DATA(lt2b) = VALUE string_table( ( `a` ) ( `b` ) ( `c` ) ( `d` ) ).
+    DATA(lv_from) = 2.
+    DELETE lt2b FROM lv_from.
+
+    " 3. DELETE TO i2 (alone: deletes 1..=i2)
+    DATA(lt3) = VALUE string_table( ( `a` ) ( `b` ) ( `c` ) ( `d` ) ).
+    DELETE lt3 TO 2.
+
+    " 4. Out-of-bounds DELETE FROM 99 sets sy-subrc = 4
+    DELETE lt3 FROM 99.
+    DATA(lv_rc4) = sy-subrc.
+
+    out->write( |r1={ concat_lines_of( table = lt1 sep = ',' ) }({ lv_rc1 }) r2={ concat_lines_of( table = lt2 sep = ',' ) } r2b={ concat_lines_of( table = lt2b sep = ',' ) } r3={ concat_lines_of( table = lt3 sep = ',' ) } rc4={ lv_rc4 }| ).
+  ENDMETHOD.
+ENDCLASS.
+"#;
+        let (_, res) = run_wt1_adt("zcl_s3_del.clas.abap", code);
+        assert!(
+            res.runtime_error.is_none(),
+            "unexpected runtime error: {:?}",
+            res.runtime_error
+        );
+        assert_eq!(
+            res.console.plain_text(),
+            "r1=a,e(0) r2=a,b r2b=a r3=c,d rc4=4"
+        );
+    }
+
+    #[test]
+    fn s3_wt1_select_into_new_and_into_table_new_data_ref() {
+        let code = r#"
+CLASS zcl_s3_sel_new DEFINITION PUBLIC FINAL CREATE PUBLIC.
+  PUBLIC SECTION.
+    INTERFACES if_oo_adt_classrun.
+ENDCLASS.
+CLASS zcl_s3_sel_new IMPLEMENTATION.
+  METHOD if_oo_adt_classrun~main.
+    SELECT SINGLE carrier_id, name
+      FROM /dmo/carrier
+      WHERE carrier_id = 'LH'
+      INTO NEW @DATA(lr_lh).
+
+    SELECT carrier_id, name
+      FROM /dmo/carrier
+      WHERE carrier_id IN ( 'AA', 'LH' )
+      ORDER BY carrier_id
+      INTO TABLE NEW @DATA(lr_tab).
+
+    SELECT SINGLE carrier_id
+      FROM /dmo/carrier
+      WHERE carrier_id = 'ZZZ'
+      INTO NEW @DATA(lr_miss).
+    DATA(lv_miss_rc) = sy-subrc.
+
+    DATA(lv_lh_bound) = xsdbool( lr_lh IS BOUND ).
+    DATA(lv_miss_bound) = xsdbool( lr_miss IS BOUND ).
+    DATA(lv_cnt) = lines( lr_tab->* ).
+
+    DATA lv_ids TYPE string.
+    LOOP AT lr_tab->* INTO DATA(ls_c).
+      lv_ids &&= |{ ls_c-carrier_id },|.
+    ENDLOOP.
+
+    out->write( |lh={ lv_lh_bound }:{ lr_lh->carrier_id } tab={ lv_cnt }:{ lv_ids } miss={ lv_miss_bound }:{ lv_miss_rc }| ).
+  ENDMETHOD.
+ENDCLASS.
+"#;
+        let (_, res) = run_wt1_adt("zcl_s3_sel_new.clas.abap", code);
+        assert!(
+            res.runtime_error.is_none(),
+            "unexpected runtime error: {:?}",
+            res.runtime_error
+        );
+        assert_eq!(res.console.plain_text(), "lh=X:LH tab=2:AA,LH, miss=:4");
+    }
+
+    #[test]
+    fn s3_wt1_rap_projection_augmenting_entity_create_and_update() {
+        let base_cds = r#"
+@AccessControl.authorizationCheck: #NOT_REQUIRED
+define root view entity ZI_S3_TRAVEL
+  as select from /dmo/travel
+{
+  key travel_id   as TravelId,
+      agency_id   as AgencyId,
+      description as Description
+}
+"#;
+        let base_bdef = r#"
+managed implementation in class zbp_i_s3_travel unique;
+strict ( 2 );
+define behavior for ZI_S3_TRAVEL alias Travel
+persistent table /dmo/travel
+lock master
+authorization master ( global )
+{
+  create;
+  update;
+  delete;
+  mapping for /dmo/travel
+  {
+    TravelId = travel_id;
+    AgencyId = agency_id;
+    Description = description;
+  }
+}
+"#;
+        let proj_cds = r#"
+@AccessControl.authorizationCheck: #NOT_REQUIRED
+define root view entity ZC_S3_TRAVEL
+  provider contract transactional_query
+  as projection on ZI_S3_TRAVEL
+{
+  key TravelId,
+      AgencyId,
+      Description
+}
+"#;
+        let proj_bdef = r#"
+projection;
+strict ( 2 );
+implementation in class zbp_c_s3_travel unique;
+define behavior for ZC_S3_TRAVEL alias Travel
+{
+  use create ( augment );
+  use update ( augment );
+  use delete;
+}
+"#;
+        let proj_handler = r#"
+CLASS zbp_c_s3_travel DEFINITION PUBLIC ABSTRACT FINAL FOR BEHAVIOR OF zc_s3_travel.
+ENDCLASS.
+CLASS zbp_c_s3_travel IMPLEMENTATION.
+ENDCLASS.
+CLASS lhc_proj_travel DEFINITION INHERITING FROM cl_abap_behavior_handler.
+  PRIVATE SECTION.
+    METHODS augment_create FOR MODIFY
+      IMPORTING entities FOR CREATE Travel.
+    METHODS augment_update FOR AUGMENT
+      IMPORTING entities FOR UPDATE Travel.
+ENDCLASS.
+CLASS lhc_proj_travel IMPLEMENTATION.
+  METHOD augment_create.
+    DATA lt_aug TYPE TABLE FOR CREATE zi_s3_travel.
+    LOOP AT entities INTO DATA(ls_e).
+      APPEND VALUE #( %cid = ls_e-%cid
+                      Description = |AUG-CREATE:{ ls_e-AgencyId }| ) TO lt_aug.
+    ENDLOOP.
+    MODIFY AUGMENTING ENTITIES OF zi_s3_travel
+      ENTITY Travel
+        CREATE FIELDS ( Description ) WITH lt_aug.
+  ENDMETHOD.
+  METHOD augment_update.
+    DATA lt_upd TYPE TABLE FOR UPDATE zi_s3_travel.
+    LOOP AT entities INTO DATA(ls_e).
+      APPEND VALUE #( TravelId = ls_e-TravelId
+                      Description = |AUG-UPD:{ ls_e-Description }| ) TO lt_upd.
+    ENDLOOP.
+    MODIFY AUGMENTING ENTITY zi_s3_travel
+      UPDATE FIELDS ( Description ) WITH lt_upd.
+  ENDMETHOD.
+ENDCLASS.
+"#;
+        let runner = r#"
+CLASS zcl_s3_aug_run DEFINITION PUBLIC FINAL CREATE PUBLIC.
+  PUBLIC SECTION.
+    INTERFACES if_oo_adt_classrun.
+ENDCLASS.
+CLASS zcl_s3_aug_run IMPLEMENTATION.
+  METHOD if_oo_adt_classrun~main.
+    MODIFY ENTITIES OF zc_s3_travel
+      ENTITY Travel
+        CREATE FIELDS ( TravelId AgencyId )
+        WITH VALUE #( ( %cid = 'c1' TravelId = '00009001' AgencyId = '070001' ) )
+      FAILED DATA(ls_f1).
+    COMMIT ENTITIES.
+
+    SELECT SINGLE description FROM /dmo/travel WHERE travel_id = '00009001' INTO @DATA(lv_d1).
+
+    MODIFY ENTITIES OF zc_s3_travel
+      ENTITY Travel
+        UPDATE FIELDS ( Description )
+        WITH VALUE #( ( TravelId = '00009001' Description = 'Manual' ) )
+      FAILED DATA(ls_f2).
+    COMMIT ENTITIES.
+
+    SELECT SINGLE description FROM /dmo/travel WHERE travel_id = '00009001' INTO @DATA(lv_d2).
+    out->write( |c={ lv_d1 } u={ lv_d2 }| ).
+  ENDMETHOD.
+ENDCLASS.
+"#;
+        let files = vec![
+            SourceFileInput {
+                name: "zi_s3_travel.ddls.asddls".into(),
+                content: base_cds.into(),
+            },
+            SourceFileInput {
+                name: "zi_s3_travel.bdef.asbdef".into(),
+                content: base_bdef.into(),
+            },
+            SourceFileInput {
+                name: "zc_s3_travel.ddls.asddls".into(),
+                content: proj_cds.into(),
+            },
+            SourceFileInput {
+                name: "zc_s3_travel.bdef.asbdef".into(),
+                content: proj_bdef.into(),
+            },
+            SourceFileInput {
+                name: "zbp_c_s3_travel.clas.abap".into(),
+                content: proj_handler.into(),
+            },
+            SourceFileInput {
+                name: "zcl_s3_aug_run.clas.abap".into(),
+                content: runner.into(),
+            },
+        ];
+        let (ws, res) = run_sources(&files, VmConfig::default(), false);
+        assert!(
+            !ws.has_errors(),
+            "unexpected HIR diagnostics: {:?}",
+            ws.diagnostics
+        );
+        let res = res.expect("expected execution result");
+        assert!(
+            res.runtime_error.is_none(),
+            "unexpected runtime error: {:?}",
+            res.runtime_error
+        );
+        assert_eq!(
+            res.console.plain_text(),
+            "c=AUG-CREATE:070001 u=AUG-UPD:Manual"
+        );
+    }
+
+    #[test]
+    fn s3_wt1_rap_modify_entities_update_and_delete_by_assoc() {
+        let travel_cds = r#"
+@AccessControl.authorizationCheck: #NOT_REQUIRED
+define root view entity ZI_S3_TRV
+  as select from /dmo/travel
+  composition [0..*] of ZI_S3_BKG as _Booking
+{
+  key travel_id   as TravelId,
+      agency_id   as AgencyId,
+      description as Description,
+      _Booking
+}
+"#;
+        let booking_cds = r#"
+@AccessControl.authorizationCheck: #NOT_REQUIRED
+define view entity ZI_S3_BKG
+  as select from /dmo/booking
+  association to parent ZI_S3_TRV as _Travel on $projection.TravelId = _Travel.TravelId
+{
+  key travel_id    as TravelId,
+  key booking_id   as BookingId,
+      carrier_id   as CarrierId,
+      flight_price as FlightPrice,
+      _Travel
+}
+"#;
+        let bdef = r#"
+managed implementation in class zbp_i_s3_trv unique;
+strict ( 2 );
+define behavior for ZI_S3_TRV alias Travel
+persistent table /dmo/travel
+lock master
+authorization master ( global )
+{
+  create;
+  update;
+  delete;
+  association _Booking { create; }
+  mapping for /dmo/travel
+  {
+    TravelId = travel_id;
+    AgencyId = agency_id;
+    Description = description;
+  }
+}
+define behavior for ZI_S3_BKG alias Booking
+persistent table /dmo/booking
+lock dependent by _Travel
+authorization dependent by _Travel
+{
+  update;
+  delete;
+  association _Travel;
+  mapping for /dmo/booking
+  {
+    TravelId = travel_id;
+    BookingId = booking_id;
+    CarrierId = carrier_id;
+    FlightPrice = flight_price;
+  }
+}
+"#;
+        let runner = r#"
+CLASS zcl_s3_assoc_mod DEFINITION PUBLIC FINAL CREATE PUBLIC.
+  PUBLIC SECTION.
+    INTERFACES if_oo_adt_classrun.
+ENDCLASS.
+CLASS zcl_s3_assoc_mod IMPLEMENTATION.
+  METHOD if_oo_adt_classrun~main.
+    " Create Travel + 2 Bookings via CREATE BY \_Booking
+    MODIFY ENTITIES OF zi_s3_trv
+      ENTITY Travel
+        CREATE FIELDS ( TravelId AgencyId Description )
+        WITH VALUE #( ( %cid = 't1' TravelId = '00009100' AgencyId = '070001' Description = 'Assoc Test' ) )
+        CREATE BY \_Booking
+        FIELDS ( BookingId CarrierId FlightPrice )
+        WITH VALUE #( ( %cid_ref = 't1'
+                        %target = VALUE #( ( %cid = 'b1' BookingId = '0001' CarrierId = 'LH' FlightPrice = 400 )
+                                           ( %cid = 'b2' BookingId = '0002' CarrierId = 'AA' FlightPrice = 500 ) ) ) ).
+    COMMIT ENTITIES.
+
+    " Update child booking via UPDATE BY \_Booking
+    MODIFY ENTITIES OF zi_s3_trv
+      ENTITY Travel
+        UPDATE BY \_Booking
+        FIELDS ( FlightPrice )
+        WITH VALUE #( ( TravelId = '00009100' BookingId = '0001' FlightPrice = 999 ) ).
+    COMMIT ENTITIES.
+
+    SELECT SINGLE flight_price FROM /dmo/booking
+      WHERE travel_id = '00009100' AND booking_id = '0001'
+      INTO @DATA(lv_p1).
+
+    " Delete second booking via DELETE BY \_Booking
+    MODIFY ENTITIES OF zi_s3_trv
+      ENTITY Travel
+        DELETE BY \_Booking
+        FROM VALUE #( ( TravelId = '00009100' BookingId = '0002' ) ).
+    COMMIT ENTITIES.
+
+    SELECT COUNT( * ) FROM /dmo/booking WHERE travel_id = '00009100' INTO @DATA(lv_cnt).
+    out->write( |p1={ lv_p1 } cnt={ lv_cnt }| ).
+  ENDMETHOD.
+ENDCLASS.
+"#;
+        let files = vec![
+            SourceFileInput {
+                name: "zi_s3_trv.ddls.asddls".into(),
+                content: travel_cds.into(),
+            },
+            SourceFileInput {
+                name: "zi_s3_bkg.ddls.asddls".into(),
+                content: booking_cds.into(),
+            },
+            SourceFileInput {
+                name: "zi_s3_trv.bdef.asbdef".into(),
+                content: bdef.into(),
+            },
+            SourceFileInput {
+                name: "zcl_s3_assoc_mod.clas.abap".into(),
+                content: runner.into(),
+            },
+        ];
+        let (ws, res) = run_sources(&files, VmConfig::default(), false);
+        assert!(
+            !ws.has_errors(),
+            "unexpected HIR diagnostics: {:?}",
+            ws.diagnostics
+        );
+        let res = res.expect("expected execution result");
+        assert!(
+            res.runtime_error.is_none(),
+            "unexpected runtime error: {:?}",
+            res.runtime_error
+        );
+        assert_eq!(res.console.plain_text(), "p1=999.00 cnt=1");
+    }
+
+    #[test]
+    fn s3_wt1_dcl_define_aspect_enforces_row_level_authorization() {
+        let auth_tab = r#"
+@EndUserText.label : 'User Agency Auth'
+@AbapCatalog.tableCategory : #TRANSPARENT
+define table zuser_agency {
+  key uname     : syuname not null;
+  key agency_id : /dmo/agency_id not null;
+  active        : abap_bool;
+}
+"#;
+        let cds = r#"
+@AccessControl.authorizationCheck: #CHECK
+define view entity ZI_S3_ASP_TRAVEL
+  as select from /dmo/travel
+{
+  key travel_id as TravelId,
+      agency_id as AgencyId
+}
+"#;
+        let dcl = r#"
+define aspect z_user_agency as select from zuser_agency
+  with user element uname
+{
+  agency_id
+}
+where active = 'X';
+
+@MappingRole: true
+define role zi_s3_asp_travel {
+  grant select on zi_s3_asp_travel
+    where ( AgencyId ) = aspect z_user_agency;
+}
+"#;
+        let runner = r#"
+CLASS zcl_s3_dcl_asp DEFINITION PUBLIC FINAL CREATE PUBLIC.
+  PUBLIC SECTION.
+    INTERFACES if_oo_adt_classrun.
+ENDCLASS.
+CLASS zcl_s3_dcl_asp IMPLEMENTATION.
+  METHOD if_oo_adt_classrun~main.
+    " Before granting any aspect rows -> 0 rows visible
+    SELECT * FROM zi_s3_asp_travel INTO TABLE @DATA(lt_before).
+
+    " Insert active grant for current user on agency 070001, inactive grant on 070002, and other user grant on 070003
+    DATA lt_auth TYPE STANDARD TABLE OF zuser_agency WITH EMPTY KEY.
+    lt_auth = VALUE #(
+      ( uname = sy-uname agency_id = '070001' active = abap_true )
+      ( uname = sy-uname agency_id = '070002' active = abap_false )
+      ( uname = 'OTHERUSER' agency_id = '070003' active = abap_true )
+    ).
+    INSERT zuser_agency FROM TABLE @lt_auth.
+
+    SELECT * FROM zi_s3_asp_travel INTO TABLE @DATA(lt_after).
+    DATA(lv_all_match) = abap_true.
+    LOOP AT lt_after INTO DATA(ls_t).
+      IF ls_t-AgencyId <> '070001'.
+        lv_all_match = abap_false.
+      ENDIF.
+    ENDLOOP.
+
+    out->write( |before={ lines( lt_before ) } after_gt0={ xsdbool( lines( lt_after ) > 0 ) } only_070001={ lv_all_match }| ).
+  ENDMETHOD.
+ENDCLASS.
+"#;
+        let files = vec![
+            SourceFileInput {
+                name: "zuser_agency.tabl.acds".into(),
+                content: auth_tab.into(),
+            },
+            SourceFileInput {
+                name: "zi_s3_asp_travel.ddls.asddls".into(),
+                content: cds.into(),
+            },
+            SourceFileInput {
+                name: "zi_s3_asp_travel.dcls.asdcls".into(),
+                content: dcl.into(),
+            },
+            SourceFileInput {
+                name: "zcl_s3_dcl_asp.clas.abap".into(),
+                content: runner.into(),
+            },
+        ];
+        let (ws, res) = run_sources(&files, VmConfig::default(), false);
+        assert!(
+            !ws.has_errors(),
+            "unexpected HIR diagnostics: {:?}",
+            ws.diagnostics
+        );
+        let res = res.expect("expected execution result");
+        assert!(
+            res.runtime_error.is_none(),
+            "unexpected runtime error: {:?}",
+            res.runtime_error
+        );
+        assert_eq!(
+            res.console.plain_text(),
+            "before=0 after_gt0=X only_070001=X"
+        );
+    }
 }
