@@ -435,6 +435,7 @@ impl<'a> SqlBuilder<'a> {
                 JoinKind::Inner => " INNER JOIN ",
                 JoinKind::LeftOuter => " LEFT OUTER JOIN ",
                 JoinKind::RightOuter => " RIGHT OUTER JOIN ",
+                JoinKind::FullOuter => " FULL OUTER JOIN ",
                 JoinKind::Cross => " CROSS JOIN ",
             };
             self.out.push_str(kw);
@@ -562,6 +563,14 @@ impl<'a> SqlBuilder<'a> {
             SqlCond::True => {
                 self.out.push_str("1 = 1");
                 Ok(())
+            }
+            SqlCond::PathFilter { cond, .. } => {
+                if let Some(inner) = cond {
+                    self.emit_cond(inner)
+                } else {
+                    self.out.push_str("1 = 1");
+                    Ok(())
+                }
             }
             SqlCond::Compare { op, lhs, rhs } => {
                 self.emit_expr(lhs)?;
@@ -693,16 +702,194 @@ impl<'a> SqlBuilder<'a> {
                 self.out.push(')');
                 Ok(())
             }
-            SqlCond::InRangeTable { .. } => {
-                Err("ABAP IN @range_table requires range expansion before SQL pushdown".into())
+            SqlCond::InRangeTable {
+                expr,
+                host_table,
+                negated,
+            } => self.emit_in_range_table(expr, host_table, *negated),
+        }
+    }
+
+    fn emit_in_range_table(
+        &mut self,
+        expr: &SqlExpr,
+        host_table: &HirExpr,
+        negated: bool,
+    ) -> Result<(), String> {
+        let key = host_expr_key(host_table)?;
+        let Some(val) = self.host_values.get(&key) else {
+            return Err(format!(
+                "Unbound ABAP range table `@{key}` for SQL pushdown"
+            ));
+        };
+        let AbapValue::Table(rc_tab) = val else {
+            return Err(format!(
+                "Host variable `@{key}` must be a RANGE internal table for SQL pushdown"
+            ));
+        };
+        if rc_tab.is_empty() {
+            if negated {
+                self.out.push_str("1 = 0");
+            } else {
+                self.out.push_str("1 = 1");
+            }
+            return Ok(());
+        }
+
+        let mut includes: Vec<(String, AbapValue, AbapValue)> = Vec::new();
+        let mut excludes: Vec<(String, AbapValue, AbapValue)> = Vec::new();
+        for row in &rc_tab.rows {
+            let sign = row.field("SIGN").map_or_else(
+                || "I".to_string(),
+                |v| v.to_abap_string().trim().to_ascii_uppercase(),
+            );
+            let opt = row.field("OPTION").map_or_else(
+                || "EQ".to_string(),
+                |v| v.to_abap_string().trim().to_ascii_uppercase(),
+            );
+            let low = row
+                .field("LOW")
+                .cloned()
+                .unwrap_or_else(|| AbapValue::Str(std::rc::Rc::from("")));
+            let high = row
+                .field("HIGH")
+                .cloned()
+                .unwrap_or_else(|| AbapValue::Str(std::rc::Rc::from("")));
+            if sign == "E" {
+                excludes.push((opt, low, high));
+            } else {
+                includes.push((opt, low, high));
             }
         }
+
+        if negated {
+            self.out.push_str("NOT (");
+        }
+        let has_both = !includes.is_empty() && !excludes.is_empty();
+        if has_both {
+            self.out.push('(');
+        }
+        if !includes.is_empty() {
+            self.out.push('(');
+            for (i, (opt, low, high)) in includes.iter().enumerate() {
+                if i > 0 {
+                    self.out.push_str(" OR ");
+                }
+                self.emit_range_predicate(expr, opt, low, high)?;
+            }
+            self.out.push(')');
+        }
+        if has_both {
+            self.out.push_str(" AND ");
+        }
+        if !excludes.is_empty() {
+            self.out.push('(');
+            for (i, (opt, low, high)) in excludes.iter().enumerate() {
+                if i > 0 {
+                    self.out.push_str(" AND ");
+                }
+                self.out.push_str("NOT (");
+                self.emit_range_predicate(expr, opt, low, high)?;
+                self.out.push(')');
+            }
+            self.out.push(')');
+        }
+        if has_both {
+            self.out.push(')');
+        }
+        if negated {
+            self.out.push(')');
+        }
+        Ok(())
+    }
+
+    fn emit_range_predicate(
+        &mut self,
+        expr: &SqlExpr,
+        opt: &str,
+        low: &AbapValue,
+        high: &AbapValue,
+    ) -> Result<(), String> {
+        match opt {
+            "" | "EQ" => {
+                self.emit_expr(expr)?;
+                self.out.push_str(" = ");
+                self.push_abap_param(low);
+            }
+            "NE" => {
+                self.emit_expr(expr)?;
+                self.out.push_str(" <> ");
+                self.push_abap_param(low);
+            }
+            "LT" => {
+                self.emit_expr(expr)?;
+                self.out.push_str(" < ");
+                self.push_abap_param(low);
+            }
+            "LE" => {
+                self.emit_expr(expr)?;
+                self.out.push_str(" <= ");
+                self.push_abap_param(low);
+            }
+            "GT" => {
+                self.emit_expr(expr)?;
+                self.out.push_str(" > ");
+                self.push_abap_param(low);
+            }
+            "GE" => {
+                self.emit_expr(expr)?;
+                self.out.push_str(" >= ");
+                self.push_abap_param(low);
+            }
+            "BT" => {
+                self.out.push('(');
+                self.emit_expr(expr)?;
+                self.out.push_str(" BETWEEN ");
+                self.push_abap_param(low);
+                self.out.push_str(" AND ");
+                self.push_abap_param(high);
+                self.out.push(')');
+            }
+            "NB" => {
+                self.out.push('(');
+                self.emit_expr(expr)?;
+                self.out.push_str(" NOT BETWEEN ");
+                self.push_abap_param(low);
+                self.out.push_str(" AND ");
+                self.push_abap_param(high);
+                self.out.push(')');
+            }
+            "CP" => {
+                let pat = abap_cp_to_sql_like(&low.to_abap_string());
+                self.emit_expr(expr)?;
+                self.out.push_str(" LIKE ");
+                self.push_param(SqlParam::Text(pat));
+                self.out.push_str(" ESCAPE '\\'");
+            }
+            "NP" => {
+                let pat = abap_cp_to_sql_like(&low.to_abap_string());
+                self.emit_expr(expr)?;
+                self.out.push_str(" NOT LIKE ");
+                self.push_param(SqlParam::Text(pat));
+                self.out.push_str(" ESCAPE '\\'");
+            }
+            other => {
+                return Err(format!(
+                    "Unsupported ABAP range table OPTION `{other}` for SQL pushdown"
+                ));
+            }
+        }
+        Ok(())
     }
 
     fn emit_expr(&mut self, expr: &SqlExpr) -> Result<(), String> {
         match expr {
             SqlExpr::Literal(v) => {
                 self.push_abap_param(v);
+                Ok(())
+            }
+            SqlExpr::Null => {
+                self.out.push_str("NULL");
                 Ok(())
             }
             SqlExpr::ColumnPath { segments } => {
@@ -731,9 +918,12 @@ impl<'a> SqlBuilder<'a> {
                 }
             }
             SqlExpr::SessionVar(sv) => {
-                let key = format!("$SESSION.{}", sv.to_ascii_uppercase());
+                let sv_up = sv.to_ascii_uppercase();
+                let key = format!("$SESSION.{sv_up}");
                 if let Some(val) = self.host_values.get(&key) {
                     self.push_abap_param(val);
+                } else if sv_up == "USER_TIMEZONE" {
+                    self.push_param(SqlParam::Text("UTC".into()));
                 } else {
                     self.push_param(SqlParam::Text(String::new()));
                 }
@@ -832,6 +1022,15 @@ impl<'a> SqlBuilder<'a> {
                     }
                     return Ok(());
                 }
+                if fn_up == "DATS_ADD_DAYS" && args.len() >= 2 {
+                    return self.emit_dats_add_days(&args[0], &args[1]);
+                }
+                if fn_up == "DATS_DAYS_BETWEEN" && args.len() >= 2 {
+                    return self.emit_dats_days_between(&args[0], &args[1]);
+                }
+                if fn_up == "DATS_ADD_MONTHS" && args.len() >= 2 {
+                    return self.emit_dats_add_months(&args[0], &args[1]);
+                }
                 let mapped = match fn_up.as_str() {
                     "SUBSTRING" if self.dialect == SqlDialect::Sqlite => "SUBSTR",
                     "UPPER" | "LOWER" | "COALESCE" | "ABS" | "ROUND" | "CEIL" | "FLOOR"
@@ -850,9 +1049,7 @@ impl<'a> SqlBuilder<'a> {
                 self.out.push(')');
                 Ok(())
             }
-            SqlExpr::NamedFuncCall { name, .. } => Err(format!(
-                "ABAP named SQL function `{name}( ... )` requires in-VM evaluation"
-            )),
+            SqlExpr::NamedFuncCall { name, named_args } => self.emit_named_func(name, named_args),
             SqlExpr::Aggregate {
                 func,
                 arg,
@@ -990,6 +1187,379 @@ impl<'a> SqlBuilder<'a> {
         }
     }
 
+    fn emit_named_func(
+        &mut self,
+        name: &str,
+        named_args: &[(String, SqlExpr)],
+    ) -> Result<(), String> {
+        let fn_up = name.to_ascii_uppercase();
+        let find = |key: &str| -> Option<&SqlExpr> {
+            named_args
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(key))
+                .map(|(_, e)| e)
+        };
+
+        match fn_up.as_str() {
+            "CURRENCY_CONVERSION" => {
+                let amount = find("AMOUNT").ok_or(
+                    "CURRENCY_CONVERSION requires `amount => ...` argument for SQL pushdown",
+                )?;
+                let src = find("SOURCE_CURRENCY").ok_or(
+                    "CURRENCY_CONVERSION requires `source_currency => ...` argument for SQL pushdown",
+                )?;
+                let dst = find("TARGET_CURRENCY").ok_or(
+                    "CURRENCY_CONVERSION requires `target_currency => ...` argument for SQL pushdown",
+                )?;
+                match self.dialect {
+                    SqlDialect::Hana => {
+                        self.out.push_str("CONVERT_CURRENCY(\"AMOUNT\" => ");
+                        self.emit_expr(amount)?;
+                        self.out.push_str(", \"SOURCE_UNIT\" => ");
+                        self.emit_expr(src)?;
+                        self.out.push_str(", \"TARGET_UNIT\" => ");
+                        self.emit_expr(dst)?;
+                        if let Some(dt) = find("EXCHANGE_RATE_DATE") {
+                            self.out.push_str(", \"REFERENCE_DATE\" => ");
+                            self.emit_expr(dt)?;
+                        }
+                        if let Some(cl) = find("CLIENT") {
+                            self.out.push_str(", \"CLIENT\" => ");
+                            self.emit_expr(cl)?;
+                        }
+                        if let Some(rt) = find("EXCHANGE_RATE_TYPE") {
+                            self.out.push_str(", \"CONVERSION_TYPE\" => ");
+                            self.emit_expr(rt)?;
+                        }
+                        if let Some(eh) = find("ERROR_HANDLING") {
+                            self.out.push_str(", \"ERROR_HANDLING\" => ");
+                            self.emit_expr(eh)?;
+                        }
+                        self.out.push(')');
+                        Ok(())
+                    }
+                    SqlDialect::Postgres | SqlDialect::Sqlite => {
+                        self.out.push_str("ROUND(((");
+                        self.emit_expr(amount)?;
+                        self.out.push_str(") * ");
+                        self.emit_fx_rate_case(src)?;
+                        self.out.push_str(" / ");
+                        self.emit_fx_rate_case(dst)?;
+                        self.out.push_str("), 2)");
+                        Ok(())
+                    }
+                }
+            }
+            "UNIT_CONVERSION" => {
+                let qty = find("QUANTITY").ok_or(
+                    "UNIT_CONVERSION requires `quantity => ...` argument for SQL pushdown",
+                )?;
+                let src = find("SOURCE_UNIT").ok_or(
+                    "UNIT_CONVERSION requires `source_unit => ...` argument for SQL pushdown",
+                )?;
+                let dst = find("TARGET_UNIT").ok_or(
+                    "UNIT_CONVERSION requires `target_unit => ...` argument for SQL pushdown",
+                )?;
+                match self.dialect {
+                    SqlDialect::Hana => {
+                        self.out.push_str("CONVERT_UNIT(\"QUANTITY\" => ");
+                        self.emit_expr(qty)?;
+                        self.out.push_str(", \"SOURCE_UNIT\" => ");
+                        self.emit_expr(src)?;
+                        self.out.push_str(", \"TARGET_UNIT\" => ");
+                        self.emit_expr(dst)?;
+                        if let Some(cl) = find("CLIENT") {
+                            self.out.push_str(", \"CLIENT\" => ");
+                            self.emit_expr(cl)?;
+                        }
+                        if let Some(eh) = find("ERROR_HANDLING") {
+                            self.out.push_str(", \"ERROR_HANDLING\" => ");
+                            self.emit_expr(eh)?;
+                        }
+                        self.out.push(')');
+                        Ok(())
+                    }
+                    SqlDialect::Postgres | SqlDialect::Sqlite => {
+                        self.out.push_str("ROUND(((");
+                        self.emit_expr(qty)?;
+                        self.out.push_str(") * ");
+                        self.emit_unit_factor_case(src)?;
+                        self.out.push_str(" / ");
+                        self.emit_unit_factor_case(dst)?;
+                        self.out.push_str("), 2)");
+                        Ok(())
+                    }
+                }
+            }
+            "DECIMAL_SHIFT" => {
+                let amount = find("AMOUNT")
+                    .ok_or("DECIMAL_SHIFT requires `amount => ...` argument for SQL pushdown")?;
+                let curr = find("CURRENCY")
+                    .ok_or("DECIMAL_SHIFT requires `currency => ...` argument for SQL pushdown")?;
+                self.out.push_str("((");
+                self.emit_expr(amount)?;
+                self.out.push_str(") * CASE WHEN UPPER(TRIM(");
+                self.emit_expr(curr)?;
+                self.out.push_str(
+                    ")) IN ('JPY', 'KRW', 'VND', 'HUF', 'CLP', 'PYG', 'RWF', 'UGX', 'XAF', 'XOF') THEN 100 WHEN UPPER(TRIM(",
+                );
+                self.emit_expr(curr)?;
+                self.out.push_str(
+                    ")) IN ('KWD', 'BHD', 'OMR', 'JOD', 'TND', 'IQD', 'LYD') THEN 0.1 ELSE 1 END)",
+                );
+                Ok(())
+            }
+            "DATS_ADD_DAYS" => {
+                let d = find("DATE").ok_or("DATS_ADD_DAYS requires `date => ...`")?;
+                let days = find("DAYS").ok_or("DATS_ADD_DAYS requires `days => ...`")?;
+                self.emit_dats_add_days(d, days)
+            }
+            "DATS_DAYS_BETWEEN" => {
+                let d1 = find("DATE1").ok_or("DATS_DAYS_BETWEEN requires `date1 => ...`")?;
+                let d2 = find("DATE2").ok_or("DATS_DAYS_BETWEEN requires `date2 => ...`")?;
+                self.emit_dats_days_between(d1, d2)
+            }
+            "DATS_ADD_MONTHS" => {
+                let d = find("DATE").ok_or("DATS_ADD_MONTHS requires `date => ...`")?;
+                let m = find("MONTHS").ok_or("DATS_ADD_MONTHS requires `months => ...`")?;
+                self.emit_dats_add_months(d, m)
+            }
+            "TSTMP_IS_VALID" => {
+                let t = find("TSTMP")
+                    .or_else(|| find("VAL"))
+                    .ok_or("TSTMP_IS_VALID requires `tstmp => ...`")?;
+                self.out.push_str("CASE WHEN LENGTH(TRIM(");
+                self.emit_expr(t)?;
+                self.out.push_str(")) = 14 THEN 1 ELSE 0 END");
+                Ok(())
+            }
+            "TSTMP_SECONDS_BETWEEN" => {
+                let t1 = find("TSTMP1").ok_or("TSTMP_SECONDS_BETWEEN requires `tstmp1 => ...`")?;
+                let t2 = find("TSTMP2").ok_or("TSTMP_SECONDS_BETWEEN requires `tstmp2 => ...`")?;
+                match self.dialect {
+                    SqlDialect::Hana => {
+                        self.out.push_str("SECONDS_BETWEEN(TO_TIMESTAMP(");
+                        self.emit_expr(t1)?;
+                        self.out.push_str(", 'YYYYMMDDHH24MISS'), TO_TIMESTAMP(");
+                        self.emit_expr(t2)?;
+                        self.out.push_str(", 'YYYYMMDDHH24MISS'))");
+                    }
+                    SqlDialect::Postgres => {
+                        self.out.push_str("CAST(EXTRACT(EPOCH FROM (TO_TIMESTAMP(");
+                        self.emit_expr(t2)?;
+                        self.out.push_str(", 'YYYYMMDDHH24MISS') - TO_TIMESTAMP(");
+                        self.emit_expr(t1)?;
+                        self.out.push_str(", 'YYYYMMDDHH24MISS'))) AS BIGINT)");
+                    }
+                    SqlDialect::Sqlite => {
+                        self.out.push_str("CAST(ROUND((JULIANDAY(");
+                        self.emit_sqlite_tstmp_iso(t2)?;
+                        self.out.push_str(") - JULIANDAY(");
+                        self.emit_sqlite_tstmp_iso(t1)?;
+                        self.out.push_str(")) * 86400) AS INTEGER)");
+                    }
+                }
+                Ok(())
+            }
+            "TSTMP_ADD_SECONDS" => {
+                let t = find("TSTMP").ok_or("TSTMP_ADD_SECONDS requires `tstmp => ...`")?;
+                let secs = find("SECONDS").ok_or("TSTMP_ADD_SECONDS requires `seconds => ...`")?;
+                match self.dialect {
+                    SqlDialect::Hana => {
+                        self.out.push_str("TO_NVARCHAR(ADD_SECONDS(TO_TIMESTAMP(");
+                        self.emit_expr(t)?;
+                        self.out.push_str(", 'YYYYMMDDHH24MISS'), ");
+                        self.emit_expr(secs)?;
+                        self.out.push_str("), 'YYYYMMDDHH24MISS')");
+                    }
+                    SqlDialect::Postgres => {
+                        self.out.push_str("TO_CHAR(TO_TIMESTAMP(");
+                        self.emit_expr(t)?;
+                        self.out.push_str(", 'YYYYMMDDHH24MISS') + (");
+                        self.emit_expr(secs)?;
+                        self.out
+                            .push_str(") * INTERVAL '1 second', 'YYYYMMDDHH24MISS')");
+                    }
+                    SqlDialect::Sqlite => {
+                        self.out.push_str("STRFTIME('%Y%m%d%H%M%S', DATETIME(");
+                        self.emit_sqlite_tstmp_iso(t)?;
+                        self.out.push_str(", (");
+                        self.emit_expr(secs)?;
+                        self.out.push_str(") || ' seconds'))");
+                    }
+                }
+                Ok(())
+            }
+            "HEXTOBIN" => {
+                let v = find("VAL").ok_or("HEXTOBIN requires `val => ...`")?;
+                match self.dialect {
+                    SqlDialect::Hana => {
+                        self.out.push_str("HEXTOBIN(");
+                        self.emit_expr(v)?;
+                        self.out.push(')');
+                    }
+                    SqlDialect::Postgres => {
+                        self.out.push_str("DECODE(");
+                        self.emit_expr(v)?;
+                        self.out.push_str(", 'hex')");
+                    }
+                    SqlDialect::Sqlite => {
+                        self.out.push_str("UNHEX(");
+                        self.emit_expr(v)?;
+                        self.out.push(')');
+                    }
+                }
+                Ok(())
+            }
+            "BINTOHEX" => {
+                let v = find("VAL").ok_or("BINTOHEX requires `val => ...`")?;
+                match self.dialect {
+                    SqlDialect::Hana => {
+                        self.out.push_str("BINTOHEX(");
+                        self.emit_expr(v)?;
+                        self.out.push(')');
+                    }
+                    SqlDialect::Postgres => {
+                        self.out.push_str("UPPER(ENCODE(");
+                        self.emit_expr(v)?;
+                        self.out.push_str(", 'hex'))");
+                    }
+                    SqlDialect::Sqlite => {
+                        self.out.push_str("HEX(");
+                        self.emit_expr(v)?;
+                        self.out.push(')');
+                    }
+                }
+                Ok(())
+            }
+            other => Err(format!(
+                "Unsupported named SQL function `{other}( ... )` for SQL pushdown"
+            )),
+        }
+    }
+
+    fn emit_fx_rate_case(&mut self, curr: &SqlExpr) -> Result<(), String> {
+        self.out.push_str("(CASE UPPER(TRIM(");
+        self.emit_expr(curr)?;
+        self.out.push_str(
+            ")) WHEN 'EUR' THEN 1.00 WHEN 'USD' THEN 0.92 WHEN 'GBP' THEN 1.17 WHEN 'CHF' THEN 1.06 WHEN 'SGD' THEN 0.69 WHEN 'JPY' THEN 0.0062 WHEN 'CAD' THEN 0.67 WHEN 'AUD' THEN 0.60 ELSE 1.00 END)",
+        );
+        Ok(())
+    }
+
+    fn emit_unit_factor_case(&mut self, unit: &SqlExpr) -> Result<(), String> {
+        self.out.push_str("(CASE UPPER(TRIM(");
+        self.emit_expr(unit)?;
+        self.out.push_str(
+            ")) WHEN 'MM' THEN 0.001 WHEN 'CM' THEN 0.01 WHEN 'M' THEN 1.0 WHEN 'KM' THEN 1000.0 WHEN 'IN' THEN 0.0254 WHEN 'FT' THEN 0.3048 WHEN 'MI' THEN 1609.344 WHEN 'MG' THEN 0.001 WHEN 'G' THEN 1.0 WHEN 'KG' THEN 1000.0 WHEN 'TO' THEN 1000000.0 WHEN 'T' THEN 1000000.0 WHEN 'OZ' THEN 28.349523125 WHEN 'LB' THEN 453.59237 WHEN 'ML' THEN 1.0 WHEN 'CL' THEN 10.0 WHEN 'L' THEN 1000.0 WHEN 'GAL' THEN 3785.411784 ELSE 1.0 END)",
+        );
+        Ok(())
+    }
+
+    fn emit_sqlite_dats_iso(&mut self, d: &SqlExpr) -> Result<(), String> {
+        self.out.push_str("SUBSTR(");
+        self.emit_expr(d)?;
+        self.out.push_str(", 1, 4) || '-' || SUBSTR(");
+        self.emit_expr(d)?;
+        self.out.push_str(", 5, 2) || '-' || SUBSTR(");
+        self.emit_expr(d)?;
+        self.out.push_str(", 7, 2)");
+        Ok(())
+    }
+
+    fn emit_sqlite_tstmp_iso(&mut self, t: &SqlExpr) -> Result<(), String> {
+        self.emit_sqlite_dats_iso(t)?;
+        self.out.push_str(" || ' ' || SUBSTR(");
+        self.emit_expr(t)?;
+        self.out.push_str(", 9, 2) || ':' || SUBSTR(");
+        self.emit_expr(t)?;
+        self.out.push_str(", 11, 2) || ':' || SUBSTR(");
+        self.emit_expr(t)?;
+        self.out.push_str(", 13, 2)");
+        Ok(())
+    }
+
+    fn emit_dats_add_days(&mut self, date: &SqlExpr, days: &SqlExpr) -> Result<(), String> {
+        match self.dialect {
+            SqlDialect::Hana => {
+                self.out.push_str("TO_NVARCHAR(ADD_DAYS(TO_DATE(");
+                self.emit_expr(date)?;
+                self.out.push_str(", 'YYYYMMDD'), ");
+                self.emit_expr(days)?;
+                self.out.push_str("), 'YYYYMMDD')");
+            }
+            SqlDialect::Postgres => {
+                self.out.push_str("TO_CHAR(TO_DATE(");
+                self.emit_expr(date)?;
+                self.out.push_str(", 'YYYYMMDD') + (");
+                self.emit_expr(days)?;
+                self.out.push_str(") * INTERVAL '1 day', 'YYYYMMDD')");
+            }
+            SqlDialect::Sqlite => {
+                self.out.push_str("STRFTIME('%Y%m%d', DATE(");
+                self.emit_sqlite_dats_iso(date)?;
+                self.out.push_str(", (");
+                self.emit_expr(days)?;
+                self.out.push_str(") || ' days'))");
+            }
+        }
+        Ok(())
+    }
+
+    fn emit_dats_days_between(&mut self, date1: &SqlExpr, date2: &SqlExpr) -> Result<(), String> {
+        match self.dialect {
+            SqlDialect::Hana => {
+                self.out.push_str("DAYS_BETWEEN(TO_DATE(");
+                self.emit_expr(date1)?;
+                self.out.push_str(", 'YYYYMMDD'), TO_DATE(");
+                self.emit_expr(date2)?;
+                self.out.push_str(", 'YYYYMMDD'))");
+            }
+            SqlDialect::Postgres => {
+                self.out.push_str("(TO_DATE(");
+                self.emit_expr(date2)?;
+                self.out.push_str(", 'YYYYMMDD') - TO_DATE(");
+                self.emit_expr(date1)?;
+                self.out.push_str(", 'YYYYMMDD'))");
+            }
+            SqlDialect::Sqlite => {
+                self.out.push_str("CAST(JULIANDAY(");
+                self.emit_sqlite_dats_iso(date2)?;
+                self.out.push_str(") - JULIANDAY(");
+                self.emit_sqlite_dats_iso(date1)?;
+                self.out.push_str(") AS INTEGER)");
+            }
+        }
+        Ok(())
+    }
+
+    fn emit_dats_add_months(&mut self, date: &SqlExpr, months: &SqlExpr) -> Result<(), String> {
+        match self.dialect {
+            SqlDialect::Hana => {
+                self.out.push_str("TO_NVARCHAR(ADD_MONTHS(TO_DATE(");
+                self.emit_expr(date)?;
+                self.out.push_str(", 'YYYYMMDD'), ");
+                self.emit_expr(months)?;
+                self.out.push_str("), 'YYYYMMDD')");
+            }
+            SqlDialect::Postgres => {
+                self.out.push_str("TO_CHAR(TO_DATE(");
+                self.emit_expr(date)?;
+                self.out.push_str(", 'YYYYMMDD') + (");
+                self.emit_expr(months)?;
+                self.out.push_str(") * INTERVAL '1 month', 'YYYYMMDD')");
+            }
+            SqlDialect::Sqlite => {
+                self.out.push_str("STRFTIME('%Y%m%d', DATE(");
+                self.emit_sqlite_dats_iso(date)?;
+                self.out.push_str(", (");
+                self.emit_expr(months)?;
+                self.out.push_str(") || ' months'))");
+            }
+        }
+        Ok(())
+    }
+
     fn emit_agg(
         &mut self,
         func: SqlAggFn,
@@ -1070,6 +1640,35 @@ impl<'a> SqlBuilder<'a> {
             WindowFrameBound::UnboundedFollowing => self.out.push_str("UNBOUNDED FOLLOWING"),
         }
     }
+}
+
+/// Convert an ABAP `CP` / `NP` wildcard pattern (`*` -> `%`, `+` -> `_`, `#` escape)
+/// into a SQL `LIKE ... ESCAPE '\'` pattern.
+fn abap_cp_to_sql_like(pattern: &str) -> String {
+    let mut out = String::with_capacity(pattern.len());
+    let mut chars = pattern.chars();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '#' => {
+                if let Some(next) = chars.next() {
+                    if matches!(next, '%' | '_' | '\\') {
+                        out.push('\\');
+                    }
+                    out.push(next);
+                } else {
+                    out.push('#');
+                }
+            }
+            '*' => out.push('%'),
+            '+' => out.push('_'),
+            '%' | '_' | '\\' => {
+                out.push('\\');
+                out.push(ch);
+            }
+            other => out.push(other),
+        }
+    }
+    out
 }
 
 fn host_expr_key(expr: &HirExpr) -> Result<String, String> {
@@ -1309,4 +1908,365 @@ pub fn compile_query_plan_with_string_params(
         })
         .collect();
     compile_query_plan_to_sql(plan, dialect, &host_vals)
+}
+
+#[cfg(test)]
+mod gap_sql_compiler_tests {
+    use std::collections::HashMap;
+    use std::rc::Rc;
+
+    use abap_cloud_hir::sql_ir::PathSegment;
+    use abap_cloud_hir::{
+        BinOp, HirExpr, JoinKind, QueryPlan, SelectItem, SqlCond, SqlExpr, SqlJoin, SqlSource,
+        SqlSourceKind,
+    };
+    use abap_cloud_value::{
+        AbapType, AbapValue, ItabData, StructField, StructType, StructValue, TableKind, TableType,
+    };
+
+    use super::{SqlDialect, SqlParam, compile_query_plan_to_sql};
+
+    fn base_plan(from_name: &str, alias: &str) -> QueryPlan {
+        QueryPlan {
+            ctes: Vec::new(),
+            distinct: false,
+            from: SqlSource {
+                kind: SqlSourceKind::NamedEntity {
+                    name: from_name.into(),
+                    args: Vec::new(),
+                },
+                alias: alias.into(),
+            },
+            joins: Vec::new(),
+            associations: Vec::new(),
+            for_all_entries: None,
+            projections: vec![SelectItem::AllColumns],
+            where_clause: None,
+            group_by: Vec::new(),
+            grouping_sets: Vec::new(),
+            having: None,
+            order_by: Vec::new(),
+            up_to_rows: None,
+            offset: None,
+            unions: Vec::new(),
+            privileged_access: false,
+        }
+    }
+
+    fn col(parts: &[&str]) -> SqlExpr {
+        SqlExpr::ColumnPath {
+            segments: parts
+                .iter()
+                .map(|p| PathSegment {
+                    name: (*p).into(),
+                    filter: None,
+                })
+                .collect(),
+        }
+    }
+
+    fn make_range_table(rows: &[(&str, &str, AbapValue, AbapValue)]) -> AbapValue {
+        let st = Rc::new(StructType {
+            name: Some("TY_RANGE".into()),
+            fields: vec![
+                StructField {
+                    name: "SIGN".into(),
+                    ty: AbapType::Char(1),
+                },
+                StructField {
+                    name: "OPTION".into(),
+                    ty: AbapType::Char(2),
+                },
+                StructField {
+                    name: "LOW".into(),
+                    ty: AbapType::String,
+                },
+                StructField {
+                    name: "HIGH".into(),
+                    ty: AbapType::String,
+                },
+            ],
+        });
+        let tab_ty = Rc::new(TableType {
+            kind: TableKind::Standard,
+            row_type: AbapType::Struct(Rc::clone(&st)),
+            key_fields: Vec::new(),
+            unique: false,
+            secondary_keys: Vec::new(),
+        });
+        let srows: Vec<AbapValue> = rows
+            .iter()
+            .map(|(sign, opt, low, high)| {
+                AbapValue::Struct(Box::new(StructValue {
+                    ty: Rc::clone(&st),
+                    fields: vec![
+                        AbapValue::Str(Rc::from(*sign)),
+                        AbapValue::Str(Rc::from(*opt)),
+                        low.clone(),
+                        high.clone(),
+                    ],
+                }))
+            })
+            .collect();
+        AbapValue::Table(Rc::new(ItabData::from_rows(tab_ty, srows)))
+    }
+
+    #[test]
+    fn compiles_full_outer_join_across_all_dialects() {
+        let mut plan = base_plan("/DMO/FLIGHT", "F");
+        plan.joins.push(SqlJoin {
+            kind: JoinKind::FullOuter,
+            source: SqlSource {
+                kind: SqlSourceKind::NamedEntity {
+                    name: "/DMO/CARRIER".into(),
+                    args: Vec::new(),
+                },
+                alias: "C".into(),
+            },
+            on: SqlCond::Compare {
+                op: BinOp::Eq,
+                lhs: col(&["F", "CARRIER_ID"]),
+                rhs: col(&["C", "CARRIER_ID"]),
+            },
+        });
+
+        let empty = HashMap::new();
+        for dialect in [SqlDialect::Sqlite, SqlDialect::Postgres, SqlDialect::Hana] {
+            let compiled = compile_query_plan_to_sql(&plan, dialect, &empty).expect("compile");
+            assert!(
+                compiled
+                    .sql
+                    .contains("FULL OUTER JOIN \"/DMO/CARRIER\" AS \"C\" ON"),
+                "dialect={dialect:?} sql={}",
+                compiled.sql
+            );
+        }
+    }
+
+    #[test]
+    fn compiles_in_range_table_with_all_sign_and_option_predicates() {
+        let mut plan = base_plan("/DMO/FLIGHT", "F");
+        plan.where_clause = Some(SqlCond::InRangeTable {
+            expr: col(&["F", "CARRIER_ID"]),
+            host_table: Box::new(HirExpr::Var("LR_CARR".into())),
+            negated: false,
+        });
+
+        let range_val = make_range_table(&[
+            (
+                "I",
+                "EQ",
+                AbapValue::Str(Rc::from("LH")),
+                AbapValue::Str(Rc::from("")),
+            ),
+            (
+                "I",
+                "BT",
+                AbapValue::Str(Rc::from("AA")),
+                AbapValue::Str(Rc::from("AZ")),
+            ),
+            (
+                "I",
+                "CP",
+                AbapValue::Str(Rc::from("S*+_%#*")),
+                AbapValue::Str(Rc::from("")),
+            ),
+            (
+                "I",
+                "GE",
+                AbapValue::Str(Rc::from("UA")),
+                AbapValue::Str(Rc::from("")),
+            ),
+            (
+                "I",
+                "GT",
+                AbapValue::Str(Rc::from("UB")),
+                AbapValue::Str(Rc::from("")),
+            ),
+            (
+                "I",
+                "LE",
+                AbapValue::Str(Rc::from("ZZ")),
+                AbapValue::Str(Rc::from("")),
+            ),
+            (
+                "I",
+                "LT",
+                AbapValue::Str(Rc::from("ZY")),
+                AbapValue::Str(Rc::from("")),
+            ),
+            (
+                "I",
+                "NE",
+                AbapValue::Str(Rc::from("XX")),
+                AbapValue::Str(Rc::from("")),
+            ),
+            (
+                "I",
+                "NB",
+                AbapValue::Str(Rc::from("M1")),
+                AbapValue::Str(Rc::from("M9")),
+            ),
+            (
+                "I",
+                "NP",
+                AbapValue::Str(Rc::from("Q*")),
+                AbapValue::Str(Rc::from("")),
+            ),
+            (
+                "E",
+                "EQ",
+                AbapValue::Str(Rc::from("AB")),
+                AbapValue::Str(Rc::from("")),
+            ),
+        ]);
+
+        let mut host = HashMap::new();
+        host.insert("LR_CARR".into(), range_val);
+
+        let pg = compile_query_plan_to_sql(&plan, SqlDialect::Postgres, &host).expect("pg");
+        assert!(
+            pg.sql.contains("\"F\".\"CARRIER_ID\" = $1"),
+            "sql={}",
+            pg.sql
+        );
+        assert!(pg.sql.contains("BETWEEN $2 AND $3"), "sql={}", pg.sql);
+        assert!(pg.sql.contains("LIKE $4 ESCAPE '\\'"), "sql={}", pg.sql);
+        assert!(pg.sql.contains("NOT BETWEEN"), "sql={}", pg.sql);
+        assert!(pg.sql.contains("NOT LIKE"), "sql={}", pg.sql);
+        assert!(
+            pg.sql.contains("AND (NOT (\"F\".\"CARRIER_ID\" = $13))"),
+            "sql={}",
+            pg.sql
+        );
+        assert_eq!(pg.params[0], SqlParam::Text("LH".into()));
+        assert_eq!(pg.params[3], SqlParam::Text("S%_\\_\\%*".into()));
+        assert_eq!(pg.params[12], SqlParam::Text("AB".into()));
+
+        // Empty range compiles to `1 = 1` (and `1 = 0` when negated)
+        let mut empty_host = HashMap::new();
+        empty_host.insert("LR_CARR".into(), make_range_table(&[]));
+        let sq = compile_query_plan_to_sql(&plan, SqlDialect::Sqlite, &empty_host).expect("empty");
+        assert!(sq.sql.ends_with("WHERE 1 = 1"), "sql={}", sq.sql);
+
+        plan.where_clause = Some(SqlCond::InRangeTable {
+            expr: col(&["F", "CARRIER_ID"]),
+            host_table: Box::new(HirExpr::Var("LR_CARR".into())),
+            negated: true,
+        });
+        let sq_neg = compile_query_plan_to_sql(&plan, SqlDialect::Hana, &empty_host).expect("neg");
+        assert!(sq_neg.sql.ends_with("WHERE 1 = 0"), "sql={}", sq_neg.sql);
+    }
+
+    #[test]
+    fn compiles_standard_named_sql_functions_across_hana_postgres_and_sqlite() {
+        let mut plan = base_plan("/DMO/FLIGHT", "F");
+        plan.projections = vec![
+            SelectItem::Expr {
+                expr: SqlExpr::NamedFuncCall {
+                    name: "CURRENCY_CONVERSION".into(),
+                    named_args: vec![
+                        ("AMOUNT".into(), col(&["F", "PRICE"])),
+                        ("SOURCE_CURRENCY".into(), col(&["F", "CURRENCY_CODE"])),
+                        (
+                            "TARGET_CURRENCY".into(),
+                            SqlExpr::Literal(AbapValue::Str(Rc::from("EUR"))),
+                        ),
+                        ("EXCHANGE_RATE_DATE".into(), col(&["F", "FLIGHT_DATE"])),
+                    ],
+                },
+                alias: Some("CONV_PRICE".into()),
+                is_key: false,
+            },
+            SelectItem::Expr {
+                expr: SqlExpr::NamedFuncCall {
+                    name: "UNIT_CONVERSION".into(),
+                    named_args: vec![
+                        ("QUANTITY".into(), col(&["F", "DISTANCE"])),
+                        (
+                            "SOURCE_UNIT".into(),
+                            SqlExpr::Literal(AbapValue::Str(Rc::from("KM"))),
+                        ),
+                        (
+                            "TARGET_UNIT".into(),
+                            SqlExpr::Literal(AbapValue::Str(Rc::from("MI"))),
+                        ),
+                    ],
+                },
+                alias: Some("DIST_MI".into()),
+                is_key: false,
+            },
+            SelectItem::Expr {
+                expr: SqlExpr::NamedFuncCall {
+                    name: "DECIMAL_SHIFT".into(),
+                    named_args: vec![
+                        ("AMOUNT".into(), col(&["F", "PRICE"])),
+                        ("CURRENCY".into(), col(&["F", "CURRENCY_CODE"])),
+                    ],
+                },
+                alias: Some("SHIFTED".into()),
+                is_key: false,
+            },
+            SelectItem::Expr {
+                expr: SqlExpr::NamedFuncCall {
+                    name: "DATS_ADD_DAYS".into(),
+                    named_args: vec![
+                        ("DATE".into(), col(&["F", "FLIGHT_DATE"])),
+                        ("DAYS".into(), SqlExpr::Literal(AbapValue::Int4(7))),
+                    ],
+                },
+                alias: Some("PLUS7".into()),
+                is_key: false,
+            },
+            SelectItem::Expr {
+                expr: SqlExpr::NamedFuncCall {
+                    name: "DATS_DAYS_BETWEEN".into(),
+                    named_args: vec![
+                        ("DATE1".into(), col(&["F", "FLIGHT_DATE"])),
+                        (
+                            "DATE2".into(),
+                            SqlExpr::Literal(AbapValue::Str(Rc::from("20271231"))),
+                        ),
+                    ],
+                },
+                alias: Some("DAYS_DIFF".into()),
+                is_key: false,
+            },
+        ];
+
+        let host = HashMap::new();
+
+        let hana = compile_query_plan_to_sql(&plan, SqlDialect::Hana, &host).expect("hana");
+        assert!(
+            hana.sql.contains("CONVERT_CURRENCY(\"AMOUNT\" =>"),
+            "hana={}",
+            hana.sql
+        );
+        assert!(
+            hana.sql.contains("CONVERT_UNIT(\"QUANTITY\" =>"),
+            "hana={}",
+            hana.sql
+        );
+        assert!(hana.sql.contains("IN ('JPY', 'KRW'"), "hana={}", hana.sql);
+        assert!(hana.sql.contains("ADD_DAYS(TO_DATE("), "hana={}", hana.sql);
+        assert!(
+            hana.sql.contains("DAYS_BETWEEN(TO_DATE("),
+            "hana={}",
+            hana.sql
+        );
+
+        let pg = compile_query_plan_to_sql(&plan, SqlDialect::Postgres, &host).expect("pg");
+        assert!(
+            pg.sql.contains("ROUND(((\"F\".\"PRICE\") *"),
+            "pg={}",
+            pg.sql
+        );
+        assert!(pg.sql.contains("INTERVAL '1 day'"), "pg={}", pg.sql);
+        assert!(pg.sql.contains("TO_DATE($"), "pg={}", pg.sql);
+
+        let sq = compile_query_plan_to_sql(&plan, SqlDialect::Sqlite, &host).expect("sqlite");
+        assert!(sq.sql.contains("STRFTIME('%Y%m%d', DATE("), "sq={}", sq.sql);
+        assert!(sq.sql.contains("JULIANDAY("), "sq={}", sq.sql);
+        assert!(sq.sql.contains("IN ('KWD', 'BHD'"), "sq={}", sq.sql);
+    }
 }
